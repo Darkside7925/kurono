@@ -281,6 +281,16 @@ Each test starts from a frozen, already booted QEMU machine, so it does not pay 
 | rescue a broken disk | [Recovery toolbox](docs/recovery.md), 23 tools for Windows, Linux and FAT disks |
 | know what is coming | [Roadmap](docs/roadmap.md) |
 
+## AI Usage Disclosure
+We fully disclose the usage of AI-assisted commits made to Kurono OS. Such as debugging, patching small code, and stress testing various components of the OS.
+We aim to only use AI where it's absolutely needed, and not to make work easier simply because we are too lazy to do something ourselves.
+Further AI-assisted commits will be done to specific components, such as drivers for a specific set of hardware, and not to replace human code or work.
+Transparency will be fully respected, and we will put disclaimers where LLM tools code something, so that the user can see the code directly and choose to use said software or not.
+Our goal is to make an OS that respects the users, but in these times LLM contributions are hard to avoid, especially in such big projects.
+It is true others succeed without the help of an LLM tool, but we plan to use it responsibly where it's truly needed, as a tool and not as a method to skip work. 
+
+We apologize for any inconveniences caused to users by past negligence, and we wish for a peaceful relationship with the user base of this OS.
+
 ## Licenses
 
 Bundled software keeps its own license. ntfs-3g, e2fsprogs, dosfstools, TestDisk, chntpw and parts of lwext4 are GPL, FFmpeg is LGPL and BearSSL is MIT. The driver containers are built from Linux source, which is GPL-2.0.
