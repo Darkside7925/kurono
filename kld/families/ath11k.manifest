@@ -1,9 +1,0 @@
-# ath11k family properties, read by kld/tools/gen_match_table.sh.
-name ath11k
-# link-only family: no ath11k hardware or emulation was available, so the
-# MSI-X table page need could not be observed. 0 keeps the broker's safe
-# refusal (a BAR that overlaps the table is refused) until a card proves the
-# family needs the shared page. same stance as mt7921e/mt7925/ath12k/rtw89.
-#
-needs_msix_table_page 0
-# end

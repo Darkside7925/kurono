@@ -1,3 +1,0 @@
-#!/bin/sh
-# console autologin for the kurono alpine terminal
-exec /bin/login -f root

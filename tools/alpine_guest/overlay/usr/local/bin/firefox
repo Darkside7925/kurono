@@ -1,8 +1,0 @@
-#!/bin/sh
-# firefox on its own, so the prompt stays free and ctrl+c or closing the terminal does not end it.
-# its messages are in /var/log/firefox.log.
-for b in /usr/bin/firefox /usr/bin/firefox-esr ""; do [ -x "$b" ] && break; done
-if [ -z "$b" ]; then echo "Firefox is not installed yet: apk add firefox"; exit 127; fi
-case "$1" in --version|-v|-V|--help|-h|--headless|--screenshot) exec "$b" "$@" ;; esac
-. /etc/profile.d/kurono-wayland.sh; . /etc/profile.d/kurono-audio.sh; . /etc/profile.d/kurono-apps.sh
-setsid "$b" "$@" >>/var/log/firefox.log 2>&1 </dev/null &

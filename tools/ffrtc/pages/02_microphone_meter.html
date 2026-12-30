@@ -1,9 +1,0 @@
-<!doctype html><html><head><title>02 microphone</title></head><body style="background:#101820;color:#eee;font:18px sans-serif">
-<h1>02 Microphone meter (3 min)</h1><div id="st">starting</div><pre id="log"></pre>
-<script>
-const L=[];function log(s){L.push(s);document.getElementById('log').textContent=L.join('\n');document.getElementById('st').textContent=s;try{dump('[page02] '+s+'\n');}catch(e){}document.title=s;}
-const P=new URLSearchParams(location.search), secs=Number(P.get('secs')||180);const sleep=ms=>new Promise(r=>setTimeout(r,ms));
-(async()=>{try{const s=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false}});const t=s.getAudioTracks()[0];const AC=window.AudioContext||window.webkitAudioContext,ac=new AC();await ac.resume();const src=ac.createMediaStreamSource(s),an=ac.createAnalyser();an.fftSize=2048;src.connect(an);const buf=new Float32Array(2048);
-let peak=0,sum=0,n=0,it=0;const t0=Date.now();while(Date.now()-t0<secs*1000){await sleep(100);an.getFloatTimeDomainData(buf);for(let i=0;i<buf.length;i++){const v=Math.abs(buf[i]);if(v>peak)peak=v;sum+=buf[i]*buf[i];n++;}if(++it%100===0)log('t='+Math.round((Date.now()-t0)/1000)+'s rms='+Math.sqrt(sum/Math.max(1,n)).toFixed(4)+' peak='+peak.toFixed(4));}
-const rms=Math.sqrt(sum/Math.max(1,n));const ok=rms>0.001&&peak>0.005;log('rms='+rms.toFixed(5)+' peak='+peak.toFixed(5)+' '+(ok?'PAGE02 PASS':'PAGE02 FAIL'));t.stop();try{ac.close();}catch(e){}}catch(e){log('PAGE02 FAIL '+e.name+' '+e.message)} })();
-</script></body></html>

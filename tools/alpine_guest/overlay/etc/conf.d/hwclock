@@ -1,3 +1,0 @@
-# the guest clock comes from kvm-clock (the host), there is no rtc to read or set
-clock_hctosys="NO"
-clock_systohc="NO"

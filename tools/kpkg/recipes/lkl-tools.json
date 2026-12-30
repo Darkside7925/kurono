@@ -1,5 +1,0 @@
-{"name":"lkl-tools","version":"6.12-d0f76a77","description":"cptofs and cpfromfs: Linux filesystem drivers (NTFS, ext4, btrfs, exFAT) as a program","category":"fs",
- "license":"GPL-2.0-only","source":"https://github.com/lkl/linux/commit/d0f76a77e8c2ca68bd7d96190b8da09040eab072",
- "files":[{"src":"${LKL_OUT}/cptofs","dest":"system/bin/cptofs","mode":"0755"}],
- "symlinks":[{"dest":"system/bin/cpfromfs","target":"cptofs"}],
- "installs":["/system/bin/cptofs","/system/bin/cpfromfs"],"notice":true}
