@@ -1,8 +1,0 @@
-# ne2k_pci family properties, read by kld/tools/gen_match_table.sh and baked
-# into the generated match table the kernel embeds.
-name ne2k_pci
-# the RTL8029 has no MSI/MSI-X at all.
-needs_msix_table_page 0
-# interrupts arrive on the pci INTx line QEMU raises.
-line_irq pci
-# end

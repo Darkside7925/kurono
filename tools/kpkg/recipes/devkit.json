@@ -1,4 +1,0 @@
-{"name":"devkit","version":"14.3.0-1","description":"Native C/C++ toolchain: gcc 14.3, binutils 2.44, musl 1.2.6, make, nasm, gnu-efi","category":"dev",
- "license":"GPL-3.0-or-later AND MIT","source":"https://ftp.gnu.org/gnu/gcc/gcc-14.3.0/ (build recipe: tools/devkit)",
- "tar":"${DEVKIT_TAR}","tar_prefix":"devkit/","root":"/system/devkit","strip":1,
- "installs":["/system/devkit"],"notice":false}

@@ -1,2 +1,0 @@
-# files a release leaves out of the setup's driver set on purpose: NAME then the reason.
-# release_check.sh names them instead of counting them as missing.

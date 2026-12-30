@@ -1,8 +1,0 @@
-# e1000 family properties, read by kld/tools/gen_match_table.sh and baked
-# into the generated match table the kernel embeds.
-name e1000
-# the 82540EM has no MSI-X table page in its BAR; not the dangerous-page case.
-needs_msix_table_page 0
-# the driver takes a pci INTx line through the broker (QEMU's e1000 raises it).
-line_irq pci
-# end

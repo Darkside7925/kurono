@@ -1,9 +1,0 @@
-# vmxnet3 family properties, read by kld/tools/gen_match_table.sh and baked
-# into the generated match table the kernel embeds.
-name vmxnet3
-# QEMU's vmxnet3 presents MSI-X with the table in a BAR, so the broker must
-# grant the page that holds it (the same dangerous-page rule the other MSI-X
-# nics use).
-needs_msix_table_page 1
-line_irq pci
-# end

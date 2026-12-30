@@ -1,6 +1,0 @@
-# camera family (kld/tools/gen_match_table.sh). no pci device: kld_auto starts
-# it directly (StartPlatformFamily).
-name uvc
-usb_driver 1
-needs_msix_table_page 0
-# end

@@ -1,8 +1,0 @@
-<!doctype html><html><head><title>all pages</title></head><body style="background:#101820;color:#eee;font:16px sans-serif"><h1>All pages smoke</h1><div id="st">starting</div><iframe id="f" width="640" height="400"></iframe><pre id="log"></pre>
-<script>
-const names=['01_camera_preview','02_microphone_meter','03_loopback_call','05_scripted_video','04_peer_call'];
-const L=[];function log(s){L.push(s);document.getElementById('log').textContent=L.join('\n');document.getElementById('st').textContent=s;try{dump('[allpages] '+s+'\n');}catch(e){}document.title=s;}
-const sleep=ms=>new Promise(r=>setTimeout(r,ms));
-async function waitTitle(f,pfx,tmo){const t0=Date.now();while(Date.now()-t0<tmo){try{const t=f.contentDocument&&f.contentDocument.title;if(t&&t.includes(pfx))return t;}catch(e){if(pfx==='PAGE04'&&Date.now()-t0>500)return pfx+' (cross)';}await sleep(200);}return 'TIMEOUT';}
-(async()=>{const f=document.getElementById('f');let nfail=0;for(const n of names){const pfx='PAGE'+n.slice(0,2);log('start '+n);f.src='/pages/'+n+'.html?secs=12';const r=await waitTitle(f,pfx,45000);log(n+' -> '+r);if(r.includes('FAIL')||r==='TIMEOUT')nfail++;await sleep(300);}log(nfail?'ALLPAGES FAIL failures='+nfail:'ALLPAGES PASS');})();
-</script></body></html>
