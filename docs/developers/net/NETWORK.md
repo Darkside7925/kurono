@@ -1,7 +1,7 @@
 # Network stack
 
-`src/net/network.cpp` / `network.h` and `src/net/tcpip.cpp` / `tcpip.h`. A real from-scratch
-TCP/IP stack on top of the E1000, not a host-guest shortcut.
+`src/net/network.cpp` / `network.h` and `src/net/tcpip.cpp` / `tcpip.h`. The TCP/IP stack is
+written from scratch and runs on top of the E1000.
 
 ## Two files at the core
 
@@ -27,10 +27,9 @@ and `unix_socket.cpp` for AF_UNIX local sockets.
 | DNS | UDP-based resolver |
 | DHCP | DISCOVER/OFFER/REQUEST/ACK, gets an IP at boot |
 
-On checksums: computed from network-order bytes, IPv4 plus the TCP pseudo-header, covering
-the real TCP header length including options. Inbound IPv4 and TCP checksums are validated
-with explicit serial drop logs. That was the fix for the old "ARP works but TCP stalls"
-behaviour.
+On checksums: computed from network-order bytes, IPv4 plus the TCP pseudo-header, covering the
+real TCP header length including options. Inbound IPv4 and TCP checksums are validated, and a
+bad packet is dropped with a line in the serial log.
 
 ## DHCP
 
@@ -46,16 +45,12 @@ BSD-style: `Socket()`, `Bind()`, `Connect()`, `Listen()`, `Accept()`, `Send()`, 
 Limits: 16 sockets, 8KB RX/TX buffers, 1460-byte MSS. A `NetStats` struct tracks
 per-protocol RX/TX/error/drop counters.
 
-The TCP and UDP table in `tcpip.cpp` is separate. It grows in
-chunks of 64 sockets up to 4096, and each socket has a 256 KB receive ring. The chunks are never
-moved or freed, so indexes stay valid.
-
 ## HTTP
 
-`curl <url>` is the working path end to end, verified fetching real pages off example.com and
-Wikipedia over tap+NAT. What got it there: a recv loop that stopped giving up early, the
-`FIN_WAIT` half-close path, and ephemeral port selection. `curl` is HTTP only, no TLS. The GUI
-Browser tile is a placeholder, see the README's browser note.
+`curl <url>` works end to end. It has been tested on real pages from example.com and Wikipedia over
+tap+NAT. Three things made it work: a recv loop that keeps waiting instead of giving up early, the
+`FIN_WAIT` half-close path, and ephemeral port selection. `curl` speaks HTTP only, with no TLS.
+The GUI browser tile is not finished yet, see the README's browser note.
 
 ## netfilter
 
@@ -86,3 +81,15 @@ establishment and RST. See [../system/LOGGING.md](../system/LOGGING.md).
 - `src/net/netfilter.cpp` the filter pipeline
 - `src/net/unix_socket.cpp` AF_UNIX plus `SCM_RIGHTS` fd passing
 - `src/shell/linux_cmds.cpp` `ping`, `ifconfig`, `ip`, `ss`, `curl`, `wget`
+
+## IPv6
+
+`src/net/ipv6.cpp` takes an address from the router advertisement (SLAAC, random
+interface id per boot), does neighbour discovery and ICMPv6 echo (`ping <address>`).
+TCP and UDP know a remote IPv6 host as a 32 bit handle in 240.0.0.0/4
+(`ipv6_core.h`), so the IPv4 code carries both. Linux programs get AF_INET6
+sockets, v4-mapped addresses and IPV6_V6ONLY. `kurono.ipv6=0` turns it off.
+Host test: `tools/ipv6/fuzz.cpp` (parsers under AddressSanitizer).
+
+Not there yet: DHCPv6, duplicate address detection, multicast for programs, AAAA
+in the kernel's own resolver, netlink address dumps and /proc/net/if_inet6.

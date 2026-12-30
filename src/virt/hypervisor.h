@@ -1,15 +1,14 @@
-//  kurono os - hypervisor / vm lifecycle manager
-//  type 1 (bare-metal) hypervisor that orchestrates:
-//    - hardware virtualization (vt-x / amd-v)
-//    - extended page tables (ept / npt)
-//    - virtual device emulation
-//    - linux guest booting
-//    - vm-exit handling loop
-//    - interrupt injection
-//    - i/o port and msr bitmaps
+// kurono os - hypervisor / vm lifecycle manager
+// a type 1 (bare-metal) hypervisor. It handles:
+//   hardware virtualization (vt-x / amd-v)
+//   extended page tables (ept / npt)
+//   virtual device emulation
+//   linux guest booting
+//   the vm-exit handling loop
+//   interrupt injection
+//   i/o port and msr bitmaps
 //
-//  this is the top-level component that ties all virtualization
-//  subsystems together into a working hypervisor.
+// This is the top-level component. It ties the virtualization subsystems together.
 #pragma once
 #include <stdint.h>
 #include <stddef.h>
@@ -46,7 +45,8 @@ struct VMConfig {
     bool     enable_serial;     // enable virtual com1
     bool     enable_disk;       // enable virtual ide disk
     bool     enable_apic;       // enable virtual apic
-    bool     enable_gpu;        // virtio-gpu framebuffer window (satoru)
+    bool     single_lapic = false; // one Linux CPU can use the same timer as an SMP guest
+    bool     enable_gpu;        // virtio-gpu framebuffer window
     uint32_t timer_tick_us;     // virtual timer tick interval (microseconds)
     const char* cmdline;        // kernel command line
 
@@ -58,14 +58,14 @@ struct VMConfig {
         enable_disk    = true;
         enable_apic    = true;
         timer_tick_us  = 1000; // 1 ms
-        enable_gpu     = true; // (satoru)
+        enable_gpu     = true;
         cmdline        = "console=ttyS0 earlyprintk=serial,ttyS0,115200 "
                          "root=/dev/sda rw init=/bin/sh nokaslr noapic "
                          "nosmp noacpi";
     }
 };
 
-// a linux guest for PrepareLinuxGuest (satoru)
+// a linux guest for PrepareLinuxGuest
 struct LinuxGuestSpec {
     const char*    name;            // "alpine"
     const uint8_t* kernel;          // bzimage
@@ -79,6 +79,12 @@ struct LinuxGuestSpec {
     const char*    disk_id;
     bool           net;             // virtio-net + nat
     bool           gpu;             // virtio-gpu window
+    bool           no_chunks;       // the disk is exactly the image: no chunk files (the setup's builder)
+    bool           cow;             // the disk is CowDisk over the user's own partition (virt/ownlinux.cpp)
+    bool           single_lapic;    // opt in on kernels that boot with an MP table
+    bool           flush_dev;       // guest flushes reach the nvme (own partition, write-through)
+    bool           efi_dev;         // a second virtio-blk disk: My Linux's own copy of its EFI files
+    const char*    efi_id;          // its serial
 };
 
 struct VMStats {
@@ -105,9 +111,28 @@ constexpr uint32_t IO_BITMAP_B_SIZE = 4096;
 // 1 bit per msr, read/write separate = 4 * 1024 bytes
 constexpr uint32_t MSR_BITMAP_SIZE  = 4096;
 
+constexpr int HV_MAX_VCPU = 32;      // = VLAPIC_MAX
+struct Process;
+
 //  hypervisor - the main vm lifecycle manager
 class Hypervisor {
 public:
+    // vcpus on schedulable threads (virt/vcpu_run.cpp)
+    static bool     Threads() { return g_threads; }
+    static int64_t  VcpuCall(Process* who, uint32_t op, uint64_t a);   // the kvcpud program's one call
+    static bool     VcpuReady(uint32_t k);       // is there anything for a parked vcpu
+    static bool     VcpuMsrWrite(vCPU* c, uint32_t msr, uint64_t v);
+    static void     VcpuStats();                 // one [vcpu] line
+    static bool     PvOn();
+    static const char* WhyNot() { return why_not; }   // the last PrepareLinuxGuest that said no, in words
+    static void     ForceWhyNot(int r) { force_why = r; why_not = ""; }   // kurono.vmrefusetest
+    static bool     GuestAvx() { return g_threads && VMM::AvxOk(); }
+    static bool     PicPending();                // an 8259 interrupt waits for guest cpu 0
+    static uint32_t PV_FEATURES;                 // kvm feature bits the guest is offered
+    static uint64_t ArchCaps();
+    static bool     ThreadsWanted();
+    static bool     HasFlag(const char* token);  // a word on the boot command line
+    static uint32_t FlagNum(const char* key, uint32_t def);
     static bool Init();
     static bool IsAvailable();
 
@@ -134,57 +159,61 @@ public:
     // linuxdriverframework.
     static int  ExtractAlpineDrivers();
 
-    // background vm host support (see vm_host.cpp) (satoru)
+    // background vm host support (see vm_host.cpp)
     // create a linux vm from spec (kernel, initramfs, cmdline, ram, virtio disk,
     // console and net) and set up its first entry; does not run it. must be
-    // called on the thread that will run the vm. (satoru)
+    // called on the thread that will run the vm.
     static bool PrepareLinuxGuest(const struct LinuxGuestSpec& spec);
     // a multiboot2 ELF64 kernel (a Kurono build) as the guest: com1 only, no
-    // virtio devices, a framebuffer in guest RAM (see mb2_boot.h). (satoru)
+    // virtio devices, a framebuffer in guest RAM (see mb2_boot.h).
     static bool PrepareMultiboot2Guest(const uint8_t* elf, uint64_t size, const char* cmdline, uint32_t ram_mb);
-    // the debian guest spec (DEBKERN.BIN / DEBINIT.BIN / DEBIAN.IMG) (satoru)
+    // the debian guest spec (DEBKERN.BIN / DEBINIT.BIN / DEBIAN.IMG)
     static bool DebianPrepare(uint32_t ram_mb = 768, bool debug = false);
     // run the guest for about budget_us of real time. time passes inside the
     // guest as it does outside (devices tick by elapsed host time); an idle
     // (hlt, nothing pending) guest returns early with *idle set so the host
     // thread can sleep. a guest that halts with interrupts off has powered
-    // off: the state becomes VM_STATE_HALTED. (satoru)
+    // off: the state becomes VM_STATE_HALTED.
     static VMState RunSlice(uint32_t budget_us, bool* idle);
+    static uint32_t HostSleepMs() { return host_sleep_ms; }   // after an idle slice
     // lazy guest ram: back and map the 2 mb chunk holding gpa. false if gpa is not
-    // unmapped high ram (already mapped, mmio, out of range) or the host has no memory (satoru)
+    // unmapped high ram (already mapped, mmio, out of range) or the host has no memory
     static bool LazyMapRAM(uint64_t gpa);
     // free page report: give every lazy chunk wholly inside [gpa, gpa+len) back to the host.
-    // returns the bytes released (satoru)
+    // returns the bytes released
+    static bool PvEoiExchange(uint64_t gpa, uint8_t value, uint8_t* old);   // under the ept lock
     static uint64_t ReleaseGuestRam(uint64_t gpa, uint64_t len);
-    // smp guest (kurono.vm.smp=N): number of vcpus for the next vm, the one running now (satoru)
+    static uint64_t ReleaseGuestPages(const uint32_t* pfn, int n);   // at most 256
+    static void     FlushGuestTlbs();
+    // smp guest (kurono.vm.smp=N): number of vcpus for the next vm, the one running now
     static void SetGuestCpus(int n);
-    // virtual guest disk size in gb for the next vm: image + chunk files (0 = just the image) (satoru)
+    // virtual guest disk size in gb for the next vm: image + chunk files (0 = just the image)
     static void SetDiskVirtualGb(uint32_t gb);
     static int  GuestCpus();
     static int  CurrentVcpu();
     // hlt exit hook
     static void NoteHalt() { guest_halted = true; vhalted[cur_vcpu] = true; }
-    static bool IsGuestHalted() { return guest_halted; }   // (satoru)
-    // lapic ipi delivery for init / sipi (called from the lapic emulation) (satoru)
+    static bool IsGuestHalted() { return guest_halted; }
+    // lapic ipi delivery for init / sipi (called from the lapic emulation)
     static void NoteYield() { yield_req = true; }
     // parallel vcpus (kurono.vm.par=1): one kernel thread per vcpu on its own host cpu, a big vm lock
-    // around every exit handler and device pump, the guest runs outside it (satoru)
+    // around every exit handler and device pump, the guest runs outside it
     static void ApMain(int k);
     static bool ParActive();
     static void ParLock();
     static void ParUnlock();
     static void KickVcpu(int c);
-    static void DumpSmp();                 // per vcpu rip / mode, for kurono.vmdebug (satoru)
+    static void DumpSmp();                 // per vcpu rip / mode, for kurono.vmdebug
     static void LapicIpi(int target, int mode, uint8_t vector);
-    // reboot request from the guest (keyboard controller / port 0xcf9) (satoru)
+    // reboot request from the guest (keyboard controller / port 0xcf9)
     static void NoteRebootRequest() { reboot_requested = true; }
     // the background vm host owns the vm: legacy synchronous entry points
     // (BootAlpine*, AlpineExec, DebianExec, the vm shell subcommands ...) and
-    // any other thread must keep their hands off it. (satoru)
+    // any other thread must keep their hands off it.
     static void SetOwner(void* proc);
     static bool ForeignCaller();
     static bool IsOwned() { return owner_proc != nullptr; }
-    static uint64_t GuestRIP();     // owner thread only (satoru)
+    static uint64_t GuestRIP();     // owner thread only
     static VMState RunAlpineCycles(uint32_t max_exits);
     static VMState RunDebianCycles(uint32_t max_exits);
 
@@ -218,7 +247,7 @@ public:
     // or after max_exits exits (0 = unlimited).
     static VMState RunVM(uint32_t max_exits = 0);
 
-    // runonecycle: execute one vm-entry → vm-exit → handle cycle.
+    // runs one cycle: enter the guest, take the vm exit and handle it.
     // returns the resulting vm state.
     static VMState RunOneCycle();
 
@@ -231,10 +260,10 @@ public:
 
     static bool InjectInterrupt(uint8_t vector);
     // a multiboot2 (kurono) guest is running: its lapic is the full VLapic
-    // model even on one vcpu (satoru)
+    // model even on one vcpu
     static bool Mb2Guest();
     // vm debug: guest rflags, interruptibility, pending entry injection and
-    // the procbased controls, read on the vm host thread (satoru)
+    // the procbased controls, read on the vm host thread
     static void GuestIrqState(uint64_t* rflags, uint64_t* intr, uint64_t* inj, uint64_t* proc);
     static bool InjectException(uint8_t vector, bool has_error, uint32_t error);
     static void CheckAndInjectPendingIRQs();
@@ -277,20 +306,43 @@ private:
     static VMStats   stats;
 
     static bool      guest_halted;
-    static vCPU*     vcpus[8];
+    static vCPU*     vcpus[HV_MAX_VCPU];
     static int       nvcpus, cur_vcpu, want_cpus;
-    static uint8_t   ap_state[8];            // 0 = not started (wait for sipi), 1 = running
-    static bool      vhalted[8];
+    static uint8_t   ap_state[HV_MAX_VCPU];  // 0 = not started (wait for sipi), 1 = running
+    static bool      vhalted[HV_MAX_VCPU];
+    static bool      g_threads;
+    static bool      VcpuHasWork(int k);
+    static void      VcpuKick(int k);
+    static void      VcpuIpi(int k, int mode, uint8_t vector);
+    static void      VcpuFlushEpt();
+    static void      VcpuControls(vCPU* c, int k);
+    static void      VcpuHandOver();
+    static bool      VcpuStartAt(vCPU* c, int k, uint8_t vec);
+    static void      VcpuInject(vCPU* c, int k);
+    static bool      VcpuFastExit(vCPU* c, int k, uint32_t reason, bool* give_up);
+    static void      VcpuSlowExit(vCPU* c, int k);
+    static int       VcpuRun(int k);
+    static bool      VcpuThreadsStart();
+    static void      VcpuThreadsStop();
+    static VMState   RunSliceThreads(uint32_t* sleep_ms);
+    static void      HostTick();
+    static void      WriteBitmaps();
     static bool      yield_req;
     static void SwitchVcpu(int k);
     static void SetupAPs();
     static void StartAP(int k, uint8_t vector);
     static void BuildMpTable(int n);
+    // acpi rsdp + rsdt + madt (n local apics) in the bios area for a guest that
+    // finds its cpus through acpi (a kurono guest: SMP::Init).
+    static void BuildAcpiMadt(int n);
     static VMState RunSliceSmp(uint32_t budget_us, bool* idle);
     static VMState RunSlicePar(uint32_t budget_us, bool* idle);
     static void ParSetCtx(int k);
     static void ParStart();
     static void ParStop();
+    static uint32_t  host_sleep_ms;
+    static const char* why_not;
+    static int       force_why;
     static bool      reboot_requested;
     static void*     owner_proc;
     static bool      alpine_booted;
@@ -300,8 +352,8 @@ private:
     static char      debian_boot_log[8192];
     static int       debian_boot_log_len;
     static bool      linux_guest_enabled;
-    static bool      mb2_mode;        // next first entry is a multiboot2 one (satoru)
-    static bool      i8042_on;        // the virtual 8042 answers ports 0x60/0x64 (satoru)
+    static bool      mb2_mode;        // next first entry is a multiboot2 one
+    static bool      i8042_on;        // the virtual 8042 answers ports 0x60/0x64
     static uint32_t  mb2_entry, mb2_info;
     static LinuxGuestProfile linux_guest_profile;
 

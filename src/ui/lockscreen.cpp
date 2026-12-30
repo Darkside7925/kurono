@@ -1,58 +1,101 @@
-// Kurono LockScreen - modern login + multi-step registration wizard.
-// All inputs from the spec implemented end-to-end:
-//   * blurred wallpaper background
-//   * large centered clock + seconds + full date
-//   * circular profile picture with white ring + soft drop shadow
-//   * frosted-glass pill password input with show/hide toggle
-//   * full-width accent sign-in button
-//   * "Switch user" link if multiple users exist
-//   * fade-in on appear, shake on wrong password, fade-out on success
-//   * 4-step registration wizard with validation, avatar grid, password
-//     strength meter, prefs (timezone/language/accent/auto-login), summary
+// the lock screen, sign-in and four-step account wizard. the lock shows a clock over
+// slowly drifting smoke, sign-in shows the avatar, password pill and warnings, and a
+// correct password raises the desktop from the smoke. all motion is spring-based.
 
+#include "../proc/kernel_processes.h"
+#include "../hotswap/hotswap.h"
+#include "../system/kswap.h"
+#include "kcast.h"   // locking ends every shared stream
 #include "lockscreen.h"
+#include "theme_shell.h"
+#include "live_wallpaper.h"   // pause while locked
+#include "lock_fx.h"
 #include "boot_anim.h"
-#include "../drivers/outputs.h"   // lock ui sits on the primary output (satoru)
+#include "wm_motion.h"
+#include "font.h"
+#include "../drivers/outputs.h"   // lock ui sits on the primary output
+#include "../fs/datafs.h"          // sync the data volume before a firmware restart or power-off.
 #include "../drivers/graphics.h"
 #include "../drivers/rtc.h"
 #include "../drivers/timer.h"
 #include "../drivers/keyboard.h"
 #include "../drivers/mouse.h"
-#include "font.h"
-#include "../kernel/time.h"
-#include "gui.h"
-#include "ui_elements.h"
-#include "../system/user_mgmt.h"
 #include "../drivers/serial.h"
+#include "../kernel/time.h"
+#include "../kernel/pmm.h"
+#include "../hal/hal.h"
+#include "../system/user_mgmt.h"
 #include "../system/input_manager.h"
-#include "../fs/kvfs.h"
+#include "../system/power.h"
+#include "../system/bootcfg.h"
+#include "../system/power_saver.h"
+#include "../system/screen_power.h"
+#include "../system/ui_config.h"
 #include "../proc/scheduler.h"
+#include "../drivers/usb.h"
+#include "blit_simd.h"
+#include "frame_pacer.h"
+#include "../fs/kvfs.h"
+#include "avatar_art.h"   // built-in user pictures, shared with Settings and the setup
+
+using LockFX::F_BLACK;
+using LockFX::F_BOLD;
+using LockFX::F_SEMI;
+using LockFX::F_MEDIUM;
+using WMMotion::Spring1;
 
 LockScreen::State LockScreen::current_state = LockScreen::IDLE;
 
-// shared frame state
-static int g_w = 0, g_h = 0;
-static float g_fade = 0.0f;             // 0..1 (eased)
-static float g_fade_raw = 0.0f;         // linear 0..1 progress used to compute eased fade
-static int   g_shake_t = 0;             // ms remaining
-static int   g_shake_total = 0;         // total ms of current shake
+// frame + layout
+static int   g_w = 0, g_h = 0;          // the primary output (layout)
+static int   g_sw = 0, g_sh = 0;        // the whole screen (background)
+static float K = 1.0f;                  // layout scale: 1 at 1080 lines
+static LockFX::Config g_cfg;
+static bool  g_anim = true;
+static float g_speed = 1.0f;
+static bool  g_test = false;            // PaintForTest: no hover, no clock reads
 static bool  g_running = true;
-static bool  g_show_password = false;
+static bool  g_up = false;
+
+static inline float S(float v) { return v * K; }
+static inline float PT(float pt) { return pt * 1.333f * K; }   // config font sizes are points
+
+// springs
+static Spring1 s_lock;      // 1 = the clock layer is up
+static Spring1 s_login;     // 1 = the sign-in is up
+static Spring1 s_blur;      // 1 = the soft lock background
+static Spring1 s_exit;      // 0 -> 1 on a good password
+static Spring1 s_user;      // the active account, as a float (carousel)
+static Spring1 s_wiz;       // the wizard step slide, +-1 -> 0
+static Spring1 s_wiz_in;    // the wizard panel
+static Spring1 s_popup;     // the power menu
+static Spring1 s_hover_btn, s_hover_pw, s_hover_sess, s_caps;
+
+static void spring_set(Spring1& s, float v) { WMMotion::SpringSet(s, v); }
+static void spring_go(Spring1& s, float target, float resp, float damp, float dt) {
+    s.t = target;
+    if (!g_anim) { s.x = target; s.v = 0.0f; return; }
+    WMMotion::SpringStep(s, resp / g_speed, damp, dt);
+    if (WMMotion::SpringRest(s, 0.0015f)) { s.x = s.t; s.v = 0.0f; }
+}
+static bool spring_moving(const Spring1& s) { return s.x != s.t || s.v != 0.0f; }
+static float clamp01(float x) { return x < 0.0f ? 0.0f : (x > 1.0f ? 1.0f : x); }
+
+// login state
 static int   g_active_user_idx = 0;
 static int   g_login_pw_len = 0;
 static char  g_login_pw[64] = {0};
 static char  g_login_user[32] = {0};
-static int   g_login_user_len = 0;
-static bool  g_pw_focused = true;
+static int   g_shake_t = 0, g_shake_total = 0;   // ms
+static int   g_err_t = 0;                         // ms the error line still shows
+static const int ERR_MS = 3200;
+static uint64_t g_last_input_ms = 0;
 static int   g_blink_t = 0;
 static bool  g_blink_on = true;
-
-// step slide animation now driven by ms instead of raw "subtract dt" hack.
-// g_step_anim_dir: -1 = sliding in from the left, +1 = sliding in from the right,
-//                   0 = settled.  g_step_anim_t counts down from WIZ_ANIM_MS.
-static int   g_step_anim_dir = 0;
-static int   g_step_anim_t = 0;
-static const int WIZ_ANIM_MS = 240;
+static int   g_verify_frames = 0;
+static bool  g_popup_open = false;
+static int   g_popup_hover = -1;
+static uint64_t g_breathe0 = 0;
 
 // per-dot pop animation timestamps (ms remaining; 0 = settled)
 static int   g_login_dot_pop[64] = {0};
@@ -61,19 +104,17 @@ static int   g_reg_cf_dot_pop[64] = {0};
 static int   g_reg_pin_dot_pop[16] = {0};
 static const int DOT_POP_MS = 220;
 
-// clock pulse: triggered when the second flips. Range 0..1, decays to 0.
-static int   g_last_sec = -1;
-static int   g_last_min = -1;
-static int   g_clock_pulse_t = 0;    // ms remaining on the clock-second pulse
-static const int CLOCK_PULSE_MS = 700;
+// clock + date, refreshed a few times a second
+static char  g_clock_str[16] = {0};
+static char  g_ampm[4] = {0};
+static char  g_date_str[64] = {0};
+static uint64_t g_clock_read_ms = 0;
 
-// cached clock string ("HH:MM"). Re-formatted only when the minute changes.
-static char  g_clock_hm[6]   = {0};
-static char  g_clock_ss[3]   = {0};
-static char  g_date_str[64]  = {0};
-
-// frame-time accumulator
-static int g_frame_accum = 0;
+// avatars from the accounts' own pictures, decoded once per Show
+struct AvatarImg { bool tried; uint32_t* px; int w, h; };
+static AvatarImg g_avatar[UserManager::MAX_USERS];
+static uint32_t* g_art[AvatarArt::COUNT];      // the built-in pictures, ART_N a side, painted when first shown
+static const int ART_N = 160;
 
 // registration state
 struct RegState {
@@ -95,12 +136,8 @@ struct RegState {
     int  pin_len;
 };
 static RegState g_reg = {};
+static bool g_show_password = false;
 
-// 8 default avatar accent palette (used as background tints for avatar circles)
-static const uint32_t AVATAR_COLORS[8] = {
-    0xFF5C8AFF, 0xFFE74C3C, 0xFF1ABC9C, 0xFFF1C40F,
-    0xFF9B59B6, 0xFFE67E22, 0xFF2ECC71, 0xFF34495E
-};
 static const uint32_t ACCENTS[6] = {
     0xFF5C8AFF, 0xFFE74C3C, 0xFF1ABC9C, 0xFFF1C40F, 0xFF9B59B6, 0xFF2ECC71
 };
@@ -119,7 +156,8 @@ static void scpy(char* d, const char* s, int max){
     d[i]=0;
 }
 static void int2(int n, char* out){
-    if (n < 0) n = 0; if (n > 99) n = 99;
+    if (n < 0) n = 0;
+    if (n > 99) n = 99;
     out[0]=(char)('0'+(n/10)%10); out[1]=(char)('0'+n%10); out[2]=0;
 }
 static void itoa_pos(int n, char* out){
@@ -127,345 +165,629 @@ static void itoa_pos(int n, char* out){
     char tmp[12]; int i=0; while (n>0 && i<11){ tmp[i++]=(char)('0'+n%10); n/=10; }
     int o=0; while (i>0) out[o++]=tmp[--i]; out[o]=0;
 }
+static void sapp(char* d, int& p, int max, const char* s){ while (s && *s && p < max - 1) d[p++] = *s++; d[p] = 0; }
 
-// easing
-// cubic ease-out: smooth deceleration; quint ease-out for snappier feel.
-static inline float ease_out_cubic(float t){
-    if (t <= 0.0f) return 0.0f;
-    if (t >= 1.0f) return 1.0f;
-    float u = 1.0f - t;
-    return 1.0f - u*u*u;
-}
-static inline float ease_out_quint(float t){
-    if (t <= 0.0f) return 0.0f;
-    if (t >= 1.0f) return 1.0f;
-    float u = 1.0f - t;
-    return 1.0f - u*u*u*u*u;
-}
-static inline float ease_out_back(float t){
-    if (t <= 0.0f) return 0.0f;
-    if (t >= 1.0f) return 1.0f;
-    const float c1 = 1.70158f;
-    const float c3 = c1 + 1.0f;
-    float u = t - 1.0f;
-    return 1.0f + c3 * u * u * u + c1 * u * u;
+static bool point_in(int mx, int my, int x, int y, int w, int h){
+    if (w <= 0 || h <= 0) return false;
+    return mx>=x && mx<x+w && my>=y && my<y+h;
 }
 
-// background
-static void draw_background(){
-    // Backbuffer already holds wallpaper; we add a dim overlay so UI pops.
-    Graphics::FillRectAlpha(0, 0, g_w, g_h, 140, 0x000A0A14);
-    const int bands = 14;
-    int band_h = (g_h + bands - 1) / bands;
-    for (int i = 0; i < bands; i++){
-        int y = i * band_h;
-        int alpha = 18 + ((bands - i) * 32) / bands;
-        uint32_t tint = (i < bands / 2) ? 0x0016223D : 0x00110F1F;
-        Graphics::FillRectAlpha(0, y, g_w, band_h, alpha, tint);
-    }
-    Graphics::FillRectAlpha(0, 0, g_w, g_h/3, 18, 0x00203B72);
-    Graphics::FillRectAlpha(0, g_h - 180, g_w, 180, 54, 0x00060A16);
+static void mouse_pos(int& mx, int& my){
+    if (g_test) { mx = -10000; my = -10000; return; }
+    Mouse::GetPosition(mx, my);
 }
 
-static void draw_glass_panel(int x, int y, int w, int h, uint32_t accent){
-    Graphics::FillRoundedRect(x + 8, y + 12, w, h, 24, 0x24000000);
-    Graphics::FillRoundedRect(x + 3, y + 5, w, h, 24, 0x38000000);
-    Graphics::FillRoundedRect(x, y, w, h, 24, 0xB8141828);
-    Graphics::FillRectAlpha(x, y, w, h / 2, 42, 0x00283C66);
-    Graphics::FillRoundedRect(x + 16, y + 16, w - 32, 8, 4, accent);
-    Graphics::FillRectAlpha(x + 1, y + 1, w - 2, 2, 54, 0x00FFFFFF);
-}
-
-// circular profile picture with white ring + soft drop shadow
-static void draw_avatar(int cx, int cy, int radius, int avatar_id, const char* initials){
-    for (int s = 0; s < 3; s++){
-        Graphics::FillRectAlpha(cx-radius-6+s, cy-radius-2+s, (radius+6-s)*2, (radius+6-s)*2, 30, 0x00000000);
-    }
-    Graphics::FillCircle(cx, cy, radius+3, 0xFFFFFFFF);
-    uint32_t bg = (avatar_id >= 0 && avatar_id < 8) ? AVATAR_COLORS[avatar_id] : 0xFF5C8AFF;
-    Graphics::FillCircle(cx, cy, radius, bg);
-    if (initials && initials[0]){
-        char ini[3]; ini[0] = initials[0];
-        ini[1] = (initials[1] && initials[1] != ' ') ? initials[1] : (char)0;
-        ini[2] = 0;
-        if (ini[0] >= 'a' && ini[0] <= 'z') ini[0] = (char)(ini[0] - 32);
-        if (ini[1] >= 'a' && ini[1] <= 'z') ini[1] = (char)(ini[1] - 32);
-        float fs = (float)radius * 0.85f;
-        int tw = FontTTF::Measure(fs, ini);
-        FontTTF::DrawString(cx - tw/2, cy + (int)(fs*0.27f), fs, ini, 0xFFFFFFFF);
-    }
-}
-
-// Password dots with per-character spring scale. dot_pop[i] is ms remaining of pop.
-static void draw_password_dots(int x, int y_baseline, float fs, int n, const int* dot_pop, uint32_t color){
-    if (n <= 0) return;
-    float adv = fs * 0.55f;
-    int row_y = y_baseline - (int)(fs * 0.45f);
-    int radius_base = (int)(fs * 0.22f);
-    if (radius_base < 3) radius_base = 3;
-    for (int i = 0; i < n; i++){
-        int cx = x + (int)(adv * (float)i + adv * 0.5f);
-        int cy = row_y;
-        float scale = 1.0f;
-        int pop_left = dot_pop[i];
-        if (pop_left > 0){
-            float t = 1.0f - ((float)pop_left / (float)DOT_POP_MS);
-            scale = 0.20f + 0.80f * ease_out_back(t);
-            if (scale < 0.20f) scale = 0.20f;
-            if (scale > 1.18f) scale = 1.18f;
+// clock
+// the date line from the configured pattern: dddd ddd dd d MMMM MMM MM M yyyy yy.
+static void format_date(const RTC::Date& dr, char* out, int max){
+    const char* f = g_cfg.date_format;
+    int p = 0; out[0] = 0;
+    const char* dn = (dr.dow >= 1 && dr.dow <= 7) ? DOW[dr.dow-1] : "Day";
+    const char* mn = (dr.mon >= 1 && dr.mon <= 12) ? MON[dr.mon-1] : "Month";
+    char num[8];
+    while (*f && p < max - 1){
+        int run = 1; while (f[run] == f[0]) run++;
+        if (f[0] == 'd'){
+            if (run >= 4) sapp(out, p, max, dn);
+            else if (run == 3){ char ab[4] = { dn[0], dn[1], dn[2], 0 }; sapp(out, p, max, ab); }
+            else if (run == 2){ int2(dr.dom, num); sapp(out, p, max, num); }
+            else { itoa_pos(dr.dom, num); sapp(out, p, max, num); }
+            f += run > 4 ? 4 : run; continue;
         }
-        int r = (int)((float)radius_base * scale);
-        if (r < 1) r = 1;
-        Graphics::FillCircle(cx, cy, r, color);
+        if (f[0] == 'M'){
+            if (run >= 4) sapp(out, p, max, mn);
+            else if (run == 3){ char ab[4] = { mn[0], mn[1], mn[2], 0 }; sapp(out, p, max, ab); }
+            else if (run == 2){ int2(dr.mon, num); sapp(out, p, max, num); }
+            else { itoa_pos(dr.mon, num); sapp(out, p, max, num); }
+            f += run > 4 ? 4 : run; continue;
+        }
+        if (f[0] == 'y' && run >= 2){
+            if (run >= 4){ itoa_pos((int)dr.year, num); sapp(out, p, max, num); f += 4; }
+            else { int2((int)(dr.year % 100), num); sapp(out, p, max, num); f += 2; }
+            continue;
+        }
+        out[p++] = *f++; out[p] = 0;
     }
 }
 
-// frosted-glass pill input
-// dot_pop is optional (null if not a password field with per-dot animation).
-static void draw_pill(int x, int y, int w, int h, const char* text, int text_len, bool focused,
-                      bool is_password, const char* placeholder, const int* dot_pop){
-    Graphics::FillRoundedRect(x+2, y+3, w, h, h/2, 0x40000000);
-    Graphics::FillRoundedRect(x, y, w, h, h/2, 0xCC1F2030);
-    if (focused){
-        Graphics::FillRect(x, y-1, w, 1, 0xFF5C8AFF);
-        Graphics::FillRect(x, y+h, w, 1, 0xFF5C8AFF);
-        Graphics::FillRect(x-1, y, 1, h, 0xFF5C8AFF);
-        Graphics::FillRect(x+w, y, 1, h, 0xFF5C8AFF);
+// returns true when the visible text changed.
+static bool refresh_clock(uint64_t now){
+    if (g_clock_read_ms && now - g_clock_read_ms < 200) return false;
+    g_clock_read_ms = now;
+    // local time (the zone and summer time from ui.conf), not the raw cmos clock:
+    // the rtc holds utc, so the lock screen showed utc after the setup picked a
+    // zone. TimeManager's dow is 1 = monday .. 7 = sunday, DOW[] here starts at
+    // sunday like the rtc's register
+    RTC::Date dr; RTC::Time tr;
+    {
+        DateTime lt = TimeManager::NowLocalDateTime();
+        dr.year = lt.year; dr.mon = lt.mon; dr.dom = lt.dom; dr.dow = (uint8_t)(lt.dow % 7 + 1);
+        tr.h = lt.h; tr.m = lt.m; tr.s = lt.s;
     }
-    float fs = (float)h * 0.45f;
-    int pad = h/2;
-    int baseline_y = y + (int)(fs*1.1f);
-    if (text_len > 0){
-        if (is_password){
-            int n = text_len < 60 ? text_len : 60;
-            if (dot_pop){
-                draw_password_dots(x + pad, baseline_y, fs, n, dot_pop, 0xFFEEEEFF);
-            } else {
-                char dots[64];
-                for (int i=0;i<n;i++) dots[i] = '*';
-                dots[n] = 0;
-                FontTTF::DrawString(x + pad, baseline_y, fs, dots, 0xFFEEEEFF);
+    char c[16]; int p = 0; char t[4];
+    int hh = tr.h;
+    g_ampm[0] = 0;
+    if (!g_cfg.clock_24h){
+        scpy(g_ampm, hh >= 12 ? "PM" : "AM", 4);
+        hh %= 12; if (hh == 0) hh = 12;
+        itoa_pos(hh, t);
+    } else int2(hh, t);
+    sapp(c, p, 16, t); sapp(c, p, 16, ":");
+    int2(tr.m, t); sapp(c, p, 16, t);
+    if (g_cfg.clock_seconds){ sapp(c, p, 16, ":"); int2(tr.s, t); sapp(c, p, 16, t); }
+    char d[64];
+    format_date(dr, d, 64);
+    bool changed = false;
+    for (int i = 0; i < 16; i++){ if (c[i] != g_clock_str[i]) { changed = true; break; } if (!c[i]) break; }
+    for (int i = 0; i < 64; i++){ if (d[i] != g_date_str[i]) { changed = true; break; } if (!d[i]) break; }
+    scpy(g_clock_str, c, 16);
+    scpy(g_date_str, d, 64);
+    return changed;
+}
+
+// icons (stroked)
+static bool themed_lock;
+static float smaller(float a, float b) { return a < b ? a : b; }
+static uint32_t g_icon = 0xFFFFFF;   // glyph ink, a theme changes it
+static void icon_arrow(float cx, float cy, float s, int a){
+    float t = s * 0.14f;
+    LockFX::Line(cx - s * 0.42f, cy, cx + s * 0.40f, cy, t, g_icon, a);
+    LockFX::Line(cx + s * 0.40f, cy, cx + s * 0.05f, cy - s * 0.34f, t, g_icon, a);
+    LockFX::Line(cx + s * 0.40f, cy, cx + s * 0.05f, cy + s * 0.34f, t, g_icon, a);
+}
+static void icon_key(float cx, float cy, float s, int a){
+    float t = s * 0.12f;
+    LockFX::Ring(cx - s * 0.26f, cy, s * 0.24f, t, g_icon, a);
+    LockFX::Line(cx - s * 0.03f, cy, cx + s * 0.46f, cy, t, g_icon, a);
+    LockFX::Line(cx + s * 0.30f, cy, cx + s * 0.30f, cy + s * 0.20f, t, g_icon, a);
+    LockFX::Line(cx + s * 0.44f, cy, cx + s * 0.44f, cy + s * 0.16f, t, g_icon, a);
+}
+static void icon_power(float cx, float cy, float s, int a){
+    const float D = 0.0174533f;
+    float t = s * 0.12f;
+    LockFX::Arc(cx, cy + s * 0.04f, s * 0.42f, t, -55.0f * D, 235.0f * D, g_icon, a);
+    LockFX::Line(cx, cy - s * 0.46f, cx, cy - s * 0.02f, t, g_icon, a);
+}
+static void icon_restart(float cx, float cy, float s, int a){
+    const float D = 0.0174533f;
+    float t = s * 0.12f, r = s * 0.40f;
+    LockFX::Arc(cx, cy, r, t, -40.0f * D, 260.0f * D, g_icon, a);
+    float hx = cx + r * WMMotion::Cos(-40.0f * D) - t * 0.3f, hy = cy + r * WMMotion::Sin(-40.0f * D);
+    LockFX::Line(hx, hy, hx - s * 0.26f, hy + s * 0.02f, t, g_icon, a);
+    LockFX::Line(hx, hy, hx + s * 0.04f, hy + s * 0.26f, t, g_icon, a);
+}
+static void icon_moon(float cx, float cy, float s, int a){
+    const float D = 0.0174533f;
+    LockFX::Arc(cx, cy, s * 0.40f, s * 0.12f, 60.0f * D, 330.0f * D, g_icon, a);
+    LockFX::Arc(cx + s * 0.18f, cy - s * 0.10f, s * 0.30f, s * 0.10f, 70.0f * D, 220.0f * D, g_icon, a);
+}
+static void icon_enter(float cx, float cy, float s, int a){
+    float t = s * 0.11f;
+    LockFX::Line(cx + s * 0.40f, cy - s * 0.38f, cx + s * 0.40f, cy + s * 0.12f, t, g_icon, a);
+    LockFX::Line(cx + s * 0.40f, cy + s * 0.12f, cx - s * 0.38f, cy + s * 0.12f, t, g_icon, a);
+    LockFX::Line(cx - s * 0.38f, cy + s * 0.12f, cx - s * 0.12f, cy - s * 0.14f, t, g_icon, a);
+    LockFX::Line(cx - s * 0.38f, cy + s * 0.12f, cx - s * 0.12f, cy + s * 0.38f, t, g_icon, a);
+}
+// the session mark: a little window.
+static void icon_session(float cx, float cy, float s, int a){
+    float t = s * 0.10f;
+    LockFX::RoundOutline(cx - s * 0.46f, cy - s * 0.38f, s * 0.92f, s * 0.76f, s * 0.14f, t, g_icon, a);
+    LockFX::Line(cx - s * 0.40f, cy - s * 0.14f, cx + s * 0.40f, cy - s * 0.14f, t, g_icon, a);
+}
+
+// avatars
+// the same eight colours as in Settings: what was picked there is what stands here
+static uint32_t avatar_bg(int avatar_id){ return AvatarArt::Colour(avatar_id) & 0xFFFFFF; }
+static const uint32_t* art_of(int id){
+    if (!AvatarArt::Is(id)) return nullptr;
+    uint32_t*& p = g_art[id - AvatarArt::FIRST];
+    if (!p) { p = (uint32_t*)PMM::AllocBytes((size_t)ART_N * ART_N * 4u); if (p) AvatarArt::Paint(p, ART_N, id); }
+    return p;
+}
+
+static void load_avatar(int i){
+    if (i < 0 || i >= UserManager::MAX_USERS || g_avatar[i].tried) return;
+    g_avatar[i].tried = true;
+    User& u = UserManager::users[i];
+    if (u.avatar_id != -1 || !u.avatar_path[0]) return;
+    // a picture chosen in Settings: one fixed size, nothing to decode
+    {
+        const int n = AvatarArt::KAV_SIDE;
+        uint8_t* b = (uint8_t*)PMM::AllocBytes((size_t)AvatarArt::KAV_BYTES + 4u);
+        if (b) {
+            int got = KVFS::ReadFile(u.avatar_path, b, AvatarArt::KAV_BYTES + 1);
+            const bool ok = AvatarArt::KavOk(b, got);
+            uint32_t* sm = ok ? (uint32_t*)PMM::AllocBytes((size_t)n * n * 4u) : nullptr;
+            if (sm) {
+                const uint32_t* s2 = (const uint32_t*)(b + AvatarArt::KAV_HEAD);
+                for (int k = 0; k < n * n; k++) sm[k] = s2[k];
+                g_avatar[i].px = sm; g_avatar[i].w = g_avatar[i].h = n;
             }
-        } else {
-            FontTTF::DrawString(x + pad, baseline_y, fs, text, 0xFFEEEEFF);
-        }
-    } else if (placeholder){
-        FontTTF::DrawString(x + pad, baseline_y, fs, placeholder, 0xFF8090A0);
-    }
-    if (focused && g_blink_on){
-        int tw;
-        if (is_password) tw = text_len * (int)(fs*0.55f);
-        else if (text_len > 0) tw = FontTTF::Measure(fs, text);
-        else tw = 0;
-        int cx = x + pad + tw + 2;
-        Graphics::FillRect(cx, y + pad/2, 2, h - pad, 0xFFFFFFFF);
-    }
-}
-
-static void draw_eye(int cx, int cy, bool shown){
-    Graphics::FillCircle(cx, cy, 9, 0xFFFFFFFF);
-    Graphics::FillCircle(cx, cy, 7, 0xFF1F2030);
-    if (shown){
-        Graphics::FillCircle(cx, cy, 4, 0xFFEEEEFF);
-        Graphics::FillCircle(cx, cy, 2, 0xFF1F2030);
-    } else {
-        for (int i = -8; i <= 8; i++){
-            Graphics::FillRect(cx + i, cy - i, 2, 2, 0xFFFFFFFF);
+            PMM::FreeBytes(b, (size_t)AvatarArt::KAV_BYTES + 4u);
+            if (ok) return;
         }
     }
+    int w = 0, h = 0;
+    uint32_t* px = LockFX::LoadImage(u.avatar_path, &w, &h);
+    if (!px) return;
+    // keep at most 256 px a side
+    int side = w < h ? w : h;
+    int n = side > 256 ? 256 : side;
+    uint32_t* sm = (uint32_t*)PMM::AllocBytes((size_t)n * n * 4u);
+    if (sm){
+        int x0 = (w - side) / 2, y0 = (h - side) / 2;
+        for (int y = 0; y < n; y++)
+            for (int x = 0; x < n; x++)
+                sm[y * n + x] = px[(size_t)(y0 + y * side / n) * w + (x0 + x * side / n)];
+        g_avatar[i].px = sm; g_avatar[i].w = n; g_avatar[i].h = n;
+    }
+    LockFX::FreeImage(px, w, h);
 }
 
-static bool draw_accent_button(int x, int y, int w, int h, const char* label, uint32_t accent, bool hover){
-    uint32_t fill = hover ? 0xFF7AA1FF : accent;
-    Graphics::FillRoundedRect(x+2, y+3, w, h, h/2, 0x60000000);
-    Graphics::FillRoundedRect(x, y, w, h, h/2, fill);
-    Graphics::FillRectAlpha(x + 2, y + 2, w - 4, h / 2, 36, 0x00FFFFFF);
-    float fs = (float)h * 0.42f;
-    int max_label_w = w - h;
-    if (max_label_w < 16) max_label_w = w - 8;
-    int tw = FontTTF::Measure(fs, label);
-    while (tw > max_label_w && fs > 9.0f){
-        fs -= 1.0f;
-        tw = FontTTF::Measure(fs, label);
+static void free_avatars(){
+    for (int i = 0; i < UserManager::MAX_USERS; i++){
+        if (g_avatar[i].px) PMM::FreeBytes(g_avatar[i].px, (size_t)g_avatar[i].w * g_avatar[i].h * 4u);
+        g_avatar[i].px = nullptr; g_avatar[i].tried = false; g_avatar[i].w = g_avatar[i].h = 0;
     }
-    int bx = x + w/2 - tw/2;
-    int by = y + h/2 + (int)(fs * 0.30f);
-    FontTTF::DrawString(bx, by, fs, label, 0xFFFFFFFF);
-    int mx, my; Mouse::GetPosition(mx, my);
-    return mx >= x && mx < x+w && my >= y && my < y+h;
+    for (uint32_t*& p : g_art) { if (p) PMM::FreeBytes(p, (size_t)ART_N * ART_N * 4u); p = nullptr; }
 }
 
-// clock cache
-// rebuild cached clock strings if minute/second changed; returns true if seconds rolled
-static bool refresh_clock_cache(){
-    RTC::Date dr; RTC::Time tr; RTC::ReadDateTime(dr, tr);
-    bool sec_changed = (tr.s != g_last_sec);
-    bool min_changed = (tr.m != g_last_min);
-    if (min_changed){
-        int2(tr.h, g_clock_hm); g_clock_hm[2]=':'; int2(tr.m, g_clock_hm+3); g_clock_hm[5]=0;
-        // date string
-        int p = 0;
-        const char* dn = (dr.dow >= 1 && dr.dow <= 7) ? DOW[dr.dow-1] : "Day";
-        const char* mn = (dr.mon >= 1 && dr.mon <= 12) ? MON[dr.mon-1] : "Mon";
-        while (*dn && p < 60) g_date_str[p++] = *dn++;
-        if (p < 62){ g_date_str[p++] = ','; g_date_str[p++] = ' '; }
-        while (*mn && p < 60) g_date_str[p++] = *mn++;
-        if (p < 63) g_date_str[p++] = ' ';
-        char dom[4]; itoa_pos(dr.dom, dom);
-        for (int i=0; dom[i] && p < 60; i++) g_date_str[p++] = dom[i];
-        if (p < 63) g_date_str[p++] = ' ';
-        char yr[8]; itoa_pos((int)dr.year, yr);
-        for (int i=0; yr[i] && p < 63; i++) g_date_str[p++] = yr[i];
-        g_date_str[p] = 0;
-        g_last_min = tr.m;
+static void draw_avatar_at(float cx, float cy, float r, int user_idx, int avatar_id, const char* name, int alpha){
+    if (alpha <= 0 || r < 2.0f) return;
+    if (user_idx >= 0 && user_idx < UserManager::MAX_USERS && !g_test) load_avatar(user_idx);
+    if (user_idx >= 0 && user_idx < UserManager::MAX_USERS && g_avatar[user_idx].px){
+        LockFX::ImageCircle(g_avatar[user_idx].px, g_avatar[user_idx].w, g_avatar[user_idx].h, cx, cy, r, alpha);
+        return;
     }
-    if (sec_changed){
-        int2(tr.s, g_clock_ss);
-        g_last_sec = tr.s;
-        if (g_last_min >= 0) g_clock_pulse_t = CLOCK_PULSE_MS;
+    if (const uint32_t* art = art_of(avatar_id)) { LockFX::ImageCircle(art, ART_N, ART_N, cx, cy, r, alpha); return; }
+    uint32_t ink = 0xFFFFFF;
+    LockFX::Circle(cx, cy, r, avatar_bg(avatar_id), alpha);
+    // a soft top light so the disc reads as a sphere, not a sticker
+    char ini[3] = { 0, 0, 0 };
+    if (name && name[0]){
+        ini[0] = name[0];
+        for (int i = 1; name[i]; i++) if (name[i - 1] == ' ' && name[i] != ' ') { ini[1] = name[i]; break; }
     }
-    return sec_changed;
+    for (int i = 0; i < 2; i++) if (ini[i] >= 'a' && ini[i] <= 'z') ini[i] = (char)(ini[i] - 32);
+    if (!ini[0]) ini[0] = '?';
+    float fs = r * (ini[1] ? 0.78f : 0.92f);
+    int tw = LockFX::Measure(F_BOLD, fs, ini);
+    LockFX::Text(F_BOLD, (int)(cx - tw * 0.5f), (int)(cy + fs * 0.36f), fs, ini, ink, alpha);
 }
 
-// IDLE: clock + tap
-static void draw_idle(){
-    draw_background();
-    int cx = g_w/2;
-
-    // subtle pulse: brighten clock briefly when the second flips
-    float pulse = (g_clock_pulse_t > 0) ? ((float)g_clock_pulse_t / (float)CLOCK_PULSE_MS) : 0.0f;
-    float ep = ease_out_cubic(pulse);
-    uint8_t pulse_alpha = (uint8_t)(ep * 40.0f);
-    uint32_t hm_color = 0xFFFFFFFF;
-
-    float fs_big = (float)g_h * 0.18f;
-    if (fs_big > 240.0f) fs_big = 240.0f;
-    int tw = FontTTF::Measure(fs_big, g_clock_hm);
-    int ty = g_h/2 - (int)(fs_big*0.6f);
-    FontTTF::DrawString(cx - tw/2, ty, fs_big, g_clock_hm, hm_color);
-    if (pulse_alpha > 0){
-        // very thin highlight overlay band behind the clock numerals
-        int bh = (int)(fs_big * 0.9f);
-        Graphics::FillRectAlpha(cx - tw/2 - 24, ty - (int)(fs_big*0.55f), tw + 48, bh, pulse_alpha, 0x00FFFFFF);
-    }
-
-    float fs_sec = fs_big * 0.30f;
-    int sw = FontTTF::Measure(fs_sec, g_clock_ss);
-    FontTTF::DrawString(cx - sw/2, ty + (int)(fs_big*0.6f) + 4, fs_sec, g_clock_ss, 0xC0FFFFFF);
-
-    float fs_date = fs_big * 0.20f;
-    int dw = FontTTF::Measure(fs_date, g_date_str);
-    FontTTF::DrawString(cx - dw/2, ty + (int)(fs_big*0.6f) + (int)(fs_sec*1.4f) + 18, fs_date, g_date_str, 0xCCFFFFFF);
-
-    const char* hint = (UserManager::GetUserCount() > 0) ? "Press any key or click to sign in" : "Press any key or click to set up your first user";
-    float fs_hint = 16.0f;
-    int hw = FontTTF::Measure(fs_hint, hint);
-    FontTTF::DrawString(cx - hw/2, g_h - 60, fs_hint, hint, 0x80FFFFFF);
+// the lock layer
+static void anchor_xy(int anchor, float& x, int& align, float& y_top, float& y_mid, float& y_bot){
+    int col = anchor % 3, row = anchor / 3;
+    float mx = S(64.0f);
+    if (col == 0){ x = mx; align = 0; } else if (col == 1){ x = g_w * 0.5f; align = 1; } else { x = g_w - mx; align = 2; }
+    y_top = (row == 0) ? 1.0f : 0.0f; y_mid = (row == 1) ? 1.0f : 0.0f; y_bot = (row == 2) ? 1.0f : 0.0f;
 }
 
-// LOGIN
+static int text_aligned(int face, float x, int align, int y, float px, const char* s, uint32_t rgb, int a){
+    int w = LockFX::Measure(face, px, s);
+    int tx = align == 0 ? (int)x : (align == 1 ? (int)(x - w * 0.5f) : (int)(x - w));
+    LockFX::Text(face, tx, y, px, s, rgb, a);
+    return w;
+}
+
+static void draw_lock_layer(float vis){
+    int a = (int)(vis * 255.0f);
+    if (a <= 0) return;
+    float lift = (1.0f - vis) * S(70.0f);
+    if (g_cfg.clock_show || g_cfg.date_show){
+        float fx; int align; float top, mid, bot;
+        anchor_xy(g_cfg.clock_pos, fx, align, top, mid, bot);
+        float cpx = PT((float)g_cfg.clock_size);
+        float dpx = PT((float)g_cfg.date_size);
+        float cap = cpx * 0.72f;                       // digit height
+        float gap = dpx * 1.25f;
+        float block = (g_cfg.clock_show ? cap : 0.0f) + (g_cfg.date_show ? gap + dpx * 0.72f : 0.0f);
+        float y0;
+        if (top > 0.5f) y0 = g_h * 0.085f;
+        else if (mid > 0.5f) y0 = g_h * 0.5f - block * 0.5f;
+        else y0 = g_h * 0.86f - block;
+        y0 -= lift;
+        float base = y0;
+        if (g_cfg.clock_show){
+            base = y0 + cap;
+            int cw = text_aligned(F_BLACK, fx, align, (int)base, cpx, g_clock_str, 0xFFFFFF, a);
+            if (g_ampm[0]){
+                float apx = cpx * 0.28f;
+                int cx0 = align == 0 ? (int)fx : (align == 1 ? (int)(fx - cw * 0.5f) : (int)(fx - cw));
+                LockFX::Text(F_BOLD, cx0 + cw + (int)S(8.0f), (int)base, apx, g_ampm, 0xFFFFFF, a * 200 / 255);
+            }
+        }
+        if (g_cfg.date_show){
+            float db = g_cfg.clock_show ? base + gap + dpx * 0.60f : y0 + dpx * 0.72f;
+            text_aligned(F_SEMI, fx, align, (int)db, dpx, g_date_str, 0xFFFFFF, a * 235 / 255);
+        }
+    }
+    // the prompt: a slow breath so a still screen still feels alive
+    if (g_cfg.hint[0]){
+        float br = 1.0f;
+        if (g_anim && !g_test){
+            uint64_t t = Timer::GetRealMs64() - g_breathe0;
+            br = 0.78f + 0.22f * (0.5f + 0.5f * WMMotion::Sin((float)(t % 4000) * (6.2831853f / 4000.0f)));
+        }
+        float px = PT(12.0f);
+        int tw = LockFX::Measure(F_MEDIUM, px, g_cfg.hint);
+        float isz = S(16.0f), gap = S(8.0f);
+        float total = isz + gap + tw;
+        float x0 = g_w * 0.5f - total * 0.5f;
+        float by = g_h - S(78.0f) - lift * 0.4f;
+        int ha = (int)(a * br * 0.92f);
+        icon_enter(x0 + isz * 0.5f, by - px * 0.33f, isz, ha);
+        LockFX::Text(F_MEDIUM, (int)(x0 + isz + gap), (int)by, px, g_cfg.hint, 0xFFFFFF, ha);
+    }
+}
+
+// the sign-in
 struct LoginHit {
-    int eye_cx, eye_cy;
-    int btn_x, btn_y, btn_w, btn_h;
-    int switch_x, switch_y, switch_w, switch_h;
     int pw_x, pw_y, pw_w, pw_h;
-    int user_x, user_y, user_w, user_h;
+    int btn_x, btn_y, btn_w, btn_h;
+    int user_x[UserManager::MAX_USERS], user_y[UserManager::MAX_USERS], user_r[UserManager::MAX_USERS];
+    int power_x, power_y, power_s;
+    int pop_x, pop_y, pop_w, pop_item_h, pop_n;
+    int pop_action[3];
+    int lay_x, lay_w;            // the keyboard chip, power_y/power_s tall
 };
-static LoginHit g_login_hit = {};
+static LoginHit g_hit = {};
+// the layout of the session while the chip has switched to english (us)
+static char g_layout_was[8] = { 0 };
 
-static void draw_login(int shake_offset_x){
-    draw_background();
-
-    int cx = g_w/2 + shake_offset_x;
-    int cy = g_h/2;
-
-    int user_count = UserManager::GetUserCount();
-    if (g_active_user_idx < 0) g_active_user_idx = 0;
-    if (user_count > 0 && g_active_user_idx >= user_count) g_active_user_idx = 0;
-    User* u = (user_count > 0) ? &UserManager::users[g_active_user_idx] : nullptr;
-
-    // clock at the top - cached
-    float fs_clk = 80.0f;
-    int twc = FontTTF::Measure(fs_clk, g_clock_hm);
-    FontTTF::DrawString(cx - twc/2, 90, fs_clk, g_clock_hm, 0xFFFFFFFF);
-
-    const char* dispn = u ? (u->display_name[0] ? u->display_name : u->username) : "New User";
-    int avatar_id = u ? u->avatar_id : 0;
-    int avatar_radius = 56;
-    int avatar_cy = cy - 110;
-    uint32_t panel_accent = u ? (u->accent_color ? u->accent_color : 0xFF5C8AFF) : 0xFF5C8AFF;
-    draw_glass_panel(cx - 230, avatar_cy - 90, 460, 332, panel_accent);
-    char init[3] = { dispn[0], 0, 0 };
-    draw_avatar(cx, avatar_cy, avatar_radius, avatar_id, init);
-
-    float fs_name = 26.0f;
-    int nw = FontTTF::Measure(fs_name, dispn);
-    FontTTF::DrawString(cx - nw/2, avatar_cy + avatar_radius + 36, fs_name, dispn, 0xFFFFFFFF);
-
-    int field_w = 320;
-    int field_h = 44;
-    int fy = avatar_cy + avatar_radius + 70;
-
-    if (user_count == 0){
-        g_login_hit.user_x = cx - field_w/2; g_login_hit.user_y = fy;
-        g_login_hit.user_w = field_w; g_login_hit.user_h = field_h;
-        draw_pill(g_login_hit.user_x, g_login_hit.user_y, field_w, field_h, g_login_user, g_login_user_len, !g_pw_focused, false, "Username", nullptr);
-        fy += field_h + 12;
-    } else {
-        scpy(g_login_user, u->username, 32);
-        g_login_user_len = slen(g_login_user);
-        g_login_hit.user_w = 0;
+// click on the keyboard chip: english (us) and back, for a password that was
+// set before the layout was changed.
+static void toggle_layout(){
+    const char* cur = UIConfig::Str("kbd.layout", "us");
+    if (!(cur[0] == 'u' && cur[1] == 's' && !cur[2])){
+        scpy(g_layout_was, cur, sizeof(g_layout_was));
+        UIConfig::Set("kbd.layout", "us", false);
+    } else if (g_layout_was[0]){
+        UIConfig::Set("kbd.layout", g_layout_was, false);
+        g_layout_was[0] = 0;
     }
+    SerialLogger::Log("[lock] keyboard layout "); SerialLogger::Log(UIConfig::Str("kbd.layout", "us")); SerialLogger::Log("\r\n");
+}
 
-    g_login_hit.pw_x = cx - field_w/2; g_login_hit.pw_y = fy;
-    g_login_hit.pw_w = field_w; g_login_hit.pw_h = field_h;
-    draw_pill(g_login_hit.pw_x, g_login_hit.pw_y, field_w, field_h, g_login_pw, g_login_pw_len, g_pw_focused,
-              !g_show_password, "Password", g_show_password ? nullptr : g_login_dot_pop);
-    g_login_hit.eye_cx = g_login_hit.pw_x + field_w - field_h/2 - 4;
-    g_login_hit.eye_cy = g_login_hit.pw_y + field_h/2;
-    draw_eye(g_login_hit.eye_cx, g_login_hit.eye_cy, g_show_password);
+// a critical battery counts down here too: the panel on the desktop is out of
+// sight behind the lock screen.
+static void draw_battery_warning(){
+    if (!PowerSaver::CriticalActive()) return;
+    char msg[96];
+    int n = 0;
+    auto put = [&](const char* s){ while (*s && n < 95) msg[n++] = *s++; msg[n] = 0; };
+    PowerSaver::CriticalAction act = PowerSaver::GetCriticalAction();
+    put("Battery almost empty. ");
+    put(act == PowerSaver::CRIT_SLEEP ? "Sleeping in " : "Shutting down in ");
+    int s = PowerSaver::CriticalSeconds();
+    char d[4] = { 0 };
+    int k = 0;
+    if (s >= 10) d[k++] = (char)('0' + s / 10);
+    d[k++] = (char)('0' + s % 10);
+    put(d); put(" s. Plug in the charger.");
+    float px = PT(11.0f);
+    float w = (float)LockFX::Measure(F_SEMI, px, msg) + S(36.0f), h = S(36.0f);
+    float x = (g_w - w) * 0.5f, y = S(24.0f);
+    LockFX::Round(x, y, w, h, h * 0.5f, 0xB3261E, 235);
+    LockFX::Text(F_SEMI, (int)(x + S(18.0f)), (int)(y + h * 0.5f + px * 0.36f), px, msg, 0xFFFFFF, 255);
+}
 
-    g_login_hit.btn_x = cx - field_w/2;
-    g_login_hit.btn_y = fy + field_h + 14;
-    g_login_hit.btn_w = field_w;
-    g_login_hit.btn_h = 48;
-    int mx, my; Mouse::GetPosition(mx, my);
-    bool hover = mx >= g_login_hit.btn_x && mx < g_login_hit.btn_x+g_login_hit.btn_w
-              && my >= g_login_hit.btn_y && my < g_login_hit.btn_y+g_login_hit.btn_h;
-    uint32_t accent = u ? u->accent_color : 0xFF5C8AFF;
-    if (accent == 0) accent = 0xFF5C8AFF;
-    draw_accent_button(g_login_hit.btn_x, g_login_hit.btn_y, g_login_hit.btn_w, g_login_hit.btn_h, "Sign In", accent, hover);
+static uint32_t accent_rgb(const User* u){
+    if (g_cfg.user_accent && u && u->accent_color) return u->accent_color & 0xFFFFFF;
+    return g_cfg.accent & 0xFFFFFF;
+}
 
-    if (user_count > 1){
-        const char* sw = "Switch User";
-        float fs_sw = 14.0f;
-        int sww = FontTTF::Measure(fs_sw, sw);
-        g_login_hit.switch_x = cx - sww/2;
-        g_login_hit.switch_y = g_login_hit.btn_y + g_login_hit.btn_h + 18;
-        g_login_hit.switch_w = sww;
-        g_login_hit.switch_h = 18;
-        FontTTF::DrawString(g_login_hit.switch_x, g_login_hit.switch_y + 14, fs_sw, sw, 0xC0FFFFFF);
-    } else {
-        g_login_hit.switch_w = 0;
-    }
-
-    const char* ca = (user_count == 0) ? "" : "Create new account";
-    if (ca[0]){
-        float fs_ca = 13.0f;
-        int caw = FontTTF::Measure(fs_ca, ca);
-        FontTTF::DrawString(cx - caw/2, g_h - 36, fs_ca, ca, 0xA0FFFFFF);
-    }
-
-    if (g_fade < 1.0f){
-        uint8_t a = (uint8_t)((1.0f - g_fade) * 220.0f);
-        Graphics::FillRectAlpha(0, 0, g_w, g_h, a, 0x00000000);
+static void draw_dots(float x, float cy, float maxw, int n, const int* pop, float dr, float adv, int a){
+    // the newest dots stay visible when the run is longer than the pill
+    int fit = (int)(maxw / adv);
+    if (fit < 1) fit = 1;
+    int first = n > fit ? n - fit : 0;
+    for (int i = first; i < n; i++){
+        float sc = 1.0f;
+        if (pop && pop[i] > 0 && g_anim){
+            float t = 1.0f - (float)pop[i] / (float)DOT_POP_MS;
+            float u = t - 1.0f;
+            sc = 1.0f + 2.70158f * u * u * u + 1.70158f * u * u;   // ease-out-back
+            if (sc < 0.15f) sc = 0.15f;
+        }
+        LockFX::Circle(x + adv * (float)(i - first) + adv * 0.5f, cy, dr * sc, 0xFFFFFF, a);
     }
 }
 
-// WIZARD HELPERS
+// the translucent pill. returns the x where text ends (for the caret).
+static void draw_pill(float x, float y, float w, float h, float rad, const char* text, int len, bool focused,
+                      bool is_password, const char* placeholder, const int* dot_pop, uint32_t tint, int a,
+                      bool icon, float hover){
+    int bga = (int)((0.15f + 0.05f * hover + (focused ? 0.03f : 0.0f)) * a);
+    LockFX::Round(x, y, w, h, rad, tint, bga);
+    float pad = h * 0.36f;
+    float tx = x + pad;
+    if (icon){
+        icon_key(x + pad + h * 0.22f, y + h * 0.5f, h * 0.50f, a * 230 / 255);
+        tx = x + pad + h * 0.62f;
+    }
+    float fs = h * 0.42f;
+    int base = (int)(y + h * 0.5f + fs * 0.36f);
+    float end_x = tx;
+    float maxw = x + w - pad - tx;
+    if (len > 0){
+        if (is_password){
+            float adv = h * 0.33f;
+            draw_dots(tx, y + h * 0.5f, maxw, len, dot_pop, h * 0.12f, adv, a);
+            int fit = (int)(maxw / adv); if (fit < 1) fit = 1;
+            end_x = tx + adv * (float)(len < fit ? len : fit);
+        } else {
+            LockFX::SetClip((int)tx, (int)y, (int)(x + w - pad * 0.5f), (int)(y + h));
+            end_x = tx + LockFX::Text(F_MEDIUM, (int)tx, base, fs, text, 0xFFFFFF, a);
+            LockFX::ResetClip();
+        }
+    } else if (placeholder && !focused){
+        LockFX::Text(F_MEDIUM, (int)tx, base, fs, placeholder, 0xFFFFFF, a * 150 / 255);
+    } else if (placeholder){
+        LockFX::Text(F_MEDIUM, (int)tx + (int)S(3.0f), base, fs, placeholder, 0xFFFFFF, a * 110 / 255);
+    }
+    if (focused && g_blink_on && end_x < x + w - pad * 0.5f){
+        float cx = end_x + S(1.5f);
+        LockFX::Round(cx, y + h * 0.26f, S(1.6f) < 1.2f ? 1.2f : S(1.6f), h * 0.48f, 1.0f, 0xFFFFFF, a * 210 / 255);
+    }
+}
+
+static void draw_spinner(float cx, float cy, float r, int a){
+    uint64_t t = g_test ? 0 : Timer::GetRealMs64();
+    float ph = (float)(t % 900) * (6.2831853f / 900.0f);
+    float len = 1.6f + 1.2f * (0.5f + 0.5f * WMMotion::Sin((float)(t % 1800) * (6.2831853f / 1800.0f)));
+    LockFX::Ring(cx, cy, r, r * 0.20f, g_icon, a * 50 / 255);
+    LockFX::Arc(cx, cy, r, r * 0.20f, ph, ph + len, g_icon, a);
+}
+
+static int shake_offset(){
+    if (g_shake_total <= 0 || g_shake_t <= 0) return 0;
+    // damped sine, ~3.5 swings, decaying with the square of the time left
+    float remain = (float)g_shake_t / (float)g_shake_total;
+    float el = (float)(g_shake_total - g_shake_t);
+    float s = WMMotion::Sin(el * (6.2831853f / 110.0f));
+    return (int)(s * S(13.0f) * remain * remain);
+}
+
+static void draw_login_layer(float vis, float exit_e){
+    int user_count = UserManager::GetUserCount();
+    if (user_count <= 0) return;
+    if (g_active_user_idx < 0 || g_active_user_idx >= user_count) g_active_user_idx = 0;
+    User* u = &UserManager::users[g_active_user_idx];
+    float va = vis * (1.0f - exit_e);
+    int a = (int)(va * 255.0f);
+    if (a <= 0) return;
+    // the sign-in rises a little as it arrives and zooms away on success
+    float zoom = 1.0f + 0.08f * exit_e - 0.04f * (1.0f - vis);
+    float rise = (1.0f - vis) * S(26.0f);
+    float k0 = K; K = K * zoom;
+
+    float ax, ay = g_h * 0.5f + rise;
+    int pos = g_cfg.login_pos;
+    if (pos == LockFX::LOGIN_LEFT) ax = S(50.0f) / zoom + S(60.0f);
+    else if (pos == LockFX::LOGIN_RIGHT) ax = g_w - S(50.0f) / zoom - S(60.0f);
+    else ax = g_w * 0.5f;
+
+    float ar = S(60.0f);                     // active avatar radius
+    float ir = S(40.0f);                     // inactive
+    float acx, acy;
+    if (pos == LockFX::LOGIN_CENTER){ acx = ax; acy = ay - S(37.0f); }
+    else { acx = ax; acy = ay; }
+
+    // the accounts: the active one big, the others small and faded beside it
+    for (int i = 0; i < user_count && i < UserManager::MAX_USERS; i++){
+        float d = (float)i - s_user.x;
+        float ad = d < 0 ? -d : d;
+        if (ad > 2.6f) { g_hit.user_r[i] = 0; continue; }
+        float near = clamp01(1.0f - ad);
+        float r = ir + (ar - ir) * near;
+        float step = ar + ir + S(26.0f);
+        float ux = acx, uy = acy;
+        if (pos == LockFX::LOGIN_CENTER) ux = acx + d * step;
+        else uy = acy + d * (ar + ir + S(18.0f));
+        float op = 0.35f + 0.65f * near;
+        if (ad > 1.6f) op *= clamp01(2.6f - ad);
+        const User& uu = UserManager::users[i];
+        const char* nm = uu.display_name[0] ? uu.display_name : uu.username;
+        draw_avatar_at(ux, uy, r, i, uu.avatar_id, nm, (int)(a * op));
+        g_hit.user_x[i] = (int)ux; g_hit.user_y[i] = (int)uy; g_hit.user_r[i] = (int)r;
+    }
+
+    const char* dispn = u->display_name[0] ? u->display_name : u->username;
+    float npx = PT(16.0f);
+    float pill_w = S(200.0f), pill_h = S(30.0f), btn = S(30.0f), gap = S(5.0f), prad = S(10.0f);
+    float group_w = pill_w + gap + btn;
+    int shake = shake_offset();
+    float name_base, gx, gy, wy;
+    int name_align;
+    float wx;
+    if (pos == LockFX::LOGIN_CENTER){
+        name_base = acy + ar + S(10.0f) + npx * 0.78f;
+        gx = ax - group_w * 0.5f; gy = name_base + S(17.0f);
+        name_align = 1; wx = ax;
+        wy = gy + pill_h + S(10.0f) + PT(11.0f) * 0.78f;
+    } else if (pos == LockFX::LOGIN_LEFT){
+        float lx = acx + ar + S(10.0f);
+        name_base = acy - S(13.0f);
+        gx = lx; gy = acy + S(3.0f);
+        name_align = 0; wx = lx;
+        wy = gy + pill_h + S(10.0f) + PT(11.0f) * 0.78f;
+    } else {
+        float rx = acx - ar - S(10.0f);
+        name_base = acy - S(13.0f);
+        gx = rx - group_w; gy = acy + S(3.0f);
+        name_align = 2; wx = rx;
+        wy = gy + pill_h + S(10.0f) + PT(11.0f) * 0.78f;
+    }
+    float nx = (name_align == 1) ? ax : wx;
+    text_aligned(F_BOLD, nx, name_align, (int)name_base, npx, dispn, 0xFFFFFF, a);
+
+    // the password pill and the arrow
+    gx += (float)shake;
+    uint32_t tint = accent_rgb(u);
+    bool verifying = (LockScreen::current_state == LockScreen::VERIFY);
+    draw_pill(gx, gy, pill_w, pill_h, prad, g_login_pw, g_login_pw_len, !verifying && exit_e <= 0.0f,
+              true, "Password", g_login_dot_pop, tint, a, true, s_hover_pw.x);
+    g_hit.pw_x = (int)gx; g_hit.pw_y = (int)gy; g_hit.pw_w = (int)pill_w; g_hit.pw_h = (int)pill_h;
+    float bx = gx + pill_w + gap;
+    LockFX::Round(bx, gy, btn, btn, prad, tint, (int)((0.15f + 0.15f * s_hover_btn.x) * a));
+    if (verifying) draw_spinner(bx + btn * 0.5f, gy + btn * 0.5f, btn * 0.28f, a);
+    else icon_arrow(bx + btn * 0.5f, gy + btn * 0.5f, btn * 0.52f, a);
+    g_hit.btn_x = (int)bx; g_hit.btn_y = (int)gy; g_hit.btn_w = (int)btn; g_hit.btn_h = (int)btn;
+
+    // the warning line: a wrong password, logging in, caps lock
+    const char* warn = nullptr;
+    int wa = 0;
+    if (verifying){ warn = "Logging in"; wa = a; }
+    else if (g_err_t > 0){
+        warn = "Incorrect password, try again";
+        float f = g_err_t > 400 ? 1.0f : (float)g_err_t / 400.0f;
+        wa = (int)(a * f);
+    } else if (s_caps.x > 0.01f){ warn = "Caps Lock is on"; wa = (int)(a * s_caps.x); }
+    if (warn && wa > 0){
+        float wpx = PT(11.0f);
+        float wxx = (pos == LockFX::LOGIN_CENTER) ? ax : wx;
+        if (pos == LockFX::LOGIN_CENTER) wxx += (float)shake;
+        text_aligned(F_MEDIUM, wxx, name_align, (int)wy, wpx, warn, 0xFFFFFF, wa * 235 / 255);
+    }
+    K = k0;
+}
+
+// bottom bar + power menu
+static bool power_sleep_ok(){ return Scheduler::IsPreemptiveKernelSchedulerActive(); }
+
+static void draw_menu_area(float vis){
+    int a = (int)(vis * 255.0f);
+    if (a <= 0) return;
+    float m = S(50.0f), sz = S(30.0f);
+    float by = g_h - m - sz;
+    // session (bottom-left): the mark and "Kurono"
+    float px = PT(10.0f);
+    const char* sess = "Kurono";
+    int tw = LockFX::Measure(F_MEDIUM, px, sess);
+    float sw = sz + tw + S(12.0f);
+    float chip = themed_lock ? smaller((float)Theme::Cur().r_ctl,sz/2) : 0;
+    if (themed_lock) {
+        g_icon = Theme::C().text & 0xFFFFFF;
+        LockFX::Round(m-S(6),by,sw,sz,chip,Theme::C().panel,a);
+    }
+    LockFX::Round(m - S(6.0f), by, sw, sz, S(5.0f), g_icon, (int)(0.0f + 0.30f * s_hover_sess.x * a));
+    icon_session(m + S(9.0f), by + sz * 0.5f, S(15.0f), a * 230 / 255);
+    LockFX::Text(F_MEDIUM, (int)(m + S(24.0f)), (int)(by + sz * 0.5f + px * 0.36f), px, sess, g_icon, a * 230 / 255);
+
+    // keyboard layout + power (bottom-right)
+    float pxr = g_w - m - sz;
+    g_hit.power_x = (int)pxr; g_hit.power_y = (int)by; g_hit.power_s = (int)sz;
+    int mx, my; mouse_pos(mx, my);
+    if (themed_lock) LockFX::Round(pxr-S(6),by,sz+S(6),sz,chip,Theme::C().panel,a);
+    bool hov_pw = point_in(mx, my, g_hit.power_x, g_hit.power_y, g_hit.power_s, g_hit.power_s);
+    LockFX::Round(pxr, by, sz, sz, S(5.0f), g_icon, (int)((hov_pw || g_popup_open ? 0.30f : 0.0f) * a));
+    icon_power(pxr + sz * 0.5f, by + sz * 0.5f, S(16.0f), a);
+    char lay[8] = { 0 };
+    const char* kl = UIConfig::Str("kbd.layout", "us");
+    int li = 0;
+    for (; kl && kl[li] && li < 6 && kl[li] != '-' && kl[li] != '_'; li++)
+        lay[li] = (kl[li] >= 'a' && kl[li] <= 'z') ? (char)(kl[li] - 32) : kl[li];
+    lay[li] = 0;
+    if (!lay[0]) scpy(lay, "US", 8);
+    int lw = LockFX::Measure(F_SEMI, px, lay);
+    float lx = pxr - S(10.0f) - (lw + S(20.0f));
+    g_hit.lay_x = (int)lx; g_hit.lay_w = (int)(lw + S(20.0f));
+    if (themed_lock) LockFX::Round(lx,by,lw+S(20),sz,chip,Theme::C().panel,a);
+    else LockFX::Round(lx, by, lw + S(20.0f), sz, S(5.0f), g_icon, a * 38 / 255);
+    LockFX::Text(F_SEMI, (int)(lx + S(10.0f)), (int)(by + sz * 0.5f + px * 0.36f), px, lay, g_icon, a * 230 / 255);
+
+    // the power menu, opening upwards
+    float pv = s_popup.x;
+    if (pv > 0.01f){
+        int pa = (int)(a * clamp01(pv));
+        int n = 0;
+        const char* names[3]; int acts[3];
+        if (power_sleep_ok()){ names[n] = "Sleep"; acts[n++] = PowerManager::ACTION_SLEEP; }
+        names[n] = "Restart"; acts[n++] = PowerManager::ACTION_RESTART;
+        names[n] = "Shut down"; acts[n++] = PowerManager::ACTION_SHUTDOWN;
+        float ih = S(30.0f), pad = S(5.0f), pw = S(140.0f);
+        float ph = pad * 2 + ih * n + S(2.0f) * (n - 1);
+        float pxp = pxr + sz - pw;
+        float pyp = by - S(5.0f) - ph + (1.0f - pv) * S(12.0f);
+        if (themed_lock) {
+            LockFX::Round(pxp-1,pyp-1,pw+2,ph+2,S(8),Theme::C().edge,pa);
+            LockFX::Round(pxp,pyp,pw,ph,S(8),Theme::C().panel,pa);
+        } else LockFX::Round(pxp, pyp, pw, ph, S(8.0f), g_icon, pa * 38 / 255);
+        g_hit.pop_x = (int)pxp; g_hit.pop_y = (int)(pyp + pad); g_hit.pop_w = (int)pw;
+        g_hit.pop_item_h = (int)(ih + S(2.0f)); g_hit.pop_n = n;
+        for (int i = 0; i < n; i++){
+            float iy = pyp + pad + i * (ih + S(2.0f));
+            g_hit.pop_action[i] = acts[i];
+            if (g_popup_hover == i) LockFX::Round(pxp + pad, iy, pw - pad * 2, ih, S(5.0f), g_icon, pa * 60 / 255);
+            float icx = pxp + pad + S(16.0f), icy = iy + ih * 0.5f;
+            if (acts[i] == PowerManager::ACTION_SLEEP) icon_moon(icx, icy, S(15.0f), pa);
+            else if (acts[i] == PowerManager::ACTION_RESTART) icon_restart(icx, icy, S(15.0f), pa);
+            else icon_power(icx, icy, S(15.0f), pa);
+            float ipx = PT(11.0f);
+            LockFX::Text(F_MEDIUM, (int)(pxp + pad + S(32.0f)), (int)(icy + ipx * 0.36f), ipx, names[i], g_icon, pa);
+        }
+    } else g_hit.pop_n = 0;
+    g_icon = 0xFFFFFF;
+}
+
+// the same voice as the boot film's signature: warm white #ECE6DB at 0.36,
+// letters opened by 0.075 em; red hat display here, as the rest of the screen.
+static int spaced_width(int face, float px, const char* s, float track){
+    int w = 0;
+    char one[2] = { 0, 0 };
+    for (int i = 0; s[i]; i++){ one[0] = s[i]; w += LockFX::Measure(face, px, one) + (s[i + 1] ? (int)track : 0); }
+    return w;
+}
+static int spaced_text(int face, int x, int y, float px, const char* s, float track, uint32_t rgb, int a){
+    char one[2] = { 0, 0 };
+    float pen = (float)x;
+    for (int i = 0; s[i]; i++){
+        one[0] = s[i];
+        pen += (float)LockFX::Text(face, (int)pen, y, px, one, rgb, a) + track;
+    }
+    return (int)(pen - (float)x);
+}
+
+static void draw_signature(float vis){
+    if (!g_cfg.signature) return;
+    int a = (int)(vis * 92.0f);
+    if (a <= 0) return;
+    float px = PT(9.0f);
+    float track = px * 0.075f;
+    const char* s1 = "Kurono";
+    const char* s2 = ", a product of Amanaric";
+    int w1 = spaced_width(F_BOLD, px, s1, track) + (int)track, w2 = spaced_width(F_MEDIUM, px, s2, track);
+    int x = g_w / 2 - (w1 + w2) / 2;
+    int y = g_h - (int)S(22.0f);
+    spaced_text(F_BOLD, x, y, px, s1, track, 0xECE6DB, a);
+    spaced_text(F_MEDIUM, x + w1, y, px, s2, track, 0xECE6DB, a);
+}
+
+// WIZARD
 static void wiz_reset(){
     for (int i=0;i<(int)sizeof(RegState);i++) ((char*)&g_reg)[i] = 0;
-    g_reg.avatar_id = 0;
+    g_reg.avatar_id = AvatarArt::FIRST;
     g_reg.accent = ACCENTS[0];
     g_reg.timezone_idx = 0;
     g_reg.language_idx = 0;
@@ -473,37 +795,6 @@ static void wiz_reset(){
     g_reg.active_field = 0;
     for (int i=0;i<64;i++){ g_reg_pw_dot_pop[i] = 0; g_reg_cf_dot_pop[i] = 0; }
     for (int i=0;i<16;i++) g_reg_pin_dot_pop[i] = 0;
-}
-
-static void draw_step_indicator(int step){
-    int cx = g_w/2;
-    int top = 80;
-    int total = 4;
-    int dot_r = 7;
-    int gap = 56;
-    int total_w = (total - 1) * gap;
-    int x0 = cx - total_w/2;
-    int line_y = top + dot_r;
-    Graphics::FillRect(x0, line_y - 1, total_w, 2, 0x40FFFFFF);
-    if (step > 0)
-        Graphics::FillRect(x0, line_y - 1, step * gap, 2, 0xFF5C8AFF);
-    for (int i = 0; i < total; i++){
-        int dot_cx = x0 + i * gap;
-        uint32_t c = (i <= step) ? 0xFF5C8AFF : 0x60FFFFFF;
-        Graphics::FillCircle(dot_cx, line_y, dot_r, c);
-        if (i < step)
-            Graphics::FillCircle(dot_cx, line_y, dot_r - 3, 0xFFFFFFFF);
-    }
-    const char* names[4] = { "Profile", "Security", "Preferences", "Summary" };
-    float fs = 15.0f;
-    int tw = FontTTF::Measure(fs, names[step]);
-    FontTTF::DrawString(cx - tw/2, top + dot_r * 2 + 18, fs, names[step], 0xFFFFFFFF);
-    const char* hint = (step == 0 || step == 1)
-        ? "Tab switches fields \xE2\x80\xA2 Enter continues \xE2\x80\xA2 Esc back"
-        : "Enter continues \xE2\x80\xA2 Esc back";
-    float fs_hint = 11.0f;
-    int hw = FontTTF::Measure(fs_hint, hint);
-    FontTTF::DrawString(cx - hw/2, top + dot_r * 2 + 38, fs_hint, hint, 0x90FFFFFF);
 }
 
 struct WizHit {
@@ -516,7 +807,7 @@ struct WizHit {
     int pw_x, pw_y, pw_w, pw_h;
     int cf_x, cf_y, cf_w, cf_h;
     int pin_x, pin_y, pin_w, pin_h;
-    int eye_cx, eye_cy;
+    int eye_x, eye_y, eye_w, eye_h;
     int tz_x[6], tz_y[6], tz_w, tz_h;
     int lang_x[5], lang_y[5], lang_w, lang_h;
     int accent_x[6], accent_y[6], accent_size;
@@ -525,305 +816,268 @@ struct WizHit {
 };
 static WizHit g_wiz = {};
 
-static void draw_panel_header(int cx, int y, int panel_w, const char* text, float fs_max){
-    float fs = fs_max;
-    int max_tw = panel_w - 48;
-    int tw = FontTTF::Measure(fs, text);
-    while (tw > max_tw && fs > 14.0f){ fs -= 1.0f; tw = FontTTF::Measure(fs, text); }
-    FontTTF::DrawString(cx - tw/2, y, fs, text, 0xFFFFFFFF);
+static bool hover_rect(int x, int y, int w, int h){
+    int mx, my; mouse_pos(mx, my);
+    return point_in(mx, my, x, y, w, h);
 }
 
-static void draw_wizard_step1(int slide_dx){
-    draw_background();
-    draw_step_indicator(0);
-    int cx = g_w/2 + slide_dx;
-    int panel_w = 520;
-    int panel_x = cx - panel_w/2;
-    int panel_y = 140;
-    int panel_h = 460;
-    draw_glass_panel(panel_x, panel_y, panel_w, panel_h, g_reg.accent ? g_reg.accent : 0xFF5C8AFF);
-
-    int top = panel_y + 36;
-    draw_panel_header(cx, top, panel_w, "Choose your avatar and name", 26.0f);
-
-    int ay = top + 48;
-    int sz = 58;
-    int gap = 16;
-    int row_w = 4 * sz + 3 * gap;
-    int x0 = cx - row_w/2;
-    g_wiz.avatar_box_size = sz;
-    for (int i=0;i<8;i++){
-        int row = i/4, col = i%4;
-        int ax = x0 + col * (sz + gap);
-        int ayy = ay + row * (sz + gap);
-        g_wiz.avatar_box_x[i] = ax;
-        g_wiz.avatar_box_y[i] = ayy;
-        if (i == g_reg.avatar_id){
-            Graphics::FillCircle(ax + sz/2, ayy + sz/2, sz/2 + 4, 0xFFFFFFFF);
-        }
-        Graphics::FillCircle(ax + sz/2, ayy + sz/2, sz/2, AVATAR_COLORS[i]);
-        char ini[2] = { (char)('A'+i), 0 };
-        float fs = (float)sz * 0.5f;
-        int tw = FontTTF::Measure(fs, ini);
-        FontTTF::DrawString(ax + sz/2 - tw/2, ayy + sz/2 + (int)(fs*0.27f), fs, ini, 0xFFFFFFFF);
+// primary = solid white with dark text, else translucent.
+static void wiz_button(int x, int y, int w, int h, const char* label, bool primary, bool enabled, int a){
+    bool hv = enabled && hover_rect(x, y, w, h);
+    if (primary){
+        int ba = enabled ? (hv ? 255 : 232) : 70;
+        LockFX::Round((float)x, (float)y, (float)w, (float)h, h * 0.5f, 0xF4F1EE, ba * a / 255);
+    } else {
+        LockFX::Round((float)x, (float)y, (float)w, (float)h, h * 0.5f, 0xFFFFFF, (hv ? 76 : 38) * a / 255);
     }
+    float fs = h * 0.40f;
+    uint32_t tc = primary ? 0x1A1715 : 0xFFFFFF;
+    int ta = primary ? a : a * 235 / 255;
+    if (primary && !enabled) { tc = 0xFFFFFF; ta = a * 120 / 255; }
+    LockFX::TextCenter(F_SEMI, x + w / 2, (int)(y + h * 0.5f + fs * 0.36f), fs, label, tc, ta);
+}
 
-    int field_w = panel_w - 80;
-    int field_h = 40;
-    int fy = ay + 2 * (sz + gap) + 24;
-    g_wiz.display_x = cx - field_w/2; g_wiz.display_y = fy;
-    g_wiz.display_w = field_w; g_wiz.display_h = field_h;
-    draw_pill(g_wiz.display_x, fy, field_w, field_h, g_reg.display_name, g_reg.display_len,
-              g_reg.active_field == 0, false, "Display name", nullptr);
+static void wiz_label(float x, float y, const char* s, int a){
+    LockFX::Text(F_SEMI, (int)x, (int)y, S(13.0f), s, 0xFFFFFF, a * 220 / 255);
+}
 
-    fy += field_h + 12;
-    g_wiz.user_x = cx - field_w/2; g_wiz.user_y = fy;
-    g_wiz.user_w = field_w; g_wiz.user_h = field_h;
-    draw_pill(g_wiz.user_x, fy, field_w, field_h, g_reg.username, g_reg.user_len,
-              g_reg.active_field == 1, false, "Username (lowercase, 3-31)", nullptr);
+static void wiz_frame(int step, float cx, float panel_y, float panel_w, float panel_h, const char* title,
+                      const char* sub, int a){
+    // the step dots (fixed, not sliding)
+    int ia = (int)(s_wiz_in.x * 255.0f);
+    float top = g_h * 0.5f - S(330.0f);
+    if (top < S(28.0f)) top = S(28.0f);
+    float gap = S(54.0f);
+    float x0 = g_w * 0.5f - gap * 1.5f;
+    float dr = S(5.0f);
+    LockFX::Round(x0, top - S(1.0f), gap * 3, S(2.0f), S(1.0f), 0xFFFFFF, ia * 40 / 255);
+    if (step > 0) LockFX::Round(x0, top - S(1.0f), gap * step, S(2.0f), S(1.0f), 0xFFFFFF, ia * 200 / 255);
+    static const char* names[4] = { "Profile", "Security", "Preferences", "Summary" };
+    for (int i = 0; i < 4; i++){
+        float dx = x0 + gap * i;
+        LockFX::Circle(dx, top, i == step ? dr * 1.5f : dr, 0xFFFFFF, i <= step ? ia : ia * 90 / 255);
+        LockFX::TextCenter(F_MEDIUM, (int)dx, (int)(top + S(26.0f)), S(11.0f), names[i], 0xFFFFFF,
+                           i == step ? ia * 235 / 255 : ia * 110 / 255);
+    }
+    // the panel: a pale veil over the smoke
+    LockFX::Round(cx - panel_w * 0.5f, panel_y, panel_w, panel_h, S(22.0f), 0xFFFFFF, a * 24 / 255);
+    LockFX::RoundOutline(cx - panel_w * 0.5f, panel_y, panel_w, panel_h, S(22.0f), S(1.0f), 0xFFFFFF, a * 30 / 255);
+    LockFX::TextCenter(F_BOLD, (int)cx, (int)(panel_y + S(56.0f)), S(26.0f), title, 0xFFFFFF, a);
+    if (sub) LockFX::TextCenter(F_MEDIUM, (int)cx, (int)(panel_y + S(82.0f)), S(13.0f), sub, 0xFFFFFF, a * 160 / 255);
+    const char* hint = (step == 0 || step == 1)
+        ? "Tab switches fields  \xE2\x80\xA2  Enter continues  \xE2\x80\xA2  Esc goes back"
+        : "Enter continues  \xE2\x80\xA2  Esc goes back";
+    LockFX::TextCenter(F_MEDIUM, g_w / 2, (int)(panel_y + panel_h + S(30.0f)), S(11.0f), hint, 0xFFFFFF, ia * 120 / 255);
+}
 
+static void wiz_pill(int x, int y, int w, int h, const char* text, int len, bool focused, bool pw,
+                     const char* ph, const int* pops, int a){
+    draw_pill((float)x, (float)y, (float)w, (float)h, h * 0.30f, text, len, focused, pw, ph, pops,
+              0xFFFFFF, a, false, hover_rect(x, y, w, h) ? 1.0f : 0.0f);
+}
+
+static void draw_wizard_step1(float cx, int a){
+    float pw = S(520.0f), ph = S(470.0f);
+    float py = g_h * 0.5f - ph * 0.5f + S(24.0f);
+    wiz_frame(0, cx, py, pw, ph, "Create your account", "Pick a picture and a name", a);
+    float sz = S(56.0f), gap = S(16.0f);
+    float row_w = 4 * sz + 3 * gap;
+    float x0 = cx - row_w * 0.5f, ay = py + S(108.0f);
+    g_wiz.avatar_box_size = (int)sz;
+    for (int i = 0; i < 8; i++){
+        int row = i / 4, col = i % 4;
+        float axx = x0 + col * (sz + gap), ayy = ay + row * (sz + gap);
+        g_wiz.avatar_box_x[i] = (int)axx; g_wiz.avatar_box_y[i] = (int)ayy;
+        float ccx = axx + sz * 0.5f, ccy = ayy + sz * 0.5f;
+        const int id = AvatarArt::FIRST + i;
+        if (id == g_reg.avatar_id) LockFX::Ring(ccx, ccy, sz * 0.5f + S(5.0f), S(2.0f), 0xFFFFFF, a);
+        draw_avatar_at(ccx, ccy, sz * 0.5f, -1, id, "", a);
+    }
+    int fw = (int)(pw - S(80.0f)), fh = (int)S(40.0f);
+    int fx = (int)(cx - fw * 0.5f);
+    int fy = (int)(ay + 2 * (sz + gap) + S(14.0f));
+    g_wiz.display_x = fx; g_wiz.display_y = fy; g_wiz.display_w = fw; g_wiz.display_h = fh;
+    wiz_pill(fx, fy, fw, fh, g_reg.display_name, g_reg.display_len, g_reg.active_field == 0, false, "Display name", nullptr, a);
+    fy += fh + (int)S(12.0f);
+    g_wiz.user_x = fx; g_wiz.user_y = fy; g_wiz.user_w = fw; g_wiz.user_h = fh;
+    wiz_pill(fx, fy, fw, fh, g_reg.username, g_reg.user_len, g_reg.active_field == 1, false, "Username (lowercase, 3-31)", nullptr, a);
     if (g_reg.user_len > 0){
         const char* err = nullptr;
-        if (!UserManager::IsUsernameValid(g_reg.username)) err = "Invalid: letters, digits, _, - only";
-        else if (UserManager::IsUsernameTaken(g_reg.username)) err = "Username already taken";
-        if (err){
-            float fs_e = 12.0f;
-            int ew = FontTTF::Measure(fs_e, err);
-            int max_ew = field_w;
-            while (ew > max_ew && fs_e > 9.0f){ fs_e -= 0.5f; ew = FontTTF::Measure(fs_e, err); }
-            FontTTF::DrawString(cx - ew/2, fy + field_h + 10, fs_e, err, 0xFFE74C3C);
-        }
+        if (!UserManager::IsUsernameValid(g_reg.username)) err = "Letters, digits, _ and - only";
+        else if (UserManager::IsUsernameTaken(g_reg.username)) err = "That username is taken";
+        if (err) LockFX::TextCenter(F_MEDIUM, (int)cx, fy + fh + (int)S(20.0f), S(12.0f), err, 0xFFB4A8, a);
     }
-
-    int btn_y = panel_y + panel_h - 60;
-    g_wiz.next_x = cx + 60; g_wiz.next_y = btn_y; g_wiz.next_w = 130; g_wiz.next_h = 42;
-    int mx,my; Mouse::GetPosition(mx,my);
-    bool hover = mx>=g_wiz.next_x && mx<g_wiz.next_x+g_wiz.next_w && my>=g_wiz.next_y && my<g_wiz.next_y+g_wiz.next_h;
-    draw_accent_button(g_wiz.next_x, g_wiz.next_y, g_wiz.next_w, g_wiz.next_h, "Next", 0xFF5C8AFF, hover);
-
+    int bh = (int)S(42.0f), bw = (int)S(140.0f);
+    int by = (int)(py + ph - S(64.0f));
+    g_wiz.next_x = (int)(cx + pw * 0.5f - S(40.0f)) - bw; g_wiz.next_y = by; g_wiz.next_w = bw; g_wiz.next_h = bh;
     g_wiz.back_w = 0;
-
-    if (g_fade < 1.0f){
-        uint8_t a = (uint8_t)((1.0f - g_fade) * 220.0f);
-        Graphics::FillRectAlpha(0, 0, g_w, g_h, a, 0x00000000);
-    }
+    bool ok = UserManager::IsUsernameValid(g_reg.username) && !UserManager::IsUsernameTaken(g_reg.username) && g_reg.user_len > 0;
+    wiz_button(g_wiz.next_x, by, bw, bh, "Next", true, ok, a);
 }
 
-static void draw_wizard_step2(int slide_dx){
-    draw_background();
-    draw_step_indicator(1);
-    int cx = g_w/2 + slide_dx;
-    int panel_w = 520;
-    int panel_x = cx - panel_w/2;
-    int panel_y = 140;
-    int panel_h = 440;
-    draw_glass_panel(panel_x, panel_y, panel_w, panel_h, g_reg.accent ? g_reg.accent : 0xFF5C8AFF);
-
-    int top = panel_y + 36;
-    draw_panel_header(cx, top, panel_w, "Set up a password", 26.0f);
-
-    int field_w = panel_w - 80;
-    int field_h = 44;
-    int fy = top + 56;
-
-    g_wiz.pw_x = cx - field_w/2; g_wiz.pw_y = fy;
-    g_wiz.pw_w = field_w; g_wiz.pw_h = field_h;
-    draw_pill(g_wiz.pw_x, fy, field_w, field_h, g_reg.password, g_reg.pw_len,
-              g_reg.active_field == 0, !g_show_password, "Password",
-              g_show_password ? nullptr : g_reg_pw_dot_pop);
-    g_wiz.eye_cx = g_wiz.pw_x + field_w - field_h/2 - 4;
-    g_wiz.eye_cy = g_wiz.pw_y + field_h/2;
-    draw_eye(g_wiz.eye_cx, g_wiz.eye_cy, g_show_password);
+static void draw_wizard_step2(float cx, int a){
+    float pw = S(520.0f), ph = S(470.0f);
+    float py = g_h * 0.5f - ph * 0.5f + S(24.0f);
+    wiz_frame(1, cx, py, pw, ph, "Set a password", "At least 6 characters", a);
+    int fw = (int)(pw - S(80.0f)), fh = (int)S(42.0f);
+    int fx = (int)(cx - fw * 0.5f);
+    int fy = (int)(py + S(110.0f));
+    g_wiz.pw_x = fx; g_wiz.pw_y = fy; g_wiz.pw_w = fw; g_wiz.pw_h = fh;
+    wiz_pill(fx, fy, fw, fh, g_reg.password, g_reg.pw_len, g_reg.active_field == 0, !g_show_password, "Password",
+             g_show_password ? nullptr : g_reg_pw_dot_pop, a);
+    // show / hide
+    const char* sh = g_show_password ? "Hide" : "Show";
+    int shw = LockFX::Measure(F_SEMI, S(12.0f), sh);
+    g_wiz.eye_w = shw + (int)S(16.0f); g_wiz.eye_h = fh;
+    g_wiz.eye_x = fx + fw - g_wiz.eye_w - (int)S(6.0f); g_wiz.eye_y = fy;
+    LockFX::Text(F_SEMI, g_wiz.eye_x + (int)S(8.0f), (int)(fy + fh * 0.5f + S(12.0f) * 0.36f), S(12.0f), sh, 0xFFFFFF,
+                 hover_rect(g_wiz.eye_x, g_wiz.eye_y, g_wiz.eye_w, g_wiz.eye_h) ? a : a * 150 / 255);
 
     int strength = UserManager::MeasurePassword(g_reg.password);
-    if (strength < 0) strength = 0; if (strength > 3) strength = 3;
-    const char* labels[4] = { "Weak", "Fair", "Strong", "Very Strong" };
-    uint32_t scols[4] = { 0xFFE74C3C, 0xFFE67E22, 0xFFF1C40F, 0xFF2ECC71 };
-    int mw = field_w;
-    int my2 = fy + field_h + 12;
-    Graphics::FillRoundedRect(g_wiz.pw_x, my2, mw, 6, 3, 0x40FFFFFF);
-    int filled = (strength + 1) * (mw / 4);
-    if (g_reg.pw_len == 0) filled = 0;
-    Graphics::FillRoundedRect(g_wiz.pw_x, my2, filled, 6, 3, scols[strength]);
-    if (g_reg.pw_len > 0){
-        FontTTF::DrawString(g_wiz.pw_x, my2 + 20, 12.0f, labels[strength], scols[strength]);
+    if (strength < 0) strength = 0;
+    if (strength > 3) strength = 3;
+    const char* labels[4] = { "Weak", "Fair", "Strong", "Very strong" };
+    uint32_t scols[4] = { 0xE8796B, 0xE8A86B, 0xE8D46B, 0x8FD69A };
+    int my2 = fy + fh + (int)S(12.0f);
+    float seg = (fw - S(6.0f) * 3) / 4.0f;
+    for (int i = 0; i < 4; i++){
+        bool on = g_reg.pw_len > 0 && i <= strength;
+        LockFX::Round(fx + i * (seg + S(6.0f)), (float)my2, seg, S(4.0f), S(2.0f), on ? scols[strength] : 0xFFFFFF, on ? a : a * 40 / 255);
     }
+    if (g_reg.pw_len > 0) LockFX::Text(F_MEDIUM, fx, my2 + (int)S(22.0f), S(12.0f), labels[strength], scols[strength], a);
 
-    fy = my2 + 46;
-    g_wiz.cf_x = cx - field_w/2; g_wiz.cf_y = fy;
-    g_wiz.cf_w = field_w; g_wiz.cf_h = field_h;
-    draw_pill(g_wiz.cf_x, fy, field_w, field_h, g_reg.confirm, g_reg.cf_len,
-              g_reg.active_field == 1, !g_show_password, "Confirm password",
-              g_show_password ? nullptr : g_reg_cf_dot_pop);
+    fy = my2 + (int)S(38.0f);
+    g_wiz.cf_x = fx; g_wiz.cf_y = fy; g_wiz.cf_w = fw; g_wiz.cf_h = fh;
+    wiz_pill(fx, fy, fw, fh, g_reg.confirm, g_reg.cf_len, g_reg.active_field == 1, !g_show_password, "Confirm password",
+             g_show_password ? nullptr : g_reg_cf_dot_pop, a);
     if (g_reg.cf_len > 0){
         bool match = (g_reg.cf_len == g_reg.pw_len);
         if (match) for (int i=0;i<g_reg.cf_len;i++) if (g_reg.confirm[i] != g_reg.password[i]) { match=false; break; }
-        if (!match){
-            FontTTF::DrawString(g_wiz.cf_x, fy + field_h + 10, 12.0f, "Passwords do not match", 0xFFE74C3C);
-        }
+        if (!match) LockFX::Text(F_MEDIUM, fx, fy + fh + (int)S(20.0f), S(12.0f), "The passwords do not match", 0xFFB4A8, a);
     }
+    fy += fh + (int)S(36.0f);
+    LockFX::Text(F_MEDIUM, fx, fy + (int)S(12.0f), S(12.0f), "Optional PIN for a quick sign-in", 0xFFFFFF, a * 170 / 255);
+    g_wiz.pin_x = fx; g_wiz.pin_y = fy + (int)S(22.0f);
+    g_wiz.pin_w = (int)S(150.0f); g_wiz.pin_h = fh;
+    wiz_pill(g_wiz.pin_x, g_wiz.pin_y, g_wiz.pin_w, g_wiz.pin_h, g_reg.pin, g_reg.pin_len, g_reg.active_field == 2, true, "PIN",
+             g_reg_pin_dot_pop, a);
 
-    fy += field_h + 28;
-    FontTTF::DrawString(cx - field_w/2, fy, 13.0f, "Optional PIN for quick login:", 0xC0FFFFFF);
-    g_wiz.pin_x = cx - field_w/2; g_wiz.pin_y = fy + 20;
-    g_wiz.pin_w = 120; g_wiz.pin_h = field_h;
-    draw_pill(g_wiz.pin_x, g_wiz.pin_y, g_wiz.pin_w, g_wiz.pin_h, g_reg.pin, g_reg.pin_len,
-              g_reg.active_field == 2, true, "PIN", g_reg_pin_dot_pop);
-
-    int btn_y = panel_y + panel_h - 60;
-    g_wiz.next_x = cx + 60; g_wiz.next_y = btn_y; g_wiz.next_w = 130; g_wiz.next_h = 42;
-    g_wiz.back_x = cx - 190; g_wiz.back_y = btn_y; g_wiz.back_w = 130; g_wiz.back_h = 42;
-    int mx,my; Mouse::GetPosition(mx,my);
-    bool hovn = mx>=g_wiz.next_x && mx<g_wiz.next_x+g_wiz.next_w && my>=g_wiz.next_y && my<g_wiz.next_y+g_wiz.next_h;
-    bool hovb = mx>=g_wiz.back_x && mx<g_wiz.back_x+g_wiz.back_w && my>=g_wiz.back_y && my<g_wiz.back_y+g_wiz.back_h;
-    draw_accent_button(g_wiz.back_x, g_wiz.back_y, g_wiz.back_w, g_wiz.back_h, "Back", 0xFF555570, hovb);
-    draw_accent_button(g_wiz.next_x, g_wiz.next_y, g_wiz.next_w, g_wiz.next_h, "Next", 0xFF5C8AFF, hovn);
+    int bh = (int)S(42.0f), bw = (int)S(140.0f);
+    int by = (int)(py + ph - S(64.0f));
+    g_wiz.next_x = (int)(cx + pw * 0.5f - S(40.0f)) - bw; g_wiz.next_y = by; g_wiz.next_w = bw; g_wiz.next_h = bh;
+    g_wiz.back_x = (int)(cx - pw * 0.5f + S(40.0f)); g_wiz.back_y = by; g_wiz.back_w = bw; g_wiz.back_h = bh;
+    bool match = g_reg.pw_len == g_reg.cf_len && g_reg.pw_len >= 6;
+    if (match) for (int i = 0; i < g_reg.pw_len; i++) if (g_reg.password[i] != g_reg.confirm[i]) { match = false; break; }
+    wiz_button(g_wiz.back_x, by, bw, bh, "Back", false, true, a);
+    wiz_button(g_wiz.next_x, by, bw, bh, "Next", true, match, a);
 }
 
-static void draw_wizard_step3(int slide_dx){
-    draw_background();
-    draw_step_indicator(2);
-    int cx = g_w/2 + slide_dx;
-    int panel_w = 580;
-    int panel_x = cx - panel_w/2;
-    int panel_y = 140;
-    int panel_h = 470;
-    draw_glass_panel(panel_x, panel_y, panel_w, panel_h, g_reg.accent ? g_reg.accent : 0xFF5C8AFF);
-
-    int top = panel_y + 36;
-    draw_panel_header(cx, top, panel_w, "Personalize your experience", 26.0f);
-
-    int content_w = panel_w - 60;
-    int rx = panel_x + 30;
-    int sw = 36;
-    int gap = 12;
-    int ry = top + 54;
-    FontTTF::DrawString(rx, ry - 6, 13.0f, "Accent color:", 0xFFFFFFFF);
-    ry += 16;
-    g_wiz.accent_size = sw;
-    for (int i=0;i<6;i++){
-        int x = rx + i * (sw + gap);
-        g_wiz.accent_x[i] = x; g_wiz.accent_y[i] = ry;
-        if (g_reg.accent == ACCENTS[i]){
-            Graphics::FillCircle(x + sw/2, ry + sw/2, sw/2 + 4, 0xFFFFFFFF);
-        }
-        Graphics::FillCircle(x + sw/2, ry + sw/2, sw/2, ACCENTS[i]);
+static void draw_wizard_step3(float cx, int a){
+    float pw = S(580.0f), ph = S(500.0f);
+    float py = g_h * 0.5f - ph * 0.5f + S(24.0f);
+    wiz_frame(2, cx, py, pw, ph, "Make it yours", "You can change all of this later in Settings", a);
+    float rx = cx - pw * 0.5f + S(40.0f);
+    float cw = pw - S(80.0f);
+    float ry = py + S(122.0f);
+    wiz_label(rx, ry, "Accent colour", a);
+    ry += S(14.0f);
+    float sw = S(34.0f), gap = S(14.0f);
+    g_wiz.accent_size = (int)sw;
+    for (int i = 0; i < 6; i++){
+        float x = rx + i * (sw + gap);
+        g_wiz.accent_x[i] = (int)x; g_wiz.accent_y[i] = (int)ry;
+        if (g_reg.accent == ACCENTS[i]) LockFX::Ring(x + sw * 0.5f, ry + sw * 0.5f, sw * 0.5f + S(4.0f), S(2.0f), 0xFFFFFF, a);
+        LockFX::Circle(x + sw * 0.5f, ry + sw * 0.5f, sw * 0.5f, ACCENTS[i] & 0xFFFFFF, a);
     }
-
-    int ty = ry + sw + 26;
-    FontTTF::DrawString(rx, ty, 13.0f, "Timezone:", 0xFFFFFFFF);
-    ty += 20;
-    g_wiz.tz_w = content_w/2 - 8; g_wiz.tz_h = 24;
-    for (int i=0;i<6;i++){
-        int row = i/2, col = i%2;
-        int x = rx + col * (g_wiz.tz_w + 12);
-        int y = ty + row * (g_wiz.tz_h + 5);
-        g_wiz.tz_x[i] = x; g_wiz.tz_y[i] = y;
+    float ty = ry + sw + S(30.0f);
+    wiz_label(rx, ty, "Time zone", a);
+    ty += S(10.0f);
+    g_wiz.tz_w = (int)(cw * 0.5f - S(6.0f)); g_wiz.tz_h = (int)S(28.0f);
+    for (int i = 0; i < 6; i++){
+        int row = i / 2, col = i % 2;
+        float x = rx + col * (g_wiz.tz_w + S(12.0f));
+        float y = ty + row * (g_wiz.tz_h + S(4.0f));
+        g_wiz.tz_x[i] = (int)x; g_wiz.tz_y[i] = (int)y;
         bool sel = (g_reg.timezone_idx == i);
-        Graphics::FillCircle(x + 8, y + g_wiz.tz_h/2, 6, sel ? 0xFF5C8AFF : 0x40FFFFFF);
-        if (sel) Graphics::FillCircle(x + 8, y + g_wiz.tz_h/2, 3, 0xFFFFFFFF);
-        float tz_fs = 12.0f;
-        int tz_tw = FontTTF::Measure(tz_fs, TIMEZONES[i]);
-        int tz_max = g_wiz.tz_w - 28;
-        while (tz_tw > tz_max && tz_fs > 9.0f){ tz_fs -= 0.5f; tz_tw = FontTTF::Measure(tz_fs, TIMEZONES[i]); }
-        FontTTF::DrawString(x + 22, y + 16, tz_fs, TIMEZONES[i], 0xFFEEEEFF);
+        if (sel) LockFX::Round(x, y, (float)g_wiz.tz_w, (float)g_wiz.tz_h, g_wiz.tz_h * 0.5f, 0xFFFFFF, a * 38 / 255);
+        LockFX::Ring(x + S(14.0f), y + g_wiz.tz_h * 0.5f, S(6.0f), S(1.5f), 0xFFFFFF, a * 200 / 255);
+        if (sel) LockFX::Circle(x + S(14.0f), y + g_wiz.tz_h * 0.5f, S(3.0f), 0xFFFFFF, a);
+        LockFX::Text(F_MEDIUM, (int)(x + S(28.0f)), (int)(y + g_wiz.tz_h * 0.5f + S(12.0f) * 0.36f), S(12.0f), TIMEZONES[i], 0xFFFFFF, a * 230 / 255);
     }
-
-    int ly = ty + 3 * (g_wiz.tz_h + 5) + 10;
-    FontTTF::DrawString(rx, ly, 13.0f, "Language:", 0xFFFFFFFF);
-    ly += 20;
-    g_wiz.lang_w = 94; g_wiz.lang_h = 24;
-    for (int i=0;i<5;i++){
-        int x = rx + i * (g_wiz.lang_w + 6);
-        g_wiz.lang_x[i] = x; g_wiz.lang_y[i] = ly;
+    float ly = ty + 3 * (g_wiz.tz_h + S(4.0f)) + S(26.0f);
+    wiz_label(rx, ly, "Language", a);
+    ly += S(10.0f);
+    g_wiz.lang_w = (int)((cw - S(6.0f) * 4) / 5.0f); g_wiz.lang_h = (int)S(28.0f);
+    for (int i = 0; i < 5; i++){
+        float x = rx + i * (g_wiz.lang_w + S(6.0f));
+        g_wiz.lang_x[i] = (int)x; g_wiz.lang_y[i] = (int)ly;
         bool sel = (g_reg.language_idx == i);
-        Graphics::FillRoundedRect(x, ly, g_wiz.lang_w, g_wiz.lang_h, 12, sel ? 0xFF5C8AFF : 0x301F2030);
-        int tw = FontTTF::Measure(11.0f, LANGUAGES[i]);
-        FontTTF::DrawString(x + g_wiz.lang_w/2 - tw/2, ly + 16, 11.0f, LANGUAGES[i], 0xFFFFFFFF);
+        LockFX::Round(x, ly, (float)g_wiz.lang_w, (float)g_wiz.lang_h, g_wiz.lang_h * 0.5f, sel ? 0xF4F1EE : 0xFFFFFF, sel ? a * 230 / 255 : a * 38 / 255);
+        LockFX::TextCenter(F_SEMI, (int)(x + g_wiz.lang_w * 0.5f), (int)(ly + g_wiz.lang_h * 0.5f + S(11.0f) * 0.36f), S(11.0f), LANGUAGES[i],
+                           sel ? 0x1A1715 : 0xFFFFFF, a);
     }
+    float auy = ly + g_wiz.lang_h + S(24.0f);
+    g_wiz.auto_x = (int)rx; g_wiz.auto_y = (int)auy; g_wiz.auto_w = (int)S(46.0f); g_wiz.auto_h = (int)S(26.0f);
+    LockFX::Round(rx, auy, (float)g_wiz.auto_w, (float)g_wiz.auto_h, g_wiz.auto_h * 0.5f, g_reg.auto_login ? 0xF4F1EE : 0xFFFFFF,
+                  g_reg.auto_login ? a * 230 / 255 : a * 50 / 255);
+    float kx = g_reg.auto_login ? rx + g_wiz.auto_w - g_wiz.auto_h * 0.5f : rx + g_wiz.auto_h * 0.5f;
+    LockFX::Circle(kx, auy + g_wiz.auto_h * 0.5f, g_wiz.auto_h * 0.5f - S(3.0f), g_reg.auto_login ? 0x1A1715 : 0xFFFFFF, a);
+    LockFX::Text(F_MEDIUM, (int)(rx + g_wiz.auto_w + S(12.0f)), (int)(auy + g_wiz.auto_h * 0.5f + S(13.0f) * 0.36f), S(13.0f),
+                 "Sign in automatically", 0xFFFFFF, a * 230 / 255);
 
-    int auy = ly + g_wiz.lang_h + 20;
-    g_wiz.auto_x = rx; g_wiz.auto_y = auy; g_wiz.auto_w = 48; g_wiz.auto_h = 26;
-    uint32_t toc = g_reg.auto_login ? 0xFF2ECC71 : 0x40FFFFFF;
-    Graphics::FillRoundedRect(g_wiz.auto_x, g_wiz.auto_y, g_wiz.auto_w, g_wiz.auto_h, 13, toc);
-    int knob_x = g_reg.auto_login ? (g_wiz.auto_x + g_wiz.auto_w - g_wiz.auto_h + 2) : (g_wiz.auto_x + 2);
-    Graphics::FillCircle(knob_x + g_wiz.auto_h/2 - 2, g_wiz.auto_y + g_wiz.auto_h/2, g_wiz.auto_h/2 - 4, 0xFFFFFFFF);
-    FontTTF::DrawString(g_wiz.auto_x + g_wiz.auto_w + 12, auy + 17, 13.0f, "Enable auto-login", 0xFFEEEEFF);
-
-    int btn_y = panel_y + panel_h - 60;
-    g_wiz.next_x = cx + 60; g_wiz.next_y = btn_y; g_wiz.next_w = 130; g_wiz.next_h = 42;
-    g_wiz.back_x = cx - 190; g_wiz.back_y = btn_y; g_wiz.back_w = 130; g_wiz.back_h = 42;
-    int mx,my; Mouse::GetPosition(mx,my);
-    bool hovn = mx>=g_wiz.next_x && mx<g_wiz.next_x+g_wiz.next_w && my>=g_wiz.next_y && my<g_wiz.next_y+g_wiz.next_h;
-    bool hovb = mx>=g_wiz.back_x && mx<g_wiz.back_x+g_wiz.back_w && my>=g_wiz.back_y && my<g_wiz.back_y+g_wiz.back_h;
-    draw_accent_button(g_wiz.back_x, g_wiz.back_y, g_wiz.back_w, g_wiz.back_h, "Back", 0xFF555570, hovb);
-    draw_accent_button(g_wiz.next_x, g_wiz.next_y, g_wiz.next_w, g_wiz.next_h, "Next", g_reg.accent, hovn);
+    int bh = (int)S(42.0f), bw = (int)S(140.0f);
+    int by = (int)(py + ph - S(64.0f));
+    g_wiz.next_x = (int)(cx + pw * 0.5f - S(40.0f)) - bw; g_wiz.next_y = by; g_wiz.next_w = bw; g_wiz.next_h = bh;
+    g_wiz.back_x = (int)(cx - pw * 0.5f + S(40.0f)); g_wiz.back_y = by; g_wiz.back_w = bw; g_wiz.back_h = bh;
+    wiz_button(g_wiz.back_x, by, bw, bh, "Back", false, true, a);
+    wiz_button(g_wiz.next_x, by, bw, bh, "Next", true, true, a);
 }
 
-static void draw_wizard_step4(int slide_dx){
-    draw_background();
-    draw_step_indicator(3);
-    int cx = g_w/2 + slide_dx;
-    int outer_w = 540;
-    int outer_x = cx - outer_w/2;
-    int outer_y = 140;
-    int outer_h = 430;
-    draw_glass_panel(outer_x, outer_y, outer_w, outer_h, g_reg.accent ? g_reg.accent : 0xFF5C8AFF);
+static void draw_wizard_step4(float cx, int a){
+    float pw = S(540.0f), ph = S(470.0f);
+    float py = g_h * 0.5f - ph * 0.5f + S(24.0f);
+    wiz_frame(3, cx, py, pw, ph, "All set?", "Check the details, then create the account", a);
+    float iw = pw - S(60.0f), ix = cx - iw * 0.5f;
+    float iy = py + S(108.0f);
+    LockFX::Round(ix, iy, iw, S(250.0f), S(14.0f), 0x000000, a * 50 / 255);
+    g_wiz.edit_w = (int)S(52.0f); g_wiz.edit_h = (int)S(24.0f);
+    auto edit = [&](int i, float y){
+        g_wiz.edit_x[i] = (int)(ix + iw - S(68.0f)); g_wiz.edit_y[i] = (int)y;
+        bool hv = hover_rect(g_wiz.edit_x[i], g_wiz.edit_y[i], g_wiz.edit_w, g_wiz.edit_h);
+        LockFX::Round((float)g_wiz.edit_x[i], y, (float)g_wiz.edit_w, (float)g_wiz.edit_h, g_wiz.edit_h * 0.5f, 0xFFFFFF, (hv ? 76 : 38) * a / 255);
+        LockFX::TextCenter(F_SEMI, g_wiz.edit_x[i] + g_wiz.edit_w / 2, (int)(y + g_wiz.edit_h * 0.5f + S(11.0f) * 0.36f), S(11.0f), "Edit", 0xFFFFFF, a);
+    };
+    float sy = iy + S(16.0f);
+    const char* dn = g_reg.display_name[0] ? g_reg.display_name : g_reg.username;
+    draw_avatar_at(ix + S(42.0f), sy + S(26.0f), S(24.0f), -1, g_reg.avatar_id, dn, a);
+    LockFX::Text(F_BOLD, (int)(ix + S(80.0f)), (int)(sy + S(22.0f)), S(16.0f), dn, 0xFFFFFF, a);
+    LockFX::Text(F_MEDIUM, (int)(ix + S(80.0f)), (int)(sy + S(42.0f)), S(12.0f), g_reg.username, 0xFFFFFF, a * 170 / 255);
+    edit(0, sy + S(14.0f));
+    LockFX::Round(ix + S(16.0f), sy + S(64.0f), iw - S(32.0f), S(1.0f), 0, 0xFFFFFF, a * 40 / 255);
+    sy += S(78.0f);
+    float lx = ix + S(22.0f), vx = ix + S(130.0f), lpx = S(13.0f);
+    auto row = [&](float y, const char* l, const char* v){
+        LockFX::Text(F_SEMI, (int)lx, (int)y, lpx, l, 0xFFFFFF, a);
+        LockFX::Text(F_MEDIUM, (int)vx, (int)y, lpx, v, 0xFFFFFF, a * 190 / 255);
+    };
+    row(sy + S(14.0f), "Password", "");
+    for (int i = 0; i < 8; i++) LockFX::Circle(vx + S(4.0f) + i * S(10.0f), sy + S(14.0f) - lpx * 0.34f, S(3.0f), 0xFFFFFF, a * 190 / 255);
+    row(sy + S(34.0f), "PIN", g_reg.pin_len > 0 ? "Enabled" : "Off");
+    edit(1, sy + S(12.0f));
+    LockFX::Round(ix + S(16.0f), sy + S(50.0f), iw - S(32.0f), S(1.0f), 0, 0xFFFFFF, a * 40 / 255);
+    sy += S(64.0f);
+    row(sy + S(14.0f), "Time zone", TIMEZONES[g_reg.timezone_idx]);
+    row(sy + S(34.0f), "Language", LANGUAGES[g_reg.language_idx]);
+    row(sy + S(54.0f), "Auto sign-in", g_reg.auto_login ? "On" : "Off");
+    LockFX::Circle(vx + S(110.0f), sy + S(50.0f), S(7.0f), g_reg.accent & 0xFFFFFF, a);
+    edit(2, sy + S(30.0f));
 
-    int top = outer_y + 36;
-    draw_panel_header(cx, top, outer_w, "Confirm and create", 26.0f);
-
-    int inner_w = outer_w - 60;
-    int inner_x = cx - inner_w/2;
-    int py = top + 52;
-    Graphics::FillRoundedRect(inner_x, py, inner_w, 260, 14, 0xCC141428);
-
-    int sy = py + 14;
-    draw_avatar(inner_x + 44, sy + 28, 24, g_reg.avatar_id, g_reg.display_name);
-    FontTTF::DrawString(inner_x + 86, sy + 20, 15.0f, g_reg.display_name[0]?g_reg.display_name:g_reg.username, 0xFFFFFFFF);
-    FontTTF::DrawString(inner_x + 86, sy + 40, 12.0f, g_reg.username, 0xC0FFFFFF);
-    g_wiz.edit_w = 46; g_wiz.edit_h = 20;
-    g_wiz.edit_x[0] = inner_x + inner_w - 56; g_wiz.edit_y[0] = sy + 24;
-    Graphics::FillRoundedRect(g_wiz.edit_x[0], g_wiz.edit_y[0], g_wiz.edit_w, g_wiz.edit_h, 10, 0x801F2030);
-    FontTTF::DrawString(g_wiz.edit_x[0] + 10, g_wiz.edit_y[0] + 14, 11.0f, "Edit", 0xFFFFFFFF);
-
-    Graphics::FillRect(inner_x + 14, sy + 62, inner_w - 28, 1, 0x40FFFFFF);
-
-    sy += 74;
-    FontTTF::DrawString(inner_x + 20, sy + 14, 13.0f, "Password:", 0xFFFFFFFF);
-    FontTTF::DrawString(inner_x + 110, sy + 14, 13.0f, "**********", 0xC0FFFFFF);
-    FontTTF::DrawString(inner_x + 20, sy + 32, 13.0f, "PIN:", 0xFFFFFFFF);
-    FontTTF::DrawString(inner_x + 110, sy + 32, 13.0f, g_reg.pin_len > 0 ? "Enabled" : "Disabled", 0xC0FFFFFF);
-    g_wiz.edit_x[1] = inner_x + inner_w - 56; g_wiz.edit_y[1] = sy + 20;
-    Graphics::FillRoundedRect(g_wiz.edit_x[1], g_wiz.edit_y[1], g_wiz.edit_w, g_wiz.edit_h, 10, 0x801F2030);
-    FontTTF::DrawString(g_wiz.edit_x[1] + 10, g_wiz.edit_y[1] + 14, 11.0f, "Edit", 0xFFFFFFFF);
-
-    Graphics::FillRect(inner_x + 14, sy + 52, inner_w - 28, 1, 0x40FFFFFF);
-
-    sy += 64;
-    FontTTF::DrawString(inner_x + 20, sy + 14, 13.0f, "Timezone:", 0xFFFFFFFF);
-    float tz_fs = 13.0f;
-    int tz_tw = FontTTF::Measure(tz_fs, TIMEZONES[g_reg.timezone_idx]);
-    int tz_max = inner_w - 160;
-    while (tz_tw > tz_max && tz_fs > 9.0f){ tz_fs -= 0.5f; tz_tw = FontTTF::Measure(tz_fs, TIMEZONES[g_reg.timezone_idx]); }
-    FontTTF::DrawString(inner_x + 110, sy + 14, tz_fs, TIMEZONES[g_reg.timezone_idx], 0xC0FFFFFF);
-    FontTTF::DrawString(inner_x + 20, sy + 32, 13.0f, "Language:", 0xFFFFFFFF);
-    FontTTF::DrawString(inner_x + 110, sy + 32, 13.0f, LANGUAGES[g_reg.language_idx], 0xC0FFFFFF);
-    FontTTF::DrawString(inner_x + 20, sy + 50, 13.0f, "Auto-login:", 0xFFFFFFFF);
-    FontTTF::DrawString(inner_x + 110, sy + 50, 13.0f, g_reg.auto_login?"On":"Off", 0xC0FFFFFF);
-    Graphics::FillCircle(inner_x + inner_w - 24, sy + 34, 8, g_reg.accent);
-    g_wiz.edit_x[2] = inner_x + inner_w - 56; g_wiz.edit_y[2] = sy + 48;
-    Graphics::FillRoundedRect(g_wiz.edit_x[2], g_wiz.edit_y[2], g_wiz.edit_w, g_wiz.edit_h, 10, 0x801F2030);
-    FontTTF::DrawString(g_wiz.edit_x[2] + 10, g_wiz.edit_y[2] + 14, 11.0f, "Edit", 0xFFFFFFFF);
-
-    int btn_y = outer_y + outer_h - 60;
-    g_wiz.next_x = cx - 85; g_wiz.next_y = btn_y; g_wiz.next_w = 170; g_wiz.next_h = 44;
-    g_wiz.back_x = cx - 265; g_wiz.back_y = btn_y; g_wiz.back_w = 130; g_wiz.back_h = 44;
-    int mx,my; Mouse::GetPosition(mx,my);
-    bool hovn = mx>=g_wiz.next_x && mx<g_wiz.next_x+g_wiz.next_w && my>=g_wiz.next_y && my<g_wiz.next_y+g_wiz.next_h;
-    bool hovb = mx>=g_wiz.back_x && mx<g_wiz.back_x+g_wiz.back_w && my>=g_wiz.back_y && my<g_wiz.back_y+g_wiz.back_h;
-    draw_accent_button(g_wiz.back_x, g_wiz.back_y, g_wiz.back_w, g_wiz.back_h, "Back", 0xFF555570, hovb);
-    draw_accent_button(g_wiz.next_x, g_wiz.next_y, g_wiz.next_w, g_wiz.next_h, "Create Account", g_reg.accent, hovn);
+    int bh = (int)S(44.0f), bw = (int)S(190.0f), bbw = (int)S(140.0f);
+    int by = (int)(py + ph - S(64.0f));
+    g_wiz.next_x = (int)(cx + pw * 0.5f - S(40.0f)) - bw; g_wiz.next_y = by; g_wiz.next_w = bw; g_wiz.next_h = bh;
+    g_wiz.back_x = (int)(cx - pw * 0.5f + S(40.0f)); g_wiz.back_y = by; g_wiz.back_w = bbw; g_wiz.back_h = bh;
+    wiz_button(g_wiz.back_x, by, bbw, bh, "Back", false, true, a);
+    wiz_button(g_wiz.next_x, by, bw, bh, "Create account", true, true, a);
 }
 
 // INPUT HANDLERS
@@ -844,11 +1098,6 @@ static int edit_buf(char* buf, int* len, int max, char c, int* out_idx){
         return 1;
     }
     return 0;
-}
-
-static bool point_in(int mx, int my, int x, int y, int w, int h){
-    if (w <= 0 || h <= 0) return false;
-    return mx>=x && mx<x+w && my>=y && my<y+h;
 }
 
 static bool wizard_can_advance(){
@@ -873,15 +1122,20 @@ static bool wizard_can_advance(){
            LockScreen::current_state == LockScreen::WIZ_SUMMARY;
 }
 
+static void wiz_slide(float dir){
+    // the new step comes in from dir (+1 right, -1 left)
+    if (g_anim) { s_wiz.x = dir; s_wiz.v = 0.0f; }
+    s_wiz.t = 0.0f;
+}
+
+static void begin_exit();
+
 static void wizard_go_back(){
     if (LockScreen::current_state == LockScreen::WIZ_SECURITY) LockScreen::current_state = LockScreen::WIZ_PROFILE;
     else if (LockScreen::current_state == LockScreen::WIZ_PREFS) LockScreen::current_state = LockScreen::WIZ_SECURITY;
     else if (LockScreen::current_state == LockScreen::WIZ_SUMMARY) LockScreen::current_state = LockScreen::WIZ_PREFS;
     else return;
-    g_step_anim_dir = -1;
-    g_step_anim_t = WIZ_ANIM_MS;
-    g_fade_raw = 0.0f;
-    g_fade = 0.0f;
+    wiz_slide(-1.0f);
 }
 
 static void wizard_go_next(){
@@ -894,23 +1148,20 @@ static void wizard_go_next(){
         }
         LockScreen::current_state = LockScreen::WIZ_SECURITY;
         g_reg.active_field = 0;
-        g_fade_raw = 0.0f; g_fade = 0.0f;
-        g_step_anim_dir = +1; g_step_anim_t = WIZ_ANIM_MS;
+        wiz_slide(+1.0f);
         return;
     }
 
     if (LockScreen::current_state == LockScreen::WIZ_SECURITY){
         LockScreen::current_state = LockScreen::WIZ_PREFS;
         g_reg.active_field = 0;
-        g_fade_raw = 0.0f; g_fade = 0.0f;
-        g_step_anim_dir = +1; g_step_anim_t = WIZ_ANIM_MS;
+        wiz_slide(+1.0f);
         return;
     }
 
     if (LockScreen::current_state == LockScreen::WIZ_PREFS){
         LockScreen::current_state = LockScreen::WIZ_SUMMARY;
-        g_fade_raw = 0.0f; g_fade = 0.0f;
-        g_step_anim_dir = +1; g_step_anim_t = WIZ_ANIM_MS;
+        wiz_slide(+1.0f);
         return;
     }
 
@@ -938,237 +1189,647 @@ static void wizard_go_next(){
             for (int i = 0; i < 64; i++){ g_reg.password[i] = 0; g_reg.confirm[i] = 0; }
             for (int i = 0; i < 16; i++) g_reg.pin[i] = 0;
             g_reg.pw_len = 0; g_reg.cf_len = 0; g_reg.pin_len = 0;
-            LockScreen::current_state = LockScreen::FADE_OUT;
-            g_fade_raw = 1.0f; g_fade = 1.0f;
+            begin_exit();
         }
     }
 }
 
-// char append helpers
 // Trigger the per-dot pop animation at the appended index, with bounds checks.
 static void trigger_pop(int* pop_arr, int max, int idx){
     if (idx < 0 || idx >= max) return;
     pop_arr[idx] = DOT_POP_MS;
 }
 
-// Decay all dot pop timers and the clock pulse by dt ms.
-static void tick_animations(int dt){
-    if (dt <= 0) return;
+// Decay all dot pop timers by dt ms; true while any is still running.
+static bool tick_pops(int dt){
+    bool any = false;
     for (int i = 0; i < 64; i++){
-        if (g_login_dot_pop[i] > 0){ g_login_dot_pop[i] -= dt; if (g_login_dot_pop[i] < 0) g_login_dot_pop[i] = 0; }
-        if (g_reg_pw_dot_pop[i]  > 0){ g_reg_pw_dot_pop[i]  -= dt; if (g_reg_pw_dot_pop[i]  < 0) g_reg_pw_dot_pop[i]  = 0; }
-        if (g_reg_cf_dot_pop[i]  > 0){ g_reg_cf_dot_pop[i]  -= dt; if (g_reg_cf_dot_pop[i]  < 0) g_reg_cf_dot_pop[i]  = 0; }
+        if (g_login_dot_pop[i] > 0){ g_login_dot_pop[i] -= dt; if (g_login_dot_pop[i] < 0) g_login_dot_pop[i] = 0; any = true; }
+        if (g_reg_pw_dot_pop[i]  > 0){ g_reg_pw_dot_pop[i]  -= dt; if (g_reg_pw_dot_pop[i]  < 0) g_reg_pw_dot_pop[i]  = 0; any = true; }
+        if (g_reg_cf_dot_pop[i]  > 0){ g_reg_cf_dot_pop[i]  -= dt; if (g_reg_cf_dot_pop[i]  < 0) g_reg_cf_dot_pop[i]  = 0; any = true; }
     }
     for (int i = 0; i < 16; i++){
-        if (g_reg_pin_dot_pop[i] > 0){ g_reg_pin_dot_pop[i] -= dt; if (g_reg_pin_dot_pop[i] < 0) g_reg_pin_dot_pop[i] = 0; }
+        if (g_reg_pin_dot_pop[i] > 0){ g_reg_pin_dot_pop[i] -= dt; if (g_reg_pin_dot_pop[i] < 0) g_reg_pin_dot_pop[i] = 0; any = true; }
     }
-    if (g_clock_pulse_t > 0){ g_clock_pulse_t -= dt; if (g_clock_pulse_t < 0) g_clock_pulse_t = 0; }
+    return any;
+}
+
+static void clear_login_pw(){
+    for (int i = 0; i < 64; i++){ g_login_pw[i] = 0; g_login_dot_pop[i] = 0; }
+    g_login_pw_len = 0;
+}
+
+// state changes
+static void to_login(){
+    LockScreen::current_state = LockScreen::LOGIN;
+    clear_login_pw();
+    g_err_t = 0;
+    g_popup_open = false;
+}
+static void to_idle(){
+    LockScreen::current_state = LockScreen::IDLE;
+    clear_login_pw();
+    g_err_t = 0;
+    g_popup_open = false;
+}
+static void begin_exit(){
+    LockScreen::current_state = LockScreen::FADE_OUT;
+    g_popup_open = false;
+    spring_set(s_exit, 0.0f);
+    s_exit.t = 1.0f;
+}
+
+// key presses come from the input event ring through a focused subscriber:
+// Keyboard::IsKeyPressed compares two polls and misses a press and release
+// that both land between them (a quick tap of Esc, every scripted key).
+static volatile int g_k_esc = 0, g_k_enter = 0, g_k_left = 0, g_k_right = 0;
+static void lock_key_cb(void*, int, Key key, bool pressed){
+    if (!pressed) return;
+    if (key == KEY_ESC) g_k_esc++;
+    else if (key == KEY_ENTER) g_k_enter++;
+    else if (key == KEY_LEFT) g_k_left++;
+    else if (key == KEY_RIGHT) g_k_right++;
+}
+static bool take_key(volatile int& k){
+    if (!k) return false;
+    k = 0;
+    return true;
+}
+
+static void power_action(int act){
+    g_popup_open = false;
+    if (Scheduler::IsPreemptiveKernelSchedulerActive()){
+        // the power worker runs the shutdown film, which this loop draws
+        PowerManager::Request((PowerManager::Action)act, "lockscreen");
+        return;
+    }
+    // the first lock screen runs before the scheduler and the power worker:
+    // save what there is and go straight to the firmware.
+    if (act == PowerManager::ACTION_SLEEP) return;
+    SerialLogger::Log(act == PowerManager::ACTION_RESTART ? "[lock] restart from the lock screen\r\n"
+                                                          : "[lock] shut down from the lock screen\r\n");
+    DataFs::SyncAll();   // flush and sync the data volume before the firmware power action.
+    UserManager::PersistToDisk();
+    BootCfg::CleanRestart();
+    if (act == PowerManager::ACTION_RESTART) HAL::Reboot();
+    else HAL::PowerOff();
+}
+
+static bool try_login(){
+    bool ok = UserManager::Login(g_login_user, g_login_pw);
+    clear_login_pw();
+    if (ok){
+        begin_exit();
+        return true;
+    }
+    LockScreen::current_state = LockScreen::SHAKE;
+    g_shake_total = 460; g_shake_t = g_anim ? 460 : 0;
+    g_err_t = ERR_MS;
+    return false;
+}
+
+// the frame
+static bool is_wizard(){
+    return LockScreen::current_state >= LockScreen::WIZ_PROFILE && LockScreen::current_state <= LockScreen::WIZ_SUMMARY;
+}
+
+static float larger(float a, float b) { return a > b ? a : b; }
+
+static void theme_lock(float exit_e) {
+    const auto& d = Theme::Cur();
+    const auto& p = Theme::C();
+    bool press = d.icons == Theme::Icons::Stamp;
+    bool sign = d.icons == Theme::Icons::Block;
+    bool dial = d.depth == Theme::Depth::Hairline;
+    bool split = d.lock == Theme::Lock::Split;
+    bool corner = d.lock == Theme::Lock::Corner;
+    bool idle = LockScreen::current_state == LockScreen::IDLE;
+    bool verifying = LockScreen::current_state == LockScreen::VERIFY;
+    float unit = smaller(g_w/1440.f,g_h/900.f);
+    float cover = larger(g_w/1440.f,g_h/900.f);
+    float u = larger(.74f,unit);
+    int a = (int)(255*(1-exit_e));
+    int cx = g_w/2, cy = g_h*27/100;
+    if (split) { cx = g_w*23/100; cy = g_h/2; }
+    if (corner) { cx = g_w*22/100; cy = sign ? g_h*72/100 : g_h*40/100; }
+    int face = split ? F_MEDIUM : F_BLACK;
+    float px = unit*(corner ? 184 : split ? 166 : 154);
+    float date = larger(14,unit*21);
+    uint32_t ink = press ? p.focus : p.lockInk;
+    int span = g_w*(corner || split ? 36 : 46)/100;
+    if (dial) {
+        cx = g_w/2 + (int)(370*cover);
+        cy = g_h/2 - (int)(223*cover);
+        int r = (int)(121*cover);
+        if (cx+r > g_w || cy-r < 0) { cx = g_w*70/100; cy = g_h*28/100; r = (int)(121*unit); }
+        LockFX::Circle(cx,cy,r,p.focus,a);
+        LockFX::Circle(cx,cy,r-2,p.panel,a);
+        LockFX::Circle(cx,cy-r*.62f,r*.18f,p.focus,a);
+        LockFX::Circle(cx+r*.07f,cy-r*.67f,r*.17f,p.panel,a);
+        span = (int)(r*1.62f);
+        px = 64*cover;
+        date = larger(12,14*unit);
+    }
+    if (corner) {
+        int cw = span+(int)(42*unit), ch = (int)(252*unit);
+        int left = sign ? -10 : cx-cw/2, top = cy-ch/2;
+        if (sign) cw = cx*2+10;
+        ThemeShell::Surface(left,top,cw,ch,a);
+        if (sign) LockFX::Round(left,top+ch-14*unit,cw,9*unit,0,p.focus,a);
+    }
+    if (g_cfg.clock_show) {
+        int maxw = span-(g_ampm[0] ? (int)(42*u) : 0);
+        int tw = dial ? FontTTF::MeasureMono(px,g_clock_str) : LockFX::Measure(face,px,g_clock_str);
+        if (tw > maxw && maxw > 0) px *= (float)maxw/tw;
+        int base = cy+(int)(px*.21f);
+        if (dial) {
+            int width = FontTTF::MeasureMono(px,g_clock_str);
+            FontTTF::DrawMono(cx-width/2,cy-(int)(px*.54f),px,g_clock_str,ink);
+        } else {
+            if (press) LockFX::TextCenter(face,cx+(int)(4*u),base+(int)(3*u),px,g_clock_str,p.edge,a);
+            LockFX::TextCenter(face,cx,base,px,g_clock_str,ink,a);
+        }
+        if (g_ampm[0]) LockFX::TextCenter(F_SEMI,cx,cy-(int)(px*.56f),date,g_ampm,ink,a);
+    }
+    char day[48];
+    {
+        // "Monday, 14 December"; the dial has room for "MON 14 DEC" only
+        const auto now = TimeManager::NowLocalDateTime();
+        static const char* const days[] = { "Sunday","Monday","Tuesday","Wednesday","Thursday","Friday","Saturday" };
+        static const char* const months[] = { "January","February","March","April","May","June","July","August","September","October","November","December" };
+        int n = 0, m = now.mon >= 1 && now.mon <= 12 ? now.mon-1 : 0, y = now.year, k = m+1;
+        if (k < 3) { k += 12; --y; }
+        const char* wd = days[(now.dom+(13*k+3)/5+y+y/4-y/100+y/400+1)%7];
+        auto put = [&](const char* t, int max) { for (int i = 0; t[i] && i < max; ++i) { char c = t[i]; day[n++] = (sign || dial) && c >= 'a' && c <= 'z' ? c-32 : c; } };
+        put(wd,dial ? 3 : 20);
+        put(sign || dial ? " " : ", ",2);
+        if (now.dom > 9) day[n++] = '0'+now.dom/10;
+        day[n++] = '0'+now.dom%10; day[n++] = ' ';
+        put(months[m],dial ? 3 : 20);
+        day[n] = 0;
+    }
+    if (g_cfg.date_show) {
+        int y = cy+(int)(dial ? 46*cover : 86*unit);
+        if (press) LockFX::Round(cx-span/2,y-date*1.4f,span,2,0,p.edge,a);
+        if (dial) ThemeShell::Label(cx-span/2,y-(int)date,span,date,day,p.focus,2,true,true);
+        else {
+            float dp = date;
+            int dw = LockFX::Measure(F_BOLD,dp,day);
+            if (dw > span-16) dp *= (span-16.f)/dw;
+            LockFX::TextCenter(sign ? F_BLACK : F_BOLD,cx,y,dp,day,p.lockInk,a);
+        }
+    }
+
+    int n = UserManager::GetUserCount();
+    if (!n) return;
+    if (g_active_user_idx >= n || g_active_user_idx < 0) g_active_user_idx = 0;
+    float x = dial ? cx : split ? g_w*.78f : corner ? g_w*.82f : g_w*.5f;
+    float mid = dial ? g_h*.66f : split ? g_h*.48f : g_h*.74f;
+    float width = 288*u, h = 40*u, rad = smaller(d.r_ctl*u,h/2);
+    x = smaller(x,g_w-width/2-20);
+    mid = smaller(mid,g_h-142*u);
+    if (corner) ThemeShell::Surface(x-width/2-16*u,mid-90*u,width+32*u,202*u,a);
+    float ay = mid-34*u;
+    bool lip = d.icons == Theme::Icons::Flat;
+    for (int i = 0; i < n && i < UserManager::MAX_USERS; ++i) {
+        float distance = i-s_user.x;
+        float near = clamp01(1-(distance < 0 ? -distance : distance));
+        float ax = x+distance*79*u, r = (24+12*near)*u;
+        if (distance < -1.4f || distance > 1.4f) { g_hit.user_r[i] = 0; continue; }
+        const User& user = UserManager::users[i];
+        if (lip) {
+            LockFX::Circle(ax,ay+4*u,r+2*u,p.edge,a);
+            LockFX::Circle(ax,ay,r+2*u,p.edge,a);
+        } else {
+            LockFX::Circle(ax,ay,r+(dial ? 6 : 2.5f)*u,p.focus,a);
+            if (dial) LockFX::Circle(ax,ay,r+5*u,p.win,a);
+        }
+        draw_avatar_at(ax,ay,r,i,user.avatar_id,user.display_name[0] ? user.display_name : user.username,a);
+        g_hit.user_x[i] = ax; g_hit.user_y[i] = ay; g_hit.user_r[i] = r;
+    }
+    const User& user = UserManager::users[g_active_user_idx];
+    const char* name = user.display_name[0] ? user.display_name : user.username;
+    float fs = larger(14,17*u);
+    int label_w = smaller(width,FontTTF::MeasureText(fs,name,true)+26*u);
+    LockFX::Round(x-label_w/2,mid+10*u,label_w,28*u,rad,p.panel,a);
+    ThemeShell::Label(x-label_w/2,mid+13*u,label_w,fs,name,p.text,1,true);
+
+    float gy = mid+49*u, gx = x-width/2+shake_offset();
+    float pw = idle ? width : width-h-6*u;
+    float line = d.depth == Theme::Depth::Wide ? 0 : d.depth == Theme::Depth::Hard || sign ? 2 : 1;
+    if (lip) LockFX::Round(gx,gy+5*u,pw,h,rad,p.edge,a);
+    if (line) LockFX::Round(gx,gy,pw,h,rad,p.edge,a*Theme::Alpha(p.edge)/255);
+    LockFX::Round(gx+line,gy+line,pw-2*line,h-2*line,rad-line,sign || !press ? p.panel : p.card,a);
+    if (idle || !g_login_pw_len) {
+        const char* hint = idle ? g_cfg.hint : "Password";
+        ThemeShell::Label(gx+6,gy+(h-fs)/2,pw-12,fs,hint,p.text,dial ? 2 : 0,true);
+    } else {
+        int fit = (int)((pw-20)/(12*u));
+        int dots = g_login_pw_len < fit ? g_login_pw_len : fit;
+        for (int i = 0; i < dots; ++i)
+            LockFX::Circle(gx+pw/2+(i-(dots-1)*.5f)*12*u,gy+h/2,4*u,p.text,a);
+    }
+    if (!idle) {
+        float bx = gx+width-h;
+        g_hit.pw_x = gx; g_hit.pw_y = gy; g_hit.pw_w = pw; g_hit.pw_h = h;
+        g_hit.btn_x = bx; g_hit.btn_y = gy; g_hit.btn_w = g_hit.btn_h = h;
+        LockFX::Round(bx,gy,h,h,rad,p.accent,a);
+        g_icon = p.accentInk & 0xFFFFFF;
+        if (verifying) draw_spinner(bx+h/2,gy+h/2,h*.28f,a);
+        else icon_arrow(bx+h/2,gy+h/2,h*.52f,a);
+        g_icon = 0xFFFFFF;
+        const char* msg = verifying ? "Logging in" : g_err_t > 0 ? "Incorrect password, try again" :
+                          s_caps.x > .01f ? "Caps Lock is on" : nullptr;
+        if (msg) {
+            LockFX::Round(gx,gy+h+4,width,26*u,rad,p.panel,a);
+            ThemeShell::Label(gx,gy+h+6,width,larger(13,15*u),msg,p.text,1,true);
+        }
+        draw_menu_area(1-exit_e);
+    }
+}
+
+static void compose_frame(){
+    uint32_t* buf = (Graphics::GetBpp() == 32) ? (uint32_t*)Graphics::GetBuffer() : nullptr;
+    int pitch = (int)(Graphics::GetPitch() / 4);
+    LockFX::SetTarget(buf, pitch, g_sw, g_sh);
+    if (buf) LockFX::BgBlit();
+    else Graphics::FillRect(0, 0, g_sw, g_sh, 0xFF000000u | LockFX::BgAverage());
+
+    float exit_e = clamp01(s_exit.x);
+    bool exiting = LockScreen::current_state == LockScreen::FADE_OUT;
+    if (themed_lock) {
+        theme_lock(exit_e);
+        LockFX::SetTarget(nullptr,0,0,0);
+        return;
+    }
+    if (is_wizard() || (exiting && s_wiz_in.x > 0.01f)){
+        float off = s_wiz.x * S(220.0f);
+        float wa = clamp01(1.0f - (s_wiz.x < 0 ? -s_wiz.x : s_wiz.x) * 0.9f) * clamp01(s_wiz_in.x) * (1.0f - exit_e);
+        int a = (int)(wa * 255.0f);
+        float cx = g_w * 0.5f + off;
+        float k0 = K;
+        float zoom = 1.0f + 0.06f * exit_e;
+        K = K * zoom;
+        if (a > 0){
+            switch (LockScreen::current_state){
+                case LockScreen::WIZ_PROFILE:  draw_wizard_step1(cx, a); break;
+                case LockScreen::WIZ_SECURITY: draw_wizard_step2(cx, a); break;
+                case LockScreen::WIZ_PREFS:    draw_wizard_step3(cx, a); break;
+                default:                       draw_wizard_step4(cx, a); break;
+            }
+        }
+        K = k0;
+    } else {
+        if (s_lock.x > 0.004f) draw_lock_layer(clamp01(s_lock.x));
+        if (s_login.x > 0.004f){
+            draw_login_layer(clamp01(s_login.x), exit_e);
+            draw_menu_area(clamp01(s_login.x) * (1.0f - exit_e));
+        }
+    }
+    draw_signature(1.0f - exit_e);
+    draw_battery_warning();
+    LockFX::SetTarget(nullptr, 0, 0, 0);
+}
+
+// entry into the desktop
+static bool     g_entry_armed = false;
+static bool     g_entry_started = false;
+static uint64_t g_entry_last = 0;
+static Spring1  s_entry;
+static uint32_t* g_entry_tmp = nullptr;
+static size_t   g_entry_tmp_bytes = 0;
+static float    g_entry_rise = 0.0f;
+
+static void entry_end(){
+    g_entry_armed = false;
+    g_entry_started = false;
+    if (g_entry_tmp) PMM::FreeBytes(g_entry_tmp, g_entry_tmp_bytes);
+    g_entry_tmp = nullptr; g_entry_tmp_bytes = 0;
+    LockFX::BgFree();
+    Graphics::MarkFullScreenDirty();
+}
+
+bool LockScreen::EntryActive(){ return g_entry_armed; }
+
+void LockScreen::EntryComposite(){
+    if (!g_entry_armed) return;
+    int w = Graphics::GetWidth(), h = Graphics::GetHeight();
+    const uint32_t* bg = LockFX::BgPixels();
+    if (!bg || Graphics::GetBpp() != 32 || w != g_sw || h != g_sh) { entry_end(); return; }
+    uint32_t* bb = (uint32_t*)Graphics::GetBuffer();
+    int pitch = (int)(Graphics::GetPitch() / 4);
+    if (!bb) { entry_end(); return; }
+    uint64_t now = Timer::GetRealMs64();
+    if (!g_entry_started){
+        g_entry_started = true;
+        g_entry_last = now;
+        spring_set(s_entry, 0.0f);
+        s_entry.t = 1.0f;
+        g_entry_tmp_bytes = (size_t)w * h * 4u;
+        g_entry_tmp = (uint32_t*)PMM::AllocBytes(g_entry_tmp_bytes);
+        if (!g_entry_tmp) { g_entry_tmp_bytes = 0; entry_end(); return; }
+    }
+    float dt = (float)(now - g_entry_last) * 0.001f;
+    if (dt > 0.05f) dt = 0.05f;
+    g_entry_last = now;
+    WMMotion::SpringStep(s_entry, 0.80f / g_speed, 1.0f, dt);
+    float p = s_entry.x;
+    if (p >= 0.995f || WMMotion::SpringRest(s_entry, 0.003f)) { entry_end(); return; }
+    // the desktop (already composed in bb) rises out of the lock background
+    for (int y = 0; y < h; y++) BlitSIMD::Copy(g_entry_tmp + (size_t)y * w, bb + (size_t)y * pitch, (size_t)w);
+    for (int y = 0; y < h; y++) BlitSIMD::Copy(bb + (size_t)y * pitch, bg + (size_t)y * w, (size_t)w);
+    float pa = clamp01(p * 1.25f);
+    int a = (int)(pa * pa * (3.0f - 2.0f * pa) * 255.0f);
+    int dy = (int)((1.0f - clamp01(p)) * g_entry_rise);
+    if (dy < 0) dy = 0;
+    for (int y = dy; y < h; y++){
+        const uint32_t* s = g_entry_tmp + (size_t)(y - dy) * w;
+        uint32_t* d = bb + (size_t)y * pitch;
+        if (a >= 255) BlitSIMD::Copy(d, s, (size_t)w);
+        else if (a > 0) BlitSIMD::BlendSrcConstA(d, s, (size_t)w, (uint8_t)a);
+    }
+    Graphics::MarkFullScreenDirty();
 }
 
 // MAIN LOOP
-void LockScreen::Show(){
-    // a boot without autologin ends its boot film on this screen (satoru)
-    BootAnim::GuiTakeover();
-    Keyboard::FlushBuffers();
-    UserManager::Init();
-    InputManager::Init();
-    g_w = Graphics::GetWidth();
-    g_h = Graphics::GetHeight();
+static void reset_motion(bool wizard){
+    spring_set(s_lock, wizard ? 0.0f : 1.0f);
+    spring_set(s_login, 0.0f);
+    spring_set(s_blur, 1.0f);
+    spring_set(s_exit, 0.0f);
+    spring_set(s_user, (float)g_active_user_idx);
+    spring_set(s_wiz, 0.0f);
+    spring_set(s_wiz_in, 0.0f);
+    spring_set(s_popup, 0.0f);
+    spring_set(s_hover_btn, 0.0f);
+    spring_set(s_hover_pw, 0.0f);
+    spring_set(s_hover_sess, 0.0f);
+    spring_set(s_caps, 0.0f);
+}
+
+static void setup_screen(){
+    g_sw = Graphics::GetWidth();
+    g_sh = Graphics::GetHeight();
+    g_w = g_sw; g_h = g_sh;
     // multi-monitor: the lock ui is laid out on the primary output, not centred
-    // across the seam of the virtual desktop. (satoru)
+    // across the seam of the virtual desktop.
     if (Outputs::Multi()) {
         const Output* po = Outputs::Get(0);
         if (po && po->connected && po->w > 0 && po->h > 0) { g_w = po->w; g_h = po->h; }
     }
+    K = (float)g_h / 1080.0f;
+    if (K < 0.85f) K = 0.85f;   // small panels still get readable text
+    if (K > 3.0f) K = 3.0f;
+}
+
+// gfx oracle: one deterministic idle/login frame into the current back buffer.
+// the clock strings are cached once so the partial and the reference draw the
+// same second; the present is the oracle's business, not this.
+void LockScreen::PaintForTest(int state){
+    static bool s_init = false;
+    static int s_w = 0, s_h = 0;
+    setup_screen();
+    if (!s_init){
+        LockFX::TextInit();
+        LockFX::LoadConfig(g_cfg);
+        refresh_clock(Timer::GetRealMs64());
+        s_init = true;
+    }
+    static uint32_t generation;
+    themed_lock = Theme::Active();
+    if (s_w != g_sw || s_h != g_sh || !LockFX::BgPixels() || generation != Theme::Generation()){
+        generation = Theme::Generation();
+        LockFX::BgInit(g_cfg,g_sw,g_sh,themed_lock);
+        s_w = g_sw; s_h = g_sh;
+    }
+    g_test = true;
+    g_anim = g_cfg.animations;
+    g_blink_on = true;
+    g_shake_t = 0;
+    g_err_t = 0;
+    g_popup_open = false;
+    LockFX::BgRenderAt(0, state == 1 ? 0.0f : 1.0f);
+    reset_motion(false);
+    if (state == 1 && UserManager::GetUserCount() > 0) {
+        current_state = LOGIN;
+        spring_set(s_lock, 0.0f); spring_set(s_login, 1.0f); spring_set(s_blur, 0.0f);
+        g_active_user_idx = 0; spring_set(s_user, 0.0f);
+        g_login_pw_len = 8;
+        for (int i = 0; i < 8; i++){ g_login_pw[i] = '*'; g_login_dot_pop[i] = 0; }
+        compose_frame();
+    } else {
+        current_state = IDLE;
+        g_login_pw_len = 0;
+        compose_frame();
+    }
+    clear_login_pw();
+    current_state = IDLE;
+    g_test = false;
+}
+
+bool LockScreen::IsUp(){ return g_up; }
+static char g_behind[32];      // whose session is behind the lock
+const char* LockScreen::Behind(){ return g_up ? g_behind : ""; }
+
+void LockScreen::Show(){
+    KCast::OnScreenLocked();   // no picture may continue across the lock screen
+    g_up = true;
+    // the live wallpaper pauses while the lock screen is up
+    struct LiveLock { LiveLock() { LiveWP::SetLocked(true); } ~LiveLock() { LiveWP::SetLocked(false); } } live_lock;
+    // a boot without autologin ends its boot film on this screen
+    BootAnim::GuiTakeover();
+    Keyboard::FlushBuffers();
+    // reading the accounts again forgets who is signed in
+    g_behind[0] = 0;
+    if (UserManager::GetCurrentUserIndex() >= 0) scpy(g_behind, UserManager::GetCurrentUsername(), 32);
+    UserManager::Init();
+    InputManager::Init();
+    // a previous entry that never got composited (another loop)
+    if (g_entry_armed) entry_end();
+    setup_screen();
+
+    LockFX::TextInit();
+    LockFX::LoadConfig(g_cfg);
+    g_anim = g_cfg.animations;
+    g_speed = (float)g_cfg.anim_speed / 100.0f;
+    if (g_speed < 0.25f) g_speed = 0.25f;
+    themed_lock = Theme::Active() && UserManager::GetUserCount() > 0;
+    if (themed_lock && UIConfig::Bool("compositor.reduced_motion",false)) g_anim = false;
+    LockFX::BgInit(g_cfg,g_sw,g_sh,themed_lock);
+    g_entry_rise = S(56.0f);
 
     // hard-reset all transient state so re-entering Show() never carries
     // over a half-finished animation or stale buffers.
-    g_fade = 0.0f;
-    g_fade_raw = 0.0f;
-    g_shake_t = 0;
-    g_shake_total = 0;
     g_running = true;
-    g_step_anim_dir = 0;
-    g_step_anim_t = 0;
-    g_blink_t = 0;
-    g_blink_on = true;
-    g_frame_accum = 0;
-    g_clock_pulse_t = 0;
-    g_last_sec = -1;
-    g_last_min = -1;
-    g_login_pw[0] = 0; g_login_pw_len = 0;
-    g_login_user[0] = 0; g_login_user_len = 0;
-    g_pw_focused = true;
+    g_shake_t = 0; g_shake_total = 0;
+    g_err_t = 0;
+    g_blink_t = 0; g_blink_on = true;
+    g_popup_open = false; g_popup_hover = -1;
+    g_clock_read_ms = 0;
     g_show_password = false;
     g_active_user_idx = 0;
-    for (int i = 0; i < 64; i++){
-        g_login_dot_pop[i] = 0;
-        g_reg_pw_dot_pop[i] = 0;
-        g_reg_cf_dot_pop[i] = 0;
-    }
+    g_login_user[0] = 0;
+    clear_login_pw();
+    for (int i = 0; i < 64; i++){ g_reg_pw_dot_pop[i] = 0; g_reg_cf_dot_pop[i] = 0; }
     for (int i = 0; i < 16; i++) g_reg_pin_dot_pop[i] = 0;
+    free_avatars();
 
-    if (UserManager::GetUserCount() == 0){
+    bool wizard = UserManager::GetUserCount() == 0;
+    if (wizard){
         wiz_reset();
         current_state = WIZ_PROFILE;
     } else {
         current_state = IDLE;
     }
+    reset_motion(wizard);
+    if (wizard) s_wiz_in.t = 1.0f;
 
-    if (GUI::wallpaper.valid){
-        GUI::SetWallpaper(GUI::wallpaper);
-        GUI::BlurWallpaper();
-    }
-    Timer::ElapsedSinceLast();
-    refresh_clock_cache();
+    uint64_t now = Timer::GetRealMs64();
+    uint64_t last = now, last_frame = 0;
+    g_breathe0 = now;
+    g_last_input_ms = now;
+    refresh_clock(now);
+    uint32_t hz = Graphics::GetMonitorHz();
+    if (hz < 30 || hz > 500) hz = 60;
+    const uint32_t frame_ms = 1000u / hz;
+    bool force = true;
+    bool caps_prev = false;
+    g_k_esc = g_k_enter = g_k_left = g_k_right = 0;
+    SubscriberId prev_focus = InputManager::GetFocus();
+    SubscriberId key_sub = InputManager::Subscribe(lock_key_cb, nullptr);
+    if (key_sub) InputManager::SetFocus(key_sub);
+    SerialLogger::Log(wizard ? "[lock] first account wizard\r\n" : "[lock] lock screen up\r\n");
 
-    // dirty tracking: when nothing visible changed we still draw at the
-    // fixed cadence, but cheap inputs poll every iteration for snap response.
     while (g_running){
+        // the first lock screen runs before the scheduler, so before the input
+        // process: poll the devices here, or a usb keyboard types nothing.
+        if (!Scheduler::IsPreemptiveKernelSchedulerActive()){
+            Keyboard::Poll();
+            Mouse::Poll();
+            USB::PollHID();
+        }
         InputManager::Poll();
-        uint32_t dt = Timer::ElapsedSinceLast();
+        KSwap::GuiPump();        // a kernel swap opens and closes windows behind the lock
+        if (Scheduler::IsPreemptiveKernelSchedulerActive()) KernelProcesses::GuiIsHere();   // no freeze: the freeze watch looks at the desktop's frames
+        if (Scheduler::IsPreemptiveKernelSchedulerActive() && ScreenPower::LockGate()){
+            if (!is_wizard()) to_idle();
+            last = Timer::GetRealMs64();
+            force = true;
+        }
+        now = Timer::GetRealMs64();
+        uint32_t dtm = (uint32_t)(now - last);
+        last = now;
         // cap dt to avoid pathological jumps when the OS was paused (debugger, IRQ flood)
-        if (dt > 200) dt = 200;
-        TimeManager::AdvanceByMs(dt);
-        g_frame_accum += dt;
-        g_blink_t += (int)dt;
-        if (g_blink_t > 500){ g_blink_on = !g_blink_on; g_blink_t = 0; }
+        if (dtm > 100) dtm = 100;
+        // the timekeeper process keeps the clock once it runs, so adding time here as well
+        // would make a locked machine's clock run at double speed.
+        if (!Scheduler::IsPreemptiveKernelSchedulerActive()) TimeManager::AdvanceByMs(dtm);
+        float dt = (float)dtm * 0.001f;
+        bool input = false;
+
+        g_blink_t += (int)dtm;
+        if (g_blink_t > 530){ g_blink_on = !g_blink_on; g_blink_t = 0; force = true; }
 
         bool clicked = Mouse::LeftClicked();
         int mx, my; Mouse::GetPosition(mx, my);
-        bool enter_pressed = Keyboard::IsKeyPressed(KEY_ENTER);
-        bool tab_pressed   = Keyboard::IsKeyPressed(KEY_TAB);
-        bool esc_pressed   = Keyboard::IsKeyPressed(KEY_ESC);
-        (void)tab_pressed;
-
-        // -- fades & state-driven anims (time-driven, not frame-counter-driven)
-        if (current_state == LOGIN || (current_state >= WIZ_PROFILE && current_state <= WIZ_SUMMARY)){
-            if (g_fade_raw < 1.0f){
-                g_fade_raw += (float)dt / (float)WIZ_ANIM_MS;
-                if (g_fade_raw > 1.0f) g_fade_raw = 1.0f;
-                g_fade = ease_out_cubic(g_fade_raw);
-            }
+        static int s_mx = -1, s_my = -1;
+        if (mx != s_mx || my != s_my){ s_mx = mx; s_my = my; force = true; }
+        bool enter_pressed = take_key(g_k_enter) || Keyboard::IsKeyPressed(KEY_ENTER);
+        bool esc_pressed   = take_key(g_k_esc)   || Keyboard::IsKeyPressed(KEY_ESC);
+        bool left_pressed  = take_key(g_k_left)  || Keyboard::IsKeyPressed(KEY_LEFT);
+        bool right_pressed = take_key(g_k_right) || Keyboard::IsKeyPressed(KEY_RIGHT);
+        if (clicked || enter_pressed || esc_pressed || left_pressed || right_pressed || Keyboard::HasChar()){
+            input = true; g_last_input_ms = now;
         }
-        if (current_state == FADE_OUT){
-            // slide+fade out using ease-out quint over 400ms
-            g_fade_raw -= (float)dt / 400.0f;
-            if (g_fade_raw < 0.0f) g_fade_raw = 0.0f;
-            g_fade = ease_out_quint(g_fade_raw);
-            if (g_fade_raw <= 0.0f){ g_running = false; }
-        }
-        if (current_state == SHAKE){
-            g_shake_t -= (int)dt;
-            if (g_shake_t <= 0){ g_shake_t = 0; current_state = LOGIN; }
-        }
-        if (g_step_anim_t > 0){
-            g_step_anim_t -= (int)dt;
-            if (g_step_anim_t <= 0){ g_step_anim_t = 0; g_step_anim_dir = 0; }
-        }
-
-        tick_animations((int)dt);
-        bool sec_flipped = refresh_clock_cache();
-        (void)sec_flipped;
+        bool caps = Keyboard::GetState().caps_lock;
+        if (caps != caps_prev){ caps_prev = caps; force = true; }
 
         // IDLE
         if (current_state == IDLE){
             if (clicked || enter_pressed || Keyboard::HasChar()){
                 // drain any char so it isn't double-applied as the first password char
                 while (Keyboard::HasChar()) Keyboard::GetChar();
-                if (UserManager::GetUserCount() > 0){
-                    current_state = LOGIN;
-                    g_fade_raw = 0.0f; g_fade = 0.0f;
-                    g_pw_focused = true;
-                    g_login_pw[0] = 0; g_login_pw_len = 0;
-                    for (int i = 0; i < 64; i++) g_login_dot_pop[i] = 0;
-                } else {
-                    wiz_reset();
-                    current_state = WIZ_PROFILE;
-                    g_fade_raw = 0.0f; g_fade = 0.0f;
-                    g_step_anim_dir = +1; g_step_anim_t = WIZ_ANIM_MS;
-                }
+                if (UserManager::GetUserCount() > 0) to_login();
+                else { wiz_reset(); current_state = WIZ_PROFILE; s_wiz_in.t = 1.0f; wiz_slide(+1.0f); }
                 Keyboard::FlushBuffers();
+                clicked = false;
             }
         }
 
         // LOGIN input
-        if (current_state == LOGIN){
+        if (current_state == LOGIN || current_state == SHAKE){
+            int user_count = UserManager::GetUserCount();
+            if (g_active_user_idx >= user_count) g_active_user_idx = 0;
+            if (user_count > 0) scpy(g_login_user, UserManager::users[g_active_user_idx].username, 32);
             while (Keyboard::HasChar()){
                 char c = Keyboard::GetChar();
-                if (c == '\t'){
-                    if (UserManager::GetUserCount() == 0) g_pw_focused = !g_pw_focused;
-                    continue;
-                }
+                if (c == '\t' || c == 27) continue;
                 if (c == '\n' || c == '\r'){
-                    bool ok = UserManager::Login(g_login_user, g_login_pw);
-                    if (ok){
-                        // scrub password from memory before transitioning
-                        for (int i = 0; i < 64; i++) g_login_pw[i] = 0;
-                        g_login_pw_len = 0;
-                        current_state = FADE_OUT;
-                        g_fade_raw = 1.0f; g_fade = 1.0f;
-                    } else {
-                        current_state = SHAKE;
-                        g_shake_t = 320; g_shake_total = 320;
-                        for (int i = 0; i < 64; i++){ g_login_pw[i] = 0; g_login_dot_pop[i] = 0; }
-                        g_login_pw_len = 0;
-                    }
-                    continue;
+                    g_popup_open = false;
+                    current_state = VERIFY; g_verify_frames = 0;
+                    break;
                 }
-                if (g_pw_focused){
-                    int idx = -1;
-                    int r = edit_buf(g_login_pw, &g_login_pw_len, 64, c, &idx);
-                    if (r > 0) trigger_pop(g_login_dot_pop, 64, idx);
-                    else if (r < 0 && g_login_pw_len < 64) g_login_dot_pop[g_login_pw_len] = 0;
-                } else if (UserManager::GetUserCount() == 0) {
-                    edit_buf(g_login_user, &g_login_user_len, 32, c, nullptr);
-                }
+                g_popup_open = false;   // typing goes to the password, the menu folds away
+                int idx = -1;
+                int r = edit_buf(g_login_pw, &g_login_pw_len, 64, c, &idx);
+                if (r > 0){ trigger_pop(g_login_dot_pop, 64, idx); if (g_err_t > 400) g_err_t = 400; }
+                else if (r < 0 && g_login_pw_len < 64) g_login_dot_pop[g_login_pw_len] = 0;
             }
-            if (clicked){
-                int dx = mx - g_login_hit.eye_cx, dy = my - g_login_hit.eye_cy;
-                if (dx*dx + dy*dy < 100) g_show_password = !g_show_password;
-                else if (point_in(mx,my,g_login_hit.btn_x,g_login_hit.btn_y,g_login_hit.btn_w,g_login_hit.btn_h)){
-                    bool ok = UserManager::Login(g_login_user, g_login_pw);
-                    if (ok){
-                        for (int i = 0; i < 64; i++) g_login_pw[i] = 0;
-                        g_login_pw_len = 0;
-                        current_state = FADE_OUT;
-                        g_fade_raw = 1.0f; g_fade = 1.0f;
-                    } else {
-                        current_state = SHAKE;
-                        g_shake_t = 320; g_shake_total = 320;
-                        for (int i = 0; i < 64; i++){ g_login_pw[i] = 0; g_login_dot_pop[i] = 0; }
-                        g_login_pw_len = 0;
+            if (current_state != VERIFY){
+                if (esc_pressed){
+                    if (g_popup_open) g_popup_open = false;
+                    else to_idle();
+                }
+                if ((left_pressed || right_pressed) && g_login_pw_len == 0 && user_count > 1){
+                    g_active_user_idx = (g_active_user_idx + (right_pressed ? 1 : user_count - 1)) % user_count;
+                    g_err_t = 0;
+                }
+                if (clicked){
+                    if (g_popup_open){
+                        bool hit = false;
+                        for (int i = 0; i < g_hit.pop_n; i++)
+                            if (point_in(mx, my, g_hit.pop_x, g_hit.pop_y + i * g_hit.pop_item_h, g_hit.pop_w, g_hit.pop_item_h)){
+                                power_action(g_hit.pop_action[i]); hit = true; break;
+                            }
+                        if (!hit) g_popup_open = false;
+                    }
+                    else if (point_in(mx, my, g_hit.power_x, g_hit.power_y, g_hit.power_s, g_hit.power_s)) g_popup_open = true;
+                    else if (point_in(mx, my, g_hit.lay_x, g_hit.power_y, g_hit.lay_w, g_hit.power_s)) toggle_layout();
+                    else if (point_in(mx, my, g_hit.btn_x, g_hit.btn_y, g_hit.btn_w, g_hit.btn_h)){ current_state = VERIFY; g_verify_frames = 0; }
+                    else {
+                        for (int i = 0; i < user_count && i < UserManager::MAX_USERS; i++){
+                            if (i == g_active_user_idx || g_hit.user_r[i] <= 0) continue;
+                            int dx = mx - g_hit.user_x[i], dy = my - g_hit.user_y[i];
+                            if (dx * dx + dy * dy <= g_hit.user_r[i] * g_hit.user_r[i]){
+                                g_active_user_idx = i; clear_login_pw(); g_err_t = 0; break;
+                            }
+                        }
                     }
                 }
-                else if (g_login_hit.switch_w > 0
-                      && point_in(mx,my,g_login_hit.switch_x,g_login_hit.switch_y,g_login_hit.switch_w,g_login_hit.switch_h)){
-                    int n = UserManager::GetUserCount();
-                    if (n > 0) g_active_user_idx = (g_active_user_idx + 1) % n;
-                    for (int i = 0; i < 64; i++){ g_login_pw[i] = 0; g_login_dot_pop[i] = 0; }
-                    g_login_pw_len = 0;
-                }
-                else if (point_in(mx,my,g_login_hit.pw_x,g_login_hit.pw_y,g_login_hit.pw_w,g_login_hit.pw_h)){
-                    g_pw_focused = true;
-                }
-                else if (g_login_hit.user_w > 0
-                      && point_in(mx,my,g_login_hit.user_x,g_login_hit.user_y,g_login_hit.user_w,g_login_hit.user_h)){
-                    g_pw_focused = false;
-                }
+                g_popup_hover = -1;
+                if (g_popup_open)
+                    for (int i = 0; i < g_hit.pop_n; i++)
+                        if (point_in(mx, my, g_hit.pop_x, g_hit.pop_y + i * g_hit.pop_item_h, g_hit.pop_w, g_hit.pop_item_h)) g_popup_hover = i;
+                // 45 s with nothing typed: back to the clock
+                if (g_login_pw_len == 0 && !g_popup_open && now - g_last_input_ms > 45000) to_idle();
             }
+        }
+        else if (current_state == VERIFY){
+            while (Keyboard::HasChar()) Keyboard::GetChar();   // typed during the check: dropped
         }
 
         // WIZARD input
-        if (current_state >= WIZ_PROFILE && current_state <= WIZ_SUMMARY){
+        if (is_wizard()){
             if (enter_pressed) wizard_go_next();
             if (esc_pressed) wizard_go_back();
-            while (Keyboard::HasChar()){
+            while (is_wizard() && Keyboard::HasChar()){
                 char c = Keyboard::GetChar();
                 if (c == '\t'){
                     if (current_state == WIZ_PROFILE) g_reg.active_field = (g_reg.active_field + 1) % 2;
                     else if (current_state == WIZ_SECURITY) g_reg.active_field = (g_reg.active_field + 1) % 3;
                     continue;
                 }
-                if (c == '\n' || c == '\r'){
+                if (c == '\n' || c == '\r' || c == 27){
                     // Already handled by IsKeyPressed above; drain the buffered echo so it
                     // doesn't get appended as a literal newline character.
                     continue;
@@ -1199,124 +1860,145 @@ void LockScreen::Show(){
                     }
                 }
             }
-            if (clicked){
+            if (clicked && is_wizard()){
                 if (point_in(mx,my,g_wiz.next_x,g_wiz.next_y,g_wiz.next_w,g_wiz.next_h)){
                     wizard_go_next();
                 }
-                else if (g_wiz.back_w > 0 && point_in(mx,my,g_wiz.back_x,g_wiz.back_y,g_wiz.back_w,g_wiz.back_h)){
+                else if (g_wiz.back_w > 0 && current_state != WIZ_PROFILE && point_in(mx,my,g_wiz.back_x,g_wiz.back_y,g_wiz.back_w,g_wiz.back_h)){
                     wizard_go_back();
                 }
                 else if (current_state == WIZ_PROFILE){
                     int sz = g_wiz.avatar_box_size;
-                    for (int i=0;i<8;i++) if (point_in(mx,my,g_wiz.avatar_box_x[i],g_wiz.avatar_box_y[i],sz,sz)) g_reg.avatar_id = i;
+                    for (int i=0;i<8;i++) if (point_in(mx,my,g_wiz.avatar_box_x[i],g_wiz.avatar_box_y[i],sz,sz)) g_reg.avatar_id = AvatarArt::FIRST + i;
                     if (point_in(mx,my,g_wiz.display_x,g_wiz.display_y,g_wiz.display_w,g_wiz.display_h)) g_reg.active_field = 0;
                     if (point_in(mx,my,g_wiz.user_x,g_wiz.user_y,g_wiz.user_w,g_wiz.user_h)) g_reg.active_field = 1;
                 }
                 else if (current_state == WIZ_SECURITY){
-                    if (point_in(mx,my,g_wiz.pw_x,g_wiz.pw_y,g_wiz.pw_w,g_wiz.pw_h)) g_reg.active_field = 0;
-                    if (point_in(mx,my,g_wiz.cf_x,g_wiz.cf_y,g_wiz.cf_w,g_wiz.cf_h)) g_reg.active_field = 1;
-                    if (point_in(mx,my,g_wiz.pin_x,g_wiz.pin_y,g_wiz.pin_w,g_wiz.pin_h)) g_reg.active_field = 2;
-                    int dx = mx - g_wiz.eye_cx, dy = my - g_wiz.eye_cy;
-                    if (dx*dx + dy*dy < 100) g_show_password = !g_show_password;
+                    if (point_in(mx,my,g_wiz.eye_x,g_wiz.eye_y,g_wiz.eye_w,g_wiz.eye_h)) g_show_password = !g_show_password;
+                    else if (point_in(mx,my,g_wiz.pw_x,g_wiz.pw_y,g_wiz.pw_w,g_wiz.pw_h)) g_reg.active_field = 0;
+                    else if (point_in(mx,my,g_wiz.cf_x,g_wiz.cf_y,g_wiz.cf_w,g_wiz.cf_h)) g_reg.active_field = 1;
+                    else if (point_in(mx,my,g_wiz.pin_x,g_wiz.pin_y,g_wiz.pin_w,g_wiz.pin_h)) g_reg.active_field = 2;
                 }
                 else if (current_state == WIZ_PREFS){
                     int sz = g_wiz.accent_size;
                     for (int i=0;i<6;i++) if (point_in(mx,my,g_wiz.accent_x[i],g_wiz.accent_y[i],sz,sz)) g_reg.accent = ACCENTS[i];
                     for (int i=0;i<6;i++) if (point_in(mx,my,g_wiz.tz_x[i],g_wiz.tz_y[i],g_wiz.tz_w,g_wiz.tz_h)) g_reg.timezone_idx = i;
                     for (int i=0;i<5;i++) if (point_in(mx,my,g_wiz.lang_x[i],g_wiz.lang_y[i],g_wiz.lang_w,g_wiz.lang_h)) g_reg.language_idx = i;
-                    if (point_in(mx,my,g_wiz.auto_x,g_wiz.auto_y,g_wiz.auto_w,g_wiz.auto_h)) g_reg.auto_login = !g_reg.auto_login;
+                    if (point_in(mx,my,g_wiz.auto_x,g_wiz.auto_y,g_wiz.auto_w + (int)S(200.0f),g_wiz.auto_h)) g_reg.auto_login = !g_reg.auto_login;
                 }
                 else if (current_state == WIZ_SUMMARY){
-                    if (point_in(mx,my,g_wiz.edit_x[0],g_wiz.edit_y[0],g_wiz.edit_w,g_wiz.edit_h)){ current_state = WIZ_PROFILE; g_step_anim_dir = -1; g_step_anim_t = WIZ_ANIM_MS; g_fade_raw = 0.0f; g_fade = 0.0f; }
-                    else if (point_in(mx,my,g_wiz.edit_x[1],g_wiz.edit_y[1],g_wiz.edit_w,g_wiz.edit_h)){ current_state = WIZ_SECURITY; g_step_anim_dir = -1; g_step_anim_t = WIZ_ANIM_MS; g_fade_raw = 0.0f; g_fade = 0.0f; }
-                    else if (point_in(mx,my,g_wiz.edit_x[2],g_wiz.edit_y[2],g_wiz.edit_w,g_wiz.edit_h)){ current_state = WIZ_PREFS; g_step_anim_dir = -1; g_step_anim_t = WIZ_ANIM_MS; g_fade_raw = 0.0f; g_fade = 0.0f; }
+                    if (point_in(mx,my,g_wiz.edit_x[0],g_wiz.edit_y[0],g_wiz.edit_w,g_wiz.edit_h)){ current_state = WIZ_PROFILE; wiz_slide(-1.0f); }
+                    else if (point_in(mx,my,g_wiz.edit_x[1],g_wiz.edit_y[1],g_wiz.edit_w,g_wiz.edit_h)){ current_state = WIZ_SECURITY; wiz_slide(-1.0f); }
+                    else if (point_in(mx,my,g_wiz.edit_x[2],g_wiz.edit_y[2],g_wiz.edit_w,g_wiz.edit_h)){ current_state = WIZ_PREFS; wiz_slide(-1.0f); }
                 }
             }
         }
 
-        // compute current slide offset from time-based animation state.
-        // ease-out cubic over WIZ_ANIM_MS, starting from +/-220 px.
-        int slide_dx = 0;
-        if (g_step_anim_t > 0 && g_step_anim_dir != 0){
-            float t = 1.0f - ((float)g_step_anim_t / (float)WIZ_ANIM_MS);
-            float e = ease_out_cubic(t);
-            int offset = (int)((1.0f - e) * 220.0f);
-            slide_dx = (g_step_anim_dir > 0) ? offset : -offset;
+        // timers + springs
+        bool pops = tick_pops((int)dtm);
+        if (g_err_t > 0){ g_err_t -= (int)dtm; if (g_err_t < 0) g_err_t = 0; }
+        if (current_state == SHAKE){
+            g_shake_t -= (int)dtm;
+            if (g_shake_t <= 0){ g_shake_t = 0; current_state = LOGIN; }
+        }
+        bool st_login = current_state == LOGIN || current_state == SHAKE || current_state == VERIFY || current_state == FADE_OUT;
+        spring_go(s_lock, current_state == IDLE ? 1.0f : 0.0f, 0.55f, 1.0f, dt);
+        spring_go(s_login, st_login ? 1.0f : 0.0f, 0.50f, 0.86f, dt);
+        spring_go(s_blur, current_state == IDLE ? 1.0f : (is_wizard() ? 0.6f : 0.0f), 0.9f, 1.0f, dt);
+        spring_go(s_user, (float)g_active_user_idx, 0.42f, 0.82f, dt);
+        spring_go(s_wiz, 0.0f, 0.36f, 0.88f, dt);
+        spring_go(s_wiz_in, is_wizard() || (current_state == FADE_OUT && s_wiz_in.x > 0.0f) ? 1.0f : 0.0f, 0.5f, 1.0f, dt);
+        spring_go(s_popup, g_popup_open ? 1.0f : 0.0f, 0.22f, 0.9f, dt);
+        spring_go(s_hover_btn, point_in(mx, my, g_hit.btn_x, g_hit.btn_y, g_hit.btn_w, g_hit.btn_h) ? 1.0f : 0.0f, 0.15f, 1.0f, dt);
+        spring_go(s_hover_pw, point_in(mx, my, g_hit.pw_x, g_hit.pw_y, g_hit.pw_w, g_hit.pw_h) ? 1.0f : 0.0f, 0.15f, 1.0f, dt);
+        spring_go(s_hover_sess, 0.0f, 0.15f, 1.0f, dt);
+        spring_go(s_caps, caps ? 1.0f : 0.0f, 0.25f, 1.0f, dt);
+        if (current_state == FADE_OUT){
+            spring_go(s_exit, 1.0f, 0.50f, 1.0f, dt);
+            if (!g_anim || s_exit.x >= 0.985f) g_running = false;
+        }
+        bool moving = spring_moving(s_lock) || spring_moving(s_login) || spring_moving(s_blur) ||
+                      spring_moving(s_user) || spring_moving(s_wiz) || spring_moving(s_wiz_in) ||
+                      spring_moving(s_popup) || spring_moving(s_hover_btn) || spring_moving(s_hover_pw) ||
+                      spring_moving(s_caps) || spring_moving(s_exit);
+        bool anim = moving || pops || g_shake_t > 0 || (g_err_t > 0 && g_err_t < 400) ||
+                    current_state == VERIFY || BootAnim::Active() || current_state == FADE_OUT;
+        if (refresh_clock(now)) force = true;
+
+        // render: at the panel rate while anything moves, the
+        // smoke alone at 30 fps, a still screen only on change
+        bool smoke = !themed_lock && g_anim && g_cfg.bg_mode == LockFX::BG_SMOKE && g_cfg.smoke_speed > 0;
+        bool breathe = !themed_lock && g_anim && current_state == IDLE && g_cfg.hint[0];
+        uint32_t want_ms = anim || input ? frame_ms : ((smoke || breathe) ? 33u : 250u);
+        if (force || input || now - last_frame >= want_ms){
+            if (now - last_frame >= frame_ms || force){
+                last_frame = now;
+                force = false;
+                int slices = 1;
+                if (anim) { slices = (int)(hz / 30u); if (slices < 1) slices = 1; }
+                if (smoke) LockFX::BgTick(now, clamp01(s_blur.x), slices);
+                else LockFX::BgTick(now, clamp01(s_blur.x), 1);   // image / softness changes
+                uint64_t ft0 = FramePacer::NowNs();
+                compose_frame();
+                Graphics::ClearDirtyRegions();
+                Graphics::MarkDirty(0, 0, g_sw, g_sh);
+                Mouse::DrawAt(mx, my);
+                BootAnim::Composite();   // boot film tail over the lock screen
+                if (HotSwap::PictureHeld() && !HotSwap::Going()) HotSwap::HoldPicture(false);
+                Graphics::SwapBuffers();
+                HotSwap::NoteDesktop();
+                {
+                    // frame cost (compose + present), logged every 4 s
+                    uint64_t fus = (FramePacer::NowNs() - ft0) / 1000u;
+                    static uint64_t s_sum = 0, s_max = 0, s_n = 0, s_t = 0;
+                    s_sum += fus; s_n++; if (fus > s_max) s_max = fus;
+                    if (!s_t) s_t = now;
+                    if (now - s_t >= 4000){
+                        SerialLogger::Log("[lock] frames "); SerialLogger::LogDec((int)s_n);
+                        SerialLogger::Log(" avg "); SerialLogger::LogDec((int)(s_sum / s_n));
+                        SerialLogger::Log(" us max "); SerialLogger::LogDec((int)s_max);
+                        SerialLogger::Log(" us at "); SerialLogger::LogDec(g_sw); SerialLogger::Log("x"); SerialLogger::LogDec(g_sh);
+                        SerialLogger::Log("\r\n");
+                        s_sum = s_max = s_n = 0; s_t = now;
+                    }
+                }
+                if (current_state == VERIFY) g_verify_frames++;
+            }
         }
 
-        // render at ~60fps but force one frame immediately after any input/state
-        // change so keystrokes feel instantaneous. We track "dirty" cheaply by
-        // any keypress, click, state change, or an active animation.
-        bool any_anim = (g_step_anim_t > 0) || (g_shake_t > 0) || (g_clock_pulse_t > 0)
-                        || (current_state == FADE_OUT) || (g_fade_raw < 1.0f && current_state != IDLE)
-                        || BootAnim::Active();
-        // also dirty whenever any per-dot pop animation is still ticking
-        if (!any_anim){
-            for (int i = 0; i < 64 && !any_anim; i++){
-                if (g_login_dot_pop[i] > 0 || g_reg_pw_dot_pop[i] > 0 || g_reg_cf_dot_pop[i] > 0) any_anim = true;
-            }
-            for (int i = 0; i < 16 && !any_anim; i++) if (g_reg_pin_dot_pop[i] > 0) any_anim = true;
-        }
-        bool force_frame = clicked || enter_pressed || esc_pressed || Keyboard::HasChar();
-        if (g_frame_accum >= 16 || force_frame || any_anim){
-            g_frame_accum = 0;
-            GUI::UpdateBackbuffer();
-            uint8_t* screen = Graphics::GetBuffer();
-            if (GUI::backbuffer) Graphics::SetBuffer(GUI::backbuffer);
-
-            int shake = 0;
-            if (current_state == SHAKE && g_shake_total > 0){
-                // smooth decaying sine-like shake using cubic easing on remaining time
-                float remain = (float)g_shake_t / (float)g_shake_total;
-                // damped sine, ~3.5 swings over the shake, decaying with the
-                // square of the time left; replaces the 30 ms square wave (satoru)
-                float el = (float)(g_shake_total - g_shake_t);
-                float ph = el * (6.2831853f / 90.0f);
-                ph -= 6.2831853f * (float)(int)(ph / 6.2831853f);
-                float x = ph > 3.14159265f ? ph - 6.2831853f : ph;
-                float s = x * (1.27323954f - 0.40528473f * (x < 0.0f ? -x : x));   // fast sine (satoru)
-                float amp = 11.0f * remain * remain;
-                shake = (int)(s * amp + (s >= 0.0f ? 0.5f : -0.5f));
-            }
-
-            switch (current_state){
-                case IDLE:        draw_idle(); break;
-                case LOGIN:
-                case FADE_OUT:    draw_login(0); break;
-                case SHAKE:       draw_login(shake); break;
-                case FADE_IN:     draw_login(0); break;
-                case WIZ_PROFILE: draw_wizard_step1(slide_dx); break;
-                case WIZ_SECURITY:draw_wizard_step2(slide_dx); break;
-                case WIZ_PREFS:   draw_wizard_step3(slide_dx); break;
-                case WIZ_SUMMARY: draw_wizard_step4(slide_dx); break;
-            }
-
-            if (current_state == FADE_OUT){
-                uint8_t a = (uint8_t)((1.0f - g_fade) * 255.0f);
-                Graphics::FillRectAlpha(0, 0, g_w, g_h, a, 0x00000000);
-            }
-
-            // CRITICAL: restore the framebuffer pointer even if backbuffer was null
-            if (GUI::backbuffer) Graphics::SetBuffer(screen);
-            GUI::DrawDesktop();
-
-            Mouse::DrawAt(mx, my);
-            BootAnim::Composite();   // boot film tail over the lock screen (satoru)
-            Graphics::SwapBuffers();
+        // the check runs after the spinner frame is on screen: pbkdf2 takes a
+        // moment and the screen must not look frozen while it does.
+        if (current_state == VERIFY && g_verify_frames >= 1){
+            if (!try_login()) force = true;
+            last = Timer::GetRealMs64();   // the hash time is not animation time
         }
 
-        // yield to the cooperative scheduler so the input process (which polls
-        // keyboard/mouse + usb hid interrupt-in endpoints) gets cpu time. without
-        // this the lockscreen monopolizes the core and usb input goes dead, which
-        // is why sign-out/lock froze all mouse interaction. no-op before the
-        // scheduler starts, so the boot wizard (ps/2 irq input) is unaffected. (satoru)
-        Scheduler::YieldNow();
+        // yield so the input process gets cpu; a still lock screen sleeps between looks.
+        if (Scheduler::IsPreemptiveKernelSchedulerActive() && !anim && !force) Scheduler::SleepMs(5);
+        else Scheduler::YieldNow();
+    }
+
+    if (key_sub){
+        InputManager::Unsubscribe(key_sub);
+        InputManager::SetFocus(prev_focus);
     }
 
     // scrub plaintext credentials from RAM before returning
     for (int i = 0; i < 64; i++){ g_login_pw[i] = 0; g_reg.password[i] = 0; g_reg.confirm[i] = 0; }
     for (int i = 0; i < 16; i++) g_reg.pin[i] = 0;
     g_login_pw_len = 0; g_reg.pw_len = 0; g_reg.cf_len = 0; g_reg.pin_len = 0;
+    free_avatars();
+
+    // the desktop rises out of this background in the gui loop
+    if (g_anim && LockFX::BgPixels()) {
+        g_entry_armed = true;
+        g_entry_started = false;
+    } else {
+        LockFX::BgFree();
+    }
+    SerialLogger::Log("[lock] signed in\r\n");
+    if (g_layout_was[0]){ UIConfig::Set("kbd.layout", g_layout_was, false); g_layout_was[0] = 0; }
+    g_up = false;
 
     UserManager::PersistToDisk();
 }

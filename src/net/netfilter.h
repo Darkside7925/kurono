@@ -3,21 +3,6 @@
 
 #include "../kernel/types.h"
 
-// Netfilter packet-filter chain engine (iptables-compatible semantics).
-//
-// Five hook points along the packet path:
-//
-//   PREROUTING  ─→ ROUTE? ─→ INPUT  (delivered to local socket)
-//                      └──→ FORWARD (routed out)
-//   OUTPUT      ─→ POSTROUTING (about to leave)
-//
-// Each hook holds a list of rules.  A rule is a 5-tuple match + action.
-// Actions: ACCEPT (let it through), DROP (silently discard), REJECT
-// (ICMP unreachable), LOG (record + continue), JUMP (target chain - not
-// yet implemented).  Default policy per chain is configurable.
-//
-// We support TCP, UDP, ICMP matching plus interface name matching.
-// Source / destination are 32-bit IPv4 addresses with masks.
 
 namespace Netfilter {
 
@@ -51,7 +36,7 @@ namespace Netfilter {
     struct Rule {
         bool         active;
         MatchProto   proto;          // PROTO_ANY = match all
-        uint32_t     src_ip;         // host order ((a<<24)|(b<<16)|(c<<8)|d), 0 = any (satoru)
+        uint32_t     src_ip;         // host order ((a<<24)|(b<<16)|(c<<8)|d), 0 = any
         uint32_t     src_mask;       // 0 = match exact / any
         uint32_t     dst_ip;
         uint32_t     dst_mask;
@@ -83,7 +68,7 @@ namespace Netfilter {
     // Evaluate a packet against a hook.  Inputs are in HOST byte order (the
     // tcp/ip stack works host-order internally after ntohl/ntohs; rules are
     // stored the same way so range/mask matches are meaningful). Returns the
-    // action to take.  Hits update rule pkt/byte counters. (satoru)
+    // action to take.  Hits update rule pkt/byte counters.
     Action Evaluate(Hook h,
                     MatchProto proto,
                     uint32_t   src_ip,
@@ -105,7 +90,7 @@ namespace Netfilter {
     // fast-path gate for the datapath: false while every chain is empty AND
     // every default policy is ACCEPT, so the rx/tx hot paths skip Evaluate
     // entirely (a single global load per packet). recomputed on any rule or
-    // policy mutation. (satoru)
+    // policy mutation.
     bool IsEngaged();
 
     Chain* GetChain(Hook h);

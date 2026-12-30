@@ -3,20 +3,21 @@
 // here gets an auto-generated aborting stub (see tools/gen_stubs.sh), so the
 // container always links and always names the next gap at runtime.
 //
-// end (satoru)
+// end
 
 #include "lx_emul.h"
 
 #include <unistd.h>
 #include <string.h>
 #include <stdlib.h>
+#include <fcntl.h>
 #include <pthread.h>
 
 // logging
 // fd 2 is com1 under Kurono. write() directly - no stdio, because a driver can
-// abort from a context where buffered output would be lost. (satoru)
+// abort from a context where buffered output would be lost.
 // one lock for all logging: multi-chunk driver printk lines must not interleave
-// with another thread's line, or a fault dump becomes unreadable. (satoru)
+// with another thread's line, or a fault dump becomes unreadable.
 static pthread_mutex_t g_log_lock;
 static pthread_once_t g_log_once = PTHREAD_ONCE_INIT;
 static void lx_log_lock_init(void)
@@ -51,7 +52,7 @@ void lx_log_u(unsigned long v) {
 }
 
 // hex, full width: at least 8 nibbles, 16 when the value needs them. the old
-// printer truncated to 4 nibbles and made a real BAR look unassigned. (satoru)
+// printer truncated to 4 nibbles and made a real BAR look unassigned.
 void lx_log_hex(unsigned long v) {
     static const char d[] = "0123456789abcdef";
     char b[20];
@@ -67,9 +68,8 @@ void lx_log_line(const char* s) {
     lx_log("\n");
 }
 
-// generated-stub visibility
-// one [kld-stub] line per symbol, not per call. this is the probe M2 follows
-// through the real card's init path. (satoru)
+// generated-stub visibility: one [kld-stub] line per symbol, not per call, so the
+// probe can follow the card's init path.
 void lx_stub_note(const char* sym) {
     static const char* seen[512];
     static int n;
@@ -83,11 +83,9 @@ void lx_stub_note(const char* sym) {
     lx_log_line(sym);
 }
 
-// the unimplemented trap
-// deliberately loud and fatal. during phase 1 this firing IS the exit
-// criterion: it proves the driver's code is executing and names what to build
-// next. _exit(42) rather than abort() so there is no signal/coredump noise in
-// the serial log and the exit code is greppable. (satoru)
+// the unimplemented trap is deliberately loud and fatal: it names the missing symbol
+// and stops. _exit(42) rather than abort() keeps signal and coredump noise out of the
+// serial log and makes the exit code greppable.
 __attribute__((noreturn)) void lx_unimpl(const char* sym) {
     lx_log("\n[lx_emul] LX_UNIMPL: ");
     lx_log(sym ? sym : "(null)");
@@ -100,7 +98,7 @@ __attribute__((noreturn)) void lx_unimpl(const char* sym) {
 // upstream module_init() puts a pointer in a linker section. we cannot use that
 // mechanism reliably in a userspace ELF, so the build redefines module_init to
 // emit a constructor that calls lx_register_init instead. same ordering
-// guarantee (registration order == declaration order within a TU). (satoru)
+// guarantee (registration order == declaration order within a TU).
 struct lx_call {
     void* fn;
     const char* name;
@@ -149,7 +147,7 @@ int lx_run_initcalls(void) {
 }
 
 void lx_run_exitcalls(void) {
-    // reverse order, like the kernel's module teardown. (satoru)
+    // reverse order, like the kernel's module teardown.
     for (int i = g_exit_n - 1; i >= 0; i--) {
         lx_log("[lx_emul] module_exit -> ");
         lx_log_line(g_exits[i].name);
@@ -158,4 +156,72 @@ void lx_run_exitcalls(void) {
     }
 }
 
-// end (satoru)
+// the family test handshake a family that has to tell the kernel-side [kldtest] runner what happened
+// writes its verdict to /tmp/<family>.result. A Linux process's /tmp is kvfs /system/tmp under Kurono,
+// which the kernel can read after the container has finished. Kernel-context test code cannot call
+// libc, so this lives in the userspace half and is called through this seam.
+
+// register-model nic families: model:r8169, model:igc, model:tg3,
+// model:atlantic, model:alx.
+int lx_nic_model_active(void)
+{
+    static const char *const names[] = { "r8169", "igc", "tg3", "atlantic", "alx", NULL };
+    const char *n = lx_nic_model_name();
+    if (!n)
+        return 0;
+    for (int i = 0; names[i]; i++) {
+        const char *a = n, *b = names[i];
+        while (*a && *a == *b) { a++; b++; }
+        if (!*a && !*b)
+            return 1;
+    }
+    return 0;
+}
+
+const char *lx_nic_model_name(void)
+{
+    for (int i = 1; i < lx_main_argc; i++) {
+        const char *a = lx_main_argv[i];
+        if (!a)
+            continue;
+        const char *p = "model:";
+        while (*p && *a == *p) { a++; p++; }
+        if (!*p)
+            return a;
+    }
+    return NULL;
+}
+
+#ifndef KLD_DRIVER_NAME
+#define KLD_DRIVER_NAME "unknown"
+#endif
+
+void lx_result_named(const char *family, const char *s)
+{
+    char path[64];
+    int o = 0;
+    const char *a = "/tmp/";
+    while (*a && o < (int)sizeof(path) - 8)
+        path[o++] = *a++;
+    if (family)
+        for (const char *p = family; *p && o < (int)sizeof(path) - 8; p++)
+            path[o++] = *p;
+    path[o++] = '.'; path[o++] = 'r'; path[o++] = 'e'; path[o++] = 's';
+    path[o++] = 'u'; path[o++] = 'l'; path[o++] = 't'; path[o] = 0;
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0)
+        return;
+    size_t n = s ? strlen(s) : 0;
+    if (n)
+        (void)!write(fd, s, n);
+    close(fd);
+}
+
+// the one-argument form, kept for the first families. It follows KLD_DRIVER_NAME, so sof,
+// sndusb and usbserial each write their own /tmp/<family>.result.
+void lx_result(const char *s)
+{
+    lx_result_named(KLD_DRIVER_NAME, s);
+}
+
+// end of file.

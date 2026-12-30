@@ -4,7 +4,7 @@
 //  install at a time, like apt's lock), a worker kernel-process that drains it
 //  by calling PackageManager::Install, and a published JobStatus the gui polls.
 //  every transition is logged to services.log via kinit and broadcast on
-//  org.kurono.Pkg over D-Bus. (satoru)
+//  org.kurono.Pkg over D-Bus.
 
 #include "kpkg_daemon.h"
 #include "kinit.h"
@@ -21,9 +21,11 @@ namespace KpkgDaemon {
 namespace {
 
 // the single in-flight job + a one-slot pending request. volatile because the
-// gui/shell thread writes the request and the worker thread reads it. (satoru)
+// gui/shell thread writes the request and the worker thread reads it.
 volatile bool g_have_request = false;
 char          g_request_pkg[KPKG_NAME_LEN];
+JobOp         g_request_op = OP_INSTALL;
+bool          g_request_force = false;
 
 JobStatus     g_status;
 bool          g_worker_started = false;
@@ -41,41 +43,46 @@ void set_status(JobState st, const char* pkg, int pct, const char* msg) {
     if (pkg) kd_cpy(g_status.package, pkg, sizeof(g_status.package));
     g_status.percent = pct;
     if (msg) kd_cpy(g_status.message, msg, sizeof(g_status.message));
-    // broadcast to any D-Bus subscriber on org.kurono.Pkg. the current bus
-    // EmitSignal is a stub (no AddMatch routing yet), so this is best-effort and
-    // the gui polls GetStatus() as the reliable channel. logged regardless so
-    // the event is never lost. (satoru)
+    // broadcast to any D-Bus subscriber on org.kurono.Pkg: a hint to
+    // read the status again, it carries no values. the gui polls GetStatus(). logged regardless so
+    // the event is never lost.
     DBusServer::EmitSignal("/org/kurono/Pkg", "org.kurono.Pkg", "Progress");
 }
 
 // the worker: drains the one-slot request ring forever. it runs concurrently
 // with the gui via the preemptive scheduler, so the long blocking
 // PackageManager::Install (download + tar-extract) never freezes the desktop.
-// (satoru)
+//
 [[noreturn]] void worker_entry() {
     SerialLogger::Log("[kpkg-daemon] worker online\r\n");
     for (;;) {
         if (g_have_request) {
             char pkg[KPKG_NAME_LEN];
             kd_cpy(pkg, g_request_pkg, sizeof(pkg));
+            JobOp op = g_request_op;
+            bool force = g_request_force;
             g_have_request = false;
+            g_status.op = op;
 
             set_status(KPKG_DOWNLOADING, pkg, 0, "starting download");
             KInit::LogEvent("kpkg-install-begin", pkg, nullptr);
             NotificationManager::Post("kpkg", "installing in background", NotificationManager::ICON_INFO, 3000);
 
-            // the real work. this blocks the WORKER (not the gui) for the whole
-            // download+extract. progress granularity inside Install is coarse
-            // (pkgmgr emits its own [kpkg] received N bytes lines), so we report
-            // the phase transitions here. mark it a background install so pkgmgr
-            // suppresses its inline UI pumps -- GUIProcess renders the desktop on
-            // demand, and a worker-driven blit would only stall this recv. (satoru)
+            // this is the real install work and blocks the worker, not the gui. progress inside
+            // Install is coarse, so it reports phase changes here.
             PackageManager::SetBackgroundInstall(true);
-            bool ok = PackageManager::Install(pkg);
+            bool ok = false;
+            switch (op) {
+                case OP_INSTALL:    ok = PackageManager::InstallForce(pkg, force); break;
+                case OP_REMOVE:     ok = PackageManager::RemoveForce(pkg, force); break;
+                case OP_UPDATE:     ok = PackageManager::Update(pkg); break;
+                case OP_UPDATE_ALL: ok = PackageManager::UpdateAll(); break;
+                case OP_SYNC:       ok = PackageManager::SyncRepository(); break;
+            }
             PackageManager::SetBackgroundInstall(false);
 
             if (ok) {
-                set_status(KPKG_DONE, pkg, 100, "install complete");
+                set_status(KPKG_DONE, pkg, 100, PackageManager::GetLastSyncMessage());
                 KInit::LogEvent("kpkg-install-done", pkg, nullptr);
                 NotificationManager::Post("kpkg", "install complete", NotificationManager::ICON_SUCCESS, 4000);
             } else {
@@ -103,21 +110,39 @@ void Init() {
     SerialLogger::Log("[kpkg-daemon] init\r\n");
 }
 
-bool RequestInstall(const char* package) {
-    if (!package || !package[0]) return false;
+bool RequestInstall(const char* package) { return RequestOp(OP_INSTALL, package, false); }
+
+bool RequestOp(JobOp op, const char* package, bool force) {
+    bool needs_pkg = (op == OP_INSTALL || op == OP_REMOVE || op == OP_UPDATE);
+    if (needs_pkg && (!package || !package[0])) return false;
     if (!g_worker_started) Init();
-    // single-job: reject a new request while one is running or pending. (satoru)
-    if (g_have_request || g_status.state == KPKG_DOWNLOADING) return false;
-    kd_cpy(g_request_pkg, package, sizeof(g_request_pkg));
-    set_status(KPKG_QUEUED, package, 0, "queued");
-    g_have_request = true;
-    KInit::LogEvent("kpkg-queued", package, nullptr);
+    // single-job: reject a new request while one is running or pending. the slot is claimed atomically: the
+    // shell, Settings and the desktop can all ask from different cpus.
+    static volatile int claim = 0;
+    if (__atomic_exchange_n(&claim, 1, __ATOMIC_ACQUIRE)) return false;
+    if (g_have_request || g_status.state == KPKG_DOWNLOADING || g_status.state == KPKG_QUEUED) {
+        __atomic_store_n(&claim, 0, __ATOMIC_RELEASE);
+        return false;
+    }
+    kd_cpy(g_request_pkg, package ? package : "", sizeof(g_request_pkg));
+    g_request_op = op;
+    g_request_force = force;
+    set_status(KPKG_QUEUED, package ? package : "", 0, "queued");
+    __atomic_store_n(&g_have_request, true, __ATOMIC_RELEASE);
+    __atomic_store_n(&claim, 0, __ATOMIC_RELEASE);
+    KInit::LogEvent("kpkg-queued", package ? package : "", nullptr);
     return true;
 }
 
 void GetStatus(JobStatus* out) {
     if (!out) return;
     *out = g_status;
+    if (out->state == KPKG_DOWNLOADING) {
+        char n[KPKG_NAME_LEN], ph[24]; unsigned long long d = 0, t = 0;
+        int pct = PackageManager::GetRepoProgress(n, sizeof(n), ph, sizeof(ph), &d, &t);
+        if (t) out->percent = pct;
+        if (ph[0]) { kd_cpy(out->message, ph, sizeof(out->message)); }
+    }
 }
 
 bool IsBusy() {
@@ -165,7 +190,7 @@ int Cmd(void* sh, int argc, const char** argv, char* out, int mx) {
 
 void RegisterShellCommands(void* shell) {
     // shell.h provides the (void*,...) RegisterCommand convenience overload via
-    // the Shell alias; kinit uses it too. (satoru)
+    // the Shell alias; kinit uses it too.
     Shell* sh = (Shell*)shell;
     if (!sh) return;
     sh->RegisterCommand("kpkg-daemon", Cmd, "background package install daemon");
@@ -173,4 +198,4 @@ void RegisterShellCommands(void* shell) {
 
 }  // namespace KpkgDaemon
 
-// end (satoru)
+// end of file.

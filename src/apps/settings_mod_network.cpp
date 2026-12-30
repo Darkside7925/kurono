@@ -1,40 +1,26 @@
-//  kurono os - settings module: network (satoru)
-//  wi-fi (on/off, scan, join open networks, join secured networks with an
-//  inline password field) when a wireless adapter exists, the ethernet link
-//  (status, addresses, traffic), and the bluetooth adapter state. every control
-//  drives the real WiFi / Network api. (satoru)
+//  kurono os - settings module: network
+//  the way out as a picture, wi-fi (on/off, scan, join open networks, join secured networks with an
+//  inline password field) when a wireless adapter exists, the cable, and the addresses. every control
+//  drives the real WiFi / Network api.
 #include "system_settings.h"
+#include "../drivers/timer.h"
+#include "../drivers/graphics.h"
+#include "../net/sntp.h"
+#include "settings_kit.h"
+#include "../net/ipv6.h"
 #include "../net/network.h"
 #include "../net/dhcp.h"
 #include "../drivers/e1000.h"
-#include "../linux/linux_drivers.h"
 #include "../system/ui_config.h"
+#include "../system/linux_get.h"   // fetch wi-fi firmware
 
 using namespace SettingsUI;
 
 static char s_pass[64];
-static int  s_expand = -1;       // secured network row showing the password field (satoru)
+static int  s_expand = -1;       // secured network row showing the password field
 static char s_last_error[64];
 
 // helpers
-static bool starts_with(const char* s, const char* p){
-    if(!s || !p) return false;
-    int i = 0; while(p[i]){ if(s[i] != p[i]) return false; i++; }
-    return true;
-}
-static const LinuxDriver* find_driver(const char* const* prefixes, int count){
-    LinuxDriver* d = LinuxDriverFramework::GetDrivers();
-    int n = LinuxDriverFramework::GetDriverCount();
-    for(int i = 0; i < n; i++){
-        if(!(d[i].bound || d[i].state == LDRV_ACTIVE)) continue;
-        for(int p = 0; p < count; p++) if(starts_with(d[i].name, prefixes[p])) return &d[i];
-    }
-    return nullptr;
-}
-static const LinuxDriver* bt_driver(){
-    static const char* pfx[] = { "bluetooth_", "bluetooth", "bt", "hci" };
-    return find_driver(pfx, 4);
-}
 static void mac_str(const MACAddress& m, char* b, int mx){
     static const char hex[] = "0123456789ABCDEF";
     int p = 0;
@@ -65,13 +51,6 @@ static const char* sec_str(WiFiSecurity s){
         default:        return "Secured";
     }
 }
-static const char* signal_word(int dbm){
-    if(dbm >= -55) return "Excellent";
-    if(dbm >= -65) return "Good";
-    if(dbm >= -75) return "Fair";
-    return "Weak";
-}
-
 static uint32_t ip_u32(const IPv4Address& a){
     return ((uint32_t)a.bytes[0] << 24) | ((uint32_t)a.bytes[1] << 16) |
            ((uint32_t)a.bytes[2] << 8) | (uint32_t)a.bytes[3];
@@ -82,89 +61,6 @@ static void ip_u32_str(uint32_t v, char* b, int mx){
     Network::IPToString(a, b, mx);
 }
 
-// one glance at the live link: carrier, signal, address, resolver and traffic.
-// reads the driver counters (not the interface bookkeeping, which never saw the
-// tcp tx path) and the dhcp lease state. (satoru)
-static void status_section(){
-    Group("Status");
-    NetworkInterface* eth = Network::GetInterface("eth0");
-    NetworkInterface* wlan = Network::GetInterface("wlan0");
-    bool wifi_up = (WiFi::DetectedLink() == WiFi::LINK_WIFI &&
-                    WiFi::GetState() == WIFI_CONNECTED);
-    bool eth_up = (eth && eth->state == NIC_UP);
-    const char* link = "Offline";
-    const char* sub = "no active link";
-    if(wifi_up){ link = "Wi-Fi"; sub = "associated"; }
-    else if(eth_up){ link = "Ethernet"; sub = "carrier up"; }
-    Info("Link", link, sub, (wifi_up || eth_up) ? T().success : T().text3);
-
-    NetworkInterface* active = wifi_up ? wlan : eth;
-    if(wifi_up){
-        WiFiNetwork* w = WiFi::GetConnectedNetwork();
-        Info("Network", (w && w->ssid[0]) ? w->ssid : "joined");
-        int dbm = WiFi::GetSignalStrength();
-        char sig[64];
-        StrCpy(sig, signal_word(dbm), (int)sizeof(sig));
-        StrApp(sig, " (", (int)sizeof(sig));
-        char num[16]; IntToStr(dbm, num, (int)sizeof(num)); StrApp(sig, num, (int)sizeof(sig));
-        StrApp(sig, " dBm)", (int)sizeof(sig));
-        Info("Signal", sig,
-             WiFi::AutoReconnect() ? "auto-reconnect on" : "auto-reconnect off",
-             WiFi::SignalBars() > 0 ? T().success : T().warn);
-    } else {
-        Info("Signal", eth_up ? "Wired" : "None",
-             eth_up ? "full, no radio needed" : "no carrier",
-             eth_up ? T().success : T().text3);
-    }
-
-    char ip[32] = "0.0.0.0";
-    if(active) Network::IPToString(active->ip, ip, (int)sizeof(ip));
-    Info("IP address", ip);
-
-    uint32_t dp = 0, ds = 0;
-    Network::GetDNSServers(&dp, &ds);
-    if(!dp && active) dp = ip_u32(active->dns);
-    char dns[80];
-    if(dp){
-        ip_u32_str(dp, dns, (int)sizeof(dns));
-        if(ds){
-            StrApp(dns, ", ", (int)sizeof(dns));
-            char t[24]; ip_u32_str(ds, t, (int)sizeof(t));
-            StrApp(dns, t, (int)sizeof(dns));
-        }
-    } else {
-        StrCpy(dns, "none", (int)sizeof(dns));
-    }
-    Info("DNS server", dns);
-
-    uint64_t rxb = E1000::IsDetected() ? E1000::GetRxBytes() : (active ? active->rx_bytes : 0);
-    uint64_t txb = E1000::IsDetected() ? E1000::GetTxBytes() : (active ? active->tx_bytes : 0);
-    uint32_t rxp = E1000::IsDetected() ? E1000::GetRxCount() : (active ? active->rx_packets : 0);
-    uint32_t txp = E1000::IsDetected() ? E1000::GetTxCount() : (active ? active->tx_packets : 0);
-    char val[80], pk[24];
-    bytes_str(rxb, val, (int)sizeof(val));
-    StrApp(val, " (", (int)sizeof(val)); IntToStr((int)rxp, pk, (int)sizeof(pk));
-    StrApp(val, pk, (int)sizeof(val)); StrApp(val, " packets)", (int)sizeof(val));
-    Info("Received", val);
-    bytes_str(txb, val, (int)sizeof(val));
-    StrApp(val, " (", (int)sizeof(val)); IntToStr((int)txp, pk, (int)sizeof(pk));
-    StrApp(val, pk, (int)sizeof(val)); StrApp(val, " packets)", (int)sizeof(val));
-    Info("Sent", val);
-
-    if(Dhcp::IsBound()){
-        char lease[64];
-        StrCpy(lease, Dhcp::StateString(), (int)sizeof(lease));
-        StrApp(lease, " ", (int)sizeof(lease));
-        char sec[16]; IntToStr((int)Dhcp::LeaseRemainingSeconds(), sec, (int)sizeof(sec));
-        StrApp(lease, sec, (int)sizeof(lease)); StrApp(lease, "s left", (int)sizeof(lease));
-        char srv[24]; ip_u32_str(Dhcp::GetServer(), srv, (int)sizeof(srv));
-        Info("DHCP lease", lease, srv);
-    } else {
-        Info("DHCP", Dhcp::StateString(), "no lease");
-    }
-    EndGroup();
-}
-
 static void wipe_pass();
 static bool s_other_reset();
 static void network_on_show(){
@@ -172,6 +68,8 @@ static void network_on_show(){
     wipe_pass();
     s_last_error[0] = 0;
     s_other_reset();
+    // no scans by themselves while a link is up: the list is made fresh when it is looked at
+    if(WiFi::DetectedLink() == WiFi::LINK_WIFI && WiFi::GetState() != WIFI_OFF) WiFi::Scan();
 }
 
 static int dbm_bars(int dbm){
@@ -193,24 +91,36 @@ static bool is_saved(const char* ssid){
 static void wipe_pass(){ volatile char* p = s_pass; for(int i = 0; i < (int)sizeof(s_pass); i++) p[i] = 0; }
 
 static char s_other_ssid[33];
-static bool s_other = false;     // "other network" (hidden ssid) fields open (satoru)
-static int  s_saved_open = -1;   // known network row showing its options (satoru)
+static bool s_other = false;     // "other network" (hidden ssid) fields open
+static int  s_saved_open = -1;   // known network row showing its options
 
 static void wifi_section(){
     Group("Wi-Fi");
     if(WiFi::DetectedLink() != WiFi::LINK_WIFI){
-        Info("Wi-Fi", "Not available", "No wireless adapter was found");
+        Info("Wi-Fi", "No wireless adapter was found");
         EndGroup();
         return;
     }
     bool on = WiFi::GetState() != WIFI_OFF;
-    const char* chip = WiFi::WirelessChipName();
-    if(Toggle("Wi-Fi", &on, (chip && chip[0]) ? chip : WiFi::StateString())){
+    if(Toggle("Wi-Fi", &on)){
         UIConfig::SetInt("net.wifi_enabled", on ? 1 : 0, true);
         UIConfig::Save();
         if(on){ WiFi::Enable(); WiFi::Scan(); } else { WiFi::Disable(); s_expand = -1; }
     }
     if(!on){ EndGroup(); return; }
+    if(WiFi::FirmwareRestartNeeded()){
+        Info("Driver files", "Installed, restart to use them", nullptr, T().warn);
+        EndGroup();
+        return;
+    }
+    if(WiFi::FirmwareMissing()){
+        if(Button("The card needs its driver file", "Get it", BTN_PRIMARY, "Over a cable")){
+            static char why[160];
+            LinuxGet::Start(-1, LinuxGet::F_FIRMWARE, why, sizeof(why));
+        }
+        EndGroup();
+        return;
+    }
 
     int n = WiFi::GetNetworkCount();
     WiFiNetwork* nets = WiFi::GetNetworks();
@@ -229,21 +139,24 @@ static void wifi_section(){
                   w.security != WIFI_OPEN, w.connected, sub)){
             s_last_error[0] = 0;
             if(w.connected || known || w.security == WIFI_OPEN){
-                // joined: show its actions. known or open: join right away. (satoru)
+                // joined: show its actions. known or open: join right away.
                 if(w.connected) s_expand = (s_expand == i) ? -1 : i;
                 else if(!WiFi::Connect(w.ssid, "")) StrCpy(s_last_error, "Could not join this network", 64);
                 else s_expand = i;
             } else {
                 s_expand = (s_expand == i) ? -1 : i;
                 wipe_pass();
+                if(s_expand == i) EditNext();
             }
         }
         if(s_expand == i && w.connected){
-            if(Button("", "Disconnect", BTN_SECONDARY)){ WiFi::Disconnect(); s_expand = -1; }
+            static const char* const t[1] = { "Disconnect" };
+            if(Buttons(t, nullptr, 1) == 0){ WiFi::Disconnect(); s_expand = -1; }
         } else if(s_expand == i && !known && w.security != WIFI_OPEN){
             bool go = false;
-            if(TextField("Password", s_pass, 64, "Network password", FIELD_PASSWORD) && Submitted()) go = true;
-            if(Button("", "Join", BTN_PRIMARY)) go = true;
+            if(TextField("Password", s_pass, 64, "", FIELD_PASSWORD) && Submitted()) go = true;
+            static const char* const t[1] = { "Join" }; static const int k[1] = { BTN_PRIMARY };
+            if(Buttons(t, k, 1) == 0) go = true;
             if(go){
                 int pl = StrLen(s_pass);
                 if(pl < 8){ StrCpy(s_last_error, "Wi-Fi passwords have at least 8 characters", 64); }
@@ -254,14 +167,16 @@ static void wifi_section(){
         }
         PopId();
     }
-    // a network that does not broadcast its name. (satoru)
+    // a network that does not broadcast its name.
     if(!s_other){
-        if(Nav("Other network", nullptr)){ s_other = true; s_other_ssid[0] = 0; wipe_pass(); }
+        if(Nav("A hidden network")){ s_other = true; s_other_ssid[0] = 0; wipe_pass(); EditNext(); }
     } else {
-        TextField("Network name", s_other_ssid, 33, "SSID");
-        bool go = TextField("Password", s_pass, 64, "leave empty for an open network", FIELD_PASSWORD) && Submitted();
-        if(Button("", "Join", BTN_PRIMARY)) go = true;
-        if(Button(" ", "Cancel", BTN_SECONDARY)){ s_other = false; wipe_pass(); }
+        TextField("Network name", s_other_ssid, 33, "");
+        bool go = TextField("Password", s_pass, 64, "Empty for an open network", FIELD_PASSWORD) && Submitted();
+        static const char* const t[2] = { "Cancel", "Join" }; static const int k[2] = { BTN_SECONDARY, BTN_PRIMARY };
+        int hit = Buttons(t, k, 2);
+        if(hit == 1) go = true;
+        if(hit == 0){ s_other = false; wipe_pass(); }
         if(go && s_other_ssid[0]){
             int pl = StrLen(s_pass);
             if(pl > 0 && pl < 8) StrCpy(s_last_error, "Wi-Fi passwords have at least 8 characters", 64);
@@ -270,14 +185,14 @@ static void wifi_section(){
             wipe_pass();
         }
     }
-    if(s_last_error[0]) Info("Status", s_last_error, nullptr, T().danger);
-    if(Button("Find networks", "Scan", BTN_SECONDARY)) WiFi::Scan();
+    if(s_last_error[0]) Info("Problem", s_last_error, nullptr, T().danger);
+    if(Button("Not in the list", "Look again", BTN_SECONDARY)) WiFi::Scan();
     EndGroup();
 
-    // the saved networks, encrypted on disk; forget removes the passphrase. (satoru)
+    // the saved networks, encrypted on disk; forget removes the passphrase.
     int sc = WiFi::SavedCount();
     if(sc > 0){
-        Group("Known networks", "Kurono joins these automatically. Passwords are stored encrypted.");
+        Group("Known networks", "Joined by themselves. The passwords are kept encrypted.");
         for(int i = 0; i < sc && i < 16; i++){
             char nm[40]; int sec = 3; bool au = true;
             if(!WiFi::SavedAt(i, nm, (int)sizeof(nm), &sec, &au)) continue;
@@ -286,7 +201,7 @@ static void wifi_section(){
                 s_saved_open = (s_saved_open == i) ? -1 : i;
             if(s_saved_open == i){
                 if(Toggle("Join automatically", &au)) WiFi::SetAutoJoin(nm, au);
-                if(Button("", "Forget this network", BTN_DESTRUCTIVE)){ WiFi::Forget(nm); s_saved_open = -1; }
+                if(Button("The password is deleted too", "Forget", BTN_DESTRUCTIVE)){ WiFi::Forget(nm); s_saved_open = -1; }
             }
             PopId();
         }
@@ -296,43 +211,105 @@ static void wifi_section(){
 
 static bool s_other_reset(){ s_other = false; s_saved_open = -1; return true; }
 
+// the way out: this pc, the router, the internet. each stretch is drawn whole
+// when it is known to work, broken when it is known broken, dotted when nothing
+// has checked it. the clock's own server answering decides the last one.
+static void way(int x0, int x1, int y, int st){
+    const Theme& t = T();
+    const uint32_t c = st > 0 ? t.success : (st < 0 ? t.danger : t.text3);
+    if(st > 0){ FillRound(x0, y - 1, x1 - x0, 3, 1, c); return; }
+    const int mid = (x0 + x1) / 2;
+    if(st < 0){
+        FillRound(x0, y - 1, mid - 14 - x0, 3, 1, c); FillRound(mid + 14, y - 1, x1 - mid - 14, 3, 1, c);
+        Line((float)mid - 6, (float)y - 6, (float)mid + 6, (float)y + 6, 2.4f, c); Line((float)mid - 6, (float)y + 6, (float)mid + 6, (float)y - 6, 2.4f, c);
+        return;
+    }
+    for(int x = x0; x + 4 <= x1; x += 9) FillRound(x, y - 1, 4, 3, 1, c);
+}
+static void node(int cx, int y, const char* name, const char* sub, int icon, bool lit, int w){
+    const Theme& t = T();
+    const bool ink = SKit::L().ctl == 1 || SKit::L().ctl == 3 || SKit::L().ctl == 4;
+    const int s = 52, R = ink ? 4 : 14, x = cx - s / 2;
+    if(ink){ FillRound(x, y, s, s, R, t.text); FillRound(x + 2, y + 2, s - 4, s - 4, R - 2, t.bg); }
+    else FillRound(x, y, s, s, R, Mix(t.bg, t.text, t.dark ? 24 : 16));
+    Icon(icon, cx - 13, y + 13, 26, lit ? t.text : t.text3);
+    int a = TextWidth(14.0f, name, true), b = TextWidth(12.5f, sub);
+    if(b > w) b = w;
+    Text(cx - a / 2, y + s + 10, 14.0f, name, lit ? t.text : t.text2, true);
+    SKit::TextFit(cx - b / 2, y + s + 30, 12.5f, sub, t.text2, w);
+}
+static void path_picture(NetworkInterface* act, bool wifi_up, bool eth_up){
+    Rect r = Wide(118);
+    if(!r.w || !Drawing()) return;
+    char ip[32] = "", gw[32] = "", net[48];
+    const bool up = wifi_up || eth_up;
+    if(act && ip_u32(act->ip)) Network::IPToString(act->ip, ip, 32);
+    if(act && ip_u32(act->gateway)) Network::IPToString(act->gateway, gw, 32);
+    const int ago = Sntp::SecondsSinceSync();
+    const bool out = up && ip[0] && ago >= 0 && ago < 7200;
+    StrCpy(net, !up ? "No connection" : out ? "Reached" : "Not checked yet", 48);
+    const int w = r.w / 3, y = r.y + 4, c0 = r.x + w / 2, c1 = r.x + w + w / 2, c2 = r.x + 2 * w + w / 2, g = 40;
+    way(c0 + g, c1 - g, y + 26, !up ? -1 : (gw[0] ? 1 : 0));
+    way(c1 + g, c2 - g, y + 26, !up || !gw[0] ? 0 : (out ? 1 : 0));
+    const WiFiNetwork* wn = wifi_up ? WiFi::GetConnectedNetwork() : nullptr;
+    node(c0, y, "This PC", ip[0] ? ip : "No address", SKit::IC_DISPLAY, up, w - 12);
+    node(c1, y, wn && wn->ssid[0] ? wn->ssid : "Router", up ? (gw[0] ? gw : "Not found") : "Not connected", wifi_up ? SKit::IC_NETWORK : SKit::IC_ETHERNET, up && gw[0], w - 12);
+    node(c2, y, "Internet", net, SKit::IC_GLOBE, out, w - 12);
+}
+
 static void network_build(){
-    status_section();
+    if(Drawing()) Graphics::RequestFrameAt(Timer::GetRealMs() + 1000);
+    NetworkInterface* eth = Network::GetInterface("eth0");
+    NetworkInterface* wlan = Network::GetInterface("wlan0");
+    const bool wifi_up = WiFi::DetectedLink() == WiFi::LINK_WIFI && WiFi::GetState() == WIFI_CONNECTED;
+    const bool eth_up = eth && eth->state == NIC_UP;
+    NetworkInterface* act = wifi_up ? wlan : eth;
+    char buf[96];
+
+    path_picture(act, wifi_up, eth_up);
     wifi_section();
 
-    NetworkInterface* eth = Network::GetInterface("eth0");
-    char buf[64];
-    Group("Ethernet");
-    if(!eth){
-        Info("Status", "No adapter", "No wired network adapter was found");
-    } else {
-        bool up = eth->state == NIC_UP;
-        Info("Status", up ? "Connected" : "Disconnected", nullptr, up ? T().success : T().text3);
-        Network::IPToString(eth->ip, buf, 64);      Info("IP address", buf);
-        Network::IPToString(eth->gateway, buf, 64); Info("Router", buf);
-        Network::IPToString(eth->dns, buf, 64);     Info("DNS server", buf);
-        mac_str(eth->mac, buf, 64);                  Info("Hardware address", buf);
-    }
+    Group("Cable");
+    if(!eth) Info("Cable", "No network socket was found");
+    else Info("Cable", eth_up ? "Plugged in" : "Not plugged in", nullptr, eth_up ? T().success : T().text3);
     EndGroup();
 
-    if(eth){
-        Group("Activity");
-        char pk[24];
-        bytes_str(eth->rx_bytes, buf, 64); StrApp(buf, "  (", 64); IntToStr((int)eth->rx_packets, pk, 24); StrApp(buf, pk, 64); StrApp(buf, " packets)", 64);
-        Info("Received", buf);
-        bytes_str(eth->tx_bytes, buf, 64); StrApp(buf, "  (", 64); IntToStr((int)eth->tx_packets, pk, 24); StrApp(buf, pk, 64); StrApp(buf, " packets)", 64);
-        Info("Sent", buf);
+    if(act && (wifi_up || eth_up)){
+        Group("Addresses", "Given by the router.");
+        Network::IPToString(act->ip, buf, 96);      Info("This PC", buf);
+        Network::IPToString(act->gateway, buf, 96); Info("Router", buf);
+        uint32_t dp = 0, ds = 0;
+        Network::GetDNSServers(&dp, &ds);
+        if(!dp) dp = ip_u32(act->dns);
+        if(dp){
+            ip_u32_str(dp, buf, 96);
+            if(ds){ char t[24]; ip_u32_str(ds, t, 24); StrApp(buf, ", ", 96); StrApp(buf, t, 96); }
+            Info("Name server", buf);
+        }
+        char g[40], l[40], r[40];
+        IPv6::AddressText(g, l, r);
+        if(g[0]) Info("IPv6", g);
+        if(l[0]) Info("IPv6, this network", l);
+        if(r[0]) Info("IPv6 router", r);
+        if(act->mac.bytes[0] | act->mac.bytes[1] | act->mac.bytes[2] | act->mac.bytes[3] | act->mac.bytes[4] | act->mac.bytes[5]){ mac_str(act->mac, buf, 96); Info("Hardware address", buf); }
+        if(Dhcp::IsBound()){
+            const uint32_t s = Dhcp::LeaseRemainingSeconds();
+            if(s >= 7200){ IntToStr((int)(s / 3600), buf, 96); StrApp(buf, " hours", 96); }
+            else { IntToStr((int)(s / 60), buf, 96); StrApp(buf, " minutes", 96); }
+            Info("Lent for another", buf);
+        } else Info("From the router", Dhcp::StateString());
         EndGroup();
     }
-
-    Group("Bluetooth");
-    const LinuxDriver* bt = bt_driver();
-    if(bt) Info("Adapter", bt->description[0] ? bt->description : bt->name, "Pairing is not supported yet");
-    else   Info("Bluetooth", "Not available", "No Bluetooth adapter was found");
-    EndGroup();
+    if(act){
+        Group("Traffic", "Since this start.");
+        const bool e = !wifi_up && E1000::IsDetected();
+        bytes_str(e ? E1000::GetRxBytes() : act->rx_bytes, buf, 96); Info("Received", buf);
+        bytes_str(e ? E1000::GetTxBytes() : act->tx_bytes, buf, 96); Info("Sent", buf);
+        EndGroup();
+    }
 }
 
 extern const SettingsModule g_network_module = {
     "network", "Network", "", network_on_show, nullptr, nullptr, nullptr, network_build
 };
-// end (satoru)
+// end of file.

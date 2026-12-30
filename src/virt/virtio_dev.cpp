@@ -2,6 +2,7 @@
 #include "virtio_dev.h"
 #include "guest_mem.h"
 #include "vdevices.h"
+#include "vlapic.h"
 #include "../drivers/serial.h"
 #include "../kernel/types.h"
 
@@ -26,11 +27,17 @@
 #define BAR_ISR     0x1000
 #define BAR_DEVCFG  0x2000
 #define BAR_NOTIFY  0x3000
+#define BAR_MSIX    0x8000      // table, 16 bytes an entry
+#define BAR_PBA     0x9000
+#define CAP_MSIX    0x88        // in config space
 
 #define VIRTIO_F_VERSION_1 (1ULL << 32)
+#define VIRTIO_F_INDIRECT  (1ULL << 28)
 
 static const int MAX_VIRTIO_DEVS = 8;
 static VirtioDev* g_devs[MAX_VIRTIO_DEVS];
+static bool g_msix = false;
+void VirtioSetMsix(bool on) { g_msix = on; }
 static int g_ndevs = 0;
 
 static inline void put_le(uint8_t* p, uint32_t off, uint32_t v, int n) {
@@ -58,7 +65,7 @@ static uint64_t qfield_get(VirtioDev* d, uint32_t off) {
         case VPC_QSIZE:  return q.size;
         case VPC_QEN:    return q.enable;
         case VPC_QNOFF:  return d->qsel;
-        case VPC_QMSIX:  return 0xFFFF;
+        case VPC_QMSIX:  return q.msix;
         case VPC_QDESC:  return q.desc & 0xFFFFFFFFu;
         case VPC_QDESC + 4: return q.desc >> 32;
         case VPC_QAVAIL: return q.avail & 0xFFFFFFFFu;
@@ -75,9 +82,38 @@ static void do_reset(VirtioDev* d) {
         uint16_t sz = d->q[i].size ? d->q[i].size : d->queue_max;
         d->q[i] = {};
         d->q[i].size = d->queue_max;
+        d->q[i].msix = 0xFFFF;
         (void)sz;
     }
+    d->msix_cfg = 0xFFFF; d->msix_pend = 0;
     if (d->reset) d->reset(d);
+}
+
+static bool msix_on(VirtioDev* d, bool* fmask) {
+    VPCIDevice* c = d->has_msix ? VPCI::GetDevice(d->slot) : nullptr;
+    if (!c) return false;
+    const uint8_t hi = c->cfg[CAP_MSIX + 3];
+    *fmask = (hi & 0x40) != 0;
+    return (hi & 0x80) != 0;
+}
+// true = msi-x is in charge of this event (delivered, pending behind a mask, or not wanted)
+static bool msix_fire(VirtioDev* d, uint16_t e) {
+    bool fm = false;
+    if (!msix_on(d, &fm)) return false;
+    if (e > d->nqueues) return true;
+    const uint32_t* t = d->msix_tab[e];
+    if (fm || (t[3] & 1)) { __atomic_fetch_or(&d->msix_pend, 1u << e, __ATOMIC_SEQ_CST); return true; }
+    VLapic::Msi(t[0], t[1], t[2]);
+    return true;
+}
+static void msix_unmasked(VirtioDev* d) {
+    bool fm = false;
+    if (!msix_on(d, &fm) || fm) return;
+    for (int e = 0; e <= d->nqueues; e++)
+        if (!(d->msix_tab[e][3] & 1) && (__atomic_fetch_and(&d->msix_pend, ~(1u << e), __ATOMIC_SEQ_CST) & (1u << e))) msix_fire(d, (uint16_t)e);
+}
+static void cfg_written(VPCIDevice* pd, uint8_t off, uint8_t size, uint32_t) {
+    if (off < CAP_MSIX + 4 && off + size > CAP_MSIX + 2) msix_unmasked((VirtioDev*)pd->user);
 }
 
 static bool bar_read(VPCIDevice* pd, int bar, uint32_t off, uint8_t size, uint32_t& value) {
@@ -91,7 +127,7 @@ static bool bar_read(VPCIDevice* pd, int bar, uint32_t off, uint8_t size, uint32
             case VPC_DF: value = d->dfs ? (uint32_t)(d->features >> 32) : (uint32_t)d->features; return true;
             case VPC_GFSEL: value = d->gfs; return true;
             case VPC_GF: value = d->gfs ? (uint32_t)(d->drv_features >> 32) : (uint32_t)d->drv_features; return true;
-            case VPC_MSIXCFG: value = 0xFFFF; return true;
+            case VPC_MSIXCFG: value = d->msix_cfg; return true;
             case VPC_NUMQ: value = (uint32_t)d->nqueues; return true;
             case VPC_STATUS: value = d->status; return true;
             case VPC_CFGGEN: value = d->cfg_gen; return true;
@@ -111,7 +147,7 @@ static bool bar_read(VPCIDevice* pd, int bar, uint32_t off, uint8_t size, uint32
     }
     if (off < BAR_DEVCFG) {          // isr: read clears
         value = d->isr; d->isr = 0;
-        // and deasserts intx, so a level-triggered (elcr) line drops (satoru)
+        // and deasserts intx, so a level-triggered (elcr) line drops
         if (d->irq < 8) VirtualDevices::GetMasterPIC().SetIRQ(d->irq, false);
         else VirtualDevices::GetSlavePIC().SetIRQ(d->irq - 8, false);
         return true;
@@ -122,6 +158,8 @@ static bool bar_read(VPCIDevice* pd, int bar, uint32_t off, uint8_t size, uint32
             if (o + i < sizeof(d->devcfg)) value |= (uint32_t)d->devcfg[o + i] << (8 * i);
         return true;
     }
+    if (d->has_msix && off >= BAR_MSIX && off < BAR_MSIX + 16u * (uint32_t)(d->nqueues + 1)) { value = d->msix_tab[(off - BAR_MSIX) >> 4][(off >> 2) & 3]; return true; }
+    if (off >= BAR_PBA && off < BAR_PBA + 8) { value = off == BAR_PBA ? d->msix_pend : 0; return true; }
     return true;
 }
 
@@ -143,6 +181,7 @@ static bool bar_write(VPCIDevice* pd, int bar, uint32_t off, uint8_t size, uint3
                 if ((value & 0xFF) == 0) do_reset(d); else d->status = (uint8_t)value;
                 return true;
             case VPC_QSEL: d->qsel = (uint16_t)value; return true;
+            case VPC_MSIXCFG: d->msix_cfg = (uint16_t)value <= d->nqueues ? (uint16_t)value : 0xFFFF; return true;
             default: break;
         }
         if (d->qsel >= (uint16_t)d->nqueues) return true;
@@ -153,6 +192,7 @@ static bool bar_write(VPCIDevice* pd, int bar, uint32_t off, uint8_t size, uint3
                 if (v && v <= d->queue_max && (v & (v - 1)) == 0) q.size = v;
                 return true;
             }
+            case VPC_QMSIX: q.msix = (uint16_t)value <= d->nqueues ? (uint16_t)value : 0xFFFF; return true;
             case VPC_QEN: q.enable = (uint16_t)value; if (q.enable) q.last_avail = 0; return true;
             case VPC_QDESC: q.desc = (q.desc & ~0xFFFFFFFFull) | value; return true;
             case VPC_QDESC + 4: q.desc = (q.desc & 0xFFFFFFFFull) | ((uint64_t)value << 32); return true;
@@ -160,6 +200,19 @@ static bool bar_write(VPCIDevice* pd, int bar, uint32_t off, uint8_t size, uint3
             case VPC_QAVAIL + 4: q.avail = (q.avail & 0xFFFFFFFFull) | ((uint64_t)value << 32); return true;
             case VPC_QUSED: q.used = (q.used & ~0xFFFFFFFFull) | value; return true;
             case VPC_QUSED + 4: q.used = (q.used & 0xFFFFFFFFull) | ((uint64_t)value << 32); return true;
+        }
+        return true;
+    }
+    if (off >= BAR_DEVCFG && off < BAR_NOTIFY) {
+        const uint32_t o = off - BAR_DEVCFG;
+        for (int i = 0; i < size && i < 4; i++)
+            if (o + i < sizeof(d->devcfg) && ((d->cfg_write >> (o + i)) & 1)) d->devcfg[o + i] = (uint8_t)(value >> (8 * i));
+        return true;
+    }
+    if (off >= BAR_MSIX) {
+        if (d->has_msix && off < BAR_MSIX + 16u * (uint32_t)(d->nqueues + 1)) {
+            d->msix_tab[(off - BAR_MSIX) >> 4][(off >> 2) & 3] = value;
+            if (((off >> 2) & 3) == 3) msix_unmasked(d);
         }
         return true;
     }
@@ -174,7 +227,9 @@ static bool bar_write(VPCIDevice* pd, int bar, uint32_t off, uint8_t size, uint3
 bool VirtioRegister(VirtioDev* d) {
     if (g_ndevs >= MAX_VIRTIO_DEVS) return false;
     d->features |= VIRTIO_F_VERSION_1;
-    for (int i = 0; i < VIRTIO_DEV_MAX_Q; i++) { d->q[i] = {}; d->q[i].size = d->queue_max; }
+    for (int i = 0; i < VIRTIO_DEV_MAX_Q; i++) { d->q[i] = {}; d->q[i].size = d->queue_max; d->q[i].msix = 0xFFFF; }
+    d->has_msix = g_msix; d->msix_cfg = 0xFFFF; d->msix_pend = 0;
+    for (auto& t : d->msix_tab) { t[0] = t[1] = t[2] = 0; t[3] = 1; }
     d->proto = {};
     d->proto.name = d->name;
     d->proto.irq_line = d->irq;
@@ -197,8 +252,16 @@ bool VirtioRegister(VirtioDev* d) {
     write_cap(d, 0x40, 0x50, 1, BAR_COMMON, 0x40, 0);     // common
     write_cap(d, 0x50, 0x60, 3, BAR_ISR, 4, 0);           // isr
     write_cap(d, 0x60, 0x70, 4, BAR_DEVCFG, 0x40, 0);     // device cfg
-    write_cap(d, 0x70, 0x00, 2, BAR_NOTIFY, 0x1000, 4);   // notify (+mult)
+    write_cap(d, 0x70, d->has_msix ? CAP_MSIX : 0, 2, BAR_NOTIFY, 0x1000, 4);   // notify (+mult)
     put_le(d->proto.cfg, 0x70 + 16, 4, 4);                // notify_off_multiplier
+    if (d->has_msix) {                                    // one entry per queue and one for config changes
+        uint8_t* c = d->proto.cfg + CAP_MSIX;
+        c[0] = 0x11; c[1] = 0;
+        put_le(c, 2, (uint32_t)d->nqueues, 2);            // table size - 1
+        put_le(c, 4, BAR_MSIX | 4, 4);
+        put_le(c, 8, BAR_PBA | 4, 4);
+        d->proto.cfg_notify = cfg_written;
+    }
     d->proto.cfg[PCI_CAP_PTR] = 0x40;
     VPCI::Cfg16(&d->proto, PCI_STATUS, 0x0010);
     int slot = VPCI::RegisterDevice(&d->proto);
@@ -223,7 +286,7 @@ bool VirtioDriverOk(const VirtioDev* d) { return (d->status & 4) != 0; }
 // one host-contiguous piece. guest ram is 4 mb chunks that are not adjacent on
 // the host, so every ring element is resolved on its own address (they are
 // naturally aligned and never straddle a chunk) and bulk copies split by
-// ContigBytes. (satoru)
+// ContigBytes.
 static inline uint8_t* gp(uint64_t pa, uint32_t n) {
     uint8_t* p = GuestMemoryManager::GuestPhysToHost(pa);
     if (!p || GuestMemoryManager::ContigBytes(pa) < n) return nullptr;
@@ -252,7 +315,7 @@ bool VirtioPop(VirtioDev* d, int qid, VirtioChain* c) {
     if (!rd16g(q.avail + 2, &idx)) return false;
     if (idx == q.last_avail) return false;
     // a guest that publishes more than a ring of entries is broken; resync
-    // instead of walking garbage (satoru)
+    // instead of walking garbage
     if ((uint16_t)(idx - q.last_avail) > q.size) { q.last_avail = idx; return false; }
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
     uint16_t head;
@@ -266,7 +329,24 @@ bool VirtioPop(VirtioDev* d, int qid, VirtioChain* c) {
         if (!dp) { c->truncated = true; break; }
         uint64_t addr = *(volatile uint64_t*)dp; uint32_t len = *(volatile uint32_t*)(dp + 8);
         uint16_t fl = *(volatile uint16_t*)(dp + 12), nx = *(volatile uint16_t*)(dp + 14);
-        if (fl & 4) { c->truncated = true; break; }      // indirect not offered
+        if (fl & 4) {
+            // the whole chain sits in a table of its own, so a request takes one ring entry whatever
+            // its size and more of them are in flight
+            const uint32_t n = len / 16;
+            if (c->n || !n || n > (uint32_t)VIRTIO_CHAIN_MAX || !(d->drv_features & VIRTIO_F_INDIRECT)) { c->truncated = true; break; }
+            uint32_t k = 0;
+            for (uint32_t g2 = 0; g2 < n; g2++) {
+                uint8_t* tp = gp(addr + (uint64_t)k * 16, 16);
+                if (!tp) { c->truncated = true; break; }
+                c->addr[c->n] = *(volatile uint64_t*)tp; c->len[c->n] = *(volatile uint32_t*)(tp + 8);
+                const uint16_t f2 = *(volatile uint16_t*)(tp + 12);
+                c->write[c->n] = (f2 & 2) != 0; c->n++;
+                if (!(f2 & 1)) break;
+                k = *(volatile uint16_t*)(tp + 14);
+                if (k >= n) { c->truncated = true; break; }
+            }
+            break;
+        }
         if (c->n >= VIRTIO_CHAIN_MAX) { c->truncated = true; break; }
         c->addr[c->n] = addr; c->len[c->n] = len; c->write[c->n] = (fl & 2) != 0; c->n++;
         if (!(fl & 1)) break;
@@ -288,22 +368,41 @@ void VirtioPush(VirtioDev* d, int qid, uint16_t head, uint32_t written) {
     *(volatile uint16_t*)ip = (uint16_t)(idx + 1);
 }
 
+bool VirtioQuiet(VirtioDev* d, int qid) {
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    uint16_t fl = 0;
+    return rd16g(d->q[qid].avail, &fl) && (fl & 1);
+}
+
+bool VirtioKlsFree(uint64_t gpa, bool write) {
+    int bar = 0; uint32_t off = 0;
+    VPCIDevice* pd = VPCI::FindDeviceForMMIO(gpa, &bar, &off);
+    if (!pd || bar != 4) return false;
+    for (int i = 0; i < g_ndevs; i++) {
+        if (pd->user != (void*)g_devs[i]) continue;
+        return !write || off < BAR_NOTIFY || g_devs[i]->no_kls;
+    }
+    return false;
+}
+
 void VirtioConfigChanged(VirtioDev* d) {
     d->cfg_gen++;
+    d->irq_count++;
+    if (msix_fire(d, d->msix_cfg)) return;
     d->isr |= 2;
-    d->irq_count++;
     if (d->irq < 8) VirtualDevices::GetMasterPIC().SetIRQ(d->irq, true);
     else VirtualDevices::GetSlavePIC().SetIRQ(d->irq - 8, true);
 }
 
-void VirtioRaise(VirtioDev* d) {
+void VirtioRaise(VirtioDev* d, int qid) {
+    d->irq_count++;
+    if (msix_fire(d, d->q[qid].msix)) return;
     d->isr |= 1;
-    d->irq_count++;
     if (d->irq < 8) VirtualDevices::GetMasterPIC().SetIRQ(d->irq, true);
     else VirtualDevices::GetSlavePIC().SetIRQ(d->irq - 8, true);
 }
 
-// copies split at host chunk boundaries (satoru)
+// copies split at host chunk boundaries
 uint32_t VirtioReadChain(const VirtioChain* c, uint32_t skip, void* dst, uint32_t n) {
     uint8_t* o = (uint8_t*)dst; uint32_t done = 0;
     for (int i = 0; i < c->n && done < n; i++) {
@@ -355,6 +454,15 @@ void VirtioPollAll() {
     }
 }
 
+bool VirtioAnyAvail() {
+    for (int i = 0; i < g_ndevs; i++) {
+        VirtioDev* d = g_devs[i];
+        if (!VirtioDriverOk(d) || !d->notify) continue;
+        for (int q = 0; q < d->nqueues; q++) if (!((d->rx_mask >> q) & 1) && VirtioHasAvail(d, q)) return true;
+    }
+    return false;
+}
+
 VirtioDev* VirtioByIndex(int i) { return (i >= 0 && i < g_ndevs) ? g_devs[i] : nullptr; }
 int VirtioCount() { return g_ndevs; }
 void VirtioResetAll() { g_ndevs = 0; }
@@ -365,4 +473,4 @@ uint32_t VirtioChainLen(const VirtioChain* c, bool device_writable) {
     return t;
 }
 
-// end (satoru)
+// end of file.

@@ -2,6 +2,7 @@
 //  unified namespace between kvfs and linux ext4
 
 #include "shared_mount.h"
+#include "../shell/clistyle.h"
 #include "ext4.h"
 #include "../fs/kvfs.h"
 #include "../drivers/serial.h"
@@ -39,7 +40,6 @@ void SharedMountMgr::Init() {
 
 int SharedMountMgr::Mount(const char* linux_path, const char* kurono_path,
                            SharedMountType type, SharedMountFS fs, bool read_only) {
-    // check if already mounted
     SharedMount* existing = FindMount(linux_path);
     if (existing && existing->active) return -1; // already mounted
 
@@ -274,22 +274,23 @@ MountStats SharedMountMgr::GetStats() {
 
 void SharedMountMgr::DumpMounts(char* out, int max_out) {
     int p = 0;
-    p = sm_pa(out, p, max_out, "Kurono Shared Mount Table\n");
-    p = sm_pa(out, p, max_out, "═════════════════════════════════════════════════════\n");
-    p = sm_pa(out, p, max_out, "Linux Path          Kurono Path       Type      FS\n");
-    p = sm_pa(out, p, max_out, "─────────────────────────────────────────────────────\n");
-
+    MountStats st = GetStats();
+    p = Cli::Title(out, p, max_out, "Shared folders");
+    p = Cli::Put(out, p, max_out, "  ");
+    p = Cli::Code(out, p, max_out, "\033[90m");
+    p = Cli::Col(out, p, max_out, "linux", 20);
+    p = Cli::Col(out, p, max_out, "kurono", 18);
+    p = Cli::Col(out, p, max_out, "how", 10);
+    p = Cli::Put(out, p, max_out, "type");
+    p = Cli::Code(out, p, max_out, "\033[0m");
+    p = Cli::Put(out, p, max_out, "\n");
     for (int i = 0; i < mount_count; i++) {
         SharedMount* m = &mounts[i];
         if (!m->active) continue;
 
-        p = sm_pa(out, p, max_out, m->linux_path);
-        int ll = sm_slen(m->linux_path);
-        for (int j = ll; j < 20; j++) p = sm_pa(out, p, max_out, " ");
-
-        p = sm_pa(out, p, max_out, m->kurono_path);
-        int kl = sm_slen(m->kurono_path);
-        for (int j = kl; j < 18; j++) p = sm_pa(out, p, max_out, " ");
+        p = Cli::Put(out, p, max_out, "  ");
+        p = Cli::Col(out, p, max_out, m->linux_path, 20);
+        p = Cli::Col(out, p, max_out, m->kurono_path, 18);
 
         switch (m->type) {
             case SM_BIND:        p = sm_pa(out, p, max_out, "bind      "); break;
@@ -307,16 +308,15 @@ void SharedMountMgr::DumpMounts(char* out, int max_out) {
             case SM_FS_SYS:  p = sm_pa(out, p, max_out, "sys");  break;
         }
 
-        if (m->read_only) p = sm_pa(out, p, max_out, " (ro)");
+        if (m->read_only) p = Cli::Dim(out, p, max_out, "  read only");
         p = sm_pa(out, p, max_out, "\n");
     }
 
-    p = sm_pa(out, p, max_out, "─────────────────────────────────────────────────────\n");
-    MountStats st = GetStats();
+    p = sm_pa(out, p, max_out, "\n  ");
     p = sm_pad(out, p, max_out, st.active_mounts);
-    p = sm_pa(out, p, max_out, " active mounts (");
+    p = sm_pa(out, p, max_out, " active, ");
     p = sm_pad(out, p, max_out, st.bind_mounts);
     p = sm_pa(out, p, max_out, " bind, ");
     p = sm_pad(out, p, max_out, st.overlay_mounts);
-    p = sm_pa(out, p, max_out, " overlay)\n");
+    p = sm_pa(out, p, max_out, " overlay\n\n");
 }

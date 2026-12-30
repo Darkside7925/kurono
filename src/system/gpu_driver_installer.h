@@ -1,14 +1,13 @@
-//  kurono os - gpu driver installer (path a/b finishing piece)
+// kurono os - gpu driver installer.
 //
-//  detects the host gpu, asks (via ui) whether the user wants to install
-//  vendor drivers into a guest distro, and runs the actual install
-//  inside the running alpine or debian guest via Hypervisor::AlpineExec
-//  / DebianExec.
+// detects the host gpu, asks (via ui) whether the user wants to install vendor drivers
+// into a guest distro, and runs the actual install inside the running alpine or debian
+// guest via Hypervisor::AlpineExec / DebianExec.
 //
-//  exposed surfaces:
-//    - kpkg setup <alpine|debian>-<nvidia|amd|auto>
-//    - installer gui screen scr_drivers (after main install, before success)
-//    - settings -> updates panel "Install GPU Drivers" button
+// it is reached from:
+//   - kpkg setup <alpine|debian>-<nvidia|amd|auto>
+//   - the installer gui screen scr_drivers (after the main install, before success)
+//   - the settings updates panel, "Install GPU Drivers" button
 #pragma once
 #include "../kernel/types.h"
 

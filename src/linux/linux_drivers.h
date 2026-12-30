@@ -151,8 +151,6 @@ public:
     static int  cmd_modprobe(void* sh, int argc, const char** argv, char* out, int mx);
     static int  cmd_modinfo(void* sh, int argc, const char** argv, char* out, int mx);
     static int  cmd_lspci(void* sh, int argc, const char** argv, char* out, int mx);
-    static int  cmd_lsblk(void* sh, int argc, const char** argv, char* out, int mx);
-    static int  cmd_lsusb(void* sh, int argc, const char** argv, char* out, int mx);
     
     // dump status
     static void DumpDrivers(char* out, int max_out);

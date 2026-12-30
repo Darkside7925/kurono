@@ -9,15 +9,15 @@
 #   REGRESS drm_bochs_restore: PASS|FAIL ...
 #
 # env: KLD_SCRATCH, KLD_REG_TIMEOUT (200), KLD_NOBUILD=1, LINUX.
-# end (satoru)
+# end
 set -u
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
-SCRATCH_ROOT=${KLD_SCRATCH:-/mnt/windows/Users/ibrah/kw/scratch/kld}
+SCRATCH_ROOT=${KLD_SCRATCH:-$HOME/kw/scratch/kld}
 STAMP=$(date -u +%Y%m%d_%H%M%S)_$$
 SCRATCH="$SCRATCH_ROOT/regress_drm_bochs_restore_$STAMP"
 LOG="$SCRATCH/serial.log"; ISO="$SCRATCH/r.iso"; MON="$SCRATCH/mon.sock"
 TIMEOUT=${KLD_REG_TIMEOUT:-200}
-LINUX=${LINUX:-/mnt/windows/Users/ibrah/kw/scratch/kld/linux-6.12.99}
+LINUX=${LINUX:-$HOME/kw/scratch/kld/linux-6.12.99}
 NEED_KB=$((2048 * 1024 + 6 * 1024 * 1024))
 QP=
 mkdir -p "$SCRATCH"
@@ -29,7 +29,7 @@ if [ "${KLD_NOBUILD:-0}" != 1 ]; then
     cp "$ROOT/kld/build/bochs/kld-bochs.elf" "$ROOT/src/userprogs/kld_bochs.elf" || fail "copy container"
 fi
 make -C "$ROOT/src" iso -j"$(nproc)" KURONO_KERNEL_BASE=0x14000000 KURONO_KLD_EMBED=1 \
-    KURONO_EXTRA_CMDLINE="kurono.kld=auto kurono.kld.take=1234:1111@0:4.0 kurono.kld.display=primary kurono.kld.restoretest=1 kurono.autologin=1 kurono.gfxstats=1" \
+    KURONO_EXTRA_CMDLINE="kurono.kld.iommu=0 kurono.kld=auto kurono.kld.take=1234:1111@0:4.0 kurono.kld.display=primary kurono.kld.restoretest=1 kurono.autologin=1 kurono.gfxstats=1" \
     > "$SCRATCH/build_iso.log" 2>&1 || fail "iso build"
 cp "$ROOT/build/kurono.iso" "$ISO" || fail "copy iso"
 while :; do a=$(awk '/^MemAvailable:/{print $2}' /proc/meminfo); [ "$a" -ge "$NEED_KB" ] && break; sleep 10; done
@@ -80,4 +80,4 @@ PY
 rc=$?
 [ "$rc" = 0 ] && echo "REGRESS drm_bochs_restore: PASS (log $LOG)" || echo "REGRESS drm_bochs_restore: FAIL (log $LOG)"
 exit $rc
-# end (satoru)
+# end

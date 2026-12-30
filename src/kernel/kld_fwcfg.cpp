@@ -1,7 +1,7 @@
 // QEMU fw_cfg reader (I/O port interface). Spec: selector 0x510 is a 16-bit
 // little-endian index, data 0x511 is an 8-bit stream, directory key 0x19.
 // Directory entries are 64 bytes: size (be32), select (be16), reserved (be16),
-// name[56]. (satoru)
+// name[56].
 
 #include "kld_fwcfg.h"
 #include "io.h"

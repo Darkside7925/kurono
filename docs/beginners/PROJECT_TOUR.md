@@ -26,11 +26,10 @@ What you actually need:
 - `src/linux` the Linux personality
 - `src/virt` hypervisor and virtual machines
 - `src/system` glue: input manager, installer logic, runtime logging, clipboard, the
-  settings service, and the OpenCode and Claude Code hosts (`opencode_host.cpp`,
-  `claude_host.cpp`)
+  settings service
 - `src/kui` the app toolkit (kui) and the launcher for ring-3 apps
-- `src/security` ken (the privilege engine behind `amdo`), KSA (hypervisor-backed approval
-  prompt) and the admin gate
+- `src/security` ken (privilege engine), KSA (hypervisor-backed approval prompt) and the
+  admin gate
 - `src/proc` scheduler and SMP
 - `src/packages` the package manager
 - `src/userprogs` small ring-3 test programs and embedded prebuilt tools
@@ -93,7 +92,7 @@ What you actually need:
 5. `src/linux/ext4.cpp`
 6. `src/drivers/nvme.cpp`
 
-## Not a toy
+## What to expect
 
 Stopped being a teaching kernel a while back. It's an OS lab: desktop, shell,
 drivers, installer, Linux personality and hypervisor all in one tree. That's why the

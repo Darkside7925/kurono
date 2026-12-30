@@ -1,13 +1,5 @@
-// lx_acpi_i2chid: the S3a PNP0C50 enumerator, in-container.
-//
-// same walk and same fields as the standalone tool (kld/acpi/kld_acpi_i2chid.c):
-// every device whose _HID or _CID is PNP0C50, its controller resolved from the
-// I2cSerialBus resource source (_BBN/_SEG/_ADR -> PCI BDF), the GpioInt line,
-// and the i2c-hid _DSM function 1 (descriptor register address). the difference
-// is only the output path: lx_log, so it reaches the container's serial log.
-// no laptop path is special-cased. (satoru)
-//
-// end (satoru)
+// lx_acpi_i2chid: finds the PNP0C50 devices (i2c-hid) inside the container. It walks the same devices
+// and fields as the standalone tool in kld/acpi/kld_acpi_i2chid.c.
 
 #include <linux/kernel.h>
 #include <linux/sprintf.h>
@@ -104,7 +96,7 @@ static const char *lx_ai_share(u8 s)
     return s == ACPI_SHARED ? "shared" : "exclusive";
 }
 
-// resolve the resource source string and report its _HID and PCI BDF. (satoru)
+// resolve the resource source string and report its _HID and PCI BDF.
 static void lx_ai_controller(struct lx_ai_line *l, const char *source)
 {
     acpi_handle h = NULL;
@@ -299,7 +291,7 @@ static void lx_ai_dsm(struct lx_ai_line *l, const char *path)
 }
 
 // exactly "PNP0C50", ascii case-insensitive; local so the container does not
-// grow a libc string symbol the stub census would have to know about. (satoru)
+// grow a libc string symbol the stub census would have to know about.
 static int lx_ai_hid_is_pnp0c50(const char *s)
 {
     static const char id[] = "PNP0C50";
@@ -397,4 +389,4 @@ int lx_acpi_i2chid_scan(void)
     return found;
 }
 
-// end (satoru)
+// end of file.

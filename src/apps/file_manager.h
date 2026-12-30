@@ -3,14 +3,14 @@
 
 #define FM_MAX_ENTRIES   256
 #define FM_MAX_PATH      256
-#define FM_NAME_MAX      64
+#define FM_NAME_MAX      256   // long names from windows media open with their whole name
 #define FM_MAX_TABS      8
 #define FM_MAX_HISTORY   16
 #define FM_SEARCH_MAX    48
 #define FM_RECENT_MAX    16
-#define FM_CLIP_MAX      64     // items one cut/copy can hold (satoru)
-#define FM_JOB_MAX       128    // files one paste or trash expands into (satoru)
-#define FM_DRIVE_MAX     8      // mounts shown in the sidebar drives group (satoru)
+#define FM_CLIP_MAX      64     // items one cut/copy can hold
+#define FM_JOB_MAX       128    // files one paste or trash expands into
+#define FM_DRIVE_MAX     8      // mounts shown in the sidebar drives group
 
 struct FMEntry {
     char name[FM_NAME_MAX];
@@ -45,21 +45,21 @@ struct FMTab {
     bool show_hidden;
     char search[FM_SEARCH_MAX];
     int  search_cursor;
-    bool search_edit;       // the search field has the keyboard (satoru)
+    bool search_edit;       // the search field has the keyboard
     bool address_edit;      // true when typing a path in the address bar
-    bool address_fresh;     // first typed key replaces the shown path (satoru)
+    bool address_fresh;     // first typed key replaces the shown path
     char address_buf[FM_MAX_PATH];
     int  address_cursor;
     FMViewMode view_mode; 
-    unsigned char sel[FM_MAX_ENTRIES];   // multi selection, indexed like the entries (satoru)
+    unsigned char sel[FM_MAX_ENTRIES];   // multi selection, indexed like the entries
     int  sel_count;
-    int  sel_anchor;        // shift-click and shift-arrow origin (satoru)
+    int  sel_anchor;        // shift-click and shift-arrow origin
     bool used; // wthr ths tab slot is in use
 };
 
-struct FMInst;   // one per Files window, defined in file_manager.cpp (satoru)
-class FMApp;     // the toolkit handler of one window, defined in file_manager.cpp (satoru)
-namespace kui { class AppHandler; class Window; class Canvas; }   // src/kui/kui.h (satoru)
+struct FMInst;   // one per Files window, defined in file_manager.cpp
+class FMApp;     // the toolkit handler of one window, defined in file_manager.cpp
+namespace kui { class AppHandler; class Window; class Canvas; }   // src/kui/kui.h
 
 class FileManagerApp {
 public:
@@ -69,11 +69,12 @@ public:
     static void NotifyFilesystemChanged(const char* path);
     static int  win_id;
 
-    // window callbacks, called by FMApp (the kui handler) with the window's state selected (satoru)
+    // window callbacks, called by FMApp (the kui handler) with the window's state selected
     static void Render(kui::Window& win, kui::Canvas& c);
-    static bool Input(kui::Window& win, int mx, int my, bool clicked, int key);   // key: ascii or a kui::Key, -4 = right click (satoru)
-    static void Scroll(int dz);   // mouse-wheel scroll of the active pane (satoru)
-    static kui::AppHandler* Make(const char* nav);   // new window state in a free slot, nullptr when full (satoru)
+    static bool Input(kui::Window& win, int mx, int my, bool clicked, int key);   // key: ascii or a kui::Key, -4 = right click
+    static void Scroll(int dz);   // mouse-wheel scroll of the active pane
+    static void ScrollRows(int rows);   // up is positive
+    static kui::AppHandler* Make(const char* nav);   // new window state in a free slot, nullptr when full
 
     // trash subsystem
     static void EnsureTrashDir();
@@ -91,12 +92,12 @@ public:
 private:
     // per-window state (tabs, panes, menus, rename) lives in an FMInst defined in
     // file_manager.cpp; Select() points cur at the one a callback is for. the
-    // clipboard and the recent list below are shared by all windows. (satoru)
+    // clipboard and the recent list below are shared by all windows.
     static FMInst* cur;
     friend class FMApp;
 
     // clipboard
-    // clipboard: one or more items, so cut/copy of a multi selection works (satoru)
+    // clipboard: one or more items, so cut/copy of a multi selection works
     static char clipboard_paths[FM_CLIP_MAX][FM_MAX_PATH];
     static char clipboard_names[FM_CLIP_MAX][FM_NAME_MAX];
     static int  clipboard_count;
@@ -125,7 +126,7 @@ private:
     static void      CreateFolderPane(int pane);
     static void      CreateFilePane(int pane);
     static void      CopyEntryPane(int pane, int idx, bool cut);
-    static void      CopySelection(int pane, int idx, bool cut);   // multi-item clip fill (satoru)
+    static void      CopySelection(int pane, int idx, bool cut);   // multi-item clip fill
     static void      PastePane(int pane);
     static void      StartTrashSelection(int pane);
     static void      StartRestore(const char* path);
@@ -144,14 +145,14 @@ private:
     static void RenderFileColumns(int pane, int x, int y, int w, int h);
     static void RenderStatusBar(int x, int y, int w);
     static void RenderEntryIcon(int x, int y, int sz, FMEntry* e);
-    static bool DrawEntryIcon(int pane, int idx, int x, int y, int sz);   // image thumb or glyph (satoru)
+    static bool DrawEntryIcon(int pane, int idx, int x, int y, int sz);   // image thumb or glyph
     static void RenderContextMenu(int ox, int oy);
     static void RenderSortMenu(int ox, int oy);
     static void RenderProperties(int cx, int cy, int cw, int ch);
     static void RenderOpenWith(int cx, int cy, int cw, int ch);
     static void RenderProgress(int cx, int cy, int cw, int ch);
 
-    // multi selection (satoru)
+    // multi selection
     static bool HasSel(int pane, int idx);
     static int  SelCount(int pane);
     static void SelClear(int pane);

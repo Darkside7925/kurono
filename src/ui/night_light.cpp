@@ -13,7 +13,7 @@ int  g_strength = 70;
 bool g_sched = false;
 int  g_from = 20 * 60;
 int  g_to = 7 * 60;
-int  g_last_in = -1;          // schedule window state seen by the last tick (satoru)
+int  g_last_in = -1;          // schedule window state seen by the last tick
 uint32_t g_last_check = 0;
 bool g_inited = false;
 
@@ -26,7 +26,7 @@ bool in_window() {
     int m = (int)dt.h * 60 + (int)dt.m;
     if (g_from == g_to) return false;
     if (g_from < g_to) return m >= g_from && m < g_to;
-    return m >= g_from || m < g_to;   // across midnight (satoru)
+    return m >= g_from || m < g_to;   // across midnight
 }
 
 void save_on() {
@@ -85,6 +85,13 @@ void SetSchedule(bool on) {
     UIConfig::Save();
 }
 
+void SetRange(int from, int to) {
+    g_from = clampi(from, 0, 24 * 60 - 1);
+    g_to = clampi(to, 0, 24 * 60 - 1);
+    UIConfig::SetInt("display.night_from", g_from, true);
+    UIConfig::SetInt("display.night_to", g_to, true);
+    if (g_sched) SetSchedule(true); else UIConfig::Save();
+}
 int FromMinutes() { return g_from; }
 int ToMinutes() { return g_to; }
 
@@ -103,10 +110,10 @@ void Tick() {
             SerialLogger::Log(g_on ? "[nightlight] schedule: on\r\n" : "[nightlight] schedule: off\r\n");
         }
     }
-    // an idle desktop may sleep its loop; come back for the next check. (satoru)
+    // an idle desktop may sleep its loop; come back for the next check.
     Graphics::RequestFrameAt(now + 30000u);
 }
 
 }  // namespace NightLight
 
-// end (satoru)
+// end of file.

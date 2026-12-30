@@ -1,23 +1,17 @@
 //  kurono os - virtual machine monitor implementation
 //  intel vt-x / amd-v detection, vmcs/vmcb setup, vmx lifecycle
 #include "vmm.h"
-#include "../kernel/kimage.h"   // heap direct-map pointers -> phys (satoru)
+#include "hypervisor.h"   // boot flags
+#include "hvcalls.h"      // under kurono.hyper=1
+#include "../kernel/kimage.h"   // heap direct-map pointers -> phys
 #include "../drivers/serial.h"
 #include "../kernel/heap.h"
 #include "../proc/smp.h"
 
-// global: pointer to current vcpu's register save area for vm-exit handler.
-// set by runvcpu before vm entry so the inline vm-exit handler can save
-// guest gprs without needing a register to hold the pointer.
-// must be extern "c" so the inline asm 'movabs $g_vmx_guest_regs' finds
-// the unmangled symbol name, and non-static so the linker can resolve it.
-// guest x87/sse state. vm entry and exit do not switch it, and every host
-// function that runs between exits (memcpy, the scheduler's fxrstor on a
-// switch) clobbers xmm registers, so linux userspace in the guest saw its
-// vector registers change under it. the entry asm fxrstors this image right
-// before vmresume and fxsaves it right after the exit; the host image is
-// saved and restored around that. (satoru)
-extern "C" { alignas(16) uint8_t g_vmx_guest_fx[512]; }     // power-on image: the template each vcpu copies (satoru)
+// g_vmx_guest_regs points at the current vcpu's saved gprs for the exit handler; it must
+// have C linkage and external scope so the asm can reference it. the guest x87/sse state is also
+// saved: entry fxrstors it before vmresume and fxsaves it after exit, around the host image.
+extern "C" { alignas(16) uint8_t g_vmx_guest_fx[512]; }     // power-on image: the template each vcpu copies
 void VMM::ResetGuestFPU() {
     for (int i = 0; i < 512; i++) g_vmx_guest_fx[i] = 0;
     *(uint16_t*)(g_vmx_guest_fx + 0) = 0x037F;      // fcw: all exceptions masked
@@ -26,7 +20,7 @@ void VMM::ResetGuestFPU() {
 }
 
 // same for amd svm - must be extern "c" for movabs in inline asm
-extern "C" uint64_t* volatile g_svm_guest_regs = nullptr;
+extern "C" { uint64_t* volatile g_svm_guest_regs = nullptr; }
 
 // vm-exit return stub - kept for amd-v and as a fallback.
 // intel vt-x now uses an inline asm label for host_rip instead.
@@ -55,11 +49,11 @@ static void FreeAligned(void* aligned) {
 VirtType VMM::virt_type       = VIRT_NONE;
 bool     VMM::initialized     = false;
 bool     VMM::vmx_on          = false;
-// vmx root mode is per logical processor: every cpu that runs a vcpu does its own vmxon (satoru)
+// vmx root mode is per logical processor: every cpu that runs a vcpu does its own vmxon
 static bool g_vmx_cpu[SMP_MAX_CPUS];
-static vCPU* g_cur_vcpu[SMP_MAX_CPUS];             // the vcpu last entered on each cpu (satoru)
+static vCPU* g_cur_vcpu[SMP_MAX_CPUS];             // the vcpu last entered on each cpu
 static inline uint32_t vcpu_cpu() { uint32_t i = SMP::CpuIndex(); return i < SMP_MAX_CPUS ? i : 0; }
-static inline bool vmx_here() { return g_vmx_cpu[vcpu_cpu()]; }
+static inline bool vmx_here() { return HvCalls::On() || g_vmx_cpu[vcpu_cpu()]; }
 static inline void vmx_set(bool on) { g_vmx_cpu[vcpu_cpu()] = on; }
 vCPU* VMM::Current() { return g_cur_vcpu[vcpu_cpu()]; }
 void VMM::SetCurrent(vCPU* c) { g_cur_vcpu[vcpu_cpu()] = c; }
@@ -122,6 +116,7 @@ static uint64_t ReadTRBase(uint16_t tr_selector) {
 }
 
 uint64_t VMM::ReadMSR(uint32_t msr) {
+    if (HvCalls::On() && msr >= 0x480 && msr <= 0x490) return HvCalls::Cap(msr);
     uint32_t lo, hi;
     asm volatile("rdmsr" : "=a"(lo), "=d"(hi) : "c"(msr));
     return ((uint64_t)hi << 32) | lo;
@@ -161,24 +156,17 @@ void VMM::WriteCR4(uint64_t val) {
 
 //  initialization & detection
 
-// safe msr read - returns false if the msr cannot be read (e.g. #gp).
-// under whpx, some amd msrs are not emulated on intel hosts and vice
-// versa, so a plain rdmsr would triple-fault the guest.  we install a
-// tiny #gp handler via the idt that sets a flag and skips the faulting
-// instruction.  this is only used during init/detection.
-//
-// implementation: we *cannot* easily install a temporary idt handler in
-// a bare-metal kernel that may not have its idt fully set up yet.
-// instead, when running under hyper-v (whpx), we use the hypervisor's
-// cpuid leaves to determine capabilities without touching unsafe msrs.
-// when not under a hypervisor, the msrs are real and safe to read.
+// safe msr read. returns false when the msr cannot be read (a general protection fault). under whpx
+// some amd msrs are not emulated on intel hosts, and a plain rdmsr would triple-fault the guest. this
+// is only used during init. under a hypervisor the cpuid leaves answer the question instead, so no
+// unsafe msr is read. outside a hypervisor the msrs are real and safe to read.
 
 bool VMM::SafeReadMSR(uint32_t msr, uint64_t& out) {
     // under whpx, only read msrs we know are emulated
     if (whpx_detected) {
-        // hyper-v emulates standard intel msrs
-        // amd msrs (0xc000xxxx) are not emulated on intel whpx hosts
-        // and will cause #gp → guest crash.
+        // hyper-v emulates the standard intel msrs. the amd msrs (0xc000xxxx) are not emulated
+        // on intel whpx hosts, and reading one raises a general protection fault, which crashes
+        // the guest.
         if (msr >= 0xC0000000 && msr != 0xC0000080) {
             // 0xc0000080 = ia32_efer - universally emulated
             // all other 0xcxxxxxxx msrs (vm_cr, vm_hsave_pa, etc.) are
@@ -238,12 +226,12 @@ void VMM::DetectHypervisor() {
     SerialLogger::LogHex(edx);
     SerialLogger::Log("\r\n");
 
-    // detection methods (in priority order):
-    //   1. vendor string starts with "micr" (standard hyper-v)
-    //   2. if vendor string is blank/garbled but max_hv_leaf >= 0x40000006
-    //      → only hyper-v reports that many leaves; qemu under whpx may
-    //        not pass through the vendor string correctly.
-    //   3. kvm max leaf is typically 0x40000001, tcg has no hv leaves.
+    // detection methods, in priority order:
+    // 1. the vendor string starts with "micr" (standard hyper-v).
+    // 2. the vendor string is blank or garbled but max_hv_leaf >= 0x40000006. only hyper-v
+    //    reports that many leaves, and qemu under whpx may not pass the vendor string through
+    //    correctly.
+    // 3. the kvm max leaf is typically 0x40000001, and tcg has no hv leaves.
 
     bool vendor_is_msft = (hv_vendor_string[0] == 'M' && hv_vendor_string[1] == 'i' &&
                            hv_vendor_string[2] == 'c' && hv_vendor_string[3] == 'r');
@@ -260,18 +248,10 @@ void VMM::DetectHypervisor() {
             SerialLogger::Log(" implies Hyper-V)\r\n");
         }
 
-        //
-        // hyper-v cpuid leaf 0x4000000a = hv_cpuid_nested_features
-        // if the hypervisor reports max leaf >= 0x4000000a, nested virt
-        // may be available.  we read that leaf and check for features.
-        //
-        // important: even with max_hv_leaf >= 0x4000000a, qemu's whpx
-        // accelerator does not implement nested svm/vmx.  the leaf might
-        // exist but contain zeros.  only real hyper-v vms with
-        // -exposevirtualizationextensions $true support actual nested virt.
-        //
-        // if the leaf is absent (max < 0x4000000a) or eax=0, nested virt
-        // is not supported and vmrun/vmlaunch will crash the vm.
+        // hyper-v cpuid leaf 0x4000000a holds the nested features. nested virt can only be used when
+        // that leaf is present and eax is not 0. qemu's whpx does not implement nested svm or vmx, and
+        // its leaf may hold zeros, so only real hyper-v vms with -exposevirtualizationextensions $true
+        // get it. without it, vmrun and vmlaunch crash the vm.
 
         if (max_hv_leaf >= 0x4000000A) {
             cpuid(0x4000000A, eax, ebx, ecx, edx);
@@ -285,9 +265,8 @@ void VMM::DetectHypervisor() {
             //   eax bit 0 = direct virtual flush (enlightened tlb)
             //   eax bit 2 = enlightened msr bitmap
             //   eax bit 3 = page fault handling
-            //   eax bit 18 = enlightened vmcs version (if non-zero → nested vmx)
-            //   the mere presence of non-zero bits means the l0 hypervisor
-            //   actively supports nested virt.
+            //   eax bit 18 = enlightened vmcs version (nested vmx when non-zero)
+            // any non-zero bit means the l0 hypervisor supports nested virt.
             if (eax != 0) {
                 whpx_nested_ok = true;
                 SerialLogger::Log("VMM: WHPX NESTED VIRT SUPPORTED - vmrun/vmlaunch safe\r\n");
@@ -462,14 +441,13 @@ void VMM::Init() {
         // amd svm path
         SerialLogger::Log("VMM: AMD-V (SVM) bit present in CPUID\r\n");
 
-        // under whpx, qemu -cpu qemu64,+svm exposes svm in cpuid but:
-        //   1. amd msrs (vm_cr, vm_hsave_pa) may not be emulated → #gp
-        //   2. even if efer.svme writes succeed, `vmrun` causes vp exit
-        //      code 4 unless the host hyper-v actually supports nested virt
-        //      (leaf 0x4000000a). qemu's whpx does not implement nested virt.
-        //
-        // we detect svm as present (for reporting), but only mark it
-        // usable if nested virt is confirmed via hyper-v cpuid.
+        // under whpx, qemu -cpu qemu64,+svm shows svm in cpuid, but:
+        // 1. the amd msrs (vm_cr, vm_hsave_pa) may not be emulated, and touching them raises a
+        //    general protection fault.
+        // 2. even when efer.svme writes succeed, vmrun causes a vp exit with code 4 unless the
+        //    host hyper-v supports nested virt (leaf 0x4000000a). qemu's whpx does not.
+        // svm is reported as present, but it is only marked usable when hyper-v cpuid confirms
+        // nested virt.
         if (whpx_detected) {
             SerialLogger::Log("VMM: WHPX + SVM - skipping VM_CR MSR check\r\n");
             if (whpx_nested_ok) {
@@ -508,10 +486,12 @@ void VMM::Init() {
         // cpuid bits but still support nested virt via enlightenments.
         if (whpx_detected && DetectWHPXNestedVirt()) {
             SerialLogger::Log("VMM: WHPX nested virt available via enlightenments\r\n");
-            // hyper-v on intel → use vt-x as the interface
+            // hyper-v on intel: use vt-x as the interface.
             virt_type = VIRT_INTEL_VTX;
         }
     }
+
+    if (HvCalls::Init()) virt_type = VIRT_INTEL_VTX;     // cpuid hides vt-x from kurono, its guests run all the same
 
     SerialLogger::Log("VMM: Initialization complete - type=");
     SerialLogger::Log(virt_type == VIRT_INTEL_VTX ? "VT-x" :
@@ -522,21 +502,37 @@ void VMM::Init() {
 }
 
 bool VMM::IsSupported() { return virt_type != VIRT_NONE; }
+
+static bool g_allow_svm = false;   // kurono.vm.svm=1
+void VMM::AllowSVM(bool on) { g_allow_svm = on; }
+bool VMM::GuestsAllowed() { return virt_type == VIRT_INTEL_VTX || (virt_type == VIRT_AMD_SVM && g_allow_svm); }
 bool VMM::IsNested() { return nested; }
 uint32_t VMM::GetLastVMInstructionError() { return last_vm_instr_error; }
 uint64_t VMM::GetLastVMEntryGuestRip() { return last_vm_entry_guest_rip; }
 
-// vmx does not save or load these on entry/exit (sdm vol 3c 27.3 / 28.5 only
-// cover efer, pat, debugctl, sysenter, fs/gs base). the host kernel keeps its
-// per-cpu pointer in kernel_gs_base and its syscall entry in lstar, so the
-// guest values are swapped in around vmlaunch/vmresume by hand (satoru)
-static const uint32_t g_switched_msr_ids[5] = {
-    0xC0000102, 0xC0000081, 0xC0000082, 0xC0000083, 0xC0000084
+// vmx does not switch these msrs on entry and exit: efer, pat, debugctl, sysenter, fs/gs base,
+// tsc_aux on a cpu with rdtscp. swap them by hand around vmlaunch and vmresume. tsc_aux matters
+// because each guest ap reads it as its cpu index.
+static const uint32_t g_switched_msr_ids[6] = {
+    0xC0000102, 0xC0000081, 0xC0000082, 0xC0000083, 0xC0000084, 0xC0000103
 };
-static uint64_t g_guest_switched_dummy[5] = { 0, 0, 0, 0, 0 };   // before any vcpu ran (satoru)
+static uint64_t g_guest_switched_dummy[6] = { 0, 0, 0, 0, 0, 0 };   // before any vcpu ran
+static int sw_msr_count() {
+    static int n = 0;
+    if (!n) {
+        uint32_t a, b, c, d;
+        asm volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(0x80000000u), "c"(0));
+        n = 5;
+        if (a >= 0x80000001u) {
+            asm volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(0x80000001u), "c"(0));
+            if (d & (1u << 27)) n = 6;
+        }
+    }
+    return n;
+}
 
 uint64_t* VMM::GuestSwitchedMSR(uint32_t msr) {
-    for (int i = 0; i < 5; i++) {
+    for (int i = 0; i < sw_msr_count(); i++) {
         if (g_switched_msr_ids[i] == msr) { vCPU* c = Current(); return c ? &c->sw_msr[i] : &g_guest_switched_dummy[i]; }
     }
     return nullptr;
@@ -559,7 +555,7 @@ static void LogCtl(const char* name, uint32_t field, uint32_t msr) {
     SerialLogger::Log("\r\n");
 }
 
-// dump every control the sdm 26.2.1 checks so an error 7 names its field (satoru)
+// dump every control the sdm 26.2.1 checks so an error 7 names its field
 void VMM::DumpVMXControlDiag() {
     uint64_t basic = 0;
     SafeReadMSR(MSR_IA32_VMX_BASIC, basic);
@@ -723,6 +719,7 @@ bool VMM::VMXOn() {
     return true;
 }
 
+uint32_t VMM::CpusIn() { uint32_t n = 0; for (bool b : g_vmx_cpu) n += b; return n; }
 void VMM::VMXOff() {
     if (!vmx_here()) return;
     asm volatile("vmxoff" ::: "cc");
@@ -738,6 +735,7 @@ void VMM::VMXOff() {
 
 bool VMM::VMClear(VMCSRegion* region) {
     if (!vmx_here() || !region) return false;
+    if (HvCalls::On()) return HvCalls::Put(region);
     uint64_t phys = KernelPhysOf(region);
     uint8_t error = 0;
     asm volatile(
@@ -752,6 +750,7 @@ bool VMM::VMClear(VMCSRegion* region) {
 
 bool VMM::VMPtrLoad(VMCSRegion* region) {
     if (!vmx_here() || !region) return false;
+    if (HvCalls::On()) { HvCalls::Current(region); return true; }
     uint64_t phys = KernelPhysOf(region);
     uint8_t error = 0;
     asm volatile(
@@ -765,6 +764,7 @@ bool VMM::VMPtrLoad(VMCSRegion* region) {
 }
 
 void VMM::VMWrite(uint32_t field, uint64_t value) {
+    if (HvCalls::On()) { HvCalls::Write(field, value); return; }
     if (virt_type != VIRT_INTEL_VTX || !vmx_here()) {
         static bool warned = false;
         if (!warned) {
@@ -779,7 +779,9 @@ void VMM::VMWrite(uint32_t field, uint64_t value) {
     asm volatile("vmwrite %1, %0" : : "r"(f64), "rm"(value) : "cc");
 }
 
-uint64_t VMM::VMRead(uint32_t field) {
+uint64_t VMM::VMRead(uint32_t field, bool* ok) {
+    if (ok) *ok = true;
+    if (HvCalls::On()) { uint64_t v = 0; const bool r = HvCalls::Read(field, &v); if (ok) *ok = r; return v; }
     if (virt_type != VIRT_INTEL_VTX || !vmx_here()) {
         static bool warned = false;
         if (!warned) {
@@ -787,6 +789,7 @@ uint64_t VMM::VMRead(uint32_t field) {
             SerialLogger::Log("VMM: VMRead skipped - VMX not active\r\n");
         }
         (void)field;
+        if (ok) *ok = false;
         return 0;
     }
     uint64_t value = 0;
@@ -1015,6 +1018,8 @@ vCPU* VMM::CreateVCPU() {
     cpu->dr[6] = 0xFFFF0FF0ULL; cpu->dr[7] = 0x400ULL;
     cpu->type = virt_type;
     cpu->launched = false;
+    cpu->last_cpu = 0xFFFFFFFFu;
+    cpu->cr2 = 0;                  // the heap block is not zeroed
 
     if (virt_type == VIRT_INTEL_VTX) {
         cpu->vmcs = (VMCSRegion*)AllocAligned(4096, 4096);
@@ -1035,17 +1040,23 @@ vCPU* VMM::CreateVCPU() {
     return cpu;
 }
 
-void VMM::DestroyVCPU(vCPU* cpu) {
-    if (!cpu) return;
+bool VMM::DestroyVCPU(vCPU* cpu) {
+    if (!cpu) return true;
     if (cpu->vmcs) {
-        if (vmx_here()) VMClear(cpu->vmcs);
+        if (HvCalls::On()) {
+            // the hypervisor owns the real cpu and its state page: keep the memory until it agrees.
+            if (!VMClear(cpu->vmcs)) { SerialLogger::Log("VMM: a guest cpu does not come out, memory kept\r\n"); return false; }
+            if (!HvCalls::CpuGone(cpu->vmcs)) { SerialLogger::Log("VMM: a guest cpu is still there, memory kept\r\n"); return false; }
+        } else if (vmx_here()) VMClear(cpu->vmcs);
         FreeAligned(cpu->vmcs);
     }
     if (cpu->vmcb) FreeAligned(cpu->vmcb);
     if (cpu->fx) FreeAligned(cpu->fx);
+    if (cpu->xs) FreeAligned(cpu->xs);
     for (int i = 0; i < SMP_MAX_CPUS; i++) if (g_cur_vcpu[i] == cpu) g_cur_vcpu[i] = nullptr;
     vcpu_count--;
     KernelHeap::Free(cpu);
+    return true;
 }
 
 bool VMM::SetupVCPU(vCPU* cpu) {
@@ -1083,31 +1094,47 @@ int VMM::RunVCPU(vCPU* cpu) {
     if (cpu->type == VIRT_INTEL_VTX) {
         // load vmcs
         if (!VMPtrLoad(cpu->vmcs)) return -1;
+        if (HvCalls::On()) {                // the fpu images as below, everything else is the hypervisor's
+            alignas(16) uint8_t own_fx[512];
+            uint64_t fl;
+            asm volatile("pushfq; popq %0; cli" : "=r"(fl) : : "memory");
+            SetCurrent(cpu);
+            asm volatile("fxsave64 %0" : "=m"(own_fx) : : "memory");
+            const int er = EnterLoaded(cpu);
+            asm volatile("fxrstor64 %0" : : "m"(own_fx) : "memory");
+            asm volatile("pushq %0; popfq" : : "r"(fl) : "memory", "cc");
+            if (!(fl & 0x200) && er == 1) asm volatile("sti; nop; cli" : : : "memory");
+            return er;
+        }
 
         uint64_t launch_val = cpu->launched ? 0 : 1;  // 1 = vmlaunch, 0 = vmresume
         uint64_t* regs = cpu->regs;
         uint64_t result;
 
-        // a vm exit loads rflags=0x2 (sdm 28.5.3), so the old code came back
-        // with interrupts off for good. keep them off across the msr swap and
-        // restore the caller's if afterwards; a host irq that caused an
-        // external-interrupt exit is taken right at the popf (satoru)
+        // a vm exit loads rflags=0x2 (sdm 28.5.3), so keep interrupts off across the msr swap
+        // and restore the caller's if afterwards; a host irq that caused an external-interrupt
+        // exit is taken right at the popf.
         uint64_t host_flags;
         asm volatile("pushfq; popq %0; cli" : "=r"(host_flags) : : "memory");
-        uint64_t host_msr[5];
+        uint64_t host_msr[6];
+        const int nsw = sw_msr_count();
         SetCurrent(cpu);
-        for (int i = 0; i < 5; i++) {
+        // cr2 is not in the vmcs: without this the guest runs on whatever the last host page
+        // fault left there, and a host fault between two entries replaces the address its own
+        // fault handler has not read yet
+        asm volatile("mov %0, %%cr2" : : "r"(cpu->cr2) : "memory");
+        for (int i = 0; i < nsw; i++) {
             host_msr[i] = ReadMSR(g_switched_msr_ids[i]);
             WriteMSR(g_switched_msr_ids[i], cpu->sw_msr[i]);
         }
 
         // the vm-exit handler (label 3 in the inline asm below) finds regs[] and the guest
         // fx image through this block, which sits on the host stack: no globals, so
-        // several cpus can run vcpus at once (satoru)
+        // several cpus can run vcpus at once
         alignas(16) uint8_t host_fx[512];
         cpu->ctx[0] = (uint64_t)regs; cpu->ctx[1] = (uint64_t)cpu->fx;
         uint64_t* ctxp = cpu->ctx;       // heap, not a stack local: gcc would hand the asm %rsp itself
-        asm volatile("fxsave %0" : "=m"(host_fx) : : "memory"); // (satoru)
+        asm volatile("fxsave %0" : "=m"(host_fx) : : "memory");
 
         // register layout in regs[] - intel standard (modrm) ordering:
         //   0=rax, 1=rcx, 2=rdx, 3=rbx, 4=(rsp - in vmcs), 5=rbp,
@@ -1139,7 +1166,7 @@ int VMM::RunVCPU(vCPU* cpu) {
             // register holding %[regs].
             "test %[launch], %[launch]\n\t"
 
-            // guest fpu/sse in place last, so no host code runs on it (satoru)
+            // guest fpu/sse in place last, so no host code runs on it
             "mov (%%rsp), %%rax\n\t"
             "mov 8(%%rax), %%rax\n\t"
             "fxrstor (%%rax)\n\t"
@@ -1166,7 +1193,7 @@ int VMM::RunVCPU(vCPU* cpu) {
             "mov 120(%%rax),%%r15\n\t"      // regs[15] = r15
             "mov 0(%%rax),  %%rax\n\t"      // regs[0]  = rax (must be last)
 
-            "jz 1f\n\t"                     // zf=1 → launch==0 → vmresume
+            "jz 1f\n\t"                     // zf=1 means launch==0, so vmresume is used.
             "vmlaunch\n\t"
             "jmp 2f\n\t"                    // vmlaunch failed
             "1:\n\t"
@@ -1208,7 +1235,7 @@ int VMM::RunVCPU(vCPU* cpu) {
             // recover guest rax from the stack and save it
             "pop %%rcx\n\t"                 // guest rax
             "mov %%rcx, 0(%%rax)\n\t"       // regs[0]  = rax
-            "mov (%%rsp), %%rax\n\t"             // guest fpu/sse out (satoru)
+            "mov (%%rsp), %%rax\n\t"             // guest fpu/sse out
             "mov 8(%%rax), %%rcx\n\t"
             "fxsave (%%rcx)\n\t"
 
@@ -1226,15 +1253,16 @@ int VMM::RunVCPU(vCPU* cpu) {
 
             // early-clobber: without '&' gcc put [launch] in rax, which the
             // asm overwrites with the host_rip label before the test, so
-            // every entry was a vmlaunch and the second one failed (satoru)
+            // every entry was a vmlaunch and the second one failed
             : "=&a"(result)
             : [regs] "r"(regs), [launch] "r"(launch_val), [ctx] "r"(ctxp)
             : "rcx", "rdx", "rdi", "rsi",
               "r8", "r9", "r10", "r11", "cc", "memory"
         );
 
-        asm volatile("fxrstor %0" : : "m"(host_fx) : "memory"); // (satoru)
-        for (int i = 0; i < 5; i++) {
+        asm volatile("mov %%cr2, %0" : "=r"(cpu->cr2));          // interrupts are still off
+        asm volatile("fxrstor %0" : : "m"(host_fx) : "memory");
+        for (int i = 0; i < nsw; i++) {
             cpu->sw_msr[i] = ReadMSR(g_switched_msr_ids[i]);
             WriteMSR(g_switched_msr_ids[i], host_msr[i]);
         }
@@ -1242,7 +1270,7 @@ int VMM::RunVCPU(vCPU* cpu) {
         // a caller running with interrupts off (the kurono.cli=1 boot shell runs
         // before the scheduler, with if=0) never takes the host interrupt that
         // caused an external-interrupt exit, so every following entry exited at
-        // once: the "interrupt storm". give it a one-instruction window. (satoru)
+        // once: the "interrupt storm". give it a one-instruction window.
         if (result == 0 && !(host_flags & 0x200) && (VMRead(VMCS_EXIT_REASON) & 0xFFFF) == 1)
             asm volatile("sti; nop; cli" : : : "memory");
 
@@ -1271,7 +1299,7 @@ int VMM::RunVCPU(vCPU* cpu) {
         cpu->exit_qualification = VMRead(VMCS_EXIT_QUALIFICATION);
 
         // an exit in the middle of event delivery (idt-vectoring info valid,
-        // sdm 28.2.4) must have that event re-injected or it is lost (satoru)
+        // sdm 28.2.4) must have that event re-injected or it is lost
         {
             uint32_t vinfo = (uint32_t)VMRead(0x4408);
             if (vinfo & (1u << 31)) {
@@ -1284,8 +1312,8 @@ int VMM::RunVCPU(vCPU* cpu) {
         }
 
         if (cpu->exit_reason & 0x80000000u) {
-            // vm-entry failure while loading guest state (sdm 26.8): the
-            // caller sees a negative value and used to stop silently (satoru)
+            // vm-entry failure while loading guest state (sdm 26.8). the caller sees a negative
+            // value, and a caller that ignores it stops silently.
             last_vm_instr_error = cpu->exit_reason;
             SerialLogger::Log("VMM: VM entry failed on guest state, exit_reason=0x");
             SerialLogger::LogHex(cpu->exit_reason);
@@ -1392,6 +1420,219 @@ int VMM::RunVCPU(vCPU* cpu) {
     return -1;
 }
 
+// vcpus on schedulable threads
+//
+// RunVCPU above swaps six msrs and both fpu images around every single entry and writes the host
+// rsp and rip again each time. a vcpu thread stays in the kernel for many entries, so all of that
+// moves into LoadHere / PutHere and an entry is the registers, the fpu image and tsc_aux.
+extern "C" int  vmx_enter_asm(uint64_t* regs, uint8_t* fx, uint64_t launch, uint64_t* host_rsp);
+extern "C" void vmx_exit_stub();
+__asm__(
+    ".text\n.balign 16\n.globl vmx_enter_asm\nvmx_enter_asm:\n"
+    "  push %rbx\n  push %rbp\n  push %r12\n  push %r13\n  push %r14\n  push %r15\n"
+    "  push %rdi\n  push %rsi\n"                       // 8(%rsp) = regs, (%rsp) = fx
+    "  cmp %rsp, (%rcx)\n  je 1f\n"
+    "  mov %rsp, (%rcx)\n  mov $0x6C14, %eax\n  vmwrite %rsp, %rax\n"
+    "1:\n"
+    "  test %rdx, %rdx\n"                              // zf: resume. nothing below touches flags
+    "  fxrstor64 (%rsi)\n"
+    "  mov %rdi, %rax\n"
+    "  mov 8(%rax), %rcx\n  mov 16(%rax), %rdx\n  mov 24(%rax), %rbx\n  mov 40(%rax), %rbp\n"
+    "  mov 48(%rax), %rsi\n  mov 56(%rax), %rdi\n  mov 64(%rax), %r8\n  mov 72(%rax), %r9\n"
+    "  mov 80(%rax), %r10\n  mov 88(%rax), %r11\n  mov 96(%rax), %r12\n  mov 104(%rax), %r13\n"
+    "  mov 112(%rax), %r14\n  mov 120(%rax), %r15\n  mov 0(%rax), %rax\n"
+    "  jnz 2f\n  vmresume\n  jmp 3f\n2:\n  vmlaunch\n3:\n"
+    "  mov $1, %eax\n  jmp 4f\n"                       // never got in
+    ".globl vmx_exit_stub\nvmx_exit_stub:\n"
+    "  push %rax\n  mov 16(%rsp), %rax\n"
+    "  mov %rcx, 8(%rax)\n  mov %rdx, 16(%rax)\n  mov %rbx, 24(%rax)\n  mov %rbp, 40(%rax)\n"
+    "  mov %rsi, 48(%rax)\n  mov %rdi, 56(%rax)\n  mov %r8, 64(%rax)\n  mov %r9, 72(%rax)\n"
+    "  mov %r10, 80(%rax)\n  mov %r11, 88(%rax)\n  mov %r12, 96(%rax)\n  mov %r13, 104(%rax)\n"
+    "  mov %r14, 112(%rax)\n  mov %r15, 120(%rax)\n"
+    "  pop %rcx\n  mov %rcx, 0(%rax)\n"
+    "  mov (%rsp), %rcx\n  fxsave64 (%rcx)\n"
+    "  xor %eax, %eax\n"
+    "4:\n"
+    "  add $16, %rsp\n"
+    "  pop %r15\n  pop %r14\n  pop %r13\n  pop %r12\n  pop %rbp\n  pop %rbx\n  ret\n"
+);
+
+static int g_vpid_ok = -1;
+bool VMM::HasVpid() {
+    if (g_vpid_ok < 0) {
+        uint64_t c2 = 0, cap = 0;
+        SafeReadMSR(MSR_IA32_VMX_PROCBASED_CTLS2, c2);
+        SafeReadMSR(0x48C, cap);                                   // ept_vpid_cap: invvpid + single context
+        g_vpid_ok = ((c2 >> 32) & PROC2_ENABLE_VPID) && ((cap >> 32) & 1) && ((cap >> 41) & 1) ? 1 : 0;
+    }
+    return g_vpid_ok > 0;
+}
+
+void VMM::FlushVpid(vCPU* cpu) {
+    if (!cpu->vpid) return;
+    if (HvCalls::On()) { HvCalls::Forget(cpu->vmcs); return; }
+    struct { uint64_t vpid, addr; } d = { cpu->vpid, 0 };
+    asm volatile("invvpid %0, %1" : : "m"(d), "r"((uint64_t)1) : "cc", "memory");
+}
+
+// avx for a guest on vcpu threads. the kernel and the native programs run without xsave, so xcr0 and
+// cr4.osxsave are the guest's from LoadHere to PutHere and the upper halves of its vector registers
+// simply stay in the cpu between two entries: the kernel only has old style sse code, which leaves
+// them alone. the lower halves are in the fxsave image that every entry swaps.
+static int g_avx_ok = -1;
+bool VMM::AvxOk() {
+    if (g_avx_ok < 0) {
+        uint32_t a, b, c, d;
+        asm volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(1), "c"(0));
+        g_avx_ok = (c & (1u << 26)) && (c & (1u << 28)) && !Hypervisor::HasFlag("kurono.vm.avx=0") ? 1 : 0;
+        if (g_avx_ok) {
+            asm volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(0xD), "c"(0));
+            if ((a & 7) != 7) g_avx_ok = 0;
+        }
+    }
+    return g_avx_ok > 0;
+}
+void VMM::ResetXs(vCPU* cpu) {
+    if (!cpu || !cpu->xs) return;
+    for (int i = 0; i < 832; i++) cpu->xs[i] = 0;
+    cpu->xcr0 = HvCalls::On() ? 3 : 1;      // x87; ring -1 needs sse state on under the hypervisor
+}
+void VMM::GiveAvx(vCPU* cpu) {
+    if (!cpu || cpu->type != VIRT_INTEL_VTX || !AvxOk()) return;
+    if (!cpu->xs) cpu->xs = (uint8_t*)AllocAligned(832, 64);
+    ResetXs(cpu);
+}
+static uint64_t g_hw_xcr0[SMP_MAX_CPUS];               // what each cpu has now, 0 = not asked yet
+static void set_xcr0(uint64_t v) {                      // cr4.osxsave is on
+    uint64_t& hw = g_hw_xcr0[vcpu_cpu()];
+    if (!hw) { uint32_t a, d; asm volatile("xgetbv" : "=a"(a), "=d"(d) : "c"(0)); hw = ((uint64_t)d << 32) | a; }
+    if (hw == v) return;
+    asm volatile("xsetbv" : : "c"(0), "a"((uint32_t)v), "d"((uint32_t)(v >> 32)));
+    hw = v;
+}
+bool VMM::GuestXsetbv(vCPU* cpu, uint64_t v) {
+    // xcr0 = 1 is legal (x87 only). ring -1 turns sse state on around its own sse code
+    // (hv_draw.cpp Aside), so it is no reason to refuse it here.
+    if (!cpu->xs || !cpu->loaded || !(v & 1) || (v & ~7ull) || ((v & 4) && !(v & 2))) return false;
+    cpu->xcr0 = v;
+    set_xcr0(v);
+    return true;
+}
+
+bool VMM::LoadHere(vCPU* cpu) {
+    if (!cpu || cpu->loaded) return false;
+    if (!vmx_here() && !VMXOn()) return false;
+    if (!VMPtrLoad(cpu->vmcs)) return false;
+    if (cpu->xs) {                                                 // before the host cr4 goes into the vmcs
+        const uint64_t cr4 = ReadCR4();
+        cpu->host_osx = (cr4 >> 18) & 1;
+        if (!cpu->host_osx) WriteCR4(cr4 | (1ull << 18));
+        set_xcr0(cpu->xcr0);
+        if (cpu->xcr0 & 4) asm volatile("xrstor64 %0" : : "m"(*(const uint8_t (*)[832])cpu->xs), "a"(4), "d"(0));
+    }
+    if (HvCalls::On()) { SetCurrent(cpu); return cpu->loaded = true; }     // msrs, host state and translations: switched below
+    SetupVMCSHostState(cpu);
+    VMWrite(VMCS_HOST_RIP, (uint64_t)(uintptr_t)&vmx_exit_stub);
+    cpu->host_rsp = 0;
+    const int n = sw_msr_count();
+    for (int i = 0; i < 5; i++) { cpu->host_sw[i] = ReadMSR(g_switched_msr_ids[i]); WriteMSR(g_switched_msr_ids[i], cpu->sw_msr[i]); }
+    cpu->host_sw[5] = n > 5 ? ReadMSR(g_switched_msr_ids[5]) : 0;
+    SetCurrent(cpu);
+    const uint32_t here = vcpu_cpu();
+    if (cpu->last_cpu != here) FlushVpid(cpu);                     // stale entries of an earlier visit
+    cpu->last_cpu = here;
+    cpu->loaded = true;
+    return true;
+}
+
+void VMM::PutHere(vCPU* cpu) {
+    if (!cpu || !cpu->loaded) return;
+    // the guest changes kernel_gs_base with swapgs, no exit: read all of them back
+    if (!HvCalls::On()) for (int i = 0; i < 5; i++) { cpu->sw_msr[i] = ReadMSR(g_switched_msr_ids[i]); WriteMSR(g_switched_msr_ids[i], cpu->host_sw[i]); }
+    VMClear(cpu->vmcs);
+    if (cpu->xs) {
+        if (cpu->xcr0 & 4) {
+            asm volatile("xsave64 %0" : "+m"(*(uint8_t (*)[832])cpu->xs) : "a"(4), "d"(0));
+            asm volatile("vzeroupper");                            // nothing of the guest stays behind, and sse code runs at full speed
+        }
+        // xcr0 stays as it is: without cr4.osxsave nobody can use it
+        if (!cpu->host_osx) WriteCR4(ReadCR4() & ~(1ull << 18));
+    }
+    cpu->launched = false;
+    cpu->loaded = false;
+    SetCurrent(nullptr);
+}
+
+// what an exit leaves to do, the same for both ways in
+static bool event_back(vCPU* cpu) {
+    const uint32_t vinfo = (uint32_t)VMM::VMRead(0x4408);
+    if (!(vinfo & (1u << 31))) return false;
+    VMM::VMWrite(VMCS_ENTRY_INT_INFO, vinfo & ~(1u << 12));
+    if (vinfo & (1u << 11)) VMM::VMWrite(VMCS_ENTRY_EXCEPTION_ERROR, VMM::VMRead(0x440A));
+    const uint32_t t = (vinfo >> 8) & 7;
+    if (t == 4 || t == 5 || t == 6) VMM::VMWrite(VMCS_ENTRY_INSTR_LENGTH, VMM::VMRead(VMCS_EXIT_INSTR_LENGTH));
+    (void)cpu;
+    return true;
+}
+static int enter_calls(vCPU* cpu) {
+    const int bad = HvCalls::Run(cpu->vmcs, cpu->regs, cpu->fx, &cpu->cr2, cpu->sw_msr);
+    { uint32_t mx = 0x1F80; uint16_t cw = 0x37F; asm volatile("ldmxcsr %0; fnclex; fldcw %1" : : "m"(mx), "m"(cw)); }
+    if (bad) { cpu->exit_reason = 0xFFFFFFFF; return -1; }
+    cpu->launched = true;
+    bool ok = false;
+    cpu->exit_reason = (uint32_t)VMM::VMRead(VMCS_EXIT_REASON, &ok);
+    if (!ok) { SerialLogger::Log("VMM: the exit reason could not be read\r\n"); cpu->exit_reason = 0xFFFFFFFF; return -1; }
+    if ((cpu->exit_reason & 0xFFFF) == 0 || (cpu->exit_reason & 0xFFFF) > 7) cpu->exit_qualification = VMM::VMRead(VMCS_EXIT_QUALIFICATION);
+    if (cpu->exit_reason & 0x80000000u) {
+        SerialLogger::Log("VMM: vcpu entry failed on guest state, exit_reason=0x"); SerialLogger::LogHex(cpu->exit_reason); SerialLogger::Log("\r\n");
+        VMM::DumpVCPUState(cpu);
+        return -1;
+    }
+    // an event the hypervisor had no time to hand over is still in the entry field
+    cpu->inj_valid = event_back(cpu) || ((VMM::VMRead(VMCS_ENTRY_INT_INFO) >> 31) & 1);
+    return (int)cpu->exit_reason;
+}
+
+int VMM::EnterLoaded(vCPU* cpu) {
+    if (HvCalls::On()) return enter_calls(cpu);
+    const bool aux = sw_msr_count() > 5 && cpu->sw_msr[5] != cpu->host_sw[5];
+    uint64_t c2;
+    asm volatile("mov %%cr2, %0" : "=r"(c2));
+    if (c2 != cpu->cr2) asm volatile("mov %0, %%cr2" : : "r"(cpu->cr2) : "memory");
+    if (aux) WriteMSR(0xC0000103, cpu->sw_msr[5]);
+    const int bad = vmx_enter_asm(cpu->regs, cpu->fx, cpu->launched ? 0 : 1, &cpu->host_rsp);
+    // before anything asks which cpu this is: the fast path of that question reads tsc_aux
+    if (aux) WriteMSR(0xC0000103, cpu->host_sw[5]);
+    asm volatile("mov %%cr2, %0" : "=r"(cpu->cr2));
+    { uint32_t mx = 0x1F80; uint16_t cw = 0x37F; asm volatile("ldmxcsr %0; fnclex; fldcw %1" : : "m"(mx), "m"(cw)); }
+    if (bad) {
+        const uint64_t err = VMRead(VMCS_VM_INSTR_ERROR);
+        SerialLogger::Log("VMM: vcpu entry failed, error="); SerialLogger::LogDec((int)err);
+        SerialLogger::Log(" rip=0x"); SerialLogger::LogHex64(VMRead(VMCS_GUEST_RIP)); SerialLogger::Log("\r\n");
+        cpu->exit_reason = 0xFFFFFFFF;
+        return -1;
+    }
+    cpu->launched = true;
+    cpu->exit_reason = (uint32_t)VMRead(VMCS_EXIT_REASON);
+    if ((cpu->exit_reason & 0xFFFF) == 0 || (cpu->exit_reason & 0xFFFF) > 7) cpu->exit_qualification = VMRead(VMCS_EXIT_QUALIFICATION);
+    if (cpu->exit_reason & 0x80000000u) {
+        SerialLogger::Log("VMM: vcpu entry failed on guest state, exit_reason=0x"); SerialLogger::LogHex(cpu->exit_reason); SerialLogger::Log("\r\n");
+        DumpVCPUState(cpu);
+        return -1;
+    }
+    // an exit in the middle of event delivery puts that event back (sdm 28.2.4)
+    const uint32_t vinfo = (uint32_t)VMRead(0x4408);
+    cpu->inj_valid = false;
+    if (vinfo & (1u << 31)) {
+        VMWrite(VMCS_ENTRY_INT_INFO, vinfo & ~(1u << 12));
+        if (vinfo & (1u << 11)) VMWrite(VMCS_ENTRY_EXCEPTION_ERROR, VMRead(0x440A));
+        const uint32_t t = (vinfo >> 8) & 7;
+        if (t == 4 || t == 5 || t == 6) VMWrite(VMCS_ENTRY_INSTR_LENGTH, VMRead(VMCS_EXIT_INSTR_LENGTH));
+        cpu->inj_valid = true;
+    }
+    return (int)cpu->exit_reason;
+}
+
 //  vmcs setup (intel vt-x)
 
 void VMM::SetupVMCSControls(vCPU* cpu) {
@@ -1399,7 +1640,7 @@ void VMM::SetupVMCSControls(vCPU* cpu) {
 
     // sdm a.2: when ia32_vmx_basic bit 55 is set, the true_* msrs give the real
     // allowed-0 bits. the legacy msrs report cr3-load/store and invlpg exiting
-    // as must-be-1, which made every kpti cr3 switch a vm exit (satoru)
+    // as must-be-1, which made every kpti cr3 switch a vm exit
     uint64_t basic_msr = ReadMSR(MSR_IA32_VMX_BASIC);
     bool use_true = (basic_msr >> 55) & 1;
 
@@ -1431,7 +1672,7 @@ void VMM::SetupVMCSControls(vCPU* cpu) {
                                 | PROC2_UNRESTRICTED_GUEST;
         proc2_controls |= proc2_allowed0;
         proc2_controls &= proc2_allowed1;
-        // pause-loop exiting: a vcpu spinning on a lock another vcpu holds gives its turn up (satoru)
+        // pause-loop exiting: a vcpu spinning on a lock another vcpu holds gives its turn up
         if (proc2_allowed1 & (1u << 10)) {
             proc2_controls |= (1u << 10);
             VMWrite(0x4020, 128);      // ple gap
@@ -1446,7 +1687,7 @@ void VMM::SetupVMCSControls(vCPU* cpu) {
     uint32_t exit_allowed1 = (uint32_t)(exit_msr >> 32);
     uint32_t exit_controls = VM_EXIT_HOST_ADDR_SPACE_SIZE; // 64-bit host
     // without these the guest runs on the host efer (lme/nxe/sce set) and its
-    // own wrmsr efer goes nowhere, so the 64-bit switch in startup_32 breaks (satoru)
+    // own wrmsr efer goes nowhere, so the 64-bit switch in startup_32 breaks
     exit_controls |= VM_EXIT_SAVE_EFER | VM_EXIT_LOAD_EFER;
     exit_controls |= exit_allowed0;
     exit_controls &= exit_allowed1;
@@ -1456,14 +1697,14 @@ void VMM::SetupVMCSControls(vCPU* cpu) {
     uint64_t entry_msr = ReadMSR(use_true ? MSR_IA32_VMX_TRUE_ENTRY : MSR_IA32_VMX_ENTRY_CTLS);
     uint32_t entry_allowed0 = (uint32_t)(entry_msr & 0xFFFFFFFF);
     uint32_t entry_allowed1 = (uint32_t)(entry_msr >> 32);
-    uint32_t entry_controls = VM_ENTRY_LOAD_EFER; // (satoru)
+    uint32_t entry_controls = VM_ENTRY_LOAD_EFER;
     entry_controls |= entry_allowed0;
     entry_controls &= entry_allowed1;
     VMWrite(VMCS_ENTRY_CONTROLS, entry_controls);
 
-    // no exception intercepts: linux patches text with int3 all the time and
-    // the guest handles #db/#bp itself (satoru)
-    VMWrite(VMCS_EXCEPTION_BITMAP, 0);
+    // #DB, #AC and #MC are intercepted (as under the hypervisor): their exit
+    // qualification carries the DR6 bits, and a delivery loop comes out.
+    VMWrite(VMCS_EXCEPTION_BITMAP, EXC_INTERCEPT);
 
     // vmcs link pointer - must be all-ones when not using vmcs shadowing
     // this is a 64-bit vmcs field; a single vmwrite sets all 64 bits on a
@@ -1480,7 +1721,11 @@ void VMM::SetupVMCSHostState(vCPU* cpu) {
 
     // host cr0/cr3/cr4
     VMWrite(VMCS_HOST_CR0, ReadCR0());
-    VMWrite(VMCS_HOST_CR3, ReadCR3());
+    // the kernel root, not whatever this task happened to run on: a vm exit
+    // loads host cr3 without telling the vmm, and a user root recorded here
+    // could be freed and recycled while the vcpu still exits onto it.
+    uint64_t hcr3 = SMP::KernelCr3();
+    VMWrite(VMCS_HOST_CR3, hcr3 ? hcr3 : ReadCR3());
     VMWrite(VMCS_HOST_CR4, ReadCR4());
 
     // host selectors
@@ -1521,7 +1766,7 @@ void VMM::SetupVMCSHostState(vCPU* cpu) {
     VMWrite(VMCS_HOST_IA32_SYSENTER_CS, ReadMSR(0x174) & 0xFFFF);
     VMWrite(VMCS_HOST_IA32_SYSENTER_ESP, ReadMSR(0x175));
     VMWrite(VMCS_HOST_IA32_SYSENTER_EIP, ReadMSR(0x176));
-    VMWrite(VMCS_HOST_IA32_EFER, ReadMSR(0xC0000080)); // restored by exit load-efer (satoru)
+    VMWrite(VMCS_HOST_IA32_EFER, ReadMSR(0xC0000080)); // restored by exit load-efer
 
     // host rip - point to the vm-exit return stub
     // host rsp - current stack pointer
@@ -1607,7 +1852,7 @@ void VMM::SetupVMCSGuestState(vCPU* cpu) {
     VMWrite(VMCS_GUEST_RIP, 0x7C00);
     VMWrite(VMCS_GUEST_RSP, 0x7000);
     VMWrite(VMCS_GUEST_RFLAGS, 0x00000002);  // bit 1 always set
-    VMWrite(VMCS_GUEST_IA32_EFER, 0); // guest starts with long mode off (satoru)
+    VMWrite(VMCS_GUEST_IA32_EFER, 0); // guest starts with long mode off
 }
 
 //  vmcb setup (amd-v / svm)
@@ -1721,7 +1966,7 @@ void VMM::DumpVCPUState(vCPU* cpu) {
         SerialLogger::Log("  Guest CR0: ");
         SerialLogger::LogHex(VMRead(VMCS_GUEST_CR0));
         SerialLogger::Log("\r\n");
-        // full 64-bit state for long-mode guests (satoru)
+        // full 64-bit state for long-mode guests
         static const struct { const char* n; uint32_t f; } kf[] = {
             {"rip", VMCS_GUEST_RIP}, {"rsp", VMCS_GUEST_RSP}, {"rflags", VMCS_GUEST_RFLAGS},
             {"cr3", VMCS_GUEST_CR3}, {"cr4", VMCS_GUEST_CR4}, {"efer", VMCS_GUEST_IA32_EFER},

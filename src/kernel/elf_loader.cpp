@@ -8,6 +8,9 @@
 #include "../drivers/serial.h"
 #include "../linux/ld_kurono.h"
 
+extern bool ls_boot_flag(const char* token);   // linux_syscall.cpp
+#include "../system/kos.h"                       // Kos::Cmdline
+
 namespace {
 
 #pragma pack(push, 1)
@@ -88,7 +91,25 @@ constexpr uint32_t PF_W = 2;
 // PF_R unused - read is implicit.
 
 static void log(const char* s) { SerialLogger::Log(s); }
+// the per load detail lines cost about 10 ms each on a serial port: only with kurono.bootdebug=1,
+// or on a start that keeps a log file (kurono.logname=).
+static bool elf_detail() {
+    static int on = -1;
+    if (on < 0) {
+        on = ls_boot_flag("kurono.bootdebug=1") ? 1 : 0;
+        const char* c = Kos::Cmdline();
+        for (const char* p = c; !on && p && *p; p++) {
+            const char* a = "kurono.logname=";
+            const char* b = p;
+            while (*a && *a == *b) { a++; b++; }
+            if (!*a) on = 1;
+        }
+    }
+    return on == 1;
+}
+static void dlog(const char* s) { if (elf_detail()) SerialLogger::Log(s); }
 static void logh(const char* s, uint64_t v) {
+    if (!elf_detail()) return;
     SerialLogger::Log(s);
     SerialLogger::LogHex((uint32_t)(v >> 32));
     SerialLogger::LogHex((uint32_t)(v & 0xFFFFFFFFu));
@@ -104,37 +125,49 @@ static bool valid_elf64(const uint8_t* d, uint64_t sz) {
     if (eh->e_type != ET_EXEC && eh->e_type != ET_DYN) return false;
     if (eh->e_machine != EM_X86_64) return false;
     if (eh->e_phentsize != sizeof(Elf64_Phdr)) return false;
-    if (eh->e_phoff + (uint64_t)eh->e_phnum * eh->e_phentsize > sz) return false;
+    if (eh->e_entry > 0x00007FFFFFFFEFFFull) return false;   // no address: the jump to it faults in ring 0
+    if (eh->e_phoff > sz || (uint64_t)eh->e_phnum * eh->e_phentsize > sz - eh->e_phoff) return false;   // no wrap
+    const Elf64_Phdr* ph = (const Elf64_Phdr*)(d + eh->e_phoff);
+    bool has_load = false, entry_ok = false;
+    for (uint16_t i = 0; i < eh->e_phnum; i++) {
+        const Elf64_Phdr& p = ph[i];
+        if (p.p_type != PT_LOAD && p.p_type != PT_DYNAMIC && p.p_type != PT_INTERP &&
+            p.p_type != PT_TLS && p.p_type != PT_PHDR) continue;
+        if (p.p_offset > sz || p.p_filesz > sz - p.p_offset) return false;
+        if (p.p_type != PT_LOAD) continue;
+        if (p.p_filesz > p.p_memsz || p.p_vaddr >= (1ULL << 46) || p.p_memsz >= (1ULL << 40)) return false;
+        has_load = true;
+        if ((p.p_flags & PF_X) && eh->e_entry >= p.p_vaddr && eh->e_entry - p.p_vaddr < p.p_memsz) entry_ok = true;
+    }
+    if (!has_load || !entry_ok || eh->e_entry >= (1ULL << 47)) return false;
     return true;
 }
 
-// Map a single page into the process address space.  Allocates a fresh
-// physical page, copies up to `copy_len` bytes from `src` into the page,
-// zero-fills the rest, and maps it at `va` with PTE_USER|PTE_WRITABLE.
-// (NX is left disabled for now - we treat all user pages as RWX while
-// the loader stabilises.  Per-segment NX/RO can be added later by
-// honouring p_flags.)
+// Map a single page into the process address space. It allocates a fresh physical page, copies up to
+// `copy_len` bytes from `src` into the page, zero fills the rest, and maps it at `va` with
+// PTE_USER|PTE_WRITABLE. The loader leaves NX off, so every user page is RWX. Per segment NX and RO
+// bits can be set from p_flags.
 static bool map_one_page(Process* proc, uint64_t va,
                          const uint8_t* src, uint64_t copy_len,
                          uint64_t in_page_off) {
     // inside the fixed low window the page must own the frame at its own
     // physical address: the kernel's identity view of ordinary ram there is the
     // same page, so nothing else may live in that slot. outside it any frame
-    // works (userspace_base and up are not identity mapped). (satoru)
+    // works (userspace_base and up are not identity mapped).
     void* pg;
     if (!PMM::ImageWindowFullyReserved() && !PMM::DirectMapOn() &&
         PMM::IsInImageWindow(va & ~(uint64_t)(PAGE_SIZE - 1))) {
         // demand mode only: the page must own the frame at its own va. in
         // reserved mode the whole window is pinned, exactly like main, so an
-        // ordinary frame can back the va and two low images can coexist. (satoru)
+        // ordinary frame can back the va and two low images can coexist.
         uint64_t pa = va & ~(uint64_t)(PAGE_SIZE - 1);
         if (PMM::AllocFrameAt(pa)) {
-            pg = (void*)(uintptr_t)pa;          // identity backed (satoru)
+            pg = (void*)(uintptr_t)pa;          // identity backed
         } else if (PMM::ImageSafePhys(pa)) {
-            pg = PMM::AllocBytes(PAGE_SIZE);    // shadow a fixed kernel range (satoru)
+            pg = PMM::AllocBytes(PAGE_SIZE);    // shadow a fixed kernel range
             if (!pg) return false;
         } else {
-            return false;                       // somebody else owns that frame (satoru)
+            return false;                       // somebody else owns that frame
         }
     } else {
         pg = PMM::AllocBytes(PAGE_SIZE);
@@ -172,7 +205,7 @@ Process* ElfLoader::LoadELF64(const uint8_t* data, uint64_t size, const char* na
             if (ph_chk[i].p_type == PT_INTERP) { has_interp = true; break; }
         }
         if (has_interp) {
-            log("[ELF] PT_INTERP found - routing through ld-kurono\r\n");
+            dlog("[ELF] PT_INTERP found - routing through ld-kurono\r\n");
             Process* proc = Scheduler::CreateUserProcess(
                 name ? name : "userelf", eh->e_entry, 1);
             if (!proc) {
@@ -199,9 +232,9 @@ Process* ElfLoader::LoadELF64(const uint8_t* data, uint64_t size, const char* na
             proc->user_frame.rip = entry;
             proc->user_frame.rsp = rsp;
             // ld-kurono already built the sysv stack (argv/envp/auxv) at rsp;
-            // tell the runner to enter at rsp as-is, not rebuild it. (satoru)
+            // tell the runner to enter at rsp as-is, not rebuild it.
             proc->flags |= PROCESS_FLAG_STACK_READY;
-            log("[ELF] dynamic exec ready via ld-kurono\r\n");
+            dlog("[ELF] dynamic exec ready via ld-kurono\r\n");
             return proc;
         }
     }
@@ -223,9 +256,12 @@ Process* ElfLoader::LoadELF64(const uint8_t* data, uint64_t size, const char* na
             const Elf64_Phdr* ph0 = (const Elf64_Phdr*)(scratch + eh->e_phoff);
             const Elf64_Phdr* dynph = nullptr;
             for (uint16_t i = 0; i < eh->e_phnum; i++) {
-                if (ph0[i].p_type == PT_DYNAMIC) { dynph = &ph0[i]; break; }
+                if (ph0[i].p_type == PT_DYNAMIC) {   // only when it is inside the file
+                    if (ph0[i].p_offset <= size && ph0[i].p_filesz <= size - ph0[i].p_offset) dynph = &ph0[i];
+                    break;
+                }
                 if (ph0[i].p_type == PT_INTERP) {
-                    log("[ELF] PT_INTERP present (dynamic linker required) - proceeding anyway\r\n");
+                    dlog("[ELF] PT_INTERP present (dynamic linker required) - proceeding anyway\r\n");
                 }
                 if (ph0[i].p_type == PT_TLS) {
                     logh("[ELF] PT_TLS memsz = ", ph0[i].p_memsz);
@@ -233,7 +269,7 @@ Process* ElfLoader::LoadELF64(const uint8_t* data, uint64_t size, const char* na
             }
             // reject any pt_load whose file range overruns the scratch buffer
             // before we translate vaddrs through it - otherwise vaddr_to_scratch
-            // could hand back a pointer past the end of `scratch`. (satoru)
+            // could hand back a pointer past the end of `scratch`.
             bool segments_ok = true;
             for (uint16_t j = 0; j < eh->e_phnum; j++) {
                 if (ph0[j].p_type != PT_LOAD) continue;
@@ -245,14 +281,9 @@ Process* ElfLoader::LoadELF64(const uint8_t* data, uint64_t size, const char* na
                 }
             }
             if (dynph && segments_ok) {
-                // Helper to translate a virtual address (vaddr-space, base 0)
-                // back to a file-offset pointer in the scratch image, by
-                // searching PT_LOAD segments. `need` is the access width (in
-                // bytes) the caller will touch at the returned pointer; we only
-                // return a pointer when the whole [vaddr, vaddr+need) window is
-                // backed by file bytes inside this segment AND lands inside the
-                // scratch buffer, so a reloc near a segment/EOF boundary can't
-                // write past it (the caller stores a full uint64_t). (satoru)
+                // translates a virtual address back to a file offset in the scratch image by searching
+                // the loadable segments. a pointer is returned only when the whole access window is
+                // file-backed and inside the buffer.
                 auto vaddr_to_scratch = [&](uint64_t vaddr, uint64_t need) -> uint8_t* {
                     for (uint16_t j = 0; j < eh->e_phnum; j++) {
                         if (ph0[j].p_type != PT_LOAD) continue;
@@ -266,7 +297,7 @@ Process* ElfLoader::LoadELF64(const uint8_t* data, uint64_t size, const char* na
                         // ...and within the scratch buffer:
                         // p_offset + off + need <= size. (segments_ok already
                         // guarantees p_offset + p_filesz <= size, so this holds,
-                        // but check explicitly for defence in depth.) (satoru)
+                        // but check explicitly for defence in depth.)
                         uint64_t file_off = ph0[j].p_offset + off;
                         if (file_off > size || need > size - file_off) continue;
                         return scratch + file_off;
@@ -276,17 +307,18 @@ Process* ElfLoader::LoadELF64(const uint8_t* data, uint64_t size, const char* na
 
                 const Elf64_Dyn* dyn = (const Elf64_Dyn*)(scratch + dynph->p_offset);
                 uint64_t rela_va = 0, rela_sz = 0, rela_ent = sizeof(Elf64_Rela);
-                for (; dyn->d_tag != DT_NULL; dyn++) {
-                    switch (dyn->d_tag) {
-                        case DT_RELA:    rela_va  = dyn->d_un; break;
-                        case DT_RELASZ:  rela_sz  = dyn->d_un; break;
-                        case DT_RELAENT: rela_ent = dyn->d_un; break;
+                uint64_t dyn_n = dynph->p_filesz / sizeof(Elf64_Dyn);
+                for (uint64_t di = 0; di < dyn_n && dyn[di].d_tag != DT_NULL; di++) {
+                    switch (dyn[di].d_tag) {
+                        case DT_RELA:    rela_va  = dyn[di].d_un; break;
+                        case DT_RELASZ:  rela_sz  = dyn[di].d_un; break;
+                        case DT_RELAENT: rela_ent = dyn[di].d_un; break;
                         default: break;
                     }
                 }
                 if (rela_va && rela_sz && rela_ent >= sizeof(Elf64_Rela)) {
                     // require the WHOLE rela table to be file-backed + in-bounds
-                    // so every rela_p + k*rela_ent read below is valid. (satoru)
+                    // so every rela_p + k*rela_ent read below is valid.
                     uint8_t* rela_p = vaddr_to_scratch(rela_va, rela_sz);
                     if (rela_p) {
                         uint64_t count = rela_sz / rela_ent;
@@ -298,7 +330,7 @@ Process* ElfLoader::LoadELF64(const uint8_t* data, uint64_t size, const char* na
                                 // we store a full uint64_t at tgt - demand 8
                                 // file-backed bytes so a reloc whose r_offset
                                 // lands in the last 1-7 bytes of a segment is
-                                // rejected instead of writing oob. (satoru)
+                                // rejected instead of writing oob.
                                 uint8_t* tgt = vaddr_to_scratch(r->r_offset, 8);
                                 if (tgt) {
                                     *(uint64_t*)tgt = base + (uint64_t)r->r_addend;
@@ -326,7 +358,7 @@ Process* ElfLoader::LoadELF64(const uint8_t* data, uint64_t size, const char* na
     // record program-header location in user space for the sysv auxv. prefer an
     // explicit pt_phdr; otherwise derive it from the pt_load that maps file
     // offset 0 (which covers the elf header + phdrs). musl reads at_phdr to
-    // locate pt_tls / pt_gnu_relro during startup. (satoru)
+    // locate pt_tls / pt_gnu_relro during startup.
     proc->user_phnum = eh->e_phnum;
     proc->user_phent = eh->e_phentsize;
     proc->user_phdr_va = 0;
@@ -352,8 +384,11 @@ Process* ElfLoader::LoadELF64(const uint8_t* data, uint64_t size, const char* na
         }
         if (ph[i].p_type != PT_LOAD) continue;
         if (ph[i].p_memsz == 0) continue;
-        if (ph[i].p_offset + ph[i].p_filesz > size) {
-            log("[ELF] segment overruns file\r\n");
+        // the sum of the two wrapped, and the copy then read far from the file
+        if (ph[i].p_offset > size || ph[i].p_filesz > size - ph[i].p_offset ||
+            ph[i].p_vaddr > USER_SPACE_TOP || ph[i].p_memsz > USER_SPACE_TOP - ph[i].p_vaddr ||
+            ph[i].p_memsz > PMM::GetFreeMemory()) {
+            log("[ELF] segment overruns file or memory\r\n");
             Scheduler::DestroyProcess(proc);
             if (scratch) KernelHeap::Free(scratch);
             return nullptr;
@@ -375,7 +410,7 @@ Process* ElfLoader::LoadELF64(const uint8_t* data, uint64_t size, const char* na
             // user/supervisor mismatch.
             uint64_t stack_top  = (proc->user_stack_top + 16 + PAGE_SIZE - 1)
                                   & ~(uint64_t)(PAGE_SIZE - 1);
-            uint64_t stack_base = stack_top - 8 * 1024 * 1024;  // mirrors USER_STACK_BYTES (satoru)
+            uint64_t stack_base = stack_top - 8 * 1024 * 1024;  // mirrors USER_STACK_BYTES
             if (va >= stack_base && va < stack_top) {
                 continue;
             }
@@ -412,12 +447,10 @@ Process* ElfLoader::LoadELF64(const uint8_t* data, uint64_t size, const char* na
 
 Process* ElfLoader::LoadELF64FromVFS(const char* path, const char* name) {
     if (!path) return nullptr;
-    constexpr uint32_t MAX_USER_ELF = 64u * 1024u * 1024u;  // 64 mb cap (large static binaries e.g. ffmpeg) (satoru)
+    constexpr uint32_t MAX_USER_ELF = 64u * 1024u * 1024u;  // 64 mb cap (large static binaries e.g. ffmpeg)
     // size the read buffer to the file, not the 64 mb cap: a 64 mb heap block per
-    // launch grew the kernel heap by a region every time (regions are not given
-    // back while small objects live in them), so restart loops and a busy
-    // desktop ran the heap out. take it from the pmm (returned whole on free),
-    // fall back to the heap, and to the cap only if the size is unknown. (satoru)
+    // launch grows the heap by a region, and regions are not given back while small
+    // objects live in them. use the pmm, then the heap, and the cap only if size is unknown.
     int fsz = KVFS::GetFileSize(path);
     uint32_t cap = (fsz > 0 && (uint32_t)fsz <= MAX_USER_ELF) ? (uint32_t)fsz : MAX_USER_ELF;
     size_t bytes = ((size_t)cap + 4095u) & ~(size_t)4095u;
@@ -437,7 +470,7 @@ Process* ElfLoader::LoadELF64FromVFS(const char* path, const char* name) {
     if (from_pmm) PMM::FreeBytes(buf, bytes); else KernelHeap::Free(buf);
     // /proc/self/exe falls back to the process name when exe_path is empty, and
     // glibc's _dl_get_origin aborts (exit 134) on a link that is not absolute:
-    // every kinit service (kurono-systemd-probe's /bin/true) died that way. (satoru)
+    // every kinit service (kurono-systemd-probe's /bin/true) died that way.
     if (proc && !proc->exe_path[0] && path[0] == '/') {
         int i = 0;
         while (path[i] && i < (int)sizeof(proc->exe_path) - 1) { proc->exe_path[i] = path[i]; i++; }

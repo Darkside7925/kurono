@@ -1,42 +1,9 @@
 #!/bin/bash
-# wifi connect M4 rig: build the unmodified iwlwifi family into a KLD
-# container, pass the owner's wifi_test.conf through QEMU fw_cfg only, and
-# require association + WPA2 + data-path + HTTPS markers on the real BE200.
-#
-#   REGRESS wifi_connect: PASS
-#   REGRESS wifi_connect: FAIL <reason>
-#
-# Secret rules: no set -x, the conf is never copied into the run directory,
-# only its byte count is logged, and the PSK is checked against the log and
-# every run file before PASS. Only 0000:82:00.0 is passed.
-#
-# KLD_WIFI_FWSTORE=1 boots a kernel WITHOUT the embedded firmware and attaches
-# a KURONO FAT32 store on NVMe; the driver must be served every file it asks
-# for from that store. KLD_WIFI_NOSTORE=1 is the negative: same kernel, no
-# store disk, the container must fail nonzero without a hang or fault.
-# KLD_WIFI_IOMMU=1 boots q35 with QEMU's intel-iommu and requires the iwlwifi
-# domain to be released with mapped frames and zero DMAR faults.
-# KLD_WIFI_IOMMU_OFF=1 adds kurono.kld.iommu=0 for the A/B control.
-#
-# Normal connect runs print three verdicts (VERDICT DRIVER / TRAFFIC / HOST) and
-# exit 0 when DRIVER passes and (TRAFFIC passes or the run is host-disturbed: a
-# HARD steal line or a guest gap over 3 s). The line "REGRESS wifi_connect:
-# PASS" still ends a passing run. KLD_WIFI_STRICT=1 keeps the old all-or-nothing
-# rule (60/60 first-try GETs, large download) so old and new numbers compare.
-# KLD_WIFI_APLOSS=1 runs the disconnect/reconnect mode and additionally
-# requires the second association within 20 s of the local deauth: a real AP
-# loss would need control of the owner's access point or the radio path, so the
-# loss is forced locally (wifi_ctl issues the deauth), never at the AP.
-# TRAFFIC needs >= 57 of 60 GETs (a failed GET is retried once and counted as
-# retried) and a large download of at least 2.0 MiB/s: the 20 undisturbed
-# passing runs of the T1 A/B measured 5.4 to 6.9 MiB/s (median 6.5), the four
-# lower ones (0.8 to 3.1) were host-stalled runs. (satoru)
-# end (satoru)
 set -u
 
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 KVER=$(cat "$ROOT/kld/KLD_KERNEL_VERSION")
-SCRATCH_ROOT=${KLD_SCRATCH:-/mnt/windows/Users/ibrah/kw/scratch/kld}
+SCRATCH_ROOT=${KLD_SCRATCH:-$HOME/kw/scratch/kld}
 STAMP=$(date -u +%Y%m%d_%H%M%S)_$$
 SCRATCH="$SCRATCH_ROOT/regress_wifi_connect_$STAMP"
 LOG="$SCRATCH/serial.log"
@@ -92,14 +59,14 @@ fail() {
 }
 
 # checks that are DRIVER or TRAFFIC verdict items in the three-verdict mode and
-# a hard failure otherwise. (satoru)
+# a hard failure otherwise.
 dfail() { if [ "$MODE3" = 1 ]; then DRV_REASONS+=("$1"); else fail "$1"; fi; }
 tfail() { if [ "$MODE3" = 1 ]; then TRF_REASONS+=("$1"); else fail "$1"; fi; }
 
 if [ -z "${LINUX:-}" ]; then
     for c in "$ROOT/../third_party/linux-$KVER" \
              "$SCRATCH_ROOT/linux-$KVER" \
-             "/mnt/windows/Users/ibrah/Downloads/OS/third_party/linux-$KVER"; do
+             "$HOME/kurono/third_party/linux-$KVER"; do
         if [ -d "$c/include/linux" ]; then LINUX="$c"; break; fi
     done
 fi
@@ -114,7 +81,7 @@ sudo -n true 2>/dev/null || fail "sudo -n not available"
 
 mkdir -p "$SCRATCH"
 
-# negative: derive a one-character-wrong PSK in a temp file under the run dir.
+# negative:
 BAD_CONF=
 REAL_CONF=$CONF
 REAL_PSK=
@@ -179,8 +146,8 @@ EXTRA_CMDLINE=
 [ -n "${KLD_WIFI_BAND:-}" ] && EXTRA_CMDLINE="$EXTRA_CMDLINE kurono.kldwifi.band=$KLD_WIFI_BAND"
 [ "${KLD_WIFI_SOAK:-0}" = 1 ] && EXTRA_CMDLINE="$EXTRA_CMDLINE kurono.kldwifi.soak=1"
 [ "${KLD_WIFI_RECONNECT:-0}" = 1 ] && EXTRA_CMDLINE="$EXTRA_CMDLINE kurono.kldwifi.reconnect=1"
-[ "$IOMMU_OFF" = 1 ] && EXTRA_CMDLINE="$EXTRA_CMDLINE kurono.kld.iommu=0"
-[ -n "${KLD_EXTRA_CMDLINE:-}" ] && EXTRA_CMDLINE="$EXTRA_CMDLINE $KLD_EXTRA_CMDLINE"   # e.g. kurono.directmap=1 (satoru)
+{ [ "$IOMMU_OFF" = 1 ] || [ "$IOMMU" != 1 ]; } && EXTRA_CMDLINE="$EXTRA_CMDLINE kurono.kld.iommu=0"
+[ -n "${KLD_EXTRA_CMDLINE:-}" ] && EXTRA_CMDLINE="$EXTRA_CMDLINE $KLD_EXTRA_CMDLINE"   # e.g. kurono.directmap=1
 [ "${KLD_WIFI_STATS:-0}" = 1 ] && EXTRA_CMDLINE="$EXTRA_CMDLINE kurono.kld.stats=1"
 FWMAKE='KURONO_KLD_FW=1'
 if [ "$FWSTORE" = 1 ] || [ "$NOSTORE" = 1 ]; then
@@ -309,7 +276,7 @@ grep -aq '\[kld-stub\]' "$LOG" && dfail "a generated stub was hit: $(grep -a -m1
 if grep -aqE 'ffault|LX_UNIMPL|PANIC|EXCEPTION' "$LOG"; then
     dfail "fatal line in serial log"
 fi
-# firmware errors / restarts: a driver item unless a guest stall over 3 s explains them. (satoru)
+# firmware errors / restarts: a driver item unless a guest stall over 3 s explains them.
 FWERR=$(grep -aEc 'Microcode SW error|Hardware error detected|is stuck [0-9]|Restarting 0x|Start IWL Error Log Dump' "$LOG")
 if [ "$IOMMU" = 1 ]; then
     if [ "$IOMMU_OFF" = 1 ]; then
@@ -354,7 +321,7 @@ check_kld_warns() {
     done < <(grep -a '\[kld-warn\]' "$LOG" 2>/dev/null || true)
     [ "$bad" = 0 ] || dfail "unallowlisted [kld-warn] line"
     # the iwl-trans.c:111 allowlist entry is only for the tcm work (upstream race):
-    # the warning's work_fn must resolve to iwl_mvm_tcm_work in the kept container. (satoru)
+    # the warning's work_fn must resolve to iwl_mvm_tcm_work in the kept container.
     if grep -aq '\[kld-warn\] .*iwl-trans.c:111' "$LOG" 2>/dev/null; then
         local n=0 wf fn
         while IFS= read -r wf; do
@@ -395,7 +362,7 @@ echo "secret scan: clean" >&2
 echo "[wifi-connect] serial log kept at $LOG" >&2
 grep -a '\[kld-wifi\] associated:\|wpa2: 4-way\|\[dhcp\] lease bound\|secret scan' "$LOG" >&2
 
-# reconnect timing (KLD_WIFI_APLOSS=1): second 4-way handshake within 20 s of the deauth. (satoru)
+# reconnect timing (KLD_WIFI_APLOSS=1): second 4-way handshake within 20 s of the deauth.
 if [ "$APLOSS" = 1 ]; then
     t_deauth=$(grep -a 'deauthenticating from' "$LOG" | head -1 | sed -n 's/^\[\([0-9]*\)\].*/\1/p')
     t_second=$(grep -a 'wpa2: 4-way handshake complete' "$LOG" | sed -n 2p | sed -n 's/^\[\([0-9]*\)\].*/\1/p')
@@ -413,7 +380,7 @@ if [ "$MODE3" = 1 ] || [ "$STRICT" = 1 ]; then
     disturbed=no
     if [ "$steals" -gt 0 ] || awk -v g="$gap_s" 'BEGIN { exit !(g > 3.0) }'; then disturbed=yes; fi
     # host load average above 8 (1 min, at the start or at the end of the run,
-    # the download is in between) also counts as host-disturbed. (satoru)
+    # the download is in between) also counts as host-disturbed.
     load_hi=no
     for l1 in "${LOAD_START%% *}" "${LOAD_END%% *}"; do
         awk -v l="$l1" 'BEGIN { exit !(l > 8.0) }' && load_hi=yes

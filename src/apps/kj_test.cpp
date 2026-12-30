@@ -3,7 +3,7 @@
 //  scripts exercising every major kj feature + the kss host bindings. each test
 //  runs the source through KJ::Execute and compares the captured output to an
 //  expected string (exact, or substring where noted). results are logged to
-//  serial so a headless qemu run can be polled for PASS/FAIL. (satoru)
+//  serial so a headless qemu run can be polled for PASS/FAIL.
 
 #include "kj_test.h"
 #include "kj.h"
@@ -144,7 +144,7 @@ int KJTest::RunAll(){
 
     // host-binding test: a script drives the kss stylesheet, then we read the
     // value back through the C++ api to prove the binding actually mutated the
-    // live sheet (not just printed). (satoru)
+    // live sheet (not just printed).
     int total = TEST_COUNT + 2;
     {
         out[0]=0;
@@ -168,7 +168,7 @@ int KJTest::RunAll(){
     }
 
     // keyframe binding test: a script defines + plays a keyframe track; we
-    // confirm the sheet reports an active animation. (satoru)
+    // confirm the sheet reports an active animation.
     {
         out[0]=0;
         const char* src =
@@ -176,7 +176,7 @@ int KJTest::RunAll(){
             "let ok = kss.play('kjtest', 'pulse', 1000, true, 'linear');\n"
             "console.log('play ' + ok);\n";
         KJ::Execute(src, out, 8192);
-        // advance the sheet clock so the track is mid-flight, then check Active(). (satoru)
+        // advance the sheet clock so the track is mid-flight, then check Active().
         KSS::Anim::Tick(KSS::Anim::Now() + 100);
         bool active = KSS::Sheet::Active();
         bool ok = active && tcontains(out,"play true");
@@ -184,14 +184,14 @@ int KJTest::RunAll(){
         SerialLogger::Log(ok? " PASS\r\n" : " FAIL\r\n");
         if (!ok){ SerialLogger::Log("KJ-TEST:   got=["); SerialLogger::Log(out); SerialLogger::Log("]\r\n"); }
         if (ok) pass++;
-        // stop the loop so it doesn't pin the render gate after the test. (satoru)
+        // stop the loop so it doesn't pin the render gate after the test.
         int r=KSS::Sheet::FindRule("kjtest"); if (r>=0) KSS::Sheet::StopKeyframes(r);
     }
 
     // shell-command wrapper test: drive KJ::cmd_kj exactly as the `kj -c`
     // shell command does, proving the user-facing entry point produces the same
     // result as KJ::Execute (the gui/cli autorun harness is finicky headless, so
-    // this exercises the wrapper directly + deterministically). (satoru)
+    // this exercises the wrapper directly + deterministically).
     total += 1;
     {
         out[0]=0;
@@ -208,11 +208,11 @@ int KJTest::RunAll(){
     // (the value wm_get_accent reads), proving the kj path drives the REAL on-
     // screen accent. we set a target, advance the clock partway, and confirm the
     // live accent is between the old and new values (mid-transition), then settle
-    // it and confirm it reaches the target. (satoru)
+    // it and confirm it reaches the target.
     total += 1;
     {
         out[0]=0;
-        // seed a known starting accent on the window rule, settled (no transition). (satoru)
+        // seed a known starting accent on the window rule, settled (no transition).
         int wr = KSS::Sheet::FindRule("window");
         if (wr < 0) wr = KSS::Sheet::DefineRule("window");
         KSS::Sheet::SetColor(wr, KSS::Sheet::P_ACCENT, 0xFF000000u);
@@ -220,15 +220,15 @@ int KJTest::RunAll(){
         uint32_t t0 = KSS::Anim::Now();
         const char* src =
             "kss.transition('window','accent', 400, 'outcubic');\n"
-            "kss.set('window','accent', 4294967295);\n"   // 0xFFFFFFFF target (satoru)
+            "kss.set('window','accent', 4294967295);\n"   // 0xFFFFFFFF target
             "console.log('accent set');\n";
         KJ::Execute(src, out, 8192);
-        // partway through: the live accent must be strictly between start+target. (satoru)
+        // partway through: the live accent must be strictly between start+target.
         KSS::Anim::Tick(t0 + 200);
         uint32_t mid = KSS::Sheet::LiveAccent();
         uint32_t mid_r = (mid >> 16) & 0xFF;
         bool easing = (mid_r > 0x05 && mid_r < 0xFA);
-        // settle it and confirm it reaches the target. (satoru)
+        // settle it and confirm it reaches the target.
         KSS::Anim::Tick(t0 + 500);
         uint32_t fin = KSS::Sheet::LiveAccent();
         bool ok = easing && (fin == 0xFFFFFFFFu) && tcontains(out, "accent set");
@@ -240,7 +240,7 @@ int KJTest::RunAll(){
         }
         if (ok) pass++;
         // leave the accent settled at white briefly, then restore to the theme so
-        // the test doesn't recolor a real desktop. (satoru)
+        // the test doesn't recolor a real desktop.
         KSS::Sheet::SetColor(wr, KSS::Sheet::P_ACCENT, KSS::T().accent);
     }
 
@@ -254,4 +254,4 @@ int KJTest::RunAll(){
     KernelHeap::Free(out);
     return pass;
 }
-// end (satoru)
+// end of file.

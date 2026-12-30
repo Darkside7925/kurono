@@ -1,41 +1,14 @@
-// intel display stage 1: displayport aux (native + i2c-over-aux) on display
-// version 14, read-only towards the display pipeline. see the header for the
-// contract. (satoru)
-//
-// register sources, torvalds/linux master, drivers/gpu/drm/i915/display/:
-//  - intel_dp_aux_regs.h: dp_aux_ch_ctl a 0x64010 b 0x64110, xelpdp usbc1
-//    0x16f210 usbc2 0x16f410 (+0x200 per tc), data1..5 at ctl + 4 .. + 20,
-//    ctl bits 31 send_busy, 30 done, 29 interrupt, 28 time_out_error, 27:26
-//    time_out (3 = max), 25 receive_error, 24:20 message_size, 19 xelpdp
-//    power_request, 18 xelpdp power_status, 11 tbt_io, 9:5 fw_sync_pulse
-//    (len - 1), 4:0 sync_pulse (len - 1). (satoru)
-//  - intel_dp_aux.c: skl_get_aux_send_ctl (ver >= 14 keeps power_request
-//    set in every send), intel_dp_aux_xfer (3 x 1 ms busy wait, 5 tries,
-//    10 ms done wait, clear done/errors, 400 us after a receive error),
-//    intel_dp_aux_transfer (header packing, rx size + 1), sync len 32, fw
-//    sync len 18. (satoru)
-//  - intel_display_power_well.c: xelpdp_aux_power_well_enable (rmw set
-//    power_request, then a fixed 600 us wait because the status bit is not
-//    reliable without an lt phy) and _disable (rmw clear, 10-30 us). (satoru)
-//  - intel_display_power_map.c: xelpdp aux_tc1..4 wells have no parent
-//    other than pw_1 / dc off, the usbc aux registers are pica always-on. (satoru)
-//  - intel_tc.c: xelpdp_tc_phy_* (ownership = port_buf_ctl1 bit 6, tcss
-//    power request/state bits 5/4, phy ready bit 24 in intel_cx0_phy_regs.h,
-//    hpd live from picainterrupt_isr dp-alt/tbt and sdeisr legacy, the
-//    legacy bit only counts for a vbt legacy port). (satoru)
-//  - intel_display_regs.h: tcss_ddi_status 0x161500 + 4 * tc (bit 2 ready,
-//    bit 1 tbt live, bit 0 alt live). (satoru)
-//  - intel_psr_regs.h: srd_ctl 0x60800 bit 31, psr2_ctl 0x60900 bit 31;
-//    intel_display_regs.h trans_dp2_ctl 0x600a0 bit 30 panel replay. (satoru)
-// sink side, drivers/gpu/drm/display/drm_dp_helper.c: drm_dp_dpcd_access
-// (32 retries, 500 us between non-timeout failures), drm_dp_i2c_do_msg,
-// drm_dp_i2c_drain_msg, drm_dp_i2c_xfer (bare address start and stop
-// packets, mot on every chunk), drm_dp_i2c_retry_count at 10 khz. edid
-// segment pointer 0x30 and address 0x50 from drm_edid.c. (satoru)
+// stage 1 reads displayport aux on display version 14, using linux i915/display
+// and drm_dp_helper. dp_aux_ch_ctl a 0x64010 b 0x64110, usbc1 0x16f210 usbc2
+// 0x16f410 (+0x200 per tc); data1..5 at ctl + 4..20. ctl bits: send_busy 31,
+// done 30, interrupt 29, time_out_error 28, time_out 27:26, receive_error 25,
+// message_size 24:20, power_request 19, power_status 18. timing: 3 x 1 ms busy
+// wait, 5 tries, 10 ms done wait, 400 us after a receive error; dpcd 32 retries,
+// 500 us apart, at 10 khz. edid is at i2c 0x50 with segment pointer 0x30.
 #include "intel_dp_aux.h"
 #include "dp_edid_decode.h"
 #ifdef DPAUX_HOST_MOCK
-// host unit test only: simulated mmio + sink, logger and cpu stubs (satoru)
+// host unit test only: simulated mmio + sink, logger and cpu stubs
 #include "dpaux_host_mock.h"
 #else
 #include "intel_display_probe.h"
@@ -47,12 +20,12 @@ namespace {
 
 using DpEdid::Txt;
 
-// registers (sources above) (satoru)
-constexpr uint32_t R_PWR_WELL_CTL2 = 0x45404;     // pw_1 state is bit 0 (satoru)
+// registers (sources above)
+constexpr uint32_t R_PWR_WELL_CTL2 = 0x45404;     // pw_1 state is bit 0
 constexpr uint32_t R_DC_STATE_EN = 0x45504;
 constexpr uint32_t R_SDEISR = 0xc4000;
 constexpr uint32_t R_PICA_ISR = 0x16fe50;
-constexpr uint32_t R_PP_STATUS0 = 0xc7200;        // pch_pps_base + 0, bit 31 on (satoru)
+constexpr uint32_t R_PP_STATUS0 = 0xc7200;        // pch_pps_base + 0, bit 31 on
 constexpr uint32_t R_SRD_CTL_A = 0x60800;
 constexpr uint32_t R_PSR2_CTL_A = 0x60900;
 constexpr uint32_t R_TRANS_DP2_CTL_A = 0x600a0;
@@ -69,31 +42,31 @@ inline uint32_t aux_msg_size(int n) { return ((uint32_t)n & 0x1F) << 20; }
 inline uint32_t aux_fw_sync(int len) { return ((uint32_t)(len - 1) & 0x1F) << 5; }
 inline uint32_t aux_sync(int len) { return (uint32_t)(len - 1) & 0x1F; }
 
-// port_buf_ctl1 (intel_cx0_phy_regs.h xelpdp_port_buf_ctl1) (satoru)
+// port_buf_ctl1 (intel_cx0_phy_regs.h xelpdp_port_buf_ctl1)
 constexpr uint32_t BUF1_PHY_READY = 1u << 24;
 constexpr uint32_t BUF1_TC_OWNED = 1u << 6;
-constexpr uint32_t BUF1_TCSS_PWR_REQ = 1u << 5;   // xelpdp_tcss_power_request (satoru)
+constexpr uint32_t BUF1_TCSS_PWR_REQ = 1u << 5;   // xelpdp_tcss_power_request
 constexpr uint32_t BUF1_TCSS_PWR_ST = 1u << 4;
 
-// drm_dp.h request codes and replies (satoru)
+// drm_dp.h request codes and replies
 constexpr uint8_t I2C_WRITE = 0x0, I2C_READ = 0x1, I2C_WRITE_STATUS_UPDATE = 0x2, I2C_MOT = 0x4;
 constexpr uint8_t NATIVE_READ = 0x9;
-constexpr uint8_t NATIVE_WRITE = 0x8;   // stage 2 api only, Run never sends it (satoru)
+constexpr uint8_t NATIVE_WRITE = 0x8;   // stage 2 api only, Run never sends it
 constexpr uint8_t NATIVE_REPLY_MASK = 0x3, NATIVE_ACK = 0x0, NATIVE_NACK = 0x1, NATIVE_DEFER = 0x2;
 constexpr uint8_t I2C_REPLY_MASK = 0xC, I2C_ACK = 0x0, I2C_NACK = 0x4, I2C_DEFER = 0x8;
 constexpr uint32_t AUX_RETRY_INTERVAL_US = 500;
 
-// errors (negative returns) (satoru)
+// errors (negative returns)
 enum {
-    E_NOTSTARTED = -1,  // send_busy stuck before we started (linux -ebusy) (satoru)
+    E_NOTSTARTED = -1,  // send_busy stuck before we started (linux -ebusy)
     E_2BIG = -2,
-    E_NOTDONE = -3,     // never saw done (linux -ebusy) (satoru)
-    E_RCV = -4,         // receive error (linux -eio) (satoru)
-    E_TIMEOUT = -5,     // hw aux timeout: nobody answered (linux -etimedout) (satoru)
-    E_BADSIZE = -6,     // reply size 0 or > 20 (linux -ebusy) (satoru)
-    E_BUDGET = -7,      // our own per-port time / transaction cap hit (satoru)
+    E_NOTDONE = -3,     // never saw done (linux -ebusy)
+    E_RCV = -4,         // receive error (linux -eio)
+    E_TIMEOUT = -5,     // hw aux timeout: nobody answered (linux -etimedout)
+    E_BADSIZE = -6,     // reply size 0 or > 20 (linux -ebusy)
+    E_BUDGET = -7,      // our own per-port time / transaction cap hit
     E_NACK = -8,
-    E_PROTO = -9,       // short reply (satoru)
+    E_PROTO = -9,       // short reply
     E_RETRIES = -10,
 };
 
@@ -115,10 +88,10 @@ const char* err_name(int e) {
 
 struct AuxPort {
     const char* name;
-    int tc;             // 0 combo, 1..4 type-c (satoru)
-    int pin;            // hpd pin: combo a=0 b=1, tc1..4 = 0..3 (satoru)
-    uint32_t ctl;       // dp_aux_ch_ctl (satoru)
-    uint32_t buf1;      // xelpdp_port_buf_ctl1 (satoru)
+    int tc;             // 0 combo, 1..4 type-c
+    int pin;            // hpd pin: combo a=0 b=1, tc1..4 = 0..3
+    uint32_t ctl;       // dp_aux_ch_ctl
+    uint32_t buf1;      // xelpdp_port_buf_ctl1
 };
 
 const AuxPort PORTS[] = {
@@ -135,8 +108,8 @@ volatile uint8_t* g_mmio = nullptr;
 char* g_out = nullptr;
 int g_out_max = 0;
 int g_out_pos = 0;
-bool g_tclegacy = false;   // kurono.igpu.tclegacy=1 (satoru)
-bool g_legacytc = false;   // kurono.igpu.legacytc=1 (satoru)
+bool g_tclegacy = false;   // kurono.igpu.tclegacy=1
+bool g_legacytc = false;   // kurono.igpu.legacytc=1
 
 #ifdef DPAUX_HOST_MOCK
 inline uint32_t rd(uint32_t off) { return MockMmioRead(off); }
@@ -146,14 +119,14 @@ inline uint32_t rd(uint32_t off) { return *(volatile uint32_t*)(g_mmio + off); }
 // the only mmio write in this file. callers pass aux ctl/data offsets only, except
 // tc_legacy_probe (port_buf_ctl1, kurono.igpu.tclegacy=1 only) and the
 // kurono.igpu.legacytc=1 connect / release / gmbus code (port_buf_ctl1 and
-// gmbus0..5 of the port being connected). (satoru)
+// gmbus0..5 of the port being connected).
 inline void wr_aux(uint32_t off, uint32_t v) {
     *(volatile uint32_t*)(g_mmio + off) = v;
     __asm__ __volatile__("" ::: "memory");
 }
 #endif
 
-// output (satoru)
+// output
 void emit(const char* line) {
     SerialLogger::Log("[igpu-aux] ");
     SerialLogger::Log(line);
@@ -176,7 +149,7 @@ struct Ln {
 
 void say(const char* s) { emit(s); }
 
-// decoder line sink: ctx is the port name (satoru)
+// decoder line sink: ctx is the port name
 void port_line(void* ctx, const char* line) {
     Ln l; l.t.s((const char*)ctx); l.t.c(' '); l.t.s(line); l.go();
 }
@@ -192,8 +165,8 @@ void hexdump(const char* port, const char* what, uint32_t base, const uint8_t* p
 // time: tsc when the cpu reports its frequency, else port 0x80 writes
 // (about 1 us each, the classic io delay). every loop below is also
 // iteration capped, so a wrong clock can only shorten or lengthen a wait,
-// never make one unbounded. interrupts are never disabled here. (satoru)
-uint64_t g_tpu = 0;          // tsc ticks per microsecond, 0 = no tsc clock (satoru)
+// never make one unbounded. interrupts are never disabled here.
+uint64_t g_tpu = 0;          // tsc ticks per microsecond, 0 = no tsc clock
 bool g_clock_init = false;
 
 inline uint64_t tsc() {
@@ -215,7 +188,7 @@ void clock_init() {
 void udelay(uint32_t us) {
     if (g_tpu) {
         uint64_t end = tsc() + (uint64_t)us * g_tpu;
-        // cap: 64 pause per us is far more than a 10 ghz clock needs (satoru)
+        // cap: 64 pause per us is far more than a 10 ghz clock needs
         for (uint64_t guard = (uint64_t)us * 4096 + 64; guard && tsc() < end; guard--)
             __asm__ __volatile__("pause");
     } else {
@@ -226,11 +199,11 @@ void udelay(uint32_t us) {
 uint64_t now_us() { return g_tpu ? tsc() / g_tpu : 0; }
 
 // per-port budget: wall time (when the tsc clock works) and a transaction
-// count, so an absent or misbehaving sink costs at most ~1.5 s. (satoru)
+// count, so an absent or misbehaving sink costs at most ~1.5 s.
 constexpr int MAX_XFERS_PER_PORT = 600;
 constexpr uint64_t PORT_BUDGET_US = 1500000;
 int g_xfers = 0;
-int g_max_xfers = MAX_XFERS_PER_PORT;   // BeginSession may raise it for stage 2 (satoru)
+int g_max_xfers = MAX_XFERS_PER_PORT;   // BeginSession may raise it for stage 2
 uint64_t g_deadline = 0;
 uint32_t g_last_status = 0;
 int g_stat_timeouts = 0, g_stat_defers = 0, g_stat_rcverr = 0;
@@ -254,7 +227,7 @@ void unpack(uint32_t v, uint8_t* d, int n) {
 }
 
 // intel_dp_aux_wait_done (polling path): wait up to 10 ms for send_busy to
-// clear. (satoru)
+// clear.
 uint32_t wait_done(uint32_t ctl) {
     uint32_t st = rd(ctl);
     for (int i = 0; i < 2000 && (st & AUX_SEND_BUSY); i++) {
@@ -268,7 +241,7 @@ uint32_t wait_done(uint32_t ctl) {
 // one difference on purpose: the interrupt-on-done bit (29) is left clear,
 // because nothing here handles a display interrupt and we poll anyway. and
 // send_busy is masked out of the clear-status write so a stuck channel is
-// never re-triggered. (satoru)
+// never re-triggered.
 int aux_xfer(const AuxPort& p, const uint8_t* send, int sn, uint8_t* recv, int rmax, bool tbt_io) {
     if (!budget_left()) return E_BUDGET;
     g_xfers++;
@@ -295,7 +268,7 @@ int aux_xfer(const AuxPort& p, const uint8_t* send, int sn, uint8_t* recv, int r
         st = wait_done(ctl);
         wr_aux(ctl, (st & ~AUX_SEND_BUSY) | AUX_DONE | AUX_TIME_OUT_ERROR | AUX_RECEIVE_ERROR);
         g_last_status = st;
-        if (st & AUX_SEND_BUSY) continue;          // 10 ms passed, try again (satoru)
+        if (st & AUX_SEND_BUSY) continue;          // 10 ms passed, try again
         if (st & AUX_TIME_OUT_ERROR) { g_stat_timeouts++; continue; }
         if (st & AUX_RECEIVE_ERROR) { g_stat_rcverr++; udelay(400); continue; }
         if (st & AUX_DONE) break;
@@ -311,7 +284,7 @@ int aux_xfer(const AuxPort& p, const uint8_t* send, int sn, uint8_t* recv, int r
 }
 
 // intel_dp_aux_transfer: header + payload, returns payload bytes and the
-// reply nibble. (satoru)
+// reply nibble.
 int aux_transfer(const AuxPort& p, uint8_t req, uint32_t addr, uint8_t* buf, int size, uint8_t* reply, bool tbt_io) {
     uint8_t tx[20], rx[20];
     tx[0] = (uint8_t)((req << 4) | ((addr >> 16) & 0xF));
@@ -346,7 +319,7 @@ int aux_transfer(const AuxPort& p, uint8_t req, uint32_t addr, uint8_t* buf, int
 }
 
 // drm_dp_dpcd_access for a native read. linux retries 32 times; a hard aux
-// timeout (no sink) stops after 3 so an empty port stays cheap. (satoru)
+// timeout (no sink) stops after 3 so an empty port stays cheap.
 int dpcd_read(const AuxPort& p, uint32_t addr, uint8_t* buf, int size, bool tbt_io) {
     int ret = 0, first = 0, hard_to = 0;
     for (int r = 0; r < 32; r++) {
@@ -373,7 +346,7 @@ int dpcd_read(const AuxPort& p, uint32_t addr, uint8_t* buf, int size, bool tbt_
 }
 
 // drm_dp_dpcd_access for a native write (stage 2 only): same retry rules
-// as dpcd_read, a short ack counts as an error like linux's -eproto. (satoru)
+// as dpcd_read, a short ack counts as an error like linux's -eproto.
 int dpcd_write(const AuxPort& p, uint32_t addr, const uint8_t* src, int size, bool tbt_io) {
     int ret = 0, first = 0, hard_to = 0;
     uint8_t buf[16];
@@ -402,7 +375,7 @@ int dpcd_write(const AuxPort& p, uint32_t addr, const uint8_t* src, int size, bo
     return first ? first : ret;
 }
 
-// drm_dp_i2c_retry_count at the default 10 khz i2c speed (satoru)
+// drm_dp_i2c_retry_count at the default 10 khz i2c speed
 int i2c_retry_count(uint8_t req, int size) {
     int aux_req = 10 + 20 + 4 + 4 + 20 + 8 + (((req & I2C_READ) == 0) ? size * 8 : 0);
     int aux_rep = 10 + 20 + 4 + 4 + 4 + ((req & I2C_READ) ? size * 8 : 0);
@@ -411,7 +384,7 @@ int i2c_retry_count(uint8_t req, int size) {
     return (i2c_us + div - 1) / div;
 }
 
-// drm_dp_i2c_do_msg (satoru)
+// drm_dp_i2c_do_msg
 int i2c_do_msg(const AuxPort& p, uint8_t* req, uint8_t addr, uint8_t* buf, int size, bool tbt_io) {
     int maxr = i2c_retry_count(*req, size);
     if (maxr < 7) maxr = 7;
@@ -420,7 +393,7 @@ int i2c_do_msg(const AuxPort& p, uint8_t* req, uint8_t addr, uint8_t* buf, int s
         uint8_t reply = 0xF;
         int ret = aux_transfer(p, *req, addr, buf, size, &reply, tbt_io);
         if (ret < 0) {
-            if (ret == E_NOTDONE || ret == E_BADSIZE) continue;   // linux -ebusy (satoru)
+            if (ret == E_NOTDONE || ret == E_BADSIZE) continue;   // linux -ebusy
             return ret;
         }
         switch (reply & NATIVE_REPLY_MASK) {
@@ -431,7 +404,7 @@ int i2c_do_msg(const AuxPort& p, uint8_t* req, uint8_t addr, uint8_t* buf, int s
         }
         switch (reply & I2C_REPLY_MASK) {
             case I2C_ACK:
-                // short write: next try is a write_status_update (satoru)
+                // short write: next try is a write_status_update
                 if (ret != size && (*req & ~I2C_MOT) == I2C_WRITE)
                     *req = (uint8_t)(I2C_WRITE_STATUS_UPDATE | (*req & I2C_MOT));
                 return ret;
@@ -449,7 +422,7 @@ int i2c_do_msg(const AuxPort& p, uint8_t* req, uint8_t addr, uint8_t* buf, int s
     return E_RETRIES;
 }
 
-// drm_dp_i2c_drain_msg (satoru)
+// drm_dp_i2c_drain_msg
 int i2c_drain(const AuxPort& p, uint8_t req, uint8_t addr, uint8_t* buf, int size, bool tbt_io) {
     int ret = size;
     while (size > 0) {
@@ -467,7 +440,7 @@ struct I2cMsg { uint8_t addr; bool rd; uint8_t* buf; int len; };
 
 // drm_dp_i2c_xfer: per message a bare address start (mot), the payload in
 // chunks of up to 16 bytes (mot), and one bare address stop (no mot) at
-// the end. returns 0 or a negative error. (satoru)
+// the end. returns 0 or a negative error.
 int i2c_xfer(const AuxPort& p, I2cMsg* m, int num, bool tbt_io) {
     int err = 0;
     uint8_t req = 0, addr = 0;
@@ -495,7 +468,7 @@ int i2c_xfer(const AuxPort& p, I2cMsg* m, int num, bool tbt_io) {
 }
 
 // one 128 byte edid block: segment pointer 0x30 (only for block >= 2),
-// offset write and read at 0x50, like drm_do_probe_ddc_edid. (satoru)
+// offset write and read at 0x50, like drm_do_probe_ddc_edid.
 int edid_block(const AuxPort& p, int block, uint8_t* out, bool tbt_io) {
     uint8_t seg = (uint8_t)(block / 2);
     uint8_t off = (uint8_t)((block & 1) * 128);
@@ -523,14 +496,14 @@ struct PortResult {
 PortResult g_res[NPORTS];
 
 // what the last Run learned about each type-c sink, kept for stage 2
-// (IntelDpAux::LastSink). plain copies, no pointers into g_edid. (satoru)
+// (IntelDpAux::LastSink). plain copies, no pointers into g_edid.
 struct TcSink {
     bool valid;
     uint8_t dpcd[16];
     uint8_t sink_count;
     int edid_len;
     uint8_t edid[128 * DpEdid::MAX_BLOCKS];
-    bool legacy;            // legacy hotplug only, no dp-alt / tbt (satoru)
+    bool legacy;            // legacy hotplug only, no dp-alt / tbt
 };
 TcSink g_tc[5];
 
@@ -559,7 +532,7 @@ void run_port(int idx, bool edp, bool tbt_io) {
         l.go();
     }
     if (c0 & AUX_SEND_BUSY) {
-        // another agent (firmware) is mid-transaction: hands off (satoru)
+        // firmware is in the middle of a transaction, so this driver keeps its hands off.
         udelay(3000);
         c0 = rd(p.ctl);
         if (c0 & AUX_SEND_BUSY) { Ln l; l.t.s(p.name); l.t.s(" aux channel stays busy, port skipped"); l.go(); return; }
@@ -568,7 +541,7 @@ void run_port(int idx, bool edp, bool tbt_io) {
         if (!p.tc) { Ln l; l.t.s(p.name); l.t.s(" aux power is off on a combo port, not requested, port skipped"); l.go(); return; }
         // xelpdp_aux_power_well_enable: rmw set power_request, then a fixed
         // 600 us (we wait 1000) because the status bit is not trusted on
-        // the c10/c20 phys. (satoru)
+        // the c10/c20 phys.
         wr_aux(p.ctl, (c0 & ~AUX_SEND_BUSY) | AUX_PWR_REQ);
         udelay(1000);
         we_powered = true;
@@ -577,7 +550,7 @@ void run_port(int idx, bool edp, bool tbt_io) {
         l.t.s(" pwr req/st="); l.t.d((c1 >> 19) & 1); l.t.c('/'); l.t.d((c1 >> 18) & 1); l.go();
     }
 
-    // dpcd receiver capability 0x000-0x00f (satoru)
+    // dpcd receiver capability 0x000-0x00f
     int r = dpcd_read(p, 0x000, R.dpcd, 16, tbt_io);
     if (r == 16) {
         R.dpcd_ok = true;
@@ -587,7 +560,7 @@ void run_port(int idx, bool edp, bool tbt_io) {
         DpEdid::FormatDpcd(d, port_line, (void*)p.name);
         if (d.ext_caps) {
             // drm_dp_read_dpcd_caps: with the extended field present the
-            // caps at 0x2200 are the real ones (dp 1.3+) (satoru)
+            // caps at 0x2200 are the real ones (dp 1.3+)
             uint8_t ext[16];
             int re = dpcd_read(p, 0x2200, ext, 16, tbt_io);
             if (re == 16) {
@@ -618,7 +591,7 @@ void run_port(int idx, bool edp, bool tbt_io) {
             if (ls_ok) {
                 l.t.s(" | lane_status 0x"); l.t.x(ls[0], 2); l.t.s(" 0x"); l.t.x(ls[1], 2);
                 l.t.s(" align 0x"); l.t.x(ls[2], 2); l.t.s(" sink_status 0x"); l.t.x(ls[3], 2);
-                // lane 0 cr_done bit 0, channel_eq bit 1, symbol_locked bit 2 (satoru)
+                // lane 0 cr_done bit 0, channel_eq bit 1, symbol_locked bit 2
                 l.t.s(" (lane0 cr/eq/lock="); l.t.d(ls[0] & 1); l.t.c('/'); l.t.d((ls[0] >> 1) & 1); l.t.c('/'); l.t.d((ls[0] >> 2) & 1);
                 l.t.s(" interlane_align="); l.t.d(ls[2] & 1); l.t.c(')');
             }
@@ -630,7 +603,7 @@ void run_port(int idx, bool edp, bool tbt_io) {
         }
         if (R.dpcd[6] & 2) {
             // dp_128b132b_supported_link_rates 0x2215: bit 0 uhbr10, bit 1
-            // uhbr20, bit 2 uhbr13.5 (drm_dp.h) (satoru)
+            // uhbr20, bit 2 uhbr13.5 (drm_dp.h)
             uint8_t u = 0;
             if (dpcd_read(p, 0x2215, &u, 1, tbt_io) == 1) {
                 Ln l; l.t.s(p.name); l.t.s(" dpcd 0x2215 128b132b rates 0x"); l.t.x(u, 2);
@@ -640,7 +613,7 @@ void run_port(int idx, bool edp, bool tbt_io) {
         }
         if (edp) {
             // dp_edp_dpcd_rev 0x700 and dp_supported_link_rates 0x010, 8 x
-            // 16 bit le in 200 khz units (edp 1.4, drm_dp.h) (satoru)
+            // 16 bit le in 200 khz units (edp 1.4, drm_dp.h)
             uint8_t er = 0, rates[16] = {};
             if (dpcd_read(p, 0x700, &er, 1, tbt_io) == 1) {
                 Ln l; l.t.s(p.name); l.t.s(" edp dpcd rev 0x"); l.t.x(er, 2); l.go();
@@ -662,7 +635,7 @@ void run_port(int idx, bool edp, bool tbt_io) {
         log_err(p.name, "dpcd 0x000 read", r);
     }
 
-    // edid over i2c-over-aux (satoru)
+    // edid over i2c-over-aux
     int e = edid_block(p, 0, g_edid, tbt_io);
     int blocks = 0;
     if (e == 0) {
@@ -710,7 +683,7 @@ void run_port(int idx, bool edp, bool tbt_io) {
 
     if (we_powered) {
         // xelpdp_aux_power_well_disable: rmw clear power_request, 10-30 us,
-        // back to the state the firmware left (satoru)
+        // back to the state the firmware left
         uint32_t c = rd(p.ctl);
         for (int i = 0; i < 10 && (c & AUX_SEND_BUSY); i++) { udelay(1000); c = rd(p.ctl); }
         if (!(c & AUX_SEND_BUSY)) {
@@ -721,7 +694,7 @@ void run_port(int idx, bool edp, bool tbt_io) {
         Ln l; l.t.s(p.name); l.t.s(" aux power request released: aux_ctl 0x"); l.t.x(c2, 8); l.go();
     }
 
-    // per-port summary (satoru)
+    // per-port summary
     {
         Ln l; l.t.s(p.name); l.t.s(edp ? " sink (edp): " : " sink: ");
         if (R.edid_ok) {
@@ -731,7 +704,7 @@ void run_port(int idx, bool edp, bool tbt_io) {
                 char tb[160];
                 l.t.s(" preferred ");
                 DpEdid::FormatTiming(g_e.t[g_e.preferred], tb, sizeof(tb));
-                // just the wxh@hz and the clock for the summary (satoru)
+                // just the wxh@hz and the clock for the summary
                 int k = 0; int sp = 0;
                 while (tb[k] && sp < 3) { if (tb[k] == ' ') sp++; if (sp < 3) l.t.c(tb[k]); k++; }
                 int best = DpEdid::MaxRefreshAtPreferred(g_e);
@@ -757,13 +730,8 @@ void run_port(int idx, bool edp, bool tbt_io) {
 
 } // namespace
 
-// fix 6 diagnostic (kurono.igpu.tclegacy=1, default off): a type-c port with
-// only the legacy hotplug live is never owned by the firmware, so stage 1 never
-// heard its sink. do the xelpdp_tc_phy_connect steps for legacy mode (tc-cold
-// blocked by the aux power request, tcss power request + wait for its state,
-// phy ownership), read dpcd + edid, then undo all three, so the port is left
-// as found and stage 2 (dp-alt only) does not touch it. these are the only
-// port_buf_ctl1 writes in this file. (satoru)
+// this diagnostic connects a type-c port with only legacy hotplug, reads dpcd and
+// edid, then undoes it. kurono.igpu.tclegacy=1 turns it on.
 void tc_legacy_probe(int i) {
     const AuxPort& p = PORTS[i];
     uint32_t c0 = rd(p.ctl);
@@ -787,12 +755,12 @@ void tc_legacy_probe(int i) {
         l.go();
     }
     if (pwr && (b1 & BUF1_TC_OWNED)) run_port(i, false, false);
-    // undo: ownership, tcss power, then the aux request we made. (satoru)
+    // undo: ownership, tcss power, then the aux request we made.
     uint32_t b2 = rd(p.buf1);
     if (!(b0 & BUF1_TC_OWNED)) { wr_aux(p.buf1, b2 & ~BUF1_TC_OWNED); udelay(100); b2 = rd(p.buf1); }
     if (!(b0 & BUF1_TCSS_PWR_REQ)) wr_aux(p.buf1, b2 & ~BUF1_TCSS_PWR_REQ);
     if (aux_ours) { uint32_t c = rd(p.ctl); wr_aux(p.ctl, c & ~(AUX_SEND_BUSY | AUX_PWR_REQ)); udelay(30); }
-    g_tc[p.tc].valid = false;   // a legacy sink is for the log only, not for stage 2 (satoru)
+    g_tc[p.tc].valid = false;   // a legacy sink is for the log only, not for stage 2
     Ln l; l.t.s(p.name); l.t.s(" legacy: released, buf_ctl1 0x"); l.t.x(rd(p.buf1), 8); l.go();
 }
 
@@ -800,7 +768,7 @@ void IntelDpAux::SetTcLegacyProbe(bool on) { g_tclegacy = on; }
 
 // kurono.igpu.legacytc=1: keep a legacy type-c port connected for
 // stage 2. linux 7.1.6 intel_tc.c xelpdp_tc_phy_connect / _disconnect for
-// tc_port_legacy, step by step below. (satoru)
+// tc_port_legacy, step by step below.
 namespace {
 
 void emit_tc(const char* line) {
@@ -835,7 +803,7 @@ void legacy_release(int i, const char* why) {
     // xelpdp_tc_phy_disconnect, tc_port_legacy: xelpdp_tc_phy_take_ownership
     // (false), xelpdp_tc_phy_enable_tcss_power(false) (request off, then
     // xelpdp_tc_phy_wait_for_tcss_power(false): 200 us polls, 5 ms), then
-    // tc_cold_unblock (the aux power request this module set) (satoru)
+    // tc_cold_unblock (the aux power request this module set)
     wr_aux(p.buf1, rd(p.buf1) & ~BUF1_TC_OWNED);
     wr_aux(p.buf1, rd(p.buf1) & ~BUF1_TCSS_PWR_REQ);
     uint32_t b = rd(p.buf1);
@@ -873,10 +841,10 @@ bool legacy_connect(int i) {
     // 1. tc_cold_block: tgl_tc_phy_cold_off_domain gives the legacy aux
     // domain, i.e. xelpdp_aux_power_well_enable: rmw power_request, then a
     // fixed 600 us (we wait 1000; the status bit is not used without an lt
-    // phy) (satoru)
+    // phy)
     h.aux_ours = !(c0 & AUX_PWR_REQ);
     if (h.aux_ours) { wr_aux(p.ctl, (c0 & ~AUX_SEND_BUSY) | AUX_PWR_REQ); udelay(1000); }
-    h.held = true;   // from here every exit goes through legacy_release (satoru)
+    h.held = true;   // from here every exit goes through legacy_release
     {
         TLn l; l.t.s(p.name); l.t.s(": step 1 tc-cold blocked (aux power request "); l.t.s(h.aux_ours ? "set" : "already set");
         l.t.s(", aux_ctl 0x"); l.t.x(rd(p.ctl), 8); l.t.c(')'); l.go();
@@ -885,7 +853,7 @@ bool legacy_connect(int i) {
     // sets xelpdp_tcss_power_request (no ver 30 mailbox wa on ver 14), then
     // tc_phy_wait_for_ready (adlp_tc_phy_is_ready: tcss_ddi_status ready,
     // 0xffffffff = tc-cold, 1 ms polls up to 500 ms), then
-    // xelpdp_tc_phy_wait_for_tcss_power(true) (200 us polls up to 5 ms) (satoru)
+    // xelpdp_tc_phy_wait_for_tcss_power(true) (200 us polls up to 5 ms)
     wr_aux(p.buf1, rd(p.buf1) | BUF1_TCSS_PWR_REQ);
     uint32_t st = tcss_status(p.tc);
     int waited = 0;
@@ -906,7 +874,7 @@ bool legacy_connect(int i) {
     // 3. xelpdp_tc_phy_take_ownership(true): rmw xelpdp_tc_phy_ownership.
     // linux does not wait here; the c20 phy then reports soc phy ready
     // (bit 24), which intel_cx0_phy_lane_reset waits for. we wait for it
-    // now, up to 10 ms, so a dead phy fails before any modeset. (satoru)
+    // now, up to 10 ms, so a dead phy fails before any modeset.
     wr_aux(p.buf1, rd(p.buf1) | BUF1_TC_OWNED);
     udelay(100);
     b1 = rd(p.buf1);
@@ -922,24 +890,20 @@ bool legacy_connect(int i) {
         return false;
     }
     // 4. read_pin_configuration + tc_phy_verify_legacy_or_dp_alt_mode:
-    // legacy is always 4 lanes, no live recheck (satoru)
+    // legacy is always 4 lanes, no live recheck
     TLn l; l.t.s(p.name); l.t.s(": legacy connected: 4 lanes, both phy lanes owned by display"); l.go();
     return true;
 }
 
-// gmbus (ddc) edid read for a port whose aux stays silent (hdmi).
-// linux 7.1.6 intel_gmbus.c do_gmbus_xfer / gmbus_index_xfer /
-// gmbus_xfer_read_chunk, polled: gmbus base = pch_display_base 0xc0000,
-// pin = gmbus_pin_9_tc1_icp + tc port (gmbus_pins_mtp, icl_port_to_ddc_pin),
-// rate 100 khz. one 128 byte block per call (blocks 0 and 1 need no
-// segment pointer). (satoru)
+// this reads edid over gmbus for a port whose aux stays silent, such as hdmi. it
+// uses base 0xc0000, 100 khz and one 128 byte block per call.
 constexpr uint32_t R_GMBUS0 = 0xc5100, R_GMBUS1 = 0xc5104, R_GMBUS2 = 0xc5108, R_GMBUS3 = 0xc510c, R_GMBUS4 = 0xc5110;
 constexpr uint32_t GMBUS_SW_CLR_INT = 1u << 31, GMBUS_SW_RDY = 1u << 30;
 constexpr uint32_t GMBUS_CYCLE_WAIT = 1u << 25, GMBUS_CYCLE_INDEX = 2u << 25, GMBUS_CYCLE_STOP = 4u << 25;
 constexpr uint32_t GMBUS_HW_WAIT_PHASE = 1u << 14, GMBUS_HW_RDY = 1u << 11, GMBUS_SATOER = 1u << 10, GMBUS_ACTIVE = 1u << 9;
 
 // gmbus_wait: 0 when a status bit is set, E_NACK on satoer, E_TIMEOUT
-// after ms (linux: 50 ms) (satoru)
+// after ms (linux: 50 ms)
 int gmbus_wait(uint32_t bits, uint32_t ms) {
     for (uint32_t k = 0; k < ms * 20; k++) {
         uint32_t v = rd(R_GMBUS2);
@@ -950,7 +914,7 @@ int gmbus_wait(uint32_t bits, uint32_t ms) {
     return E_TIMEOUT;
 }
 
-// gmbus_wait_idle: active clear within 10 ms (satoru)
+// gmbus_wait_idle: active clear within 10 ms
 bool gmbus_idle() {
     for (int k = 0; k < 200; k++) { if (!(rd(R_GMBUS2) & GMBUS_ACTIVE)) return true; udelay(50); }
     return false;
@@ -962,7 +926,7 @@ int gmbus_edid_block(int tc, int block, uint8_t* out) {
     for (int tries = 0; tries < 2; tries++) {
         // do_gmbus_xfer: gmbus0 = rate | pin; the offset write + read pair is
         // an index transfer (gmbus_index_xfer: cycle_index with the 1 byte
-        // offset in slave_index), read with cycle_wait (satoru)
+        // offset in slave_index), read with cycle_wait
         wr_aux(R_GMBUS4, 0);
         wr_aux(R_GMBUS0, pin);
         uint32_t off = block ? 128u : 0u;
@@ -976,7 +940,7 @@ int gmbus_edid_block(int tc, int block, uint8_t* out) {
         }
         if (!r) r = gmbus_wait(GMBUS_HW_WAIT_PHASE, 50);
         if (!r) {
-            // stop cycle, wait idle, gmbus0 = 0 (satoru)
+            // stop cycle, wait idle, gmbus0 = 0
             wr_aux(R_GMBUS1, GMBUS_CYCLE_STOP | GMBUS_SW_RDY);
             bool idle = gmbus_idle();
             wr_aux(R_GMBUS0, 0);
@@ -984,7 +948,7 @@ int gmbus_edid_block(int tc, int block, uint8_t* out) {
         }
         if (r == E_TIMEOUT) { wr_aux(R_GMBUS0, 0); return E_TIMEOUT; }
         // clear_err: wait idle, toggle sw_clr_int, gmbus0 = 0; linux retries
-        // a nak on the first message once (satoru)
+        // a nak on the first message once
         (void)gmbus_idle();
         wr_aux(R_GMBUS1, GMBUS_SW_CLR_INT);
         wr_aux(R_GMBUS1, 0);
@@ -993,7 +957,7 @@ int gmbus_edid_block(int tc, int block, uint8_t* out) {
     return E_NACK;
 }
 
-// one legacy port: connect, read, decide (dp kept, hdmi / nothing released) (satoru)
+// one legacy port: connect, read, decide (dp kept, hdmi / nothing released)
 void legacy_tc_port(int i, int* external) {
     const AuxPort& p = PORTS[i];
     TcSink& s = g_tc[p.tc];
@@ -1022,7 +986,7 @@ void legacy_tc_port(int i, int* external) {
         legacy_release(i, "dp sink without edid");
         return;
     }
-    // aux silent: an hdmi sink answers on the ddc pins instead (satoru)
+    // aux silent: an hdmi sink answers on the ddc pins instead
     int e = gmbus_edid_block(p.tc, 0, g_edid);
     int blocks = 0;
     if (e == 0 && DpEdid::DecodeEdid(g_edid, 128, &g_e)) {
@@ -1060,7 +1024,7 @@ bool IntelDpAux::LegacyTcConnect(int tc) {
     g_mmio = IntelDisplayProbe::Mmio();
     if (!g_mmio) return false;
     clock_init();
-    g_out = nullptr;   // a shell buffer from an earlier Run is gone by now (satoru)
+    g_out = nullptr;   // a shell buffer from an earlier Run is gone by now
     for (int i = 0; i < NPORTS; i++) if (PORTS[i].tc == tc) return legacy_connect(i);
     return false;
 }
@@ -1099,7 +1063,7 @@ int IntelDpAux::Run(char* out, int maxo) {
 
     // fresh gates every run: pw_1 up and dc states off (an aux transfer
     // with dc5/dc6 allowed would need a dc_state_en write first, which is
-    // not ours to make) (satoru)
+    // not ours to make)
     uint32_t pw = rd(R_PWR_WELL_CTL2);
     uint32_t dc = rd(R_DC_STATE_EN);
     if (!(pw & 1)) { say("pw1 reports off now, aux skipped"); return g_out_pos; }
@@ -1174,7 +1138,7 @@ int IntelDpAux::Run(char* out, int maxo) {
                 // a legacy or dp-alt connect would need xelpdp_tc_phy_connect
                 // (tcss power request + ownership writes to port_buf_ctl1),
                 // which stage 1 does not do. a bare sdeisr legacy bit only
-                // counts for a vbt legacy port anyway. (satoru)
+                // counts for a vbt legacy port anyway.
                 l.t.s(" -> skip: phy not owned/powered by display (connect would write port_buf_ctl1)"); l.go(); continue;
             }
             l.t.s(dpalt ? " -> read (dp-alt, fw owns + powers the phy)" : " -> read (legacy, fw owns + powers the phy)"); l.go();
@@ -1184,7 +1148,7 @@ int IntelDpAux::Run(char* out, int maxo) {
         }
     }
 
-    // final summary (satoru)
+    // final summary
     int tried = 0;
     for (int i = 0; i < NPORTS; i++) if (g_res[i].tried) tried++;
     {
@@ -1204,7 +1168,7 @@ int IntelDpAux::Run(char* out, int maxo) {
     return g_out_pos;
 }
 
-// stage 2 api (intel_modeset.cpp). type-c ports only. (satoru)
+// stage 2 api (intel_modeset.cpp). type-c ports only.
 
 namespace {
 const AuxPort* tc_port(int tc) {
@@ -1240,7 +1204,7 @@ bool IntelDpAux::BeginSession(int tc, uint32_t budget_us, int max_xfers) {
 int IntelDpAux::DpcdRead(int tc, uint32_t addr, uint8_t* buf, int n) {
     const AuxPort* p = tc_port(tc);
     if (!p || !g_mmio || n <= 0) return -1;
-    // chunks of 16, the drm_dp_dpcd_read_data block size (satoru)
+    // chunks of 16, the drm_dp_dpcd_read_data block size
     int done = 0;
     while (done < n) {
         int c = n - done > 16 ? 16 : n - done;
@@ -1261,7 +1225,7 @@ int IntelDpAux::DpcdWrite(int tc, uint32_t addr, const uint8_t* buf, int n) {
 bool IntelDpAux::AuxPower(int tc, bool on, bool* was_on) {
     // xelpdp_aux_power_well_enable / _disable on the port's own aux ctl:
     // rmw power_request (bit 19), 600 us settle (we wait 1000), send_busy
-    // masked so a transfer is never triggered by this write (satoru)
+    // masked so a transfer is never triggered by this write
     const AuxPort* p = tc_port(tc);
     g_mmio = IntelDisplayProbe::Mmio();
     if (!p || !g_mmio) return false;
@@ -1277,10 +1241,9 @@ bool IntelDpAux::AuxPower(int tc, bool on, bool* was_on) {
 
 const char* IntelDpAux::ErrName(int e) { return err_name(e); }
 
-// edp (port a) native dpcd for the panel brightness (fix 7). only while
-// the firmware left port a's aux powered (it is never requested here) and psr
-// / panel replay are off on transcoder a, which shares this channel. one
-// caller at a time; a busy channel is a failed call, not a wait. (satoru)
+// edp (port a) native dpcd for the panel brightness. only while the firmware left port
+// a's aux powered (it is never requested here) and psr and panel replay are off on
+// transcoder a, which shares the channel. one caller at a time; a busy channel fails.
 namespace {
 volatile uint32_t g_edp_busy = 0;
 bool edp_open() {
@@ -1297,7 +1260,7 @@ bool edp_open() {
     g_out = nullptr;
     g_xfers = 0;
     g_max_xfers = 64;
-    g_deadline = g_tpu ? now_us() + 50000 : 0;   // 50 ms per call (satoru)
+    g_deadline = g_tpu ? now_us() + 50000 : 0;   // 50 ms per call
     return true;
 }
 void edp_close() { __atomic_store_n(&g_edp_busy, 0u, __ATOMIC_RELEASE); }
@@ -1317,4 +1280,4 @@ int IntelDpAux::EdpDpcdWrite(uint32_t addr, const uint8_t* buf, int n) {
     return r == n ? n : (r < 0 ? r : -1);
 }
 
-// end (satoru)
+// end of file.

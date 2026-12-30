@@ -8,7 +8,7 @@
 #define E1000_VENDOR_ID    0x8086
 #define E1000_DEVICE_ID    0x100E   // 82540em (qemu default)
 #define E1000_DEVICE_ID2   0x100F   // 82545em
-#define E1000_DEVICE_ID3   0x10D3   // 82574l
+#define E1000_DEVICE_ID3   0x10D3   // 82574l (e1000e part)
 
 // register offsets
 #define E1000_CTRL         0x0000   // device control
@@ -34,7 +34,7 @@
 #define E1000_RAH          0x5404   // receive address high
 #define E1000_MTA          0x5200   // multicast table array (128 entries)
 #define E1000_TIPG         0x0410   // tx inter-packet gap
-#define E1000_MPC          0x4010   // missed packets count: rx dropped, no free descriptor (satoru)
+#define E1000_MPC          0x4010   // missed packets count: rx dropped, no free descriptor
 
 // ctrl register bits
 #define E1000_CTRL_FD      (1 << 0)   // full duplex
@@ -44,6 +44,9 @@
 #define E1000_CTRL_RST     (1 << 26)  // device reset
 #define E1000_CTRL_VME     (1 << 30)  // vlan mode enable
 #define E1000_CTRL_PHY_RST (1 << 31)  // phy reset
+
+// status register bits (bus type, not in pci config space)
+#define E1000_STATUS_PCIX_MODE  (1 << 13)  // PCI-X mode (else plain PCI/PCIe)
 
 // rctl register bits
 #define E1000_RCTL_EN      (1 << 1)   // receiver enable
@@ -77,15 +80,9 @@
 #define E1000_RXD_STAT_DD  (1 << 0)   // descriptor done
 #define E1000_RXD_STAT_EOP (1 << 1)   // end of packet
 
-// descriptor counts  (must be multiple of 8, aligned to 128 bytes)
-// rx ring raised 32 -> 256. at 32 descriptors the ring held only 64 kb, so a
-// peer that fills a large (window-scaled) tcp receive window bursts more than
-// the ring can hold between Poll() drains; the nic then drops frames (MPC
-// climbs) and the sender stalls a full rto (~the slirp 1.5s quantum seen on
-// bulk downloads) before retransmitting. 256 * 2 kb = 512 kb absorbs a full
-// 256 kb window plus slack, so the ring stops overflowing. rdlen = 256*16 =
-// 4096 bytes (still a 128-byte multiple); everything else indexes mod the
-// constant, so only the ring storage grows. (satoru)
+// rx ring size 256 holds 512 kb, enough to absorb a full tcp window burst between Poll()
+// drains, where 32 descriptors held only 64 kb and dropped frames. descriptor counts
+// must be a multiple of 8 and aligned to 128 bytes.
 #define E1000_NUM_RX_DESC  256
 #define E1000_NUM_TX_DESC  32
 #define E1000_RX_BUFFER_SIZE  2048
@@ -119,13 +116,20 @@ class E1000 {
 public:
     static bool Init();           // scan pci, map mmio, init descriptors
     static bool IsDetected();     // was an e1000 found on pci?
+    static bool NativeLink();   // the wired nic's own carrier
+    static bool UseKld();       // eth0 is on the kld container now
     static bool IsLinkUp();       // is the link active?
+    // test only (kurono.setup.nettest=1): report an unplugged cable on a nic
+    // that was detected, so the setup's install-half network page opens where a
+    // wired link would otherwise keep the old flow. IsDetected() stays true, so
+    // the tcp/ip stack still comes up. never on by default.
+    static void SetLinkDownTest(bool on);
     // re-run the reset + ring bring-up on the already mapped device, keeping the
     // packet handler and counters (`kdrv reload nic`). forwards to igc when that
-    // is the bound nic. (satoru)
+    // is the bound nic.
     static bool Restart();
     // switch the receiver and transmitter off and stop polling (`kdrv unload nic`).
-    // e1000 only; returns false for igc/igb. Restart() brings it back. (satoru)
+    // e1000 only; returns false for igc/igb. Restart() brings it back.
     static bool Stop();
     
     // mac address
@@ -148,28 +152,34 @@ public:
     // missed-packets count: frames the nic dropped because the rx descriptor
     // ring had no free slot when they arrived (clear-on-read in hw, so we
     // accumulate). a rising value means the ring is too small / polled too
-    // infrequently for the offered load. (satoru)
+    // infrequently for the offered load.
     static uint32_t GetRxMissed();
+
+    // 32-bit-dma part (not on PCI-X): rings/buffers must stay below 4 GiB.
+    static bool DmaIs32Bit() { return g_dma_32bit; }
 
 private:
     static bool detected;
-    static uint32_t mmio_base;     // memory-mapped i/o base address
+    static uint64_t mmio_base;     // full 64-bit mmio base (identity-mapped, may be above 4 GiB)
+    // these 8254x parts are 32-bit dma unless on PCI-X, and some hang tx with 64-bit addresses. keep
+    // rings and buffers below 4 GiB when g_dma_32bit is set.
+    static bool g_dma_32bit;
     static uint8_t mac[6];
     
     // descriptor rings
     static E1000_RXDesc rx_descs[E1000_NUM_RX_DESC] __attribute__((aligned(16)));
     static E1000_TXDesc tx_descs[E1000_NUM_TX_DESC] __attribute__((aligned(16)));
     // 512 kb of rx + 64 kb of tx buffers: allocated only when an e1000 is
-    // actually found (a machine driven by igc/kld/wifi keeps none of it). (satoru)
+    // actually found (a machine driven by igc/kld/wifi keeps none of it).
     static uint8_t* rx_buffers;
     static uint8_t* tx_buffers;
     
     static uint16_t rx_cur;        // current rx descriptor index
     static uint16_t tx_cur;        // current tx descriptor index
-    
+
     static E1000_PacketHandler packet_handler;
     static uint32_t tx_count, rx_count, tx_bytes, rx_bytes;
-    static uint32_t rx_missed;   // accumulated MPC: nic rx-ring overflow drops (satoru)
+    static uint32_t rx_missed;   // accumulated MPC: nic rx-ring overflow drops
     
     // mmio register access
     static void WriteReg(uint16_t offset, uint32_t value);
@@ -180,10 +190,11 @@ private:
     static void PciWrite(uint8_t bus, uint8_t slot, uint8_t func, uint8_t offset, uint32_t value);
     static bool ScanPCI();
     
-    // reclaim completed tx descriptors (lazy, called from Send + Poll) (satoru)
+    // reclaim completed tx descriptors (lazy, called from Send + Poll)
     static void ReclaimTx();
 
     // initialization steps
+    static void ResetHw();      // full global-reset handshake (linux e1000_reset_hw)
     static void ReadMAC();
     static void InitRX();
     static void InitTX();

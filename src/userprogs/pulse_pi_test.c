@@ -1,4 +1,4 @@
-// pulsetest - isolate libpulse's threaded mainloop mutex on kurono (satoru).
+// pulsetest - isolate libpulse's threaded mainloop mutex on kurono.
 #include <pthread.h>
 #include <stdio.h>
 #include <pulse/thread-mainloop.h>
@@ -48,4 +48,4 @@ int main(void) {
     printf("PULSETEST PASS\n");
     return 0;
 }
-// end (satoru)
+// end of file.

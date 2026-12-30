@@ -1,5 +1,6 @@
 //  kurono os: kupdate + ksecurity in-kernel service daemons. see kdaemons.h.
 
+#include "../hyper/load.h"
 #include "kdaemons.h"
 #include "kinit.h"
 #include "logging.h"
@@ -7,6 +8,7 @@
 #include "../security/ken.h"
 #include "../security/ksa.h"
 #include "../ui/notification.h"
+#include "power_saver.h"   // battery saver defers the background poll
 #include "../proc/scheduler.h"
 #include "../drivers/serial.h"
 #include "../shell/shell.h"
@@ -27,7 +29,7 @@ bool ku_eq(const char* a, const char* b) {
     SerialLogger::Log("[kupdate] update checker online\r\n");
     // first check is deferred a little so the network + repo index settle. then
     // re-poll on a long interval (updates are not urgent and a sync touches the
-    // network). (satoru)
+    // network).
     uint32_t next_check_ms = 0;
     int last_reported = -1;
     for (;;) {
@@ -36,7 +38,7 @@ bool ku_eq(const char* a, const char* b) {
             // GetPendingUpdateCount is a cheap query against the in-memory pkg db
             // (which SyncRepository populates). it does NOT itself hit the
             // network, so this loop is light; an explicit `kupdate check` forces
-            // a sync. (satoru)
+            // a sync.
             int n = PackageManager::GetPendingUpdateCount();
             g_pending = n;
             if (n > 0 && n != last_reported) {
@@ -51,7 +53,9 @@ bool ku_eq(const char* a, const char* b) {
                 KInit::LogEvent("updates-available", "kupdate", body);
             }
             last_reported = n;
-            next_check_ms = now + 60000;   // re-poll once a minute (satoru)
+            // re-poll once a minute; while the battery saver is on, defer the
+            // background work to once every five.
+            next_check_ms = now + (PowerSaver::On() ? 300000u : 60000u);
         }
         Scheduler::SleepMs(500);
     }
@@ -100,17 +104,34 @@ volatile bool g_started = false;
 volatile bool g_healthy = true;
 volatile bool g_ken_ok = true;
 volatile bool g_ksa_ok  = true;
+volatile bool g_full_test = false;
 
 [[noreturn]] void worker_entry() {
     SerialLogger::Log("[ksecurity] policy watch online\r\n");
-    // boot grace: this is a PERIODIC health watch (re-verifies every 30s), but
-    // it used to run its first pass immediately, putting the full
-    // POLICY-SELFTEST + KSA-SELFTEST sequence (~900ms measured: policy ~780ms,
-    // ksa ~600ms including an ept context spawn/teardown) directly on the boot
-    // critical path, where it also starved the cooperative gui loop. defer the
-    // first pass past desktop bring-up. safe: g_healthy/g_ken_ok/g_ksa_ok all
-    // default true, so the system reports healthy until the first real result -
-    // the same optimistic stance the ksa-unavailable branch already takes. (satoru)
+    // a normal boot only compares the live policy with the saved setting; test boots
+    // run the full self-tests once. running them on a normal boot holds the desktop's
+    // cpu for ~270 ms, drops typed keys, and leaves both auth factors off.
+    if (!g_full_test) {
+        int bad = 0;
+        for (;;) {
+            Scheduler::SleepMs(bad ? 500 : 10000);
+            Hyper::Service();       // nothing without kurono.hyper=1
+            // a settings change writes the two halves one after the other: only
+            // a mismatch that lasts counts
+            bad = KEN::PolicyMatchesSaved() ? 0 : bad + 1;
+            bool ok = bad < 3;
+            if (!ok && g_healthy) {
+                NotificationManager::Post("ksecurity", "security settings changed unexpectedly",
+                                          NotificationManager::ICON_ERROR, 6000);
+                RuntimeLog::LogSecurity("approval switch differs from the saved setting", "ken");
+            }
+            g_ken_ok = ok;
+            g_healthy = ok;
+        }
+    }
+    // defer the first run of this periodic health check past desktop bring-up. running it at boot put
+    // two self-tests on the critical path and starved the gui. healthy defaults stay true until the
+    // first real result, so the delay is safe.
     uint32_t next_ms = 10000;
     bool first = true;
     for (;;) {
@@ -119,13 +140,13 @@ volatile bool g_ksa_ok  = true;
             bool ken_ok = KEN::PolicySelfTest();
             // ksa self-test only meaningful where the nested-vm secure path is
             // available; treat an unavailable ksa as healthy (not a failure) so
-            // a plain qemu boot doesn't flag a security alert. (satoru)
+            // a plain qemu boot doesn't flag a security alert.
             bool ksa_ok = KSA::IsAvailable() ? KSA::SelfTest() : true;
             g_ken_ok = ken_ok;
             g_ksa_ok  = ksa_ok;
             bool healthy = ken_ok && ksa_ok;
             if (!healthy && (first || g_healthy)) {
-                // transitioned to unhealthy -> alert. (satoru)
+                // transitioned to unhealthy -> alert.
                 NotificationManager::Post("ksecurity", "policy self-test FAILED",
                                           NotificationManager::ICON_ERROR, 6000);
                 KInit::LogEvent("policy-selftest-fail", "ksecurity",
@@ -136,12 +157,15 @@ volatile bool g_ksa_ok  = true;
             }
             g_healthy = healthy;
             first = false;
-            next_ms = now + 600000;   // re-verify every 10 min (satoru)
+            next_ms = now + 600000;   // re-verify every 10 min
         }
+        Hyper::Service();
         Scheduler::SleepMs(500);
     }
 }
 }  // namespace
+
+void SetFullTest(bool on) { g_full_test = on; }
 
 void Init() {
     if (g_started) return;
@@ -169,4 +193,4 @@ void RegisterShellCommands(void* shell) {
 }
 }  // namespace KSecurity
 
-// end (satoru)
+// end of file.

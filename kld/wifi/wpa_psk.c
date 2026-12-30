@@ -2,7 +2,7 @@
 //
 // every rule below cites IEEE 802.11-2020 clause 12.7. the crypto primitives
 // are behind wpa_psk_crypto.h; this file knows nothing about the radio or the
-// OS. nothing here prints, and every secret buffer is wiped by deinit. (satoru)
+// OS. nothing here prints, and every secret buffer is wiped by deinit.
 
 #include <linux/types.h>
 #include <linux/string.h>
@@ -65,7 +65,7 @@ struct wpa_psk_priv {
     // (tptk) that only becomes ptk after a 3/4 verifies with its kck.
     u8 ptk[WPA_PSK_PTK_LEN];
     // two candidate slots: a forged 1/4 can push a bogus candidate on top,
-    // but the 3/4 the ap accepted was built from the older one. (satoru)
+    // but the 3/4 the ap accepted was built from the older one.
     u8 tptk[WPA_PSK_PTK_LEN];
     u8 tptk2[WPA_PSK_PTK_LEN];
     u8 ptk_anonce[32];
@@ -87,8 +87,10 @@ struct wpa_psk_priv {
     u32 have_verified_replay;
     u8 last_replay[8];
     // the keys currently installed, so a retransmitted 3/4 cannot reset the
-    // receive counter of an identical gtk or igtk. (satoru)
-    u8 last_gtk[16];
+    // receive counter of an identical gtk or igtk.
+    u8 last_gtk[32];
+    u32 group;      // RSN_CIPHER_CCMP or RSN_CIPHER_TKIP
+    u32 gtk_need;   // its key length, 16 or 32
     u32 last_gtk_valid;
     u32 last_gtk_id;
     u8 last_igtk[16];
@@ -129,7 +131,7 @@ static void put_be16(u8 *p, u16 v)
     p[1] = (u8)v;
 }
 
-// constant time equality for mics and rsn elements. (satoru)
+// constant time equality for mics and rsn elements.
 static int ct_equal(const u8 *a, const u8 *b, unsigned int n)
 {
     u8 d = 0;
@@ -323,7 +325,7 @@ struct rsn_info {
 };
 
 // 802.11-2020 12.7.2 rsn element: version, group suite, pairwise list, akm
-// list, then the optional rsn capabilities. (satoru)
+// list, then the optional rsn capabilities.
 static int rsn_parse(const u8 *ie, unsigned int len, struct rsn_info *ri)
 {
     const u8 *p, *end;
@@ -396,7 +398,7 @@ static int build_assoc_ie(struct wpa_psk_ctx *ctx, u32 akm, u16 caps)
     p[0] = RSN_EID;
     p[1] = 20;
     put_le16(p + 2, RSN_VERSION_1);
-    p[4] = 0x00; p[5] = 0x0f; p[6] = 0xac; p[7] = RSN_CIPHER_CCMP;
+    p[4] = 0x00; p[5] = 0x0f; p[6] = 0xac; p[7] = (u8)priv_of(ctx)->group;
     put_le16(p + 8, 1);
     p[10] = 0x00; p[11] = 0x0f; p[12] = 0xac; p[13] = RSN_CIPHER_CCMP;
     put_le16(p + 14, 1);
@@ -463,7 +465,7 @@ static int verify_mic(struct wpa_psk_priv *p, const u8 *kck, const u8 *frame,
 }
 
 // kde parse for rsn key data: gtk (00-0f-ac:1), igtk (00-0f-ac:9) and the rsn
-// element the authenticator repeats in message 3/4. (satoru)
+// element the authenticator repeats in message 3/4.
 struct igtk_data {
     u16 key_id;
     u8 ipn[6];
@@ -493,11 +495,16 @@ static int parse_key_data(struct wpa_psk_priv *p, const u8 *kd,
                 i++;
             break;
         }
+        // 802.11-2020 12.7.5.7 pads the key data field with 0xdd to a multiple
+        // of 8 octets; like ieee802_11_parse_elems, a trailing element whose
+        // length runs past the field is that padding, not an error. the rsn and
+        // gtk checks below still reject a truncated element that matters.
+        //
         if (i + 2 > kd_len)
-            return -EINVAL;
+            break;
         elen = kd[i + 1];
         if (i + 2 + elen > kd_len)
-            return -EINVAL;
+            break;
         if (kd[i] == RSN_EID) {
             *rsn = kd + i;
             *rsn_len = 2 + elen;
@@ -568,10 +575,30 @@ static int install_key(struct wpa_psk_ctx *ctx, enum wpa_psk_key_type type,
     return 0;
 }
 
+// the group key as the driver wants it. a tkip key is the key, then the michael key of the
+// sender and the one of the receiver as the access point sees them: ours are the other way
+// round.
+static int install_gtk(struct wpa_psk_ctx *ctx, unsigned int id, const u8 *gtk,
+                       const u8 *rsc, unsigned int rsc_len, u8 tx)
+{
+    struct wpa_psk_priv *p = priv_of(ctx);
+    u8 k[32];
+    int rc;
+
+    if (p->group != RSN_CIPHER_TKIP)
+        return install_key(ctx, WPA_PSK_KEY_GROUP, id, gtk, 16, rsc, rsc_len, tx);
+    memcpy(k, gtk, 16);
+    memcpy(k + 16, gtk + 24, 8);
+    memcpy(k + 24, gtk + 16, 8);
+    rc = install_key(ctx, WPA_PSK_KEY_GROUP, id, k, 32, rsc, rsc_len, tx);
+    memzero_explicit(k, sizeof(k));
+    return rc;
+}
+
 // 802.11-2020 12.7.6.1: a 1/4 has no mic, so it is only accepted when its
 // counter is greater than the last VERIFIED one. it derives a temporary ptk
 // and never touches the committed one; a forged 1/4 can therefore neither
-// rekey a live link nor pin the replay counter. (satoru)
+// rekey a live link nor pin the replay counter.
 static int handle_1of4(struct wpa_psk_ctx *ctx, const u8 *frame,
                        unsigned int len, u16 key_info, u16 kd_len)
 {
@@ -591,8 +618,13 @@ static int handle_1of4(struct wpa_psk_ctx *ctx, const u8 *frame,
         p->stats.replay++;
         return -EALREADY;
     }
+    // the router repeats message 1 with the same nonce when our answer takes long,
+    // and may still take the first answer. reuse the same nonce of ours, or every
+    // message 3 fails as a wrong password.
+    if (p->tptk_valid && !memcmp(frame + 17, p->tptk_anonce, 32))
+        goto answer;
     // keep the previous candidate: an injected 1/4 must not hide the one the
-    // ap is actually answering. (satoru)
+    // ap is actually answering.
     if (p->tptk_valid) {
         memcpy(p->tptk2, p->tptk, sizeof(p->tptk2));
         memcpy(p->tptk2_anonce, p->tptk_anonce, 32);
@@ -607,8 +639,9 @@ static int handle_1of4(struct wpa_psk_ctx *ctx, const u8 *frame,
         return -EINVAL;
     }
     p->tptk_valid = 1;
+answer:
     // a 1/4 on a live link only prepares a rekey candidate; the caller still
-    // sees a completed link and its timer must not tear it down. (satoru)
+    // sees a completed link and its timer must not tear it down.
     if (!p->ptk_installed)
         p->state = ST_WAIT_3OF4;
     err = build_eapol(p, p->tptk, out, sizeof(out),
@@ -624,7 +657,7 @@ static int handle_1of4(struct wpa_psk_ctx *ctx, const u8 *frame,
 // 802.11-2020 12.7.6.3. the 3/4 is the first pairwise message with a mic. it
 // is verified against the tptk from the matching 1/4 or, for a retransmitted
 // 3/4 after a lost 4/4, against the committed ptk with the same anonce.
-// only after that does anything commit. (satoru)
+// only after that does anything commit.
 static int handle_3of4(struct wpa_psk_ctx *ctx, const u8 *frame,
                        unsigned int len, u16 key_info)
 {
@@ -684,7 +717,7 @@ static int handle_3of4(struct wpa_psk_ctx *ctx, const u8 *frame,
         }
     } else {
         // rsne and kde key data in 3/4 is encrypted; an unencrypted
-        // non-empty field is a downgrade. (satoru)
+        // non-empty field is a downgrade.
         if (kd_len) {
             p->stats.malformed++;
             return -EINVAL;
@@ -697,7 +730,7 @@ static int handle_3of4(struct wpa_psk_ctx *ctx, const u8 *frame,
         return -EINVAL;
     }
     // 802.11-2020 12.7.6.3: the rsne in 3/4 must be present and equal to the
-    // beacon's. (satoru)
+    // beacon's.
     if (!rsn) {
         p->stats.rsn_missing++;
         return -EINVAL;
@@ -707,12 +740,12 @@ static int handle_3of4(struct wpa_psk_ctx *ctx, const u8 *frame,
         return -EINVAL;
     }
     // a fresh 3/4 must install the group key; a retransmitted 3/4 after a lost
-    // 4/4 may omit it because the key is already installed. (satoru)
+    // 4/4 may omit it because the key is already installed.
     if (is_new && !gtk_len) {
         p->stats.gtk_missing++;
         return -EINVAL;
     }
-    if (gtk_len && gtk_len != 16) {
+    if (gtk_len && gtk_len != p->gtk_need) {
         p->stats.bad_key_len++;
         return -EINVAL;
     }
@@ -749,11 +782,11 @@ static int handle_3of4(struct wpa_psk_ctx *ctx, const u8 *frame,
         // id actually differs, so a retransmission cannot reset its rsc. the
         // rsc sent to the driver is the first 6 octets of the key rsc field.
         if (!(p->last_gtk_valid && p->last_gtk_id == gtk_id &&
-              ct_equal(p->last_gtk, gtk, 16))) {
-            if (install_key(ctx, WPA_PSK_KEY_GROUP, gtk_id, gtk, 16,
+              ct_equal(p->last_gtk, gtk, p->gtk_need))) {
+            if (install_gtk(ctx, gtk_id, gtk,
                             frame + 65, 6, gtk_tx))
                 return -EIO;
-            memcpy(p->last_gtk, gtk, 16);
+            memcpy(p->last_gtk, gtk, p->gtk_need);
             p->last_gtk_valid = 1;
             p->last_gtk_id = gtk_id;
         }
@@ -780,7 +813,7 @@ static int handle_3of4(struct wpa_psk_ctx *ctx, const u8 *frame,
 
 // 802.11-2020 12.7.7: group key handshake. it only runs on a completed link
 // and its counter must be strictly greater than the last verified one. a
-// repeated identical gtk does not get installed again. (satoru)
+// repeated identical gtk does not get installed again.
 static int handle_group_1of2(struct wpa_psk_ctx *ctx, const u8 *frame,
                              unsigned int len, u16 key_info)
 {
@@ -838,7 +871,7 @@ static int handle_group_1of2(struct wpa_psk_ctx *ctx, const u8 *frame,
         p->stats.malformed++;
         return -EINVAL;
     }
-    if (gtk_len != 16) {
+    if (gtk_len != p->gtk_need) {
         p->stats.bad_key_len++;
         return -EINVAL;
     }
@@ -853,11 +886,11 @@ static int handle_group_1of2(struct wpa_psk_ctx *ctx, const u8 *frame,
     if (tx_frame(ctx, out, out_len))
         return -EIO;
     if (!(p->last_gtk_valid && p->last_gtk_id == gtk_id &&
-          ct_equal(p->last_gtk, gtk, 16))) {
-        if (install_key(ctx, WPA_PSK_KEY_GROUP, gtk_id, gtk, 16,
+          ct_equal(p->last_gtk, gtk, p->gtk_need))) {
+        if (install_gtk(ctx, gtk_id, gtk,
                         frame + 65, 6, gtk_tx))
             return -EIO;
-        memcpy(p->last_gtk, gtk, 16);
+        memcpy(p->last_gtk, gtk, p->gtk_need);
         p->last_gtk_valid = 1;
         p->last_gtk_id = gtk_id;
     }
@@ -877,6 +910,16 @@ static int handle_group_1of2(struct wpa_psk_ctx *ctx, const u8 *frame,
         gtk[i] = 0;
     memzero_explicit(&igtk, sizeof(igtk));
     return 0;
+}
+
+int wpa_psk_can_join(const u8 *rsn_ie, unsigned int len)
+{
+    struct rsn_info ri;
+
+    return !rsn_parse(rsn_ie, len, &ri) &&
+           (ri.group == RSN_CIPHER_CCMP || ri.group == RSN_CIPHER_TKIP) &&
+           has_cipher(&ri, RSN_CIPHER_CCMP) &&
+           (has_akm(&ri, RSN_AKM_PSK) || has_akm(&ri, RSN_AKM_PSK_SHA256));
 }
 
 int wpa_psk_init(struct wpa_psk_ctx *ctx, const struct wpa_psk_cfg *cfg,
@@ -904,16 +947,17 @@ int wpa_psk_init(struct wpa_psk_ctx *ctx, const struct wpa_psk_cfg *cfg,
         report(ctx, WPA_PSK_STATUS_UNSUPPORTED_AP_SECURITY);
         return -EOPNOTSUPP;
     }
-    // 802.11-2020 12.7.2: group cipher and pairwise cipher. tkips and wep are
-    // outside this supplicant's scope, and a group cipher we cannot implement
-    // would leave broadcast traffic unreadable. (satoru)
-    if (ri.group != RSN_CIPHER_CCMP || !has_cipher(&ri, RSN_CIPHER_CCMP)) {
+    // 802.11-2020 12.7.2: our own traffic is ccmp or nothing. the group cipher is the
+    // router's choice: one in wpa/wpa2 mixed mode sends its broadcasts in tkip, and every
+    // other system joins it. wep stays refused.
+    if ((ri.group != RSN_CIPHER_CCMP && ri.group != RSN_CIPHER_TKIP) ||
+        !has_cipher(&ri, RSN_CIPHER_CCMP)) {
         report(ctx, WPA_PSK_STATUS_UNSUPPORTED_AP_SECURITY);
         return -EOPNOTSUPP;
     }
     // 802.11-2020 12.7.1.3: psk with sha1 (akm 2) is preferred; psk with
     // sha256 (akm 6) is chosen when the ap requires management frame
-    // protection. sae-only (akm 8) is wpa3 and is not attempted. (satoru)
+    // protection. sae-only (akm 8) is wpa3 and is not attempted.
     ctx->mfp_required = (ri.caps & RSN_CAP_MFPR) ? 1 : 0;
     if (ctx->mfp_required) {
         if (has_akm(&ri, RSN_AKM_PSK_SHA256))
@@ -931,9 +975,12 @@ int wpa_psk_init(struct wpa_psk_ctx *ctx, const struct wpa_psk_cfg *cfg,
         return -EOPNOTSUPP;
     }
     p->akm = akm;
+    p->group = ri.group;
+    p->gtk_need = ri.group == RSN_CIPHER_TKIP ? 32 : 16;
+    ctx->group_tkip = ri.group == RSN_CIPHER_TKIP;
     p->descriptor_version = (akm == RSN_AKM_PSK_SHA256) ? 3 : 2;
     // 802.11-2020 12.7.2: only an ap that requires mfp gets the mfpc/mfpr
-    // bits; a merely capable ap gets neither and its igtk is ignored. (satoru)
+    // bits; a merely capable ap gets neither and its igtk is ignored.
     caps = ctx->mfp_required ? (RSN_CAP_MFPC | RSN_CAP_MFPR) : 0;
     build_assoc_ie(ctx, akm, caps);
     memcpy(p->assoc_ie, ctx->assoc_ie, ctx->assoc_ie_len);
@@ -955,7 +1002,8 @@ int wpa_psk_rx_eapol(struct wpa_psk_ctx *ctx, const u8 *frame,
         return -EINVAL;
     p = priv_of(ctx);
     p->stats.rx_total++;
-    if (len < EAPOL_KEY_MIN_LEN || frame[0] != EAPOL_VERSION ||
+    // access points send 802.1x version 1, 2 or 3, all the same here
+    if (len < EAPOL_KEY_MIN_LEN || frame[0] < 1 || frame[0] > 3 ||
         frame[1] != EAPOL_TYPE_KEY) {
         p->stats.malformed++;
         return -EINVAL;
@@ -1002,7 +1050,7 @@ int wpa_psk_timeout(struct wpa_psk_ctx *ctx)
         return -EINVAL;
     p = priv_of(ctx);
     // a 1/4 on a live link only prepares a rekey candidate; the link is still
-    // complete and the caller's timer must not tear it down. (satoru)
+    // complete and the caller's timer must not tear it down.
     if (p->ptk_installed || p->state != ST_WAIT_3OF4)
         return -EALREADY;
     report(ctx, WPA_PSK_STATUS_TIMEOUT_HINT);
@@ -1065,4 +1113,4 @@ const char *wpa_psk_status_name(enum wpa_psk_status status)
     return "unknown";
 }
 
-// end (satoru)
+// end of file.

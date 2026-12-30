@@ -1,15 +1,15 @@
-// backlight: see backlight.h. (satoru)
+// backlight: see backlight.h.
 #include "backlight.h"
 #include "ui_config.h"
 #include "../drivers/intel_gpu.h"
 #include "../drivers/serial.h"
 #include "../drivers/graphics.h"
-#include "../drivers/intel_dp_aux.h"   // edp aux brightness (fix 7) (satoru)
+#include "../drivers/intel_dp_aux.h"   // edp aux brightness (fix 7)
 
 namespace Backlight {
 namespace {
 bool g_writes = false;
-int  g_ctrl = -2;     // -2 not probed, -1 none, else the lit bxt controller (satoru)
+int  g_ctrl = -2;     // -2 not probed, -1 none, else the lit bxt controller
 int  g_pct = -1;
 
 uint32_t ctl(int c)  { return 0xC8250u + (uint32_t)c * 0x100u; }
@@ -29,21 +29,17 @@ void find() {
 
 void loghex(const char* n, uint32_t v) { SerialLogger::Log(n); SerialLogger::LogHex(v); }
 
-// fix 7: an oled panel has no pwm backlight (every pwm register reads 0 on the
-// laptop's SDC ATNA60HU01); its brightness is set over eDP aux, the vesa dpcd
-// interface linux drives in drm_edp_backlight_*: 0x701 bit 0 tcon adjustable,
-// 0x702 bit 1 brightness through aux (bit 2: 16-bit value), 0x721 mode 2 =
-// dpcd, 0x722/0x723 brightness msb/lsb, 0x720 bit 0 backlight enable when
-// 0x701 bit 2 says aux enable. reads only at probe; writes need
-// kurono.backlight=1. (satoru)
-int      g_aux = -2;        // -2 not probed, -1 none, 1 vesa aux brightness (satoru)
-uint8_t  g_edp[4];          // dpcd 0x700..0x703 (satoru)
+// oled panels have no pwm backlight, so brightness goes over eDP aux: 0x701 bit 0
+// tcon adjustable, 0x702 bit 1 aux (bit 2 16-bit), 0x721 mode 2, 0x722/0x723
+// msb/lsb, 0x720 bit 0 enable. probe reads; writes need kurono.backlight=1.
+int      g_aux = -2;        // -2 not probed, -1 none, 1 vesa aux brightness
+uint8_t  g_edp[4];          // dpcd 0x700..0x703
 uint32_t g_aux_max = 0xFF;
-bool     g_aux_mode = false;   // 0x721 set to dpcd by us (satoru)
-bool     g_edp_ok = false;     // the 0x700 read answered (satoru)
+bool     g_aux_mode = false;   // 0x721 set to dpcd by us
+bool     g_edp_ok = false;     // the 0x700 read answered
 
 void aux_probe() {
-    if (!g_writes) return;   // no dpcd access at all without kurono.backlight=1 (satoru)
+    if (!g_writes) return;   // no dpcd access at all without kurono.backlight=1
     if (g_aux != -2) return;
     g_aux = -1;
     if (!IntelGPU::IsDetected()) return;
@@ -106,7 +102,7 @@ void Probe() {
     SerialLogger::Log(g_ctrl >= 0 ? "[backlight] bxt pwm controller lit\r\n" : "[backlight] no lit bxt pwm controller\r\n");
     if (g_ctrl >= 0) return;
     if (!g_writes) { SerialLogger::Log("[backlight] edp aux brightness not probed (kurono.backlight=1)\r\n"); return; }
-    // the edp aux interface: dpcd reads only. (satoru)
+    // the edp aux interface: dpcd reads only.
     uint8_t ctl[4] = { 0, 0, 0, 0 }, hdr[4] = { 0, 0, 0, 0 };
     aux_probe();
     if (!g_edp_ok) {
@@ -114,7 +110,7 @@ void Probe() {
         return;
     }
     int rc = IntelDpAux::EdpDpcdRead(0x720, ctl, 4);
-    int rh = IntelDpAux::EdpDpcdRead(0x340, hdr, 4);   // intel hdr backlight caps, logged only (satoru)
+    int rh = IntelDpAux::EdpDpcdRead(0x340, hdr, 4);   // intel hdr backlight caps, logged only
     SerialLogger::Log("[backlight] edp dpcd 0x700:");
     for (int i = 0; i < 4; i++) loghex(" ", g_edp[i]);
     SerialLogger::Log(" 0x720:");
@@ -138,7 +134,7 @@ bool Available() {
     if (IntelGPU::GetBacklightPercent() >= 0 || g_ctrl >= 0) return true;
     if (!g_writes) return false;
     aux_probe();
-    return g_aux > 0;   // (satoru)
+    return g_aux > 0;
 }
 
 int Get() {
@@ -146,7 +142,7 @@ int Get() {
     if (p >= 0) return p;
     find();
     if (g_ctrl < 0) {
-        int a = (g_writes && g_aux_mode) ? aux_get() : -1;   // our own level once we drive it (satoru)
+        int a = (g_writes && g_aux_mode) ? aux_get() : -1;   // our own level once we drive it
         return a >= 0 ? a : g_pct;
     }
     uint32_t f = IntelGPU::ReadReg(freq(g_ctrl)), d = IntelGPU::ReadReg(duty(g_ctrl));
@@ -156,12 +152,12 @@ int Get() {
 }
 
 bool Set(int pct) {
-    if (pct < 5) pct = 5;          // never fully dark from a slider or key (satoru)
+    if (pct < 5) pct = 5;          // never fully dark from a slider or key
     if (pct > 100) pct = 100;
     g_pct = pct;
-    if (IntelGPU::IsDetected() && IntelGPU::SetBacklightPercent(pct)) return true;   // legacy pair (satoru)
+    if (IntelGPU::IsDetected() && IntelGPU::SetBacklightPercent(pct)) return true;   // legacy pair
     find();
-    if (g_ctrl < 0) return aux_set(pct);   // edp aux brightness, kurono.backlight=1 (satoru)
+    if (g_ctrl < 0) return aux_set(pct);   // edp aux brightness, kurono.backlight=1
     if (!g_writes) return false;
     uint32_t f = IntelGPU::ReadReg(freq(g_ctrl));
     if (!f || f >= 0x7FFFFFFFu) return false;
@@ -177,12 +173,12 @@ bool Blank(bool off) {
         find();
         if (g_ctrl < 0) {
             // restore target: our own aux level, else the saved setting, never
-            // a near-black value that Blank(false) would bring back. (satoru)
+            // a near-black value that Blank(false) would bring back.
             if (saved < 5) saved = UIConfig::Int("display.brightness", 100);
             if (saved < 5) saved = 100;
             bool ok = aux_set(0);
             // a failed write after the mode switch may have left it dark: put
-            // the level back, since the caller will not call Blank(false). (satoru)
+            // the level back, since the caller will not call Blank(false).
             if (!ok && g_aux_mode) aux_set(saved);
             return ok;
         }
@@ -203,7 +199,7 @@ void Step(int dir) {
     if (next < 5) next = 5;
     if (next > 100) next = 100;
     bool hw = Set(next);
-    // without a driven backlight the compositor's own dim is the fallback. (satoru)
+    // without a driven backlight the compositor's own dim is the fallback.
     if (!hw) Graphics::SetOutputBrightness(0, next < 10 ? 10 : next);
     UIConfig::SetInt("display.brightness", next, true);
     Graphics::MarkUIDirty();
@@ -211,4 +207,4 @@ void Step(int dir) {
 
 }  // namespace Backlight
 
-// end (satoru)
+// end of file.

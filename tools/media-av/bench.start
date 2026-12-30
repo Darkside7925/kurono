@@ -1,0 +1,13 @@
+#!/bin/sh
+# runs once at boot when /root/bench.args exists
+[ -f /root/bench.args ] || exit 0
+(
+  . /root/bench.args
+  export PULSE_SERVER=unix:/run/pulse/native
+  sleep ${WAIT:-15}
+  echo "BENCH start" > /dev/hvc0
+  if [ "$MODE" = fifo ]; then /usr/bin/kwl-gen ${SECS:-30} $BURST > /run/kurono-audio; else
+  (sleep 4; /usr/bin/kwl-gen ${SECS:-30}) | pacat --raw --format=s16le --rate=48000 --channels=2 --latency-msec=${LAT:-50} 2>/tmp/pacat.err; fi
+  echo "BENCH done" > /dev/hvc0
+  pactl list sinks 2>/dev/null | grep -i -E "latency|state" > /dev/hvc0
+) &

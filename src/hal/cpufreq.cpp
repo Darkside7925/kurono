@@ -1,10 +1,14 @@
 #include "cpufreq.h"
 #include "../drivers/serial.h"
-#include "../drivers/cpu_detect.h"   // model/eist gate for the platform-info msr (satoru)
+#include "../drivers/cpu_detect.h"   // model/eist gate for the platform-info msr
 
 namespace {
     CPUFreq::CPUInfo g_cpus[CPUFreq::CPUFREQ_MAX_CPUS];
     int g_cpu_count = 0;
+    // a guest may expose PLATFORM_INFO (13 P-states detected) yet #GP on a
+    // PERF_CTL write (kvm on a hybrid host does). keep the logical governor in
+    // step but skip the msr there, so a plan change cannot panic a VM.
+    bool g_msr_ok = true;
 
     inline uint64_t rdmsr(uint32_t msr) {
         uint32_t lo, hi;
@@ -27,17 +31,29 @@ namespace {
     constexpr uint32_t MSR_IA32_PERF_CTL = 0x199;
     constexpr uint32_t MSR_IA32_PERF_STATUS = 0x198;
 
+    // one state at whatever cpuid/tsc calibration says, 0 = unknown
+    void single_pstate(CPUFreq::CPUInfo& info) {
+        int mhz = (int)CPUDetect::GetInfo().frequency.base_mhz;
+        info.base_mhz  = mhz > 0 ? (uint16_t)mhz : 0;
+        info.turbo_mhz = 0;
+        info.cur_mhz   = info.base_mhz;
+        info.pstate_count = 1;
+        info.pstates[0].freq_mhz   = info.base_mhz;
+        info.pstates[0].voltage_mv = 0;
+        info.pstates[0].perf_ctl   = 0;      // 0 = no ratio write
+    }
+
     void detect_pstates_intel(CPUFreq::CPUInfo& info) {
         // PLATFORM_INFO[15:8] = max non-turbo ratio
         // PLATFORM_INFO[47:40] = max efficiency ratio
         uint64_t pi = rdmsr(MSR_PLATFORM_INFO);
         uint8_t max_nontb_ratio = (uint8_t)((pi >> 8) & 0xFF);
         uint8_t min_ratio       = (uint8_t)((pi >> 40) & 0xFF);
-        if (!max_nontb_ratio) max_nontb_ratio = 20;     // 2.0 GHz fallback
-        if (!min_ratio)       min_ratio = 8;             // 800 MHz floor
+        if (!max_nontb_ratio) { single_pstate(info); return; }
+        if (!min_ratio) min_ratio = max_nontb_ratio;    // no floor known, one state
 
         info.base_mhz  = (uint16_t)max_nontb_ratio * 100;
-        info.turbo_mhz = info.base_mhz;        // refined via TURBO_RATIO_LIMIT later
+        info.turbo_mhz = 0;                    // TURBO_RATIO_LIMIT is not read
         info.cur_mhz   = info.base_mhz;
 
         // Build a uniform ladder from min_ratio..max_nontb_ratio.
@@ -47,7 +63,7 @@ namespace {
         for (int i = 0; i < steps; i++) {
             uint8_t ratio = (uint8_t)(max_nontb_ratio - i);
             info.pstates[i].freq_mhz   = (uint16_t)ratio * 100;
-            info.pstates[i].voltage_mv = (uint16_t)(800 + ratio * 5);    // approx
+            info.pstates[i].voltage_mv = 0;
             info.pstates[i].perf_ctl   = ratio;
         }
         info.cur_pstate = 0;
@@ -63,6 +79,10 @@ void Init() {
     cpuid(0, 0, &a, &b, &c, &d);
     bool intel = (b == 0x756e6547 && d == 0x49656e69 && c == 0x6c65746e);
     bool amd   = (b == 0x68747541 && d == 0x69746e65 && c == 0x444d4163);
+    cpuid(1, 0, &a, &b, &c, &d);
+    g_msr_ok = (c & (1u << 31)) == 0;   // cpuid.1:ecx[31] = hypervisor present
+    if (!g_msr_ok)
+        SerialLogger::Log("CPUFreq: hypervisor present, PERF_CTL writes skipped\r\n");
 
     g_cpu_count = 1;       // bring up BSP first; AP discovery later
     CPUInfo& bsp = g_cpus[0];
@@ -72,12 +92,9 @@ void Init() {
     bsp.recent_load_pct = 0;
 
     if (intel) {
-        // MSR_PLATFORM_INFO (0xce) does not exist before nehalem: core2 and
-        // penryn #GP on the read. they also have no leaf 0xb topology, so use
-        // that plus eist as the presence gate; fall back to the tsc-calibrated
-        // frequency and a single fixed state. qemu/kvm -cpu host clears the
-        // eist bit on hybrid arrow lake (model 0xc6) even though the msr is
-        // there, so parts from tiger lake (0x8c) up skip the eist test. (satoru)
+        // msr_platform_info does not exist before nehalem, and those cpus fault on the
+        // read, so eist and leaf 0xb gate the check. newer parts skip the eist test
+        // because a vm can clear that bit.
         CpuInfo ci = CPUDetect::GetInfo();
         bool has_platform_info = ci.max_cpuid >= 0x0B && ci.family == 6 &&
                                  ci.model >= 0x1A &&
@@ -90,36 +107,18 @@ void Init() {
             SerialLogger::LogDec(bsp.pstate_count);
             SerialLogger::Log(" P-states\r\n");
         } else {
-            bsp.base_mhz  = ci.frequency.base_mhz > 0 ? (uint16_t)ci.frequency.base_mhz : 2000;
-            bsp.turbo_mhz = bsp.base_mhz;
-            bsp.cur_mhz   = bsp.base_mhz;
-            bsp.pstate_count = 1;
-            bsp.pstates[0].freq_mhz   = bsp.base_mhz;
-            bsp.pstates[0].voltage_mv = 900;
-            bsp.pstates[0].perf_ctl   = 0;      // 0 = no ratio write (satoru)
+            single_pstate(bsp);
             SerialLogger::Log("CPUFreq: Intel BSP without platform-info, fixed at ");
             SerialLogger::LogDec(bsp.base_mhz);
             SerialLogger::Log(" MHz\r\n");
         }
-    } else if (amd) {
-        // AMD P-state MSRs 0xC0010064..C001006F encode CpuDid/CpuFid/CpuVid.
-        bsp.base_mhz  = 2400;
-        bsp.turbo_mhz = 3800;
-        bsp.cur_mhz   = 2400;
-        bsp.pstate_count = 4;
-        for (int i = 0; i < 4; i++) {
-            bsp.pstates[i].freq_mhz   = (uint16_t)(2400 - i * 400);
-            bsp.pstates[i].voltage_mv = (uint16_t)(900 + (3 - i) * 50);
-            bsp.pstates[i].perf_ctl   = (uint8_t)i;
-        }
-        SerialLogger::Log("CPUFreq: AMD BSP, 4 P-states (defaults)\r\n");
     } else {
-        bsp.base_mhz  = 2000;
-        bsp.cur_mhz   = 2000;
-        bsp.pstate_count = 1;
-        bsp.pstates[0].freq_mhz = 2000;
-        bsp.pstates[0].perf_ctl = 0;
-        SerialLogger::Log("CPUFreq: unknown vendor, single fixed P-state\r\n");
+        // amd p-state msrs are not decoded, one state at the detected clock
+        single_pstate(bsp);
+        SerialLogger::Log(amd ? "CPUFreq: AMD BSP" : "CPUFreq: unknown vendor");
+        SerialLogger::Log(", single fixed P-state, base=");
+        SerialLogger::LogDec(bsp.base_mhz);
+        SerialLogger::Log(" MHz (0 = unknown)\r\n");
     }
 }
 
@@ -166,7 +165,7 @@ bool SetPState(uint32_t cpu_id, uint8_t pstate_idx) {
     if (pstate_idx >= c.pstate_count) return false;
     c.cur_pstate = pstate_idx;
     c.cur_mhz    = c.pstates[pstate_idx].freq_mhz;
-    if (c.vendor == 0 && c.pstates[pstate_idx].perf_ctl) {        // Intel with a known ratio
+    if (g_msr_ok && c.vendor == 0 && c.pstates[pstate_idx].perf_ctl) {   // Intel with a known ratio
         // PERF_CTL[15:8] = ratio
         wrmsr(MSR_IA32_PERF_CTL, ((uint64_t)c.pstates[pstate_idx].perf_ctl) << 8);
     }
@@ -174,7 +173,7 @@ bool SetPState(uint32_t cpu_id, uint8_t pstate_idx) {
 }
 
 void EnterIdle(uint64_t predicted_residency_us) {
-    // Pick depth: <50us → C1, <500us → C2, otherwise C3.
+    // pick the idle depth: under 50 us means C1, under 500 us means C2, otherwise C3.
     if (predicted_residency_us < 50) {
         // C1 = HLT
         __asm__ __volatile__("sti; hlt; cli");
@@ -189,7 +188,7 @@ void EnterIdle(uint64_t predicted_residency_us) {
             __asm__ __volatile__("sti; hlt; cli");
         }
     } else {
-        // Deep idle - for now also MWAIT C3 hint 0x20.
+        // deep idle. the mwait hint 0x20 (C3) is used here as well.
         __asm__ __volatile__("monitor" : : "a"(0), "c"(0), "d"(0));
         __asm__ __volatile__("mwait"   : : "a"(0x20), "c"(0));
     }

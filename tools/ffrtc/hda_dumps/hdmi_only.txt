@@ -1,0 +1,6 @@
+# HDMI-only laptop on a digital HDA codec (no analog microphone)
+# Synthesized from public ALSA codec dumps and kernel HDA docs (not a raw copy).
+outpin 0x05
+node 0x05 4 0x00400101 0x00000010 0x18560010 0x00000000
+node 0x08 4 0x00400101 0x00000020 0x90c00120 0x00000000
+node 0x21 1 0x0010011b 0x00000000 0x00000000 0x00000000 0x08

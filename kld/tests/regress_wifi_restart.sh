@@ -12,11 +12,11 @@
 #
 #   REGRESS wifi_restart: PASS | FAIL <reason>
 # env: LINUX, KLD_SCRATCH, KLD_RESTART_N, KLD_SMP (4), KLD_MEM_MB (2048)
-# end (satoru)
+# end
 set -u
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 KVER=$(cat "$ROOT/kld/KLD_KERNEL_VERSION")
-SCRATCH_ROOT=${KLD_SCRATCH:-/mnt/windows/Users/ibrah/kw/scratch/kld}
+SCRATCH_ROOT=${KLD_SCRATCH:-$HOME/kw/scratch/kld}
 SCRATCH="$SCRATCH_ROOT/regress_wifi_restart_$(date -u +%Y%m%d_%H%M%S)_$$"
 BDF=0000:82:00.0
 N=${KLD_RESTART_N:-5}
@@ -82,7 +82,7 @@ for b in $(seq 1 "$N"); do
     [ "$rel" -ge 1 ] || fail "boot $b: no VT-d domain release after the kill"
     [ "$dom" -ge 2 ] || fail "boot $b: restart did not create a second VT-d domain ($dom)"
     if grep -aq '\[kld-warn\]' "$LOG"; then fail "boot $b: $(grep -a -m1 '\[kld-warn\]' "$LOG" | cut -c1-120)"; fi
-    # the injected segv prints exactly one [ffault] block for the container; any other is a fault. (satoru)
+    # the injected segv prints exactly one [ffault] block for the container; any other is a fault.
     [ "$(grep -ac '\[ffault\] pid=' "$LOG")" -le 1 ] || fail "boot $b: more than the injected fault"
     if grep -aqE 'PANIC|EXCEPTION|\[kld-iommu\] fault|queue full|LX_UNIMPL' "$LOG"; then fail "boot $b: panic/DMAR/queue-full line"; fi
     echo "[restart] boot $b ok: domains=$dom released=$rel $(grep -a -m1 '\[kld-iommu\] domain .* released' "$LOG" | sed 's/.*released/released/')"

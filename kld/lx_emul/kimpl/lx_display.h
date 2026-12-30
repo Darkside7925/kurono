@@ -1,7 +1,7 @@
 // container side of the KLD display ring. MUST stay in lockstep with
-// src/kernel/kld_display.h (same layout, same magic and constants). (satoru)
+// src/kernel/kld_display.h (same layout, same magic and constants).
 //
-// end (satoru)
+// end
 
 #ifndef KLD_LX_DISPLAY_H
 #define KLD_LX_DISPLAY_H
@@ -13,8 +13,10 @@
 #define LX_DISP_DOWN_SLOTS 8u
 #define LX_DISP_MAX_RECTS  16u
 
-#define LX_DISP_CAP_W 1920u
-#define LX_DISP_CAP_H 1080u
+// the laptop's own panel is 2560x1600: the cap must hold it, or the eDP's
+// only mode is never served (kld_display.h has the reasoning).
+#define LX_DISP_CAP_W 2560u
+#define LX_DISP_CAP_H 1600u
 #define LX_DISP_SCANOUT_BYTES (LX_DISP_CAP_W * LX_DISP_CAP_H * 4u)
 #define LX_DISP_SCANOUT_PAGES (LX_DISP_SCANOUT_BYTES / 4096u)
 #define LX_DISP_RING_PAGES    1u
@@ -56,14 +58,14 @@ struct lx_disp_ring {
     volatile unsigned int error_code;
     unsigned int scanout_bytes;
     unsigned int scanout_pages;
-    unsigned int fuzz;       // kernel: run the hostile-value test writer (satoru)
-    unsigned int stall;      // kernel: container stops acking (test) (satoru)
-    unsigned int diepre;     // kernel: container exits before setup (test) (satoru)
-    unsigned int attachloop; // kernel: hostile DETACH/ATTACH loop (test) (satoru)
-    unsigned int modedelay;  // kernel: delay the set_mode ack (test) (satoru)
-    unsigned int badcount;   // kernel: hostile wrong-count attach test (satoru)
-    unsigned int setupfail;  // kernel: the next setup is forced to fail (test) (satoru)
-    unsigned int badunmap;   // kernel: hostile munmap/madvise rig (test) (satoru)
+    unsigned int fuzz;       // kernel: run the hostile-value test writer
+    unsigned int stall;      // kernel: container stops acking (test)
+    unsigned int diepre;     // kernel: container exits before setup (test)
+    unsigned int attachloop; // kernel: hostile DETACH/ATTACH loop (test)
+    unsigned int modedelay;  // kernel: delay the set_mode ack (test)
+    unsigned int badcount;   // kernel: hostile wrong-count attach test
+    unsigned int setupfail;  // kernel: the next setup is forced to fail (test)
+    unsigned int badunmap;   // kernel: hostile munmap/madvise rig (test)
     struct lx_disp_mode modes[LX_DISP_MAX_MODES];
     struct lx_disp_down down[LX_DISP_DOWN_SLOTS];
 };
@@ -72,4 +74,4 @@ _Static_assert(sizeof(struct lx_disp_ring) <= LX_DISP_RING_PAGES * 4096u,
                "KLD display ring must fit its one page");
 
 #endif
-// end (satoru)
+// end of file.

@@ -1,9 +1,5 @@
-// container side of the display bridge: map the ring and the READ-ONLY
-// scanout, report the DRM client's modes, and serve damage frames by copying
-// them into the dumb framebuffer and flushing. one frame is in flight; the
-// kernel waits for our DONE or drops it. (satoru)
-//
-// end (satoru)
+// the container side of the display bridge. it maps the ring and read-only scanout,
+// reports modes, and copies damage into the dumb framebuffer.
 
 #include <linux/kernel.h>
 #include <linux/string.h>
@@ -19,7 +15,7 @@ extern void kdrm_serve_modes_done(void);
 
 // only the drmcirrus family links kdrm_client.c; the display bridge source is
 // shared with every other family, so provide no-op fallbacks. the strong
-// definitions in the drm family override these. (satoru)
+// definitions in the drm family override these.
 __attribute__((weak)) int kdrm_serve_copy(const unsigned char* src,
                                           unsigned int spitch, int x, int y,
                                           int w, int h)
@@ -36,7 +32,7 @@ __attribute__((weak)) void kdrm_serve_modes_done(void) {}
 
 // the serve thread reads these while the test rig detaches and re-attaches, so
 // they are accessed atomically; between a detach and the next attach the kernel
-// may unmap the old ring, and nothing may touch it then. (satoru)
+// may unmap the old ring, and nothing may touch it then.
 static struct lx_disp_ring* volatile g_ring;
 static unsigned char* volatile g_scanout;
 static void* g_ring_va;
@@ -46,9 +42,9 @@ static unsigned int g_current;
 static int g_serving;
 static struct lx_disp_mode g_modes[LX_DISP_MAX_MODES];
 static unsigned int g_mode_count;
-static volatile unsigned int g_pause_req;   // main: park the serve thread (satoru)
-static volatile unsigned int g_pause_ack;   // serve: parked (satoru)
-static volatile unsigned int g_exit_req;    // main: the serve thread exits (test) (satoru)
+static volatile unsigned int g_pause_req;   // main: park the serve thread
+static volatile unsigned int g_pause_ack;   // serve: parked
+static volatile unsigned int g_exit_req;    // main: the serve thread exits (test)
 
 static int exit_thread(void* arg)
 {
@@ -60,7 +56,7 @@ static int exit_thread(void* arg)
 
 // stop the serve thread before the kernel may unmap the ring, and wait until it
 // has really left the ring. the kernel detaches on DETACH/exit only after this
-// returns, so no thread of ours can touch a freed mapping. (satoru)
+// returns, so no thread of ours can touch a freed mapping.
 static void display_park(void)
 {
     if (!g_serving)
@@ -122,7 +118,7 @@ int lx_display_try_attach(void)
 {
     // reserve the two windows once and re-attach into them: the kernel unmaps
     // them on every release, so unreserving between cycles would drop the refs
-    // twice. (satoru)
+    // twice.
     if (!g_ring_va)
         g_ring_va = lx_os_reserve(LX_DISP_RING_PAGES * 4096u);
     if (!g_scanout_va)
@@ -136,7 +132,7 @@ int lx_display_try_attach(void)
     if (rc < 0)
         return -1;
     // a failed attach must never clobber a ring the kernel may still serve.
-    // (satoru)
+    //
     struct lx_disp_ring* r = (struct lx_disp_ring*)g_ring_va;
     unsigned char* s = (unsigned char*)g_scanout_va;
     r->magic = LX_DISP_MAGIC;
@@ -144,7 +140,7 @@ int lx_display_try_attach(void)
     __atomic_store_n(&g_scanout, s, __ATOMIC_RELEASE);
     __atomic_store_n(&g_ring, r, __ATOMIC_RELEASE);
     if (__atomic_load_n(&r->diepre, __ATOMIC_ACQUIRE)) {
-        // deterministic pre-setup kill test: never report modes. (satoru)
+        // deterministic pre-setup kill test: never report modes.
         lx_log("[lx_display] diepre: exiting before modes\n");
         lx_os_exit(0);
     }
@@ -281,7 +277,7 @@ int lx_display_start_serve(void)
         // which unmaps the ring below a live container. do not start a thread
         // that would touch it; the ops after the release go through the broker
         // only. then exit so the runner's restart loop re-attaches cleanly.
-        // (satoru)
+        //
         lx_log("[lx_display] setupfail: the kernel will abort this setup\n");
         lx_os_sleep_ns(2000000000ull);
         long d = lx_broker_call(LX_KLD_OP_DISPLAY_DONE, 1, 0, 0, 0);
@@ -309,7 +305,7 @@ int lx_display_start_serve(void)
         int ok = 1;
         for (int i = 0; i < 200 && ok; i++) {
             // park before the kernel may unmap the old ring; the serve thread
-            // must not touch a mapping the gui frees. (satoru)
+            // must not touch a mapping the gui frees.
             display_park();
             __atomic_store_n(&g_ring, 0, __ATOMIC_RELEASE);
             __atomic_store_n(&g_scanout, 0, __ATOMIC_RELEASE);
@@ -328,7 +324,7 @@ int lx_display_start_serve(void)
         lx_log("/200\n");
         // exit from the serve thread: exit_group then kills the leader, the
         // deferred reaper destroys the address space and its mapping ref is
-        // returned, so the pmm after the loop can be flat. (satoru)
+        // returned, so the pmm after the loop can be flat.
         if (!ok) {
             __atomic_store_n(&g_ring, 0, __ATOMIC_RELEASE);
             __atomic_store_n(&g_scanout, 0, __ATOMIC_RELEASE);
@@ -341,7 +337,7 @@ int lx_display_start_serve(void)
     if (__atomic_load_n(&g_ring->badunmap, __ATOMIC_ACQUIRE)) {
         // the broker's frames are not the container's to unmap or discard. a
         // refused call returns -13 (eacces); 100 cycles, then a clean exit so
-        // the release and the pmm can be counted. (satoru)
+        // the release and the pmm can be counted.
         lx_log("[lx_display] badunmap: 100 hostile munmap/madvise cycles\n");
         unsigned long refused = 0, calls = 0;
         long last = 0;
@@ -355,7 +351,7 @@ int lx_display_start_serve(void)
             calls++; r = lx_os_madvise_rc(g_ring_va, rb, 8);  if (r < 0) { refused++; last = r; }
             calls++; r = lx_os_madvise_rc(g_scanout_va, sb, 9); if (r < 0) { refused++; last = r; }
             // an overflowing range must be refused, not wrapped past the check.
-            // (satoru)
+            //
             calls++; r = lx_os_munmap_rc((void*)(~0ull & ~0xFFFull), ~0ull - 0xFFFull); if (r < 0) { refused++; last = r; }
             calls++; r = lx_os_madvise_rc((void*)(~0ull & ~0xFFFull), ~0ull - 0xFFFull, 4); if (r < 0) { refused++; last = r; }
         }
@@ -395,4 +391,4 @@ int lx_display_start_serve(void)
 
 int lx_display_active(void) { return g_ring != 0 && g_serving; }
 
-// end (satoru)
+// end of file.

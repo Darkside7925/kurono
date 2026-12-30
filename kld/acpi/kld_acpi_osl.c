@@ -1,23 +1,3 @@
-// kld-acpi: the ACPICA OS services layer (acpi_os*) for the KLD ACPI container.
-//
-// ACPICA is imported UNMODIFIED from linux 6.12.99 (drivers/acpi/acpica, the
-// same code as upstream ACPICA, BSD/GPL dual) and compiled in USERSPACE mode
-// (no __KERNEL__): include/acpi/platform/aclinux.h then selects standard
-// headers, which is how linux's own tools/power/acpi builds it. Everything the
-// interpreter needs from an OS comes through this file. Two backends:
-//
-//   FILE   tables come from acpidump output files. physical memory is simulated:
-//          the tables sit at synthetic physical addresses behind a synthesized
-//          RSDP/XSDT (the acpiexec design), and any other SystemMemory address an
-//          opregion touches is a zero-filled sparse page. port and pci config
-//          reads return 0. this is how the laptop's DSDT is exercised from a
-//          host without touching its hardware - methods EVALUATE, but anything
-//          that depends on live register values sees zeros, and that is said in
-//          the output, not hidden.
-//   BROKER (inside Kurono) the RSDP, physical mappings, port i/o and pci config
-//          come from the kernel broker, restricted to what ACPI needs.
-//
-// end (satoru)
 
 #define _GNU_SOURCE
 #include <pthread.h>
@@ -31,6 +11,9 @@
 #include <errno.h>
 
 #include <acpi/acpi.h>
+#include "accommon.h"
+#include "acinterp.h"   // acpi_ex_system_memory_space_handler, for --gpupower
+#include "acevents.h"   // acpi_ev_system_memory_region_setup
 #include "kld_acpi.h"
 
 // synthetic physical memory (file mode)
@@ -44,10 +27,10 @@ struct kld_phys_region {
 static struct kld_phys_region kld_regions[KLD_MAX_REGIONS];
 static int kld_nregions;
 static pthread_mutex_t kld_phys_lock = PTHREAD_MUTEX_INITIALIZER;
-unsigned long kld_sim_pages;     // pages synthesized for opregions (reported) (satoru)
+unsigned long kld_sim_pages;     // pages synthesized for opregions (reported)
 unsigned long kld_port_reads, kld_port_writes, kld_pci_reads, kld_pci_writes;
 
-int kld_osl_broker_mode;         // set by main in broker mode (satoru)
+int kld_osl_broker_mode;         // set by main in broker mode
 acpi_physical_address kld_osl_rsdp;
 
 void kld_phys_add(acpi_physical_address base, void *host, acpi_size len)
@@ -75,7 +58,7 @@ static void *kld_phys_lookup(acpi_physical_address addr, acpi_size len, int crea
     }
     if (!r && create && kld_nregions < KLD_MAX_REGIONS) {
         // a SystemMemory opregion outside every table: simulate it as zeroed
-        // memory, page granular, persistent for the run. (satoru)
+        // memory, page granular, persistent for the run.
         acpi_physical_address pb = addr & ~0xFFFull;
         acpi_size pl = ((addr + len + 0xFFF) & ~0xFFFull) - pb;
         unsigned char *h = calloc(1, pl);
@@ -93,7 +76,7 @@ static void *kld_phys_lookup(acpi_physical_address addr, acpi_size len, int crea
 }
 
 // broker backend hooks (kld_acpi_broker.c in Kurono builds; weak NULLs here
-// keep the host build self-contained). (satoru)
+// keep the host build self-contained).
 void *kld_broker_map_phys(acpi_physical_address addr, acpi_size len) __attribute__((weak));
 long  kld_broker_port_read(unsigned long port, unsigned width) __attribute__((weak));
 long  kld_broker_port_write(unsigned long port, unsigned width, unsigned long val) __attribute__((weak));
@@ -132,7 +115,7 @@ acpi_status acpi_os_physical_table_override(struct acpi_table_header *existing, 
 void *acpi_os_map_memory(acpi_physical_address where, acpi_size length)
 {
     if (kld_osl_broker_mode && kld_broker_map_phys) {
-        // the rsdp is a local copy registered at a synthetic address. (satoru)
+        // the rsdp is a local copy registered at a synthetic address.
         void *local = kld_phys_lookup(where, length ? length : 1, 0);
         return local ? local : kld_broker_map_phys(where, length);
     }
@@ -185,7 +168,7 @@ acpi_status acpi_os_write_memory(acpi_physical_address addr, u64 value, u32 widt
 // object caches
 // in the kernel these are kmem_cache wrappers (and linux's acpica object list
 // leaves out ACPICA's own utcache.c). objects are handed out ZEROED, matching
-// kmem_cache_zalloc in drivers/acpi/osl.c. (satoru)
+// kmem_cache_zalloc in drivers/acpi/osl.c.
 struct kld_cache { acpi_size size; };
 
 acpi_status acpi_os_create_cache(char *name, u16 size, u16 depth, acpi_cache_t **ret)
@@ -247,12 +230,133 @@ acpi_status acpi_os_read_pci_configuration(struct acpi_pci_id *id, u32 reg, u64 
     return AE_OK;
 }
 
+// --gpupower write filter: only the root port the power-on is for and the
+// buses behind it. anything else is dropped (and named once per device), so no
+// other device's config space changes while the firmware's aml runs.
+int kld_pciw_filter;
+unsigned kld_pciw_bus = 0xFFFF, kld_pciw_dev, kld_pciw_fn, kld_pciw_sec, kld_pciw_sub;
+static unsigned kld_pciw_logged[16];
+static int kld_pciw_nlogged;
+
+static int kld_pciw_allowed(const struct acpi_pci_id *id)
+{
+    if (id->segment) return 0;
+    if (id->bus == kld_pciw_bus && id->device == kld_pciw_dev && id->function == kld_pciw_fn) return 1;
+    return kld_pciw_sec && id->bus >= kld_pciw_sec && id->bus <= kld_pciw_sub;
+}
+
+static void kld_pciw_refused(const struct acpi_pci_id *id, u32 reg)
+{
+    unsigned key = ((unsigned)id->bus << 8) | ((unsigned)id->device << 3) | id->function;
+    for (int i = 0; i < kld_pciw_nlogged; i++)
+        if (kld_pciw_logged[i] == key) return;
+    if (kld_pciw_nlogged < 16) kld_pciw_logged[kld_pciw_nlogged++] = key;
+    printf("[gpupower] acpi: config write to %02x:%02x.%u reg 0x%x dropped (not the port or its buses)\n",
+           id->bus, id->device, id->function, reg);
+}
+
 acpi_status acpi_os_write_pci_configuration(struct acpi_pci_id *id, u32 reg, u64 value, u32 width)
 {
     kld_pci_writes++;
+    if (kld_pciw_filter && !kld_pciw_allowed(id)) {
+        kld_pciw_refused(id, reg);
+        return AE_OK;
+    }
     if (kld_osl_broker_mode && kld_broker_pci_write)
         kld_broker_pci_write(id->segment, id->bus, id->device, id->function, reg, width, (unsigned long)value);
     return AE_OK;
+}
+
+// ecam opregions let the intel firmware reach config space. an access in the
+// segment 0 MCFG window becomes a config op; anything else goes to acpica.
+static int kld_ecam_on;
+static u64 kld_ecam_base, kld_ecam_lo, kld_ecam_hi;
+
+static int kld_ecam_hit(acpi_physical_address a, u32 bytes)
+{
+    return kld_ecam_on && a >= kld_ecam_lo && a + bytes <= kld_ecam_hi;
+}
+
+static acpi_status kld_ecam_rw(u32 function, acpi_physical_address a, u32 bits, u64 *value)
+{
+    u64 rel = a - kld_ecam_base;
+    struct acpi_pci_id id;
+    id.segment = 0;
+    id.bus = (u16)(rel >> 20);
+    id.device = (u16)((rel >> 15) & 31);
+    id.function = (u16)((rel >> 12) & 7);
+    u32 reg = (u32)(rel & 0xFFF);
+    u32 bytes = bits / 8;
+    if (!bytes) return AE_BAD_PARAMETER;
+    u64 in = (function & ACPI_IO_MASK) == ACPI_READ ? 0 : *value;
+    u64 out = 0;
+    for (u32 done = 0; done < bytes; ) {
+        // naturally aligned pieces of at most a dword
+        u32 r = reg + done, w = bytes - done;
+        if (w > 4) w = 4;
+        while (w > 1 && (r & (w - 1))) w >>= 1;
+        if (w == 3) w = 2;
+        u64 mask = (w == 4) ? 0xFFFFFFFFull : ((1ull << (w * 8)) - 1);
+        if ((function & ACPI_IO_MASK) == ACPI_READ) {
+            u64 v = 0;
+            acpi_os_read_pci_configuration(&id, r, &v, w * 8);
+            out |= (v & mask) << (done * 8);
+        } else {
+            acpi_os_write_pci_configuration(&id, r, (in >> (done * 8)) & mask, w * 8);
+        }
+        done += w;
+    }
+    if ((function & ACPI_IO_MASK) == ACPI_READ) *value = out;
+    return AE_OK;
+}
+
+static acpi_status kld_sysmem_handler(u32 function, acpi_physical_address address, u32 bit_width,
+                                      u64 *value, void *handler_context, void *region_context)
+{
+    if (kld_ecam_hit(address, bit_width / 8 ? bit_width / 8 : 1))
+        return kld_ecam_rw(function, address, bit_width, value);
+    return acpi_ex_system_memory_space_handler(function, address, bit_width, value,
+                                               handler_context, region_context);
+}
+
+// call after acpi_initialize_tables and before acpi_load_tables: ACPICA keeps an
+// OS handler installed first and skips its default for that space.
+int kld_ecam_install(void)
+{
+    struct acpi_table_header *t = NULL;
+    if (ACPI_FAILURE(acpi_get_table(ACPI_SIG_MCFG, 1, &t)) || !t) {
+        printf("[gpupower] acpi: no MCFG table: ecam opregions stay unmapped\n");
+        return -1;
+    }
+    u32 n = 0;
+    if (t->length > sizeof(struct acpi_table_mcfg))
+        n = (u32)((t->length - sizeof(struct acpi_table_mcfg)) / sizeof(struct acpi_mcfg_allocation));
+    struct acpi_mcfg_allocation *m = (struct acpi_mcfg_allocation *)((u8 *)t + sizeof(struct acpi_table_mcfg));
+    for (u32 i = 0; i < n; i++) {
+        if (m[i].pci_segment) continue;
+        // the mcfg base is the address of bus 0, whatever the start bus
+        kld_ecam_base = m[i].address;
+        kld_ecam_lo = m[i].address + ((u64)m[i].start_bus_number << 20);
+        kld_ecam_hi = m[i].address + ((u64)m[i].end_bus_number + 1) * (1ull << 20);
+        kld_ecam_on = 1;
+        break;
+    }
+    acpi_put_table(t);
+    if (!kld_ecam_on) {
+        printf("[gpupower] acpi: MCFG has no segment 0 window\n");
+        return -1;
+    }
+    acpi_status st = acpi_install_address_space_handler(ACPI_ROOT_OBJECT, ACPI_ADR_SPACE_SYSTEM_MEMORY,
+                                                        kld_sysmem_handler,
+                                                        acpi_ev_system_memory_region_setup, NULL);
+    if (ACPI_FAILURE(st)) {
+        kld_ecam_on = 0;
+        printf("[gpupower] acpi: installing the ecam handler failed: %s\n", acpi_format_exception(st));
+        return -1;
+    }
+    printf("[gpupower] acpi: ecam window 0x%llx-0x%llx goes through pci config ops\n",
+           (unsigned long long)kld_ecam_lo, (unsigned long long)kld_ecam_hi - 1);
+    return 0;
 }
 
 // synchronisation (real: ACPICA is called from several threads)
@@ -329,7 +433,7 @@ void acpi_os_release_lock(acpi_spinlock h, acpi_cpu_flags flags)
 // threads, time
 acpi_thread_id acpi_os_get_thread_id(void)
 {
-    // must never be 0 (ACPICA reserves it) and must be unique per thread. (satoru)
+    // must never be 0 (ACPICA reserves it) and must be unique per thread.
     return (acpi_thread_id)(uintptr_t)pthread_self() | 1;
 }
 
@@ -381,7 +485,7 @@ void acpi_os_stall(u32 us)
 
 u64 acpi_os_get_timer(void)
 {
-    // 100 ns units, per the acpi spec. (satoru)
+    // 100 ns units, per the acpi spec.
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (u64)ts.tv_sec * 10000000ull + (u64)ts.tv_nsec / 100ull;
@@ -390,7 +494,7 @@ u64 acpi_os_get_timer(void)
 // interrupts (SCI)
 // the SCI is not delivered yet: in file mode there is no hardware, in broker
 // mode it needs a broker legacy-irq op. accepting the install keeps the event
-// subsystem initialised; GPEs simply never fire. (satoru)
+// subsystem initialised; GPEs simply never fire.
 acpi_status acpi_os_install_interrupt_handler(u32 irq, acpi_osd_handler h, void *ctx)
 {
     (void)irq; (void)h; (void)ctx;
@@ -437,4 +541,4 @@ acpi_status acpi_os_enter_sleep(u8 state, u32 a, u32 b)
     return AE_OK;
 }
 
-// end (satoru)
+// end of file.

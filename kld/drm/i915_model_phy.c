@@ -1,20 +1,5 @@
-// i915 register model group 5 (d4.1): ports, cx0 phys, transcoders and
-// pipes of display ver 14, for a modeset up to the port pll enable.
-//  - XELPDP_PORT_BUF_CTL1/2: tcss power, soc phy ready, d2d link, lane
-//    reset and powerdown updates complete at once; phy idle follows
-//    DDI_BUF_CTL enable.
-//  - XELPDP_PORT_CLOCK_CTL: refclk and pll acknowledge = request (lanes 0, 1),
-//    tbt clock ack = request.
-//  - M2P/P2M message bus: per port and lane a 4 KiB phy register file
-//    (c10 and c20 registers alike), c20 sram through its indirect address /
-//    data registers; read and committed write responses as the protocol says.
-//  - type-c: TCSS_DDI_STATUS ready, FIA DFLEXPA1 4 dp lanes, PICA live status
-//    of the dp-alt sink on tc1 (variants edp, tc).
-//  - transcoder state follows enable, pipe scanline and frame counter run
-//    while the transcoder is on (60 Hz timing), DP_TP_STATUS idle/act done.
-//  - PP_STATUS follows PP_CONTROL power on (edp panel power sequencer).
-// what this does NOT prove: pll lock, phy calibration, link training, real
-// timings. survey: scratch/kld/gfx/survey_regs.md section 5-7. (satoru)
+// group 5 models the ports, phys, transcoders and pipes of display version 14 up
+// to the port pll enable. pll lock, calibration and link training are not covered.
 
 #include <linux/kernel.h>
 #include <linux/types.h>
@@ -36,13 +21,15 @@ static const struct mport ports[] = {
 };
 #define NPORTS 6
 
-static u8 *g_phy[NPORTS][2];          // phy register file per lane (satoru)
-static u16 *g_sram[NPORTS];           // c20 sram (tc ports) (satoru)
+static u8 *g_phy[NPORTS][2];          // phy register file per lane
+static u16 *g_sram[NPORTS];           // c20 sram (tc ports)
 static int g_tc_sink;
 
 void i915_model_phy_init(const char *variant)
 {
-    g_tc_sink = variant && (variant[0] == 'e' || (variant[0] == 't' && variant[1] == 'c' && !variant[2]));
+    // edp4k has no tc monitor (i915_model_aux.c).
+    g_tc_sink = variant && ((variant[0] == 'e' && variant[3] != '4') ||
+                            (variant[0] == 't' && variant[1] == 'c' && !variant[2]));
 }
 
 static u8 *phy(int p, int lane)
@@ -129,14 +116,14 @@ int i915_model_phy_read(unsigned long off, u32 *v)
     }
     if ((p = port_of(off, offsetof(struct mport, clk), 4)) >= 0) {
         s = i915m_peek(off);
-        *v = (s & ~0x55000000u) | ((s & 0xaa000000u) >> 1);    // refclk / pll ack (satoru)
+        *v = (s & ~0x55000000u) | ((s & 0xaa000000u) >> 1);    // refclk / pll ack
         *v = mirror(*v, 19, 18);                               // tbt clock ack
         return 1;
     }
     if ((p = port_of(off, offsetof(struct mport, m2p), 16)) >= 0) {
         unsigned long r = off - ports[p].m2p;
         if (r < 8) { *v = i915m_peek(off) & ~((1u << 31) | (1u << 15)); return 1; }   // pending/reset done
-        return 0;   // p2m status: as stored by the write handler (satoru)
+        return 0;   // p2m status: as stored by the write handler
     }
     if (off >= 0x161500 && off < 0x161510) { *v = 0x4; return 1; }     // tcss ddi status ready
     if (off == 0x163880 || off == 0x16e880) { *v = 0x33; return 1; }   // dflexpa1: 4 dp lanes, both tcs of the fia
@@ -148,7 +135,7 @@ int i915_model_phy_read(unsigned long off, u32 *v)
     return 0;
 }
 
-// m2p write: run the message on the lane's phy register file. (satoru)
+// m2p write: run the message on the lane's phy register file.
 static void msgbus(int p, int lane, u32 v)
 {
     unsigned long st = ports[p].m2p + 8 + 4 * lane;
@@ -200,4 +187,4 @@ int i915_model_phy_write(unsigned long off, u32 *v)
     return 0;
 }
 
-// end (satoru)
+// end of file.

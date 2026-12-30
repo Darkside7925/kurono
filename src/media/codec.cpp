@@ -1,10 +1,10 @@
 #include "codec.h"
 #include "mp3_decoder.h"
 #include "../kernel/heap.h"
-// the alpine vm probe is kernel only; ring 3 uses the decoders built in. (satoru)
+// the alpine vm probe is kernel only; ring 3 uses the decoders built in.
 #ifndef KUI_BACKEND_WAYLAND
 #include "../virt/hypervisor.h"
-#include "../virt/vm_host.h"   // the background alpine vm (satoru)
+#include "../virt/vm_host.h"   // the background alpine vm
 #endif
 
 //  kurono os - unified codec registry implementation
@@ -92,10 +92,7 @@ void CodecRegistry::Init() {
         for (int i = 0; i < 1024; i++)
             aac_state.prev_samples[ch][i] = 0.0f;
 
-    // if alpine vm is booted and has ffmpeg, enable hevc/vp9/av1 decode,
-    // ogg/opus decode, mkv/webm containers, and video encoding via hw accel.
-    // runs only when the background alpine vm is already up (its agent answers);
-    // nothing starts a vm from here (satoru)
+    // This runs only when the background alpine vm is already up, because its agent answers. Nothing starts a vm from here.
 #ifndef KUI_BACKEND_WAYLAND
     if (VMHost::AgentReady()) {
         // probe for ffmpeg in alpine
@@ -148,7 +145,6 @@ CodecType CodecRegistry::Detect(const uint8_t* data, int length) {
         && data[8]=='W' && data[9]=='A' && data[10]=='V' && data[11]=='E')
         return CODEC_WAV;
 
-    // flac: "flac"
     if (data[0]=='f' && data[1]=='L' && data[2]=='a' && data[3]=='C')
         return CODEC_FLAC;
 
@@ -245,7 +241,7 @@ AudioBuffer CodecRegistry::DecodeWAV(const uint8_t* data, int length) {
         uint32_t chunk_size = (uint32_t)data[pos+4] | ((uint32_t)data[pos+5]<<8) |
                               ((uint32_t)data[pos+6]<<16) | ((uint32_t)data[pos+7]<<24);
         // clamp to the remaining buffer: a negative-looking (signed) or huge
-        // size would otherwise wrap `pos` and spin this loop forever. (satoru)
+        // size would otherwise wrap `pos` and spin this loop forever.
         if (chunk_size > (uint32_t)(length - pos - 8)) chunk_size = (uint32_t)(length - pos - 8);
 
         if (_cmp4(id, "fmt ")) {
@@ -279,13 +275,13 @@ AudioBuffer CodecRegistry::DecodeWAV(const uint8_t* data, int length) {
     } else if (bits == 8) {
         // convert 8-bit unsigned to 16-bit signed.
         // compute output size in 64-bit: data_size*2 overflows a 32-bit int for a
-        // ~1gb+ data chunk, giving a tiny alloc the write loop then overruns. (satoru)
+        // ~1gb+ data chunk, giving a tiny alloc the write loop then overruns.
         uint64_t out_size64 = (uint64_t)(uint32_t)data_size * 2;
         if (out_size64 == 0 || out_size64 > (256ULL << 20)) return buf;
         int out_size = (int)out_size64;
         buf.samples = (int16_t*)KernelHeap::Alloc(out_size);
         if (!buf.samples) return buf;
-        // bound the write loop to the samples we actually allocated. (satoru)
+        // bound the write loop to the samples we actually allocated.
         int samples_out = out_size / 2;
         for (int i = 0; i < data_size && i < samples_out; i++)
             buf.samples[i] = (int16_t)((data[data_offset + i] - 128) << 8);
@@ -303,7 +299,7 @@ AudioBuffer CodecRegistry::DecodeWAV(const uint8_t* data, int length) {
         }
         buf.length = sample_count * 2;
     } else if (bits == 32) {
-        // 32-bit float or int → 16-bit
+        // the input is 32-bit float or int, and the output is 16-bit.
         int sample_count = data_size / 4;
         buf.samples = (int16_t*)KernelHeap::Alloc(sample_count * 2);
         if (!buf.samples) return buf;
@@ -383,7 +379,7 @@ bool CodecRegistry::ParseAACHeader(const uint8_t* data, int length, AACFrameHead
 }
 
 void CodecRegistry::AACApplyIMDCT(float* freq, float* time, int n) {
-    // modified dct-iv for aac (2n-point → n time samples)
+    // modified dct-iv for aac: 2n points in, n time samples out.
     const float PI = 3.141592654f;
     for (int k = 0; k < n; k++) {
         float sum = 0.0f;
@@ -406,8 +402,7 @@ void CodecRegistry::AACApplyWindow(float* samples, int n) {
 
 void CodecRegistry::AACDecodeFrame(const uint8_t* data, int length,
                                    int ch_count, float* left, float* right) {
-    // simplified aac-lc frame decoder
-    // aac uses 1024 frequency bands per channel per frame
+    // a simplified aac-lc frame decoder. aac uses 1024 frequency bands per channel per frame.
     static const int N = 1024;
 
     // parse spectral data from raw aac frame
@@ -457,7 +452,7 @@ void CodecRegistry::AACDecodeFrame(const uint8_t* data, int length,
         }
     }
 
-    // mono → duplicate to right channel
+    // a mono stream is copied to the right channel too.
     if (ch_count == 1) {
         for (int i = 0; i < N; i++) right[i] = left[i];
     }
@@ -499,7 +494,7 @@ AudioBuffer CodecRegistry::DecodeAAC(const uint8_t* data, int length) {
     // compute in 64-bit and cap: frame_count comes from attacker-controlled adts
     // framing, so the 32-bit product would overflow into an undersized alloc and
     // the decode loop below would then write 1024*ch int16/frame past it (heap
-    // overflow). reject zero / >256mb before allocating. (satoru)
+    // overflow). reject zero / >256mb before allocating.
     uint64_t pcm_size64 = (uint64_t)frame_count * 1024ull * (uint64_t)ch * 2ull;
     if (pcm_size64 == 0 || pcm_size64 > 256ull * 1024ull * 1024ull) return buf;
     int pcm_size = (int)pcm_size64;
@@ -507,7 +502,7 @@ AudioBuffer CodecRegistry::DecodeAAC(const uint8_t* data, int length) {
     if (!buf.samples) return buf;
 
     // capacity in int16 slots - the write loop must never exceed this even if the
-    // second (decode) pass diverges from the count pass above. (satoru)
+    // second (decode) pass diverges from the count pass above.
     int sample_cap = pcm_size / 2;
 
     int total_samples = 0;
@@ -521,8 +516,8 @@ AudioBuffer CodecRegistry::DecodeAAC(const uint8_t* data, int length) {
 
         AACDecodeFrame(data + pos, hdr.frame_length, ch, left, right);
 
-        // convert float → int16 and interleave. bound every store by sample_cap
-        // so a divergent frame count can never write past the allocation. (satoru)
+        // convert float to int16 and interleave. bound every store by sample_cap,
+        // so a divergent frame count can never write past the allocation.
         for (int i = 0; i < 1024; i++) {
             if (total_samples >= sample_cap) break;
             int l = (int)(left[i] * 32767.0f);
@@ -601,12 +596,12 @@ AudioBuffer CodecRegistry::DecodeFLAC(const uint8_t* data, int length) {
 
     // decode flac frames
     // flac frames start with sync code 0xfff8 or 0xfff9
-    // info.total_samples is a 36-bit on-disk field - keep it 64-bit. (satoru)
+    // info.total_samples is a 36-bit on-disk field - keep it 64-bit.
     uint64_t total_out_samples = info.total_samples;
     if (total_out_samples == 0) {
-        // estimate from remaining bytes. guard the divisor: a crafted streaminfo
-        // can set bits_per_sample<8, making (bits/8)==0 and the divisor 0 →
-        // divide-by-zero #de. (satoru)
+        // estimate from the remaining bytes. guard the divisor: a crafted streaminfo
+        // can set bits_per_sample below 8, which makes bits/8 zero, and then the
+        // division is a divide by zero.
         int bytes_per_frame = info.channels * (info.bits_per_sample / 8);
         if (bytes_per_frame <= 0) return buf;
         total_out_samples = (uint64_t)(length - pos) / (uint64_t)bytes_per_frame;
@@ -617,7 +612,7 @@ AudioBuffer CodecRegistry::DecodeFLAC(const uint8_t* data, int length) {
     // int pcm_size = total_out_samples * channels * 2 overflowed 32-bit into an
     // undersized alloc, after which the verbatim-sample loop wrote past it. the
     // recomputed (total_out_samples * channels) bound was itself overflow-prone
-    // and thus unreliable. reject zero / >256mb before alloc. (satoru)
+    // and thus unreliable. reject zero / >256mb before alloc.
     uint64_t slot_count64 = total_out_samples * (uint64_t)info.channels;
     uint64_t pcm_size64 = slot_count64 * 2ull;
     if (pcm_size64 == 0 || pcm_size64 > 256ull * 1024ull * 1024ull) return buf;
@@ -626,7 +621,7 @@ AudioBuffer CodecRegistry::DecodeFLAC(const uint8_t* data, int length) {
     if (!buf.samples) return buf;
 
     // single reliable store bound: the allocation's int16 capacity. used for
-    // every write below instead of recomputing total_out_samples*channels. (satoru)
+    // every write below instead of recomputing total_out_samples*channels.
     int sample_cap = pcm_size / 2;
 
     int sample_idx = 0;
@@ -669,9 +664,9 @@ AudioBuffer CodecRegistry::DecodeFLAC(const uint8_t* data, int length) {
 
         if (hdr_end >= length) break;
 
-        // read subframes (simplified: verbatim or constant)
-        // real flac has fixed/lpc predictors, but for initial support
-        // we handle verbatim (raw samples) which is the fallback
+        // only verbatim and constant subframes are decoded here. real flac also has
+        // fixed and lpc predictors, and those are not decoded. verbatim (raw samples)
+        // is the fallback.
         int bps = info.bits_per_sample;
         int bytes_per_sample = (bps + 7) / 8;
 
@@ -767,7 +762,7 @@ bool CodecRegistry::ParseMP4(const uint8_t* data, int length, MP4TrackInfo* info
     // recursive box parser. a crafted mp4 can nest container boxes
     // (moov/trak/mdia/minf/stbl...) arbitrarily deep; without a depth cap the
     // recursion below overflows the kernel stack. cap at 16 levels, mirroring
-    // mp4_demux.cpp's kMaxBoxNestDepth. (satoru)
+    // mp4_demux.cpp's kMaxBoxNestDepth.
     static const int kMaxScanDepth = 16;
     struct BoxScanner {
         static void Scan(const uint8_t* d, int start, int end, MP4TrackInfo* inf, int depth) {
@@ -820,7 +815,7 @@ bool CodecRegistry::ParseMP4(const uint8_t* data, int length, MP4TrackInfo* info
                     }
                 }
 
-                // recurse into container boxes (depth-bounded above) (satoru)
+                // recurse into container boxes (depth-bounded above)
                 if (box.is_container) {
                     Scan(d, pos + 8, box_end, inf, depth + 1);
                 }
@@ -859,7 +854,8 @@ AudioBuffer CodecRegistry::ExtractMP4Audio(const uint8_t* data, int length) {
         buf.sample_rate = info.audio_sample_rate > 0 ? info.audio_sample_rate : 44100;
         buf.channels = info.audio_channels > 0 ? info.audio_channels : 2;
 
-        // simplified: treat raw data as pcm if we can't decode aac
+        // if the aac frame cannot be decoded, the raw data is played as pcm. that
+        // gives noise, so it is only a fallback.
         int sample_count = audio_len / (buf.channels * 2);
         if (sample_count > 0) {
             buf.samples = (int16_t*)KernelHeap::Alloc(sample_count * buf.channels * 2);
@@ -966,10 +962,10 @@ bool CodecRegistry::ParseSPS(const uint8_t* data, int length, H264SPS* sps) {
             sps->profile_idc = nal.data[0];
             sps->level_idc   = nal.data[2];
 
-            // exp-golomb coded width/height - simplified extraction
-            // real parser needs full exp-golomb but we look for common patterns
-            // width and height are in pic_width_in_mbs/pic_height_in_map_units
-            // for common resolutions, we can detect from profile+level
+            // width and height are only guessed from the level number, which is a simplified
+            // extraction. they are exp-golomb coded, in pic_width_in_mbs and
+            // pic_height_in_map_units. a real parser needs the full exp-golomb decoding. for
+            // common resolutions, the profile and level are enough to detect the size.
             int level = sps->level_idc;
             if (level >= 50) { sps->width = 3840; sps->height = 2160; }      // 4k
             else if (level >= 40) { sps->width = 1920; sps->height = 1080; }  // 1080p

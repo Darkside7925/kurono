@@ -12,12 +12,12 @@
 #
 # env: LINUX (configured 6.12.99 tree), KLD_SCRATCH, KLD_REG_TIMEOUT (240),
 #      KLD_SMP (4), KLD_MEM_MB (2048). no network, no host port.
-# end (satoru)
+# end
 set -u
 
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 KVER=$(cat "$ROOT/kld/KLD_KERNEL_VERSION")
-SCRATCH_ROOT=${KLD_SCRATCH:-/mnt/windows/Users/ibrah/kw/scratch/kld}
+SCRATCH_ROOT=${KLD_SCRATCH:-$HOME/kw/scratch/kld}
 STAMP=$(date -u +%Y%m%d_%H%M%S)_$$
 SCRATCH="$SCRATCH_ROOT/regress_drm_bochs_$STAMP"
 LOG="$SCRATCH/serial.log"
@@ -74,7 +74,7 @@ trap cleanup EXIT
 if [ -z "${LINUX:-}" ]; then
     for c in "$ROOT/../third_party/linux-$KVER" \
              "$SCRATCH_ROOT/linux-$KVER" \
-             "/mnt/windows/Users/ibrah/Downloads/OS/third_party/linux-$KVER"; do
+             "$HOME/kurono/third_party/linux-$KVER"; do
         if [ -d "$c/include/linux" ]; then LINUX="$c"; break; fi
     done
 fi
@@ -93,7 +93,7 @@ cp "$ROOT/kld/build/bochs/kld-bochs.elf" "$ROOT/src/userprogs/kld_bochs.elf" \
 echo "[regress] building the ISO" >&2
 make -C "$ROOT/src" iso -j"$(nproc)" KURONO_KERNEL_BASE=0x14000000 \
     KURONO_KLD_EMBED=1 \
-    KURONO_EXTRA_CMDLINE='kurono.kld=auto kurono.kld.take=1234:1111@0:4.0' \
+    KURONO_EXTRA_CMDLINE='kurono.kld.iommu=0 kurono.kld=auto kurono.kld.take=1234:1111@0:4.0' \
     >"$SCRATCH/iso.log" 2>&1 || fail "iso build (see $SCRATCH/iso.log)"
 [ -f "$ROOT/build/kurono.iso" ] || fail "iso missing after build"
 cp "$ROOT/build/kurono.iso" "$ISO" || fail "copy iso"
@@ -172,4 +172,4 @@ echo "[regress] serial log kept at $LOG" >&2
 echo "REGRESS drm_bochs: PASS"
 exit 0
 
-# end (satoru)
+# end

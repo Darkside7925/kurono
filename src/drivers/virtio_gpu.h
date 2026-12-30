@@ -1,7 +1,7 @@
 #pragma once
-//  kurono os - virtio gpu driver
-//  implements virtio gpu specification for 2d/3d accelerated rendering
-//  used for guest ↔ host display bridge in virtualized environments
+// virtio gpu driver.
+// implements the virtio gpu specification for 2d and 3d accelerated rendering.
+// used as the display bridge between guest and host in virtualized environments.
 #include "../kernel/types.h"
 
 #define VIRTIO_VENDOR_ID        0x1AF4
@@ -199,12 +199,15 @@ public:
                             uint32_t hot_x, uint32_t hot_y);
     static bool MoveCursor(uint32_t scanout, uint32_t x, uint32_t y);
 
+    // make a new scanout resource for this buffer, drop the old one and keep
+    // id so presents follow the new size/pixels
+    static bool SetFramebuffer(void* pixels, uint32_t width, uint32_t height);
     // full framebuffer update (convenience)
     static bool PresentFramebuffer(void* pixels, uint32_t width, uint32_t height);
     // present only a damaged sub-rect of the framebuffer. the compositor already
     // knows which rows it touched, so uploading the whole screen every frame was
     // pure waste (8.3mb at 1080p for a cursor move). dx/dy/dw/dh are in pixels
-    // and must be clipped to width/height by the caller. (satoru)
+    // and must be clipped to width/height by the caller.
     static bool PresentFramebufferRect(void* pixels, uint32_t width, uint32_t height,
                                        uint32_t dx, uint32_t dy,
                                        uint32_t dw, uint32_t dh);
@@ -212,11 +215,11 @@ public:
     // block until an outstanding async present has finished reading the guest
     // framebuffer, then reclaim its ring descriptors. MUST be called before
     // anything writes to the framebuffer again. no-op when nothing is in
-    // flight, so it is cheap to call unconditionally. (satoru)
+    // flight, so it is cheap to call unconditionally.
     static void DrainPresent();
 
     // kurono.vgsync=1: force the old synchronous present (drain immediately
-    // after submit) so the async win can be A/B'd from one binary. (satoru)
+    // after submit) so the async win can be A/B'd from one binary.
     static void SetSyncPresent(bool on);
 
     static void DumpInfo(char* out, int max_len);

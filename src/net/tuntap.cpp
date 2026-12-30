@@ -6,7 +6,7 @@ namespace TunTap {
 
     // each device carries two 32-slot 1518-byte rings (~97 kb); the 8-device
     // table is only needed once something opens /dev/net/tun, so it is taken
-    // from the pmm on the first open. (satoru)
+    // from the pmm on the first open.
     static Device* g_devs = nullptr;
     static int     g_count = 0;
 

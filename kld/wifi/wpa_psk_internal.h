@@ -1,6 +1,5 @@
-// wpa_psk_internal: derivation helpers exposed only so the apitest family can
-// check them against the python oracle. they are the same functions the state
-// machine uses; nothing here is a second implementation. (satoru)
+// derivation helpers exposed only so the apitest family can check them against
+// the python oracle. these are the same functions the state machine uses.
 
 #ifndef KLD_WPA_PSK_INTERNAL_H
 #define KLD_WPA_PSK_INTERNAL_H
@@ -29,4 +28,4 @@ int wpa_psk_calc_mic(const u8 kck[16], const u8 *frame, unsigned int len,
                      unsigned int descriptor_version, u8 mic[16]);
 
 #endif
-// end (satoru)
+// end of file.

@@ -10,11 +10,11 @@
 // If preemption is ever introduced in the container, these become real yield
 // points and belong back in kernel context with the correct type.
 //
-// end (satoru)
+// end
 
 void __SCT__might_resched(void)            { }
 void __SCT__preempt_schedule(void)         { }
 void __SCT__cond_resched(void)             { }
 void __SCT__preempt_schedule_notrace(void) { }
 
-// end (satoru)
+// end of file.

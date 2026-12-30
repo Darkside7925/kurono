@@ -8,35 +8,36 @@
 #include "../proc/spinlock.h"
 
 // lease states. bound is the steady state; renew/rebind are the rfc 2131
-// lifecycle timers that keep an address alive without a full exchange. (satoru)
+// lifecycle timers that keep an address alive without a full exchange.
 enum DhcpState : uint8_t {
     DS_IDLE = 0,
     DS_DISCOVER,
     DS_REQUEST,
     DS_BOUND,
     DS_RENEW,
-    DS_REBIND
+    DS_REBIND,
+    DS_REBOOT      // the link came back: is our address still right here?
 };
 
 static DhcpState g_state = DS_IDLE;
 static uint32_t  g_xid = 0;
-static uint32_t  g_retry_ms = 2000;      // current retransmit backoff (satoru)
+static uint32_t  g_retry_ms = 2000;      // current retransmit backoff
 static uint8_t   g_tries = 0;
-static uint64_t  g_t_next = 0;           // next retransmit / renew action (satoru)
-static uint64_t  g_t1_ms = 0;            // renew (unicast) deadline (satoru)
-static uint64_t  g_t2_ms = 0;            // rebind (broadcast) deadline (satoru)
-static uint64_t  g_lease_end_ms = 0;     // absolute lease expiry (satoru)
+static uint64_t  g_t_next = 0;           // next retransmit / renew action
+static uint64_t  g_t1_ms = 0;            // renew (unicast) deadline
+static uint64_t  g_t2_ms = 0;            // rebind (broadcast) deadline
+static uint64_t  g_lease_end_ms = 0;     // absolute lease expiry
 static bool      g_was_down = true;
 static uint8_t   g_mac[6];
-// serializes the lease state machine: Tick and the RX path (OnFrame). (satoru)
+// serializes the lease state machine: Tick and the RX path (OnFrame).
 static Spinlock  g_tick_lock;
 
-// parsed reply, filled by OnFrame (rx path) and consumed by Tick (satoru)
+// parsed reply, filled by OnFrame (rx path) and consumed by Tick
 static volatile bool g_have_offer = false, g_have_ack = false, g_have_nak = false;
-static uint32_t g_offer_ip, g_offer_server;     // host order a<<24.. (satoru)
+static uint32_t g_offer_ip, g_offer_server;     // host order a<<24..
 static uint32_t g_mask, g_router, g_dns, g_dns2, g_lease_s;
-static uint32_t g_t1_opt, g_t2_opt;             // rfc 2131 options 58/59 (satoru)
-static uint32_t g_server;                       // selected server identifier (satoru)
+static uint32_t g_t1_opt, g_t2_opt;             // rfc 2131 options 58/59
+static uint32_t g_server;                       // selected server identifier
 
 static void Log(const char* s) { SerialLogger::Log(s); }
 static void LogIp(uint32_t ip) {
@@ -59,11 +60,11 @@ static uint16_t IpCsum(const uint8_t* p, int len) {
 
 // TSC-based real ms, not Scheduler::NowMs(): the latter is the PIT-IRQ count,
 // which coalesces and barely advances under load, so discover retries, renew
-// and rebind deadlines never fired. (satoru)
+// and rebind deadlines never fired.
 static uint64_t NowMs() { return Timer::GetRealMs64(); }
 
 // one mac from the kernel arp cache, so a renew can be unicast when the
-// neighbour is known and broadcast otherwise. (satoru)
+// neighbour is known and broadcast otherwise.
 static bool ArpMac(uint32_t ip, uint8_t out[6]) {
     IPv4Address a = Network::MakeIP((uint8_t)(ip >> 24), (uint8_t)(ip >> 16),
                                     (uint8_t)(ip >> 8), (uint8_t)ip);
@@ -73,10 +74,9 @@ static bool ArpMac(uint32_t ip, uint8_t out[6]) {
     return true;
 }
 
-// build + send a client message (type 1 discover / 3 request). discover and
-// rebind are broadcast; renew is unicast to the server when arp knows it.
-// the source stays 0.0.0.0:68 and the broadcast flag asks the server to reply
-// to ff:ff, so a unicast request still gets an answer we can receive. (satoru)
+// build and send a client message (type 1 discover or 3 request). discover
+// and rebind are broadcast; renew is unicast when arp knows the server. the
+// source stays 0.0.0.0:68 and the broadcast flag asks for a reply to ff:ff.
 static void SendMsg(uint8_t type, uint32_t req_ip, uint32_t server, bool unicast) {
     static uint8_t f[400];
     for (int i = 0; i < (int)sizeof(f); i++) f[i] = 0;
@@ -91,27 +91,31 @@ static void SendMsg(uint8_t type, uint32_t req_ip, uint32_t server, bool unicast
     f[12] = 0x08; f[13] = 0x00;
     uint8_t* ip = f + 14;
     uint8_t* udp = ip + 20;
-    uint8_t* b = udp + 8;                 // bootp (satoru)
+    uint8_t* b = udp + 8;                 // bootp
     b[0] = 1; b[1] = 1; b[2] = 6; b[3] = 0;
     Put32(b + 4, g_xid);
-    b[10] = 0x80; b[11] = 0x00;           // broadcast flag: server replies to ff:ff (satoru)
+    // renew and rebind carry our address as ciaddr and source (rfc 2131 4.3.2)
+    const bool own = g_state == DS_RENEW || g_state == DS_REBIND;
+    if (own) { Put32(b + 12, req_ip); Put32(ip + 12, req_ip); }
+    b[10] = 0x80; b[11] = 0x00;           // broadcast flag: server replies to ff:ff
     for (int i = 0; i < 6; i++) b[28 + i] = g_mac[i];
     uint8_t* o = b + 236;
     o[0] = 0x63; o[1] = 0x82; o[2] = 0x53; o[3] = 0x63; o += 4;
     *o++ = 53; *o++ = 1; *o++ = type;
     *o++ = 61; *o++ = 7; *o++ = 1; for (int i = 0; i < 6; i++) *o++ = g_mac[i];
-    if (type == 3) {
+    if (type == 3 && !own) {
         *o++ = 50; *o++ = 4; Put32(o, req_ip); o += 4;
-        *o++ = 54; *o++ = 4; Put32(o, server); o += 4;
+        // only the answer to an offer names a server
+        if (g_state == DS_REQUEST) { *o++ = 54; *o++ = 4; Put32(o, server); o += 4; }
     }
-    // parameter request list: mask router dns lease t1 t2 (satoru)
+    // parameter request list: mask router dns lease t1 t2
     *o++ = 55; *o++ = 6; *o++ = 1; *o++ = 3; *o++ = 6; *o++ = 51; *o++ = 58; *o++ = 59;
     *o++ = 255;
     int bootp_len = (int)(o - b);
-    if (bootp_len < 300 - 14 - 28) bootp_len = 300 - 14 - 28;       // pad to a classic 300-byte frame (satoru)
+    if (bootp_len < 300 - 14 - 28) bootp_len = 300 - 14 - 28;       // pad to a classic 300-byte frame
     int udp_len = 8 + bootp_len, ip_len = 20 + udp_len;
     udp[0] = 0; udp[1] = 68; udp[2] = 0; udp[3] = 67;
-    udp[4] = udp_len >> 8; udp[5] = (uint8_t)udp_len;                // checksum 0 = none (satoru)
+    udp[4] = udp_len >> 8; udp[5] = (uint8_t)udp_len;                // checksum 0 = none
     ip[0] = 0x45; ip[2] = ip_len >> 8; ip[3] = (uint8_t)ip_len;
     ip[8] = 64; ip[9] = 17;
     Put32(ip + 16, dst_ip);
@@ -126,12 +130,12 @@ bool Dhcp::OnFrame(const uint8_t* d, uint16_t len) {
     const uint8_t* ip = d + 14;
     if ((ip[0] >> 4) != 4 || ip[9] != 17) return false;
     int ihl = (ip[0] & 15) * 4;
-    if (14 + ihl + 8 + 240 > len) return false;
+    if (ihl < 20 || 14 + ihl + 8 + 240 > len) return false;
     const uint8_t* udp = ip + ihl;
     if (udp[2] != 0 || udp[3] != 68) return false;
     const uint8_t* b = udp + 8;
     // the reply publishes offer/ack state that Tick consumes, so it runs under
-    // the same lock as the state machine. (satoru)
+    // the same lock as the state machine.
     SpinLockCpuGuard frame_guard(g_tick_lock);
     if (b[0] != 2 || Be32(b + 4) != g_xid) return false;
     for (int i = 0; i < 6; i++) if (b[28 + i] != g_mac[i]) return false;
@@ -164,7 +168,8 @@ bool Dhcp::OnFrame(const uint8_t* d, uint16_t len) {
         g_lease_s = lease; g_t1_opt = t1; g_t2_opt = t2;
         g_have_offer = true;
     } else if (type == 5 &&
-               (g_state == DS_REQUEST || g_state == DS_RENEW || g_state == DS_REBIND)) {
+               (g_state == DS_REQUEST || g_state == DS_RENEW || g_state == DS_REBIND ||
+                g_state == DS_REBOOT)) {
         if (yi) g_offer_ip = yi;
         if (mask) g_mask = mask;
         if (router) g_router = router;
@@ -176,7 +181,7 @@ bool Dhcp::OnFrame(const uint8_t* d, uint16_t len) {
         g_have_ack = true;
     } else if (type == 6 &&
                (g_state == DS_REQUEST || g_state == DS_BOUND ||
-                g_state == DS_RENEW || g_state == DS_REBIND)) {
+                g_state == DS_RENEW || g_state == DS_REBIND || g_state == DS_REBOOT)) {
         g_have_nak = true;
     } else {
         return false;
@@ -201,7 +206,7 @@ static void Apply(uint64_t now) {
     }
 
     // rfc 2131 derived timers: t1 = renew, t2 = rebind, then expiry. clamp so
-    // a broken server cannot make us renew instantly or never. (satoru)
+    // a broken server cannot make us renew instantly or never.
     uint32_t lease = g_lease_s ? g_lease_s : 3600;
     if (lease < 2) lease = 2;
     uint32_t t1 = g_t1_opt ? g_t1_opt : lease / 2;
@@ -225,7 +230,7 @@ static void Apply(uint64_t now) {
     Log("s rebind "); SerialLogger::LogDec((int)t2); Log("s\r\n");
 }
 
-// drop the address (expiry or server nak) and go back to discovery. (satoru)
+// drop the address (expiry or server nak) and go back to discovery.
 static void Release(const char* why) {
     Log("[dhcp] lease released: "); Log(why); Log("\r\n");
     TCPStack::SetIP(0);
@@ -265,15 +270,18 @@ static void StartDiscover(uint64_t now) {
 }
 
 // send a request for the address we already hold. renew is unicast when arp
-// can resolve the server, rebind is always broadcast. (satoru)
+// can resolve the server, rebind is always broadcast.
 static void SendRequest(uint64_t now, bool rebind) {
     uint32_t ip = g_offer_ip;
     uint32_t sid = g_server ? g_server : g_offer_server;
     g_have_ack = g_have_nak = false;
-    SendMsg(3, ip, sid, !rebind);
+    // before the lease is ours the request is a broadcast
+    SendMsg(3, ip, sid, g_state == DS_RENEW && !rebind);
     g_t_next = now + g_retry_ms;
     if (g_state == DS_REQUEST) {
         Log("[dhcp] request sent\r\n");
+    } else if (g_state == DS_REBOOT) {
+        Log("[dhcp] confirming the address (broadcast)\r\n");
     } else if (rebind) {
         Log("[dhcp] rebinding lease (broadcast)\r\n");
     } else {
@@ -281,16 +289,22 @@ static void SendRequest(uint64_t now, bool rebind) {
     }
 }
 
+// eth0 moved to another nic: drop the lease and discover again
+void Dhcp::Restart() {
+    SpinLockCpuGuard tick_guard(g_tick_lock);
+    Release("uplink changed");
+}
+
 void Dhcp::Tick() {
     // called from the network process, the gui watchdog and the cli loop, so
     // two cpus must never step the state machine at once. OnFrame takes the
-    // same lock, so a reply cannot update the lease while Tick reads it. (satoru)
+    // same lock, so a reply cannot update the lease while Tick reads it.
     SpinLockCpuGuard tick_guard(g_tick_lock);
     if (!E1000::IsDetected()) return;
     uint64_t now = NowMs();
     if (!E1000::IsLinkUp()) {
         // no carrier: keep the lease and its timers; if the link returns
-        // before expiry just revalidate it instead of starting over. (satoru)
+        // before expiry just revalidate it instead of starting over.
         if (!g_was_down) Log("[dhcp] link down, lease kept until it returns\r\n");
         g_was_down = true;
         return;
@@ -298,11 +312,12 @@ void Dhcp::Tick() {
     if (g_was_down) {
         g_was_down = false;
         g_retry_ms = 2000; g_tries = 0;
-        if ((g_state == DS_BOUND || g_state == DS_RENEW || g_state == DS_REBIND) &&
-            now < g_lease_end_ms) {
+        if ((g_state == DS_BOUND || g_state == DS_RENEW || g_state == DS_REBIND ||
+             g_state == DS_REBOOT) && now < g_lease_end_ms) {
+            // this may be another network: ask everybody, not the old server
             Log("[dhcp] link up, revalidating lease\r\n");
-            g_state = DS_RENEW;
-            SendRequest(now, false);
+            g_state = DS_REBOOT;
+            SendRequest(now, true);
         } else {
             g_state = DS_IDLE;
             Log("[dhcp] link up, starting\r\n");
@@ -344,6 +359,24 @@ void Dhcp::Tick() {
             } else {
                 SendMsg(3, g_offer_ip, g_server, false);
                 g_t_next = now + g_retry_ms;
+            }
+        }
+        break;
+    case DS_REBOOT:
+        if (g_have_ack) {
+            g_have_ack = false;
+            Apply(now);
+        } else if (g_have_nak) {
+            g_have_nak = false;
+            Release("address is not for this network");
+            StartDiscover(now);
+        } else if (now >= g_t_next) {
+            if (++g_tries >= 3) {
+                // the address stays until a new offer replaces it
+                StartDiscover(now);
+            } else {
+                g_retry_ms *= 2;
+                SendRequest(now, true);
             }
         }
         break;
@@ -403,7 +436,7 @@ void Dhcp::Tick() {
 }
 
 bool Dhcp::IsBound() {
-    return g_state == DS_BOUND || g_state == DS_RENEW || g_state == DS_REBIND;
+    return g_state == DS_BOUND || g_state == DS_RENEW || g_state == DS_REBIND || g_state == DS_REBOOT;
 }
 
 const char* Dhcp::StateString() {
@@ -414,6 +447,7 @@ const char* Dhcp::StateString() {
         case DS_BOUND:    return "bound";
         case DS_RENEW:    return "renewing";
         case DS_REBIND:   return "rebinding";
+        case DS_REBOOT:   return "confirming";
     }
     return "unknown";
 }
@@ -430,4 +464,4 @@ uint32_t Dhcp::LeaseRemainingSeconds() {
 uint32_t Dhcp::GetServer() { return g_server ? g_server : g_offer_server; }
 uint32_t Dhcp::GetPrimaryDNS() { return g_dns; }
 uint32_t Dhcp::GetSecondaryDNS() { return g_dns2; }
-// end (satoru)
+// end of file.

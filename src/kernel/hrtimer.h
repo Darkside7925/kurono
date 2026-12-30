@@ -1,26 +1,4 @@
 #pragma once
-//  kurono os - high-resolution timer subsystem (Phase 14)
-//
-//  small fixed-capacity table of one-shot timers indexed by absolute
-//  millisecond deadline. designed for kernel-internal use (deferred
-//  work, timeouts, periodic /proc refresh) without dragging in a
-//  full red-black tree.
-//
-//  semantics
-//  ---------
-//   * deadlines are absolute milliseconds since `Timer::GetRealMs() == 0`.
-//   * `Add(name, ms_from_now, cb, ctx)` returns a stable `id` that the
-//     caller can pass to `Cancel(id)`. fires at most once.
-//   * `AddPeriodic(...)` re-arms automatically after each fire using
-//     the original interval; cancel to stop.
-//   * `Tick()` is called by the kernel scheduler tick. it fires every
-//     timer whose deadline <= now and re-arms periodics. callbacks run
-//     in scheduler-tick context - keep them short.
-//   * `DumpProcInfo(buf, max)` produces a human-readable snapshot
-//     compatible with linux `/proc/timer_list`.
-//
-//  capacity is intentionally small (HRTIMER_MAX = 64). this is plenty
-//  for kernel use; userland is expected to use file-based polling.
 
 #include "types.h"
 

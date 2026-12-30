@@ -1,9 +1,7 @@
-//  kurono os - kcl self-test harness
-//
-//  ten scripts exercising every major language feature + the stdlib. each test
-//  runs the source through KCL::Execute and compares the captured output to an
-//  expected string (exact, or substring for the file-i/o test). every result is
-//  logged to serial so a headless qemu run can be polled for PASS/FAIL. (satoru)
+// kurono os - kcl self-test harness ten scripts that exercise the language features and the stdlib.
+// each test runs its source through KCL::Execute and compares the captured output with an expected
+// string, exactly, or as a substring for the file i/o test. every result is logged to serial, so a
+// headless qemu run can be checked for PASS or FAIL.
 
 #include "kcl_test.h"
 #include "kcl.h"
@@ -31,7 +29,7 @@ struct Test {
     const char* name;
     const char* src;
     const char* expect;
-    bool substring;   // expect is a substring (file-i/o), not an exact match (satoru)
+    bool substring;   // expect is a substring (file-i/o), not an exact match
 };
 
 // the ten tests
@@ -174,7 +172,7 @@ int KCLTest::RunAll() {
         SerialLogger::Log(TESTS[i].name);
         SerialLogger::Log(ok ? " PASS\r\n" : " FAIL\r\n");
         if (!ok) {
-            // dump actual output so a failure is diagnosable from the log. (satoru)
+            // dump actual output so a failure is diagnosable from the log.
             SerialLogger::Log("KCL-TEST:   got=[");
             SerialLogger::Log(out);
             SerialLogger::Log("]\r\n");
@@ -187,7 +185,7 @@ int KCLTest::RunAll() {
 
     // extra: exercise the shell/file-manager entry point (KCL::ExecFile) and the
     // import statement together - write a library + a main script to kvfs, then
-    // run the main via ExecFile exactly as `kcl <file>` does. (satoru)
+    // run the main via ExecFile exactly as `kcl <file>` does.
     int total = TEST_COUNT + 1;
     {
         KVFS::Mkdirs("/kurono/lib");
@@ -217,4 +215,4 @@ int KCLTest::RunAll() {
     KernelHeap::Free(out);
     return pass;
 }
-// end (satoru)
+// end of file.

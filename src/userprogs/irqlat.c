@@ -1,24 +1,3 @@
-// irqlat - USERSPACE wake-latency probe for the KLD go/no-go.
-//
-// KLD phase 0 requires "an interrupt must be able to wake a userspace thread
-// with bounded latency". That is unfalsifiable as prose, so measure it.
-//
-// A KLD driver container waits on a doorbell (an fd) and is woken when the
-// kernel forwards a device MSI. The latency of that wake decides whether a NIC
-// at line rate is servicable at all. We cannot raise a device IRQ from
-// userspace, but we can measure the same fabric end to end:
-//
-//   mode=nanosleep : timer IRQ -> scheduler -> this ring-3 thread resumes
-//   mode=poll      : the poll/timeout wakeup path, which is what an fd-based
-//                    doorbell would actually use (closer to the real thing)
-//
-// The number that matters is the EXCESS over the requested sleep, and
-// specifically its TAIL - a good p50 with a 30ms p99.9 still kills a NIC.
-// Kernel-side kmemx probing already showed a 10ms sleep landing at 10.5ms mean
-// with 28-35ms worst-case gaps; this asks whether ring-3 is better or worse.
-//
-// Self-calibrates TSC against clock_gettime so no external MHz is needed.
-// Prints greppable [irqlat] lines to stderr (com1). (satoru)
 
 #include <stdint.h>
 #include <string.h>
@@ -41,6 +20,7 @@
 #include <sys/wait.h>
 #include <termios.h>
 #include <sys/mman.h>
+#include <sys/epoll.h>
 
 static void logs(const char* s) { write(2, s, strlen(s)); }
 static void logu(unsigned long v) {
@@ -63,7 +43,7 @@ static uint64_t now_ns(void) {
     return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
 }
 
-// 10us buckets up to 50ms; everything above lands in the last bucket. (satoru)
+// 10us buckets up to 50ms; everything above lands in the last bucket.
 #define NBUCK 5000
 #define BUCK_US 10
 static uint32_t hist[NBUCK];
@@ -76,7 +56,7 @@ static void hist_add(uint64_t us) {
     hist[b]++;
     hist_sum_us += us;
 }
-// total samples and worst sample in the current histogram. (satoru)
+// total samples and worst sample in the current histogram.
 static uint32_t hist_total(void) {
     uint32_t n = 0;
     for (int i = 0; i < NBUCK; i++) n += hist[i];
@@ -86,7 +66,7 @@ static uint64_t hist_worst(void) {
     for (int i = NBUCK - 1; i >= 0; i--) if (hist[i]) return (uint64_t)i * BUCK_US;
     return 0;
 }
-// exact-to-10us percentile from the histogram. (satoru)
+// exact-to-10us percentile from the histogram.
 static uint64_t hist_pct(uint32_t total, unsigned pct_x10) {
     uint64_t want = ((uint64_t)total * pct_x10) / 1000ull;
     if (want == 0) want = 1;
@@ -98,14 +78,14 @@ static uint64_t hist_pct(uint32_t total, unsigned pct_x10) {
     return (uint64_t)(NBUCK - 1) * BUCK_US;
 }
 
-// cycles per microsecond, measured against the monotonic clock. (satoru)
+// cycles per microsecond, measured against the monotonic clock.
 static uint64_t calibrate(void) {
     uint64_t t0 = now_ns();
     if (t0 == 0) return 0;                 // no usable clock -> report cycles
     uint64_t c0 = rdtsc();
     // busy-spin ~150ms of wall time so the ratio is stable even if the clock
     // is coarse. no sleeping here - a sleep would measure the thing we are
-    // trying to calibrate. (satoru)
+    // trying to calibrate.
     uint64_t t1;
     do { t1 = now_ns(); } while (t1 - t0 < 150000000ull);
     uint64_t c1 = rdtsc();
@@ -126,7 +106,7 @@ static void run_mode(const char* name, int use_poll, int iters,
         uint64_t c0 = rdtsc();
         if (use_poll) {
             // no fds: a pure timeout wait through the poll path. this is the
-            // machinery an fd doorbell would ride on. (satoru)
+            // machinery an fd doorbell would ride on.
             poll(0, 0, (int)(req_us / 1000ull ? req_us / 1000ull : 1));
         } else {
             nanosleep(&req, 0);
@@ -151,14 +131,9 @@ static void run_mode(const char* name, int use_poll, int iters,
     logs(cyc_per_us ? "\n" : " (UNCALIBRATED: units are cycles)\n");
 }
 
-// contention mode: kurono.irqlat.busy=N [secs [mode]]
-// the KLD-free reproduction of the 2-cpu starvation: one thread blocks (futex,
-// poll on a pipe, nanosleep, a blocking read interrupted by a timer signal)
-// while N busy ring-3 threads compete for the same program cpus. every wake
-// latency is the time from the waker's stamp to the thread running again
-// (timer cases: the excess over the requested period). mode 0 = compute
-// spinners, 1 = sched_yield spinners (what the KLD shim threads do), 2 = half
-// and half. prints [irqlat] busy=... case=... lines to stderr. (satoru)
+// a contention test for wake latency, started with kurono.irqlat.busy=N. one thread
+// blocks on futex, poll, sleep or read while N busy threads compete for the program
+// cpus, and the test reports how long each wake waited.
 #define FUTEX_WAIT 0
 #define FUTEX_WAKE 1
 #define FUTEX_PRIVATE_FLAG 128
@@ -196,7 +171,7 @@ static void* wt_busy(void* arg) {
     while (!__atomic_load_n(&g_wt_stop, __ATOMIC_ACQUIRE)) {
         int m = g_wt_mode;
         if (m == 1 || (m == 2 && (it & 1))) {
-            sched_yield();   // the shim's yield loop (satoru)
+            sched_yield();   // the shim's yield loop
         } else {
             x ^= x << 13; x ^= x >> 7; x ^= x << 17;
             x += 0x2545F4914F6CDD1Dull;
@@ -209,7 +184,7 @@ static void* wt_busy(void* arg) {
 }
 
 // futex case: the waiter parks on a sequence word; the waker stamps the time,
-// bumps the word and wakes it. latency = run time - stamp. (satoru)
+// bumps the word and wakes it. latency = run time - stamp.
 static volatile uint32_t wt_f_seq, wt_f_seen, wt_f_acked, wt_f_target;
 static volatile uint64_t wt_f_stamp;
 
@@ -228,7 +203,7 @@ static void* wt_futex_waiter(void* arg) {
     return 0;
 }
 
-// pipe case: poll(POLLIN) on an empty pipe, the waker writes one byte. (satoru)
+// pipe case: poll(POLLIN) on an empty pipe, the waker writes one byte.
 static int wt_p_fd[2];
 static volatile uint32_t wt_p_seq, wt_p_seen, wt_p_acked, wt_p_target;
 static volatile uint64_t wt_p_stamp;
@@ -248,14 +223,14 @@ static void* wt_pipe_waiter(void* arg) {
             __atomic_add_fetch(&wt_p_acked, 1u, __ATOMIC_RELEASE);
         } else {
             char c;
-            (void)!read(wt_p_fd[0], &c, 1);   // spurious wakeup: drain nothing (satoru)
+            (void)!read(wt_p_fd[0], &c, 1);   // spurious wakeup: drain nothing
         }
     }
     return 0;
 }
 
 // timer case: nanosleep parks in the kernel; the deadline is promoted from an
-// irq (cpu0's pit) so this is the timer-interrupt wake shape. (satoru)
+// irq (cpu0's pit) so this is the timer-interrupt wake shape.
 static void* wt_nanosleep_waiter(void* arg) {
     (void)arg;
     while (!__atomic_load_n(&g_wt_case_stop, __ATOMIC_ACQUIRE)) {
@@ -268,7 +243,7 @@ static void* wt_nanosleep_waiter(void* arg) {
 }
 
 // blocking read on a pipe interrupted by SIGALRM (an fd wait woken from an
-// irq-context signal post); latency is the excess over the 2 ms period. (satoru)
+// irq-context signal post); latency is the excess over the 2 ms period.
 static volatile uint32_t wt_alarm_n;
 static void wt_alarm_handler(int sig) { (void)sig; __atomic_add_fetch(&wt_alarm_n, 1u, __ATOMIC_RELAXED); }
 
@@ -288,7 +263,7 @@ static void* wt_alarm_waiter(void* arg) {
     uint64_t last = 0;
     while (!__atomic_load_n(&g_wt_case_stop, __ATOMIC_ACQUIRE)) {
         struct pollfd p = { .fd = rp[0], .events = POLLIN, .revents = 0 };
-        int pr = poll(&p, 1, 1000);   // bounded: a missing signal must not hang (satoru)
+        int pr = poll(&p, 1, 1000);   // bounded: a missing signal must not hang
         uint64_t t = ct_us();
         if (pr < 0 && errno == EINTR) {
             if (last && t > last) {
@@ -317,12 +292,9 @@ static void wt_report(const char* name, uint32_t n, uint64_t mean) {
     logs("\n");
 }
 
-// blocking-connect case (kurono.irqlat.mode=3)
-// asserts what userspace SEES for the parked blocking connect: 0 for a
-// listening port (then send/recv), ECONNREFUSED for a closed one, ETIMEDOUT at
-// the kernel 10 s deadline for a black hole, EINTR for a signal mid-park, and
-// two concurrent connects. a nanosleep monitor thread reports its wake p99, so
-// a connect that held the only program cpu would show up there. (satoru)
+// the blocking connect case, selected with kurono.irqlat.mode=3. it checks what
+// userspace sees for a listening port, a closed port, a black hole and a signal, and
+// also reports the wake latency of a monitor thread.
 static volatile int wt_mon_stop;
 static int wt_connect_to(const char* ip, int port) {
     int s = socket(AF_INET, SOCK_STREAM, 0);
@@ -396,7 +368,7 @@ static void* wt_kill_main_soon(void* v) {
 // gated-park tests (kurono.irqlat.mode=4)
 // pty integrity through a slowly draining reader, and fork-based flock waits.
 // prints [irqlat] lines with lengths/hashes/timings; the kernel's wakelat
-// wait_parks=lock/pty counts how many parks happened. (satoru)
+// wait_parks=lock/pty counts how many parks happened.
 #define PTY_TEST_BYTES (128 * 1024)
 static uint8_t g_pty_exp[PTY_TEST_BYTES];
 static volatile long g_pty_written;
@@ -437,7 +409,7 @@ static void pty_case(void) {
     if (m < 0) { snprintf(b, sizeof b, "[irqlat] pty open FAILED errno=%d\n", errno); logs(b); return; }
     int sf = open(slave, O_RDWR | O_NOCTTY);
     if (sf < 0) { snprintf(b, sizeof b, "[irqlat] pty slave %s FAILED errno=%d\n", slave, errno); logs(b); close(m); return; }
-    {   // raw tty: no ONLCR/OPOST translation, so the byte stream is comparable (satoru)
+    {   // raw tty: no ONLCR/OPOST translation, so the byte stream is comparable
         struct termios tio;
         if (tcgetattr(sf, &tio) == 0) { cfmakeraw(&tio); tcsetattr(sf, TCSANOW, &tio); }
     }
@@ -452,7 +424,7 @@ static void pty_case(void) {
         struct pollfd pf = { .fd = m, .events = POLLIN, .revents = 0 };
         int pr = poll(&pf, 1, 300);
         if (pr <= 0) {
-            if (ct_us() - last_ms > 3000000ull) break;   // no progress: the writer dropped (old path) (satoru)
+            if (ct_us() - last_ms > 3000000ull) break;   // no progress: the writer dropped (old path)
             continue;
         }
         ssize_t r = read(m, rb, sizeof(rb));
@@ -508,7 +480,7 @@ static long lock_wait_ms(const char* path, int ms, int sig_ms) {
 }
 // 100 iterations: child holds the lock 30 ms, parent waits. both record their
 // timestamps on the same clock and a shared counter proves the critical section
-// never overlaps. (satoru)
+// never overlaps.
 struct wt_lk_shared { volatile int held; volatile int maxheld; volatile long long acq_us, rel_us; };
 static void lock_excl_case(const char* path) {
     int r = 0, i;
@@ -557,7 +529,7 @@ static void lock_excl_case(const char* path) {
 }
 
 // SIGTERM to a process whose main thread polls(-1) on an empty pipe while a
-// sibling busy-yields: is it killed, and how long does it take? (satoru)
+// sibling busy-yields: is it killed, and how long does it take?
 static int sigterm_case(void) {
     int pp[2];
     if (pipe(pp) != 0) return 1;
@@ -591,6 +563,88 @@ static int sigterm_case(void) {
     snprintf(b, sizeof b, "[irqlat] sigterm killed=0 ms=3000 (still alive, had to SIGKILL)\n");
     logs(b);
     close(pp[0]); close(pp[1]);
+    return 0;
+}
+
+// a signal torture test, selected with kurono.irqlat.mode=5. worker threads alternate
+// poll, epoll, a blocking connect and computation while one thread sends frequent
+// signals with different restart flags, and they check registers and stack survive.
+static volatile int g_st_stop;
+static volatile uint32_t g_st_deliv, g_st_eintr, g_st_conn, g_st_bad, g_st_align, g_st_reg;
+static void st_handler(int sig) {
+    uint64_t rsp;
+    __asm__ __volatile__("mov %%rsp, %0" : "=r"(rsp));
+    if ((rsp & 0xF) != 8) __atomic_add_fetch(&g_st_align, 1u, __ATOMIC_RELAXED);
+    volatile uint8_t can[256];
+    for (int i = 0; i < 256; i++) can[i] = (uint8_t)(0xA5 ^ i);
+    for (int i = 0; i < 256; i++) if (can[i] != (uint8_t)(0xA5 ^ i)) { __atomic_add_fetch(&g_st_bad, 1u, __ATOMIC_RELAXED); break; }
+    (void)sig;
+    __atomic_add_fetch(&g_st_deliv, 1u, __ATOMIC_RELAXED);
+}
+struct st_arg { int idx; int mode; int pfd; int epfd; pthread_t tid; };
+static void* st_thread(void* v) {
+    struct st_arg* a = (struct st_arg*)v;
+    uint64_t magic = 0x5152535455565700ull ^ (uint64_t)a->idx;
+    register uint64_t r12 __asm__("r12") = magic + 12;
+    register uint64_t r13 __asm__("r13") = magic + 13;
+    register uint64_t r14 __asm__("r14") = magic + 14;
+    register uint64_t r15 __asm__("r15") = magic + 15;
+    struct pollfd pf = { .fd = a->pfd, .events = POLLIN, .revents = 0 };
+    struct epoll_event ev;
+    while (!__atomic_load_n(&g_st_stop, __ATOMIC_ACQUIRE)) {
+        __asm__ __volatile__("" : "+r"(r12), "+r"(r13), "+r"(r14), "+r"(r15));
+        if (a->mode == 0) { poll(&pf, 1, 50); }
+        else if (a->mode == 1) { epoll_wait(a->epfd, &ev, 1, 50); }
+        else if (a->mode == 2) { int s = wt_connect_to("192.0.2.1", 9); if (s < 0 && -s == 4) __atomic_add_fetch(&g_st_eintr, 1u, __ATOMIC_RELAXED); else __atomic_add_fetch(&g_st_conn, 1u, __ATOMIC_RELAXED); }
+        else { for (volatile int k = 0; k < 2000; k++) {} }
+        __asm__ __volatile__("" : "+r"(r12), "+r"(r13), "+r"(r14), "+r"(r15));
+        if (r12 != magic + 12 || r13 != magic + 13 || r14 != magic + 14 || r15 != magic + 15)
+            __atomic_add_fetch(&g_st_reg, 1u, __ATOMIC_RELAXED);
+    }
+    return 0;
+}
+static int signals_case(int nthreads, int secs) {
+    if (nthreads < 2) nthreads = 2;
+    if (nthreads > 32) nthreads = 32;
+    if (secs < 1) secs = 1;
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = st_handler;
+    sa.sa_flags = SA_RESTART | SA_ONSTACK;
+    sigaction(SIGUSR1, &sa, 0);
+    sa.sa_flags = 0;
+    sigaction(SIGUSR2, &sa, 0);
+    // a tiny alternate stack, SA_ONSTACK on the even slots (the kernel may ignore it)
+    static uint8_t altstk[16384];
+    stack_t ss; ss.ss_sp = altstk; ss.ss_size = sizeof(altstk); ss.ss_flags = 0;
+    sigaltstack(&ss, 0);
+    struct st_arg a[32];
+    int pp[32][2];
+    for (int i = 0; i < nthreads; i++) {
+        if (pipe(pp[i]) != 0) pp[i][0] = pp[i][1] = -1;
+        int ep = epoll_create1(0);
+        if (ep >= 0 && pp[i][0] >= 0) { struct epoll_event e; memset(&e,0,sizeof e); e.events = EPOLLIN; e.data.u64 = 1; epoll_ctl(ep, EPOLL_CTL_ADD, pp[i][0], &e); }
+        a[i].idx = i; a[i].mode = i & 3; a[i].pfd = pp[i][0]; a[i].epfd = ep;
+        pthread_create(&a[i].tid, 0, st_thread, &a[i]);
+        if ((i & 1) == 0) { /* SA_ONSTACK is process-wide; emulate with a second handler is not per-thread */ }
+    }
+    uint64_t t0 = ct_us();
+    const uint64_t dur = (uint64_t)secs * 1000000ull;
+    unsigned k = 0;
+    while (ct_us() - t0 < dur) {
+        pthread_kill(a[k % nthreads].tid, (k & 1) ? SIGUSR1 : SIGUSR2);
+        k++;
+        ct_sleep_us(2000 / nthreads > 0 ? 2000 / nthreads : 1);
+    }
+    __atomic_store_n(&g_st_stop, 1, __ATOMIC_RELEASE);
+    for (int i = 0; i < nthreads; i++) pthread_join(a[i].tid, 0);
+    for (int i = 0; i < nthreads; i++) { if (pp[i][0] >= 0) close(pp[i][0]); if (pp[i][1] >= 0) close(pp[i][1]); if (a[i].epfd >= 0) close(a[i].epfd); }
+    char b[256];
+    snprintf(b, sizeof b,
+             "[irqlat] signals threads=%d secs=%d sends=%u deliveries=%u eintr=%u conn=%u bad_canary=%u bad_align=%u reg_corrupt=%u\n",
+             nthreads, secs, k, g_st_deliv, g_st_eintr, g_st_conn, g_st_bad, g_st_align, g_st_reg);
+    logs(b);
+    logs("[irqlat] signals DONE\n");
     return 0;
 }
 
@@ -906,6 +960,7 @@ int main(int argc, char** argv) {
         logs("[irqlat] userspace contention probe starting\n");
         if (mode == 3) return connect_case(busy, secs);
         if (mode == 4) return parks_case(busy, secs);
+        if (mode == 5) return signals_case(busy, secs);
         return contention_main(busy, secs, mode);
     }
     logs("[irqlat] userspace wake-latency probe starting\n");
@@ -916,11 +971,11 @@ int main(int argc, char** argv) {
 
     // 1ms request is the interesting point: it is the order a NIC interrupt
     // must be serviced at, and it is short enough that scheduler overshoot
-    // dominates the sample. (satoru)
+    // dominates the sample.
     run_mode("nanosleep", 0, 2000, cpu, 1000);
     run_mode("poll",      1, 2000, cpu, 1000);
     // a 10ms request matches the kernel-side kmemx probe so the ring-3 and
-    // ring-0 numbers are directly comparable. (satoru)
+    // ring-0 numbers are directly comparable.
     run_mode("nanosleep10ms", 0, 500, cpu, 10000);
 
     logs("[irqlat] DONE\n");

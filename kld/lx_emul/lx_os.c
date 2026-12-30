@@ -5,7 +5,7 @@
 // lives here behind a tiny C ABI declared in kimpl/lx_kshim.h. Only plain
 // integers and void pointers cross this line.
 //
-// end (satoru)
+// end
 
 #define _GNU_SOURCE
 #include <pthread.h>
@@ -19,7 +19,7 @@
 #include <errno.h>
 #include <poll.h>
 #include <sys/syscall.h>
-// musl does not ship <linux/futex.h>; the two ops used are fixed abi. (satoru)
+// musl does not ship <linux/futex.h>; the two ops used are fixed abi.
 #define FUTEX_WAIT 0
 #define FUTEX_WAKE 1
 
@@ -45,7 +45,7 @@ static void *lx_os_trampoline(void *p)
 }
 
 // real pthread with a 256 KiB stack (linux kernel stacks are 16 KiB, so this
-// is generous for driver code). returns 0 on success. (satoru)
+// is generous for driver code). returns 0 on success.
 int lx_os_thread_create(void (*fn)(void *), void *arg)
 {
     pthread_t t;
@@ -71,14 +71,9 @@ int lx_os_thread_create(void (*fn)(void *), void *arg)
 void lx_stats_yield_begin(void);
 void lx_stats_yield_end(void);
 
-// N1b: rx hop timestamps
-// rdtsc on both sides: the kernel sanitizes TSC_ADJUST on the bsp before any
-// base is taken, and qemu keeps the invariant tsc in sync across vcpus, so a
-// raw cycle difference between a kernel stamp and a container stamp is the
-// same clock. the frequency comes from one broker read (KLD_OP_TSC_HZ). the
-// hop ids are 0 t0-t1 (kernel isr entry -> irq thread woke), 1 t1-t2 (driver
-// handler done), 2 t2-t3 (napi thread starts the poll) and 3 t3-t4 (frame
-// stored in the rx ring). (satoru)
+// rx hop timestamps use rdtsc on both sides; the kernel sanitizes TSC_ADJUST on the bsp first
+// and qemu keeps the tsc in sync across vcpus. frequency comes from KLD_OP_TSC_HZ. hops: 0 t0-t1
+// isr entry to irq woke, 1 t1-t2 driver done, 2 t2-t3 napi poll, 3 t3-t4 frame in ring.
 static inline unsigned long long n1b_rdtsc(void)
 {
     unsigned int lo, hi;
@@ -102,7 +97,7 @@ unsigned long lx_n1b_wakes, lx_n1b_handlers, lx_n1b_polls, lx_n1b_empty;
 
 extern int lx_stats_on(void);
 // 0 unless KLD_STATS: every hop consumer skips a zero stamp, so with stats off
-// the hop path costs one flag test and prints nothing. (satoru)
+// the hop path costs one flag test and prints nothing.
 unsigned long long lx_n1b_tsc(void) { return lx_stats_on() ? n1b_rdtsc() : 0; }
 
 static void lx_n1b_hop_tag_body(int id, unsigned long long a, unsigned long long b, int tag)
@@ -198,8 +193,8 @@ long lx_os_gettid(void) { return syscall(SYS_gettid); }
 // futex
 // shared (non-private) futex ops on purpose: the kernel matches waiters by
 // physical key as well as by (address space, va), and the broker wakes doorbell
-// words by physical key from interrupt context. (satoru)
-// timeout_ns < 0 means forever. returns 0 woken/changed, 1 timed out. (satoru)
+// words by physical key from interrupt context.
+// timeout_ns < 0 means forever. returns 0 woken/changed, 1 timed out.
 void lx_stats_wait_begin(const void *key);
 void lx_stats_wait_end(void);
 
@@ -225,13 +220,9 @@ int lx_os_futex_wait(volatile unsigned int *addr, unsigned int val, long long ti
             return 1;
         }
     }
-    // Kurono cannot deschedule the last runnable task: such a FUTEX_WAIT comes
-    // straight back with the word unchanged. left alone, the waiter spins and,
-    // on the bsp, starves the cooperative kernel processes (network, shell
-    // runners). when that happens, idle 1 ms through poll(), which on the bsp
-    // donates the slice to them. a real wake changes the word or arrives during
-    // that ms, so the cost is bounded at 1 ms and only when nothing else could
-    // run anyway. (satoru)
+    // Kurono cannot deschedule the last runnable task, so FUTEX_WAIT returns with the word unchanged.
+    // the waiter then spins and starves cooperative kernel processes on the bsp. idle 1 ms through
+    // poll() in that case; a real wake changes the word or arrives during that ms.
     if (r == 0 && *addr == val && (timeout_ns < 0 || timeout_ns > 300000)) {
         clock_gettime(CLOCK_MONOTONIC, &t1);
         long long el = (long long)(t1.tv_sec - t0.tv_sec) * 1000000000ll + (t1.tv_nsec - t0.tv_nsec);
@@ -256,7 +247,7 @@ int lx_os_futex_wake(volatile unsigned int *addr, int n)
 // reserve a VA range with NO backing frames yet (Kurono's anonymous mmap is
 // demand-zero), so the broker can install device or dma frames into it. the
 // broker refuses a range that already has a frame, which is why nothing may
-// touch these pages before the broker op. (satoru)
+// touch these pages before the broker op.
 void *lx_os_reserve(unsigned long bytes)
 {
     void *p = mmap(NULL, bytes, PROT_READ | PROT_WRITE,
@@ -298,7 +289,7 @@ void lx_os_free(void *p) { free(p); }
 
 // misc
 // read the current task's user gs base from kurono (ARCH_GET_GS). used by the
-// shim diagnostics to prove whether ring 3 ever sees a nonzero base. (satoru)
+// shim diagnostics to prove whether ring 3 ever sees a nonzero base.
 long lx_os_gs_base(unsigned long long *out)
 {
     return syscall(SYS_arch_prctl, 0x1004, out);
@@ -314,7 +305,7 @@ void lx_os_random(void *buf, unsigned long n)
             break;
         got += (unsigned long)r;
     }
-    // never silently leave it zero: mix the clock in as a last resort. (satoru)
+    // never silently leave it zero: mix the clock in as a last resort.
     if (got < n) {
         struct timespec ts;
         clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -339,17 +330,9 @@ void lx_os_sleep_ns(unsigned long long ns)
     lx_jiffies_update();
 }
 
-// idle the CALLING thread for ms through poll(). this is the only wait that
-// is friendly to Kurono's cooperative kernel processes when the caller is the
-// thread on the bsp: a bsp poll with nothing to switch to donates its slice to
-// the kernel processes (network, input, the shell runners), where a futex wait
-// or nanosleep returns early or busy-waits and starves them all (measured: the
-// network process never observed link-up, nettest never ran). (satoru)
-// the fd must be REAL: Kurono's poll returns at once for nfds == 0 (it never
-// reaches the wait path), so poll(NULL, 0, ms) neither sleeps nor donates. the
-// read end of a pipe nobody writes is never ready. one pipe per thread: two
-// threads polling the same read end leave one of them unwoken on the kernel's
-// poll path (N2), which wedged rcu_overlap's two readers. (satoru)
+// idle the calling thread for ms through poll(); on the bsp this donates the slice to cooperative
+// kernel processes. the fd must be real because poll returns at once for nfds == 0, so use the
+// read end of a pipe nobody writes. one pipe per thread, or one waiter goes unwoken.
 static __thread int lx_idle_pipe[2] = { -1, -1 };
 
 void lx_os_idle_ms(int ms)
@@ -365,8 +348,28 @@ void lx_os_idle_ms(int ms)
 
 void lx_os_exit(int rc) { _exit(rc); }
 
-// test helpers (kld/tests): whole-file read and raw stdout write. (satoru)
+// the kernel asks this container to end (SIGTERM): *flag is set and its waiter woken.
+#include <signal.h>
+static volatile unsigned int *lx_term_flag;
+static void lx_term_handler(int sig)
+{
+    (void)sig;
+    __atomic_store_n(lx_term_flag, 1u, __ATOMIC_SEQ_CST);
+    syscall(SYS_futex, lx_term_flag, 1 /* FUTEX_WAKE */, 0x7fffffff, NULL, NULL, 0);
+}
+void lx_os_on_term(volatile unsigned int *flag)
+{
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = lx_term_handler;
+    sa.sa_flags = SA_RESTART;
+    lx_term_flag = flag;
+    sigaction(SIGTERM, &sa, NULL);
+}
+
+// test helpers (kld/tests): whole-file read and raw stdout write.
 #include <fcntl.h>
+#include <stdio.h>
 #include <sys/stat.h>
 long lx_os_file_size(const char *path)
 {
@@ -384,17 +387,107 @@ long lx_os_read_file(const char *path, void *buf, unsigned long max)
     return n;
 }
 
+// read at a file offset: the firmware loader's partial-read path
+// (kernel_read_file_from_path_initns) asks for a range, not always the whole
+// file.
+long lx_os_read_file_at(const char *path, void *buf, unsigned long max, long off)
+{
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return -1;
+    if (off && lseek(fd, (off_t)off, SEEK_SET) < 0) { close(fd); return -1; }
+    long n = read(fd, buf, max);
+    close(fd);
+    return n;
+}
+
 void lx_os_write_out(const void *buf, unsigned long n) { (void)!write(1, buf, n); }
+
+// kpower uses this to publish a small file, or to remove it. The directory is
+// created with mkdir -p, the data goes to a temporary file, and that file is renamed
+// into place, so a reader never sees a half-written file. Returns 0 or -1.
+long lx_os_write_file_atomic(const char *path, const void *buf, unsigned long n)
+{
+    char dir[160], tmp[176];
+    unsigned long len = strlen(path);
+
+    if (len >= sizeof(dir) - 8) return -1;
+    memcpy(dir, path, len + 1);
+    for (unsigned long i = 1; i < len; i++) {
+        if (dir[i] == '/') {
+            dir[i] = 0;
+            (void)mkdir(dir, 0755);
+            dir[i] = '/';
+        }
+    }
+    memcpy(tmp, path, len);
+    memcpy(tmp + len, ".tmp", 5);
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) return -1;
+    long w = write(fd, buf, n);
+    close(fd);
+    if (w != (long)n) return -1;
+    if (rename(tmp, path) == 0) return 0;
+    // no rename on this fs: write in place.
+    fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) return -1;
+    w = write(fd, buf, n);
+    close(fd);
+    (void)unlink(tmp);
+    return w == (long)n ? 0 : -1;
+}
+
+// a small private store (bluetooth keys): same atomic publish as above but
+// the file is 0600 so other ring-3 programs cannot read its contents.
+long lx_os_write_private_file(const char *path, const void *buf, unsigned long n)
+{
+    char dir[160], tmp[176];
+    unsigned long len = strlen(path);
+
+    if (len >= sizeof(dir) - 8) return -1;
+    memcpy(dir, path, len + 1);
+    unsigned long last = len - 1;
+    while (last > 0 && dir[last] != '/') last--;
+    for (unsigned long i = 1; i < len; i++) {
+        if (dir[i] == '/') {
+            dir[i] = 0;
+            (void)mkdir(dir, i == last ? 0700 : 0755);
+            dir[i] = '/';
+        }
+    }
+    dir[last ? last : 1] = 0;
+    (void)chmod(dir, 0700);
+    memcpy(tmp, path, len);
+    memcpy(tmp + len, ".tmp", 5);
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0) return -1;
+    long w = write(fd, buf, n);
+    close(fd);
+    if (w != (long)n) { (void)unlink(tmp); return -1; }
+    if (rename(tmp, path) != 0) {
+        (void)unlink(tmp);
+        fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        if (fd < 0) return -1;
+        w = write(fd, buf, n);
+        close(fd);
+    }
+    (void)chmod(path, 0600);
+    return w == (long)n ? 0 : -1;
+}
+
+long lx_os_remove_file(const char *path) { return unlink(path); }
 
 // supervisor heartbeat + fault injection (kurono.kld.sup)
 // one thread pings the broker once a second. KLD_FAULTINJECT (first start only,
 // set by the kernel) fires about 8 s in: segv writes through null, hang stops
-// the pings and parks the main loop. (satoru)
+// the pings and parks the main loop.
 long lx_broker_call(unsigned int op, unsigned long a0, unsigned long a1,
                     unsigned long a2, unsigned long a3);
 static volatile int lx_os_hang_flag;
 
 int lx_os_hang_requested(void) { return lx_os_hang_flag; }
+
+int lx_driver_stuck(unsigned long long now_ns, const char **why) __attribute__((weak));
+unsigned long long lx_uptime_ns(void) __attribute__((weak));
 
 static void lx_os_heartbeat_thread(void *arg)
 {
@@ -404,7 +497,7 @@ static void lx_os_heartbeat_thread(void *arg)
     unsigned long long start = lx_os_now_ns(), next = start;
     (void)arg;
     if (kind == 4) {
-        // nobeat: hang before the first heartbeat (the 60 s first-beat bound). (satoru)
+        // nobeat: hang before the first heartbeat (the 60 s first-beat bound).
         lx_os_write_out("[kld] faultinject: nobeat now\n", 30);
         lx_os_hang_flag = 1;
         for (;;) sleep(1000);
@@ -417,7 +510,7 @@ static void lx_os_heartbeat_thread(void *arg)
                 *(volatile int *)0 = 1;
             }
             if (kind == 3) {
-                // the main thread returns 0 from main: a clean exit_group. (satoru)
+                // the main thread returns 0 from main: a clean exit_group.
                 lx_os_write_out("[kld] faultinject: exit0 now\n", 29);
                 lx_os_hang_flag = 2;
                 for (;;) sleep(1000);
@@ -426,9 +519,17 @@ static void lx_os_heartbeat_thread(void *arg)
             lx_os_hang_flag = 1;
             for (;;) sleep(1000);
         }
+        const char *why = "";
+        if (lx_driver_stuck && lx_uptime_ns && lx_driver_stuck(lx_uptime_ns(), &why)) {
+            // no beat for a driver that is locked up: end, the supervisor starts a new one
+            char b[160];
+            int n = snprintf(b, sizeof b, "[kld] the driver hangs, %s: ending it\n", why);
+            lx_os_write_out(b, (unsigned long)n);
+            _exit(71);
+        }
         lx_broker_call(0x003Au, 0, 0, 0, 0);
         // absolute schedule: a late wake-up does not push every later beat
-        // back; a long stall skips the missed beats instead of bursting. (satoru)
+        // back; a long stall skips the missed beats instead of bursting.
         next += sec;
         now = lx_os_now_ns();
         if (next <= now) next = now + sec;
@@ -437,7 +538,7 @@ static void lx_os_heartbeat_thread(void *arg)
 }
 
 // only a container the kernel supervisor started (KLD_SUPERVISED=1) runs the
-// thread; any other start never sends the op. (satoru)
+// thread; any other start never sends the op.
 void lx_os_heartbeat_start(void)
 {
     const char *sv = getenv("KLD_SUPERVISED");
@@ -446,7 +547,7 @@ void lx_os_heartbeat_start(void)
 }
 
 // physical memory and cpus as the container's libc sees them (the kernel's
-// sysinfo / sched affinity); 0 or less when unknown. (satoru)
+// sysinfo / sched affinity); 0 or less when unknown.
 unsigned long lx_os_phys_pages(void)
 {
     long n = sysconf(_SC_PHYS_PAGES);
@@ -460,7 +561,7 @@ long lx_os_ncpus(void)
 
 // write 4 known bytes into a pipe and read(2) them straight into dst: the
 // kernel writes dst, which the bar policy rig points at a read-only page.
-// returns the byte count or -errno. (satoru)
+// returns the byte count or -errno.
 long lx_os_read_into(const char *unused, void *dst, unsigned long n)
 {
     int fd[2];
@@ -483,7 +584,7 @@ long lx_os_read_into(const char *unused, void *dst, unsigned long n)
 // bar policy rig (turn 6): a syscall whose OUTPUT buffer is dst. kind 1
 // ioctl(FIONREAD) on a pipe holding 4 bytes, 2 recvmsg on a unix socketpair,
 // 3 readlink("/proc/self/exe"). returns the syscall's result or -errno.
-// (satoru)
+//
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
@@ -515,4 +616,4 @@ long lx_os_syscall_into(int kind, void *dst, unsigned long n)
     return r;
 }
 
-// end (satoru)
+// end of file.

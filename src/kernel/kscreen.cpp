@@ -1,4 +1,4 @@
-// kscreen: see kscreen.h. (satoru)
+// kscreen: see kscreen.h.
 #include "kscreen.h"
 #include "../ui/vga_font.h"
 
@@ -55,12 +55,6 @@ void rect(const Fb& fb, int x, int y, int w, int h, uint32_t c) {
 }
 
 // text: the vga 8x16 font at an integer scale
-int text_w(const char* s, int scale, int n = -1) {
-    int k = 0;
-    while (s[k] && (n < 0 || k < n)) k++;
-    return k * 8 * scale;
-}
-
 void glyph(const Ctx& c, int x, int y, unsigned char ch, int scale, uint32_t col) {
     const unsigned char* g = vga_font_8x16[ch];
     for (int row = 0; row < 16; row++) {
@@ -82,7 +76,7 @@ void text(const Ctx& c, int x, int y, const char* s, int scale, uint32_t col, in
     for (int i = 0; s[i] && (n < 0 || i < n); i++) glyph(c, x + i * 8 * scale, y, (unsigned char)s[i], scale, col);
 }
 
-// word wrap into lines no wider than maxw; returns the y after the last line. (satoru)
+// word wrap into lines no wider than maxw; returns the y after the last line.
 int wrap(const Ctx& c, int x, int y, const char* s, int scale, uint32_t col, int maxw, int line_h) {
     int maxc = maxw / (8 * scale);
     if (maxc < 8) maxc = 8;
@@ -104,39 +98,7 @@ int wrap(const Ctx& c, int x, int y, const char* s, int scale, uint32_t col, int
     return y;
 }
 
-// anti-aliased shapes over the known background
-void disc(const Ctx& c, float cx, float cy, float r, uint32_t col) {
-    int x0 = (int)(cx - r - 1), x1 = (int)(cx + r + 2), y0 = (int)(cy - r - 1), y1 = (int)(cy + r + 2);
-    for (int y = y0; y < y1; y++)
-        for (int x = x0; x < x1; x++) {
-            float dx = x + 0.5f - cx, dy = y + 0.5f - cy;
-            float cov = fclamp(r + 0.5f - fsqrt(dx * dx + dy * dy), 0.0f, 1.0f);
-            if (cov > 0.0f) px(*c.fb, x, y, mix(c.bg, col, (int)(cov * 255.0f)));
-        }
-}
-
-// the mouth of the ":(": the left part of a ring (cos(angle) < lim). (satoru)
-void arc_left(const Ctx& c, float cx, float cy, float r, float t, float lim, uint32_t col) {
-    int x0 = (int)(cx - r - t - 1), x1 = (int)(cx + 1), y0 = (int)(cy - r - t - 1), y1 = (int)(cy + r + t + 2);
-    for (int y = y0; y < y1; y++)
-        for (int x = x0; x < x1; x++) {
-            float dx = x + 0.5f - cx, dy = y + 0.5f - cy;
-            float d = fsqrt(dx * dx + dy * dy);
-            if (d < 0.001f || dx / d > lim) continue;
-            float e = d - r; if (e < 0) e = -e;
-            float cov = fclamp(t * 0.5f + 0.5f - e, 0.0f, 1.0f);
-            if (cov > 0.0f) px(*c.fb, x, y, mix(c.bg, col, (int)(cov * 255.0f)));
-        }
-}
-
-void face(const Ctx& c, int x, int y, int size) {
-    float f = (float)size;
-    disc(c, x + f * 0.10f, y + f * 0.30f, f * 0.085f, c.fg);
-    disc(c, x + f * 0.10f, y + f * 0.72f, f * 0.085f, c.fg);
-    arc_left(c, x + f * 0.98f, y + f * 0.51f, f * 0.50f, f * 0.11f, -0.62f, c.fg);
-}
-
-// rounded rectangle: filled, or a 2 px outline. (satoru)
+// rounded rectangle: filled, or a 2 px outline.
 void rrect(const Ctx& c, int x, int y, int w, int h, float r, uint32_t col, bool fill) {
     for (int yy = y; yy < y + h; yy++)
         for (int xx = x; xx < x + w; xx++) {
@@ -150,24 +112,10 @@ void rrect(const Ctx& c, int x, int y, int w, int h, float r, uint32_t col, bool
         }
 }
 
-// twelve dots around a circle, the lead one brightest. (satoru)
-void spinner(const Ctx& c, int cx, int cy, int r, int phase) {
-    static const float kc[12] = { 1.0f, 0.866f, 0.5f, 0.0f, -0.5f, -0.866f, -1.0f, -0.866f, -0.5f, 0.0f, 0.5f, 0.866f };
-    static const float ks[12] = { 0.0f, 0.5f, 0.866f, 1.0f, 0.866f, 0.5f, 0.0f, -0.5f, -0.866f, -1.0f, -0.866f, -0.5f };
-    rect(*c.fb, cx - r - 6, cy - r - 6, 2 * r + 12, 2 * r + 12, c.bg);
-    for (int i = 0; i < 12; i++) {
-        int age = (phase - i + 120) % 12;
-        int a = 255 - age * 18;
-        if (a < 50) a = 50;
-        disc(c, cx + kc[i] * r, cy + ks[i] * r, r * 0.16f + 1.0f, mix(c.bg, c.fg, a));
-    }
-}
-
 struct Geo {
-    int unit;        // text scale for the body (satoru)
-    int head;        // text scale for the headline (satoru)
+    int unit;        // text scale for the body
+    int head;        // text scale for the headline
     int left, top, maxw;
-    int face;
 };
 
 Geo geo(const Fb& fb) {
@@ -177,7 +125,6 @@ Geo geo(const Fb& fb) {
     g.left = (int)fb.width / 9;
     g.top = (int)fb.height / 7;
     g.maxw = (int)fb.width - 2 * g.left;
-    g.face = (int)fb.height / 6;
     return g;
 }
 
@@ -190,28 +137,54 @@ int to_dec(int v, char* out) {
     return o;
 }
 
-// where the progress / countdown line sits, shared by Draw and DrawProgress. (satoru)
-int g_prog_y = 0;
-
-void draw_progress(const Ctx& c, const Geo& g, const Screen& s) {
-    if (!g_prog_y) return;
-    int lh = 16 * g.unit;
-    rect(*c.fb, g.left, g_prog_y - 4, g.maxw, lh * 2 + 8, c.bg);
-    uint32_t dim = mix(c.bg, c.fg, 200);
-    if (s.progress >= 0) {
-        int r = lh * 3 / 4;
-        spinner(c, g.left + r, g_prog_y + lh / 2 + 2, r, s.progress);
-        if (s.progress_text) text(c, g.left + 2 * r + 8 * g.unit + 4, g_prog_y, s.progress_text, g.unit, dim);
-    } else if (s.countdown >= 0) {
-        char buf[64]; int p = 0;
-        const char* a = "Restarting in ";
-        while (*a) buf[p++] = *a++;
-        p += to_dec(s.countdown, buf + p);
-        a = s.countdown == 1 ? " second" : " seconds";
-        while (*a) buf[p++] = *a++;
-        buf[p] = 0;
-        text(c, g.left, g_prog_y, buf, g.unit, dim);
+// text mode cells
+// one 8x16 cell, background included, so a redraw needs no clear.
+void cell(const Text& t, int col, int row, unsigned char ch, bool inv) {
+    const Fb& fb = t.fb;
+    int s = t.scale;
+    int x = t.x0 + col * 8 * s, y = t.y0 + row * 16 * s;
+    uint32_t fg = inv ? t.bg : t.fg, bg = inv ? t.fg : t.bg;
+    const unsigned char* g = vga_font_8x16[ch];
+    for (int r = 0; r < 16; r++) {
+        unsigned char bits = g[r];
+        for (int sy = 0; sy < s; sy++) {
+            int yy = y + r * s + sy;
+            if (yy < 0 || (uint32_t)yy >= fb.height) continue;
+            if (fb.bpp == 32) {
+                volatile uint32_t* p = (volatile uint32_t*)(uintptr_t)(fb.addr + (uint64_t)yy * fb.pitch) + x;
+                for (int b = 0; b < 8; b++) {
+                    uint32_t v = 0xFF000000u | ((bits & (0x80 >> b)) ? fg : bg);
+                    for (int sx = 0; sx < s; sx++) *p++ = v;
+                }
+            } else {
+                for (int b = 0; b < 8; b++)
+                    for (int sx = 0; sx < s; sx++) px(fb, x + b * s + sx, yy, (bits & (0x80 >> b)) ? fg : bg);
+            }
+        }
     }
+}
+
+// the text-mode screens: where the progress / countdown row sits, shared by
+// Draw and DrawProgress. -1 = none.
+int g_prog_row = -1;
+int g_prog_col = 0;
+
+void text_progress(const Text& t, const Screen& s) {
+    if (g_prog_row < 0 || g_prog_row >= t.rows) return;
+    TextClearRow(t, g_prog_row);
+    char buf[128]; int p = 0;
+    auto put = [&](const char* a) { while (a && *a && p < 120) buf[p++] = *a++; };
+    if (s.progress >= 0) {
+        put(s.progress_text ? s.progress_text : "Working");
+        put(" ");
+        static const char spin[4] = { '|', '/', '-', '\\' };
+        buf[p++] = spin[(s.progress & 0x7FFFFFFF) % 4];
+    } else if (s.countdown >= 0) {
+        char d[12]; to_dec(s.countdown, d);
+        put("Restarting in "); put(d); put(s.countdown == 1 ? " second." : " seconds.");
+    }
+    buf[p] = 0;
+    TextPut(t, g_prog_col, g_prog_row, buf);
 }
 
 }  // namespace
@@ -224,64 +197,131 @@ void InitScreen(Screen& s) {
 
 // the entry points realign the stack: they also run from exception handlers,
 // whose stacks are not 16 byte aligned, and the float code below may use
-// aligned sse spills (a misaligned movaps is a #GP inside the panic). (satoru)
+// aligned sse spills (a misaligned movaps is a #GP inside the panic).
+// the text grid (kscreen.h)
+__attribute__((force_align_arg_pointer))
+void TextInit(Text& t, const Fb& fb, uint32_t bg, uint32_t fg) {
+    t.fb = fb; t.bg = bg & 0xFFFFFF; t.fg = fg & 0xFFFFFF;
+    t.scale = 1; t.cols = t.rows = 0; t.x0 = t.y0 = 0;
+    if (!fb.addr || !fb.width || !fb.height || (fb.bpp != 16 && fb.bpp != 24 && fb.bpp != 32)) return;
+    // natural size, or 2x on a big screen (1800x1000 and up).
+    t.scale = (fb.width >= 1800 && fb.height >= 1000) ? 2 : 1;
+    t.cols = (int)fb.width / (8 * t.scale);
+    t.rows = (int)fb.height / (16 * t.scale);
+    t.x0 = ((int)fb.width - t.cols * 8 * t.scale) / 2;
+    t.y0 = ((int)fb.height - t.rows * 16 * t.scale) / 2;
+}
+
+__attribute__((force_align_arg_pointer))
+void TextClear(const Text& t) {
+    if (!t.cols) return;
+    rect(t.fb, 0, 0, (int)t.fb.width, (int)t.fb.height, t.bg);
+}
+
+__attribute__((force_align_arg_pointer))
+int TextPut(const Text& t, int col, int row, const char* s, bool inverse, int n) {
+    if (!t.cols || !s || row < 0 || row >= t.rows) return col;
+    for (int i = 0; s[i] && (n < 0 || i < n); i++, col++) {
+        if (col < 0) continue;
+        if (col >= t.cols) break;
+        unsigned char ch = (unsigned char)s[i];
+        if (ch == '\t' || ch == '\n' || ch == '\r') ch = ' ';
+        cell(t, col, row, ch, inverse);
+    }
+    __asm__ __volatile__("sfence" ::: "memory");
+    return col;
+}
+
+__attribute__((force_align_arg_pointer))
+void TextClearRow(const Text& t, int row) {
+    if (!t.cols || row < 0 || row >= t.rows) return;
+    int h = 16 * t.scale;
+    rect(t.fb, 0, t.y0 + row * h, (int)t.fb.width, h, t.bg);
+}
+
+__attribute__((force_align_arg_pointer))
+int TextWrap(const Text& t, int col, int row, const char* s, int width) {
+    if (!s) return row;
+    if (width < 8) width = 8;
+    int i = 0;
+    while (s[i]) {
+        if (s[i] == '\n') { i++; row++; continue; }
+        int len = 0, last_space = -1;
+        while (s[i + len] && s[i + len] != '\n' && len < width) {
+            if (s[i + len] == ' ') last_space = len;
+            len++;
+        }
+        int take = len;
+        if (s[i + len] && s[i + len] != '\n' && s[i + len] != ' ' && last_space > 0) take = last_space;
+        TextPut(t, col, row, s + i, false, take);
+        row++;
+        i += take;
+        while (s[i] == ' ') i++;
+        if (s[i] == '\n') i++;
+    }
+    return row;
+}
+
+// the error screens in text mode: the inverse " KURONO " block, the plain
+// sentence and paragraph, the stop line and the technical details, then the
+// progress / countdown row or the choices as a numbered list.
 __attribute__((force_align_arg_pointer))
 void Draw(const Fb& fb, const Screen& s) {
-    if (!fb.addr || !fb.width || !fb.height || (fb.bpp != 16 && fb.bpp != 24 && fb.bpp != 32)) return;
-    Ctx c;
-    c.fb = &fb;
-    c.bg = s.tone == TONE_RED ? 0xFF8A1C1Cu : 0xFF103E86u;
-    c.fg = 0xFFFFFFFFu;
-    Geo g = geo(fb);
-    rect(fb, 0, 0, (int)fb.width, (int)fb.height, c.bg);
-    face(c, g.left, g.top, g.face);
-    int y = g.top + g.face + g.face / 3;
-    if (s.headline) y = wrap(c, g.left, y, s.headline, g.head, c.fg, g.maxw, 16 * g.head + 8 * g.head / 2);
-    y += 10 * g.unit;
-    if (s.body) y = wrap(c, g.left, y, s.body, g.unit, mix(c.bg, c.fg, 225), g.maxw, 16 * g.unit + 6 * g.unit);
-    y += 14 * g.unit;
-    g_prog_y = 0;
+    Text t;
+    TextInit(t, fb, s.tone == TONE_RED ? PANIC_BG : BLUE_BG, TEXT_FG);
+    if (!t.cols) return;
+    TextClear(t);
+    int L = t.cols >= 90 ? 2 : 1;
+    int W = t.cols - L - 2;
+    if (W > 72) W = 72;   // the panic screen's measure
+    int row = 1;
+    TextPut(t, L, row, " KURONO ", true);
+    row += 2;
+    if (s.headline) row = TextWrap(t, L, row, s.headline, W);
+    if (s.body) { row++; row = TextWrap(t, L, row, s.body, W); }
+    row++;
+    if (s.code) {
+        char line[64]; int p = 0;
+        const char* a = "*** STOP: ";
+        while (*a) line[p++] = *a++;
+        for (int i = 0; s.code[i] && p < 60; i++) line[p++] = s.code[i];
+        line[p] = 0;
+        TextPut(t, L, row++, line);
+    }
+    if (s.tech) {
+        TextPut(t, L, row, "***  ");
+        row = TextWrap(t, L + 5, row, s.tech, W - 5);
+    }
+    row++;
+    g_prog_row = -1;
     if (s.progress >= 0 || s.countdown >= 0) {
-        g_prog_y = y;
-        draw_progress(c, g, s);
-        y += 16 * g.unit * 2 + 8;
+        g_prog_row = row; g_prog_col = L;
+        text_progress(t, s);
+        row += 2;
     }
     if (s.choices && s.nchoices > 0) {
-        int bh = 16 * g.unit + 18 * g.unit / 2 + 8;
-        int x = g.left;
-        for (int i = 0; i < s.nchoices; i++) {
-            int bw = text_w(s.choices[i], g.unit) + 24 * g.unit;
-            if (x + bw > g.left + g.maxw && x > g.left) { x = g.left; y += bh + 10 * g.unit; }
+        for (int i = 0; i < s.nchoices && row < t.rows - 2; i++) {
+            char num[8] = { ' ', ' ', '[', (char)('1' + (i < 9 ? i : 8)), ']', ' ', 0, 0 };
+            int c = TextPut(t, L, row, num);
             bool sel = i == s.selected;
-            if (sel) rrect(c, x, y, bw, bh, bh * 0.5f, c.fg, true);
-            else rrect(c, x, y, bw, bh, bh * 0.5f, mix(c.bg, c.fg, 170), false);
-            Ctx tc = c;
-            if (sel) tc.bg = c.fg;
-            text(tc, x + 12 * g.unit, y + (bh - 16 * g.unit) / 2, s.choices[i], g.unit, sel ? c.bg : c.fg);
-            x += bw + 10 * g.unit;
+            if (sel) c = TextPut(t, c, row, " ", true);
+            c = TextPut(t, c, row, s.choices[i] ? s.choices[i] : "", sel);
+            if (sel) TextPut(t, c, row, " ", true);
+            row++;
         }
-        y += bh;
+        row++;
+        TextPut(t, L, row, "Use the arrow keys or Tab to select, Enter to choose, or press the number.");
     }
-    // the technical line sits near the bottom, small and grey. (satoru)
-    int ty = (int)fb.height - (int)fb.height / 9;
-    if (ty < y + 20) ty = y + 20;
-    int tscale = g.unit > 1 ? g.unit - 1 : 1;
-    int tx = g.left;
-    uint32_t grey = mix(c.bg, c.fg, 150);
-    if (s.code) { text(c, tx, ty, s.code, tscale, mix(c.bg, c.fg, 215)); tx += text_w(s.code, tscale) + 16 * tscale; }
-    if (s.tech) wrap(c, tx, ty, s.tech, tscale, grey, g.left + g.maxw - tx, 16 * tscale + 4);
     __asm__ __volatile__("sfence; mfence" ::: "memory");
 }
 
 __attribute__((force_align_arg_pointer))
 void DrawProgress(const Fb& fb, const Screen& s) {
-    if (!fb.addr || !g_prog_y) return;
-    Ctx c;
-    c.fb = &fb;
-    c.bg = s.tone == TONE_RED ? 0xFF8A1C1Cu : 0xFF103E86u;
-    c.fg = 0xFFFFFFFFu;
-    Geo g = geo(fb);
-    draw_progress(c, g, s);
+    if (g_prog_row < 0) return;
+    Text t;
+    TextInit(t, fb, s.tone == TONE_RED ? PANIC_BG : BLUE_BG, TEXT_FG);
+    if (!t.cols) return;
+    text_progress(t, s);
     __asm__ __volatile__("sfence; mfence" ::: "memory");
 }
 
@@ -290,7 +330,7 @@ void DrawConsole(const Fb& fb, Tone tone, const char* const* lines, int n, const
     if (!fb.addr || !fb.width || !fb.height) return;
     Ctx c;
     c.fb = &fb;
-    c.bg = tone == TONE_RED ? 0xFF5E1212u : 0xFF0A2A5Cu;   // a shade darker than the screen (satoru)
+    c.bg = tone == TONE_RED ? 0xFF5E1212u : 0xFF0A2A5Cu;   // a shade darker than the screen
     c.fg = 0xFFFFFFFFu;
     int scale = fb.height >= 1400 ? 2 : 1;
     int lh = 16 * scale + 2;
@@ -367,15 +407,15 @@ void FormatStopCode(char* out, const char* area, uint32_t number) {
 }
 
 void PanicStopCode(uint32_t sc, char* out) {
-    // panic.h codes: < 0x20 mirror the cpu vector; 0x0001xxxx subsystem. (satoru)
+    // panic.h codes: < 0x20 mirror the cpu vector; 0x0001xxxx subsystem.
     if (sc < 0x20) { FormatStopCode(out, "KRN", sc); return; }
     switch (sc) {
-        case 0x00010001: FormatStopCode(out, "MEM", 0x0101); return;   // heap corruption (satoru)
-        case 0x00010005: FormatStopCode(out, "MEM", 0x0105); return;   // out of memory (satoru)
-        case 0x0001000A: FormatStopCode(out, "MEM", 0x010A); return;   // vmm fault (satoru)
-        case 0x0001000B: FormatStopCode(out, "MEM", 0x010B); return;   // kmemx crc (satoru)
-        case 0x00010008: FormatStopCode(out, "SCH", 0x0108); return;   // scheduler (satoru)
-        case 0x00010006: FormatStopCode(out, "DRV", 0x0106); return;   // driver fault (satoru)
+        case 0x00010001: FormatStopCode(out, "MEM", 0x0101); return;   // heap corruption
+        case 0x00010005: FormatStopCode(out, "MEM", 0x0105); return;   // out of memory
+        case 0x0001000A: FormatStopCode(out, "MEM", 0x010A); return;   // vmm fault
+        case 0x0001000B: FormatStopCode(out, "MEM", 0x010B); return;   // kmemx crc
+        case 0x00010008: FormatStopCode(out, "SCH", 0x0108); return;   // scheduler
+        case 0x00010006: FormatStopCode(out, "DRV", 0x0106); return;   // driver fault
         default: break;
     }
     if ((sc & 0xFFFF0000u) == 0x00010000u) { FormatStopCode(out, "KRN", 0x0100 | (sc & 0xFF)); return; }
@@ -385,4 +425,4 @@ void PanicStopCode(uint32_t sc, char* out) {
 
 }  // namespace KScreen
 
-// end (satoru)
+// end of file.

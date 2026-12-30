@@ -32,12 +32,15 @@ public:
         if (!ready_ || !pcm) return 0;
         const uint32_t bytes = frames * 4;
         uint32_t written = HDAudio::WriteRing(pcm, bytes);
-        queued_frames_ = HDAudio::RingQueuedBytes() / 4;
+        queued_frames_ = HDAudio::RingQueuedCached() / 4;
         return written / 4;
     }
 
     uint32_t QueuedFrames() const override { return queued_frames_; }
     uint32_t SampleRate()   const override { return AudioMixer::INTERNAL_RATE; }
+    uint32_t BlockFrames()  const override { return 256; }
+    uint32_t MinFrames()    const override { return 48 * 16; }
+    void     DryStats(uint32_t* times, uint32_t* ms) const override { HDAudio::DryStats(times, ms); }
 
     void Stop() override               { HDAudio::Stop(); ready_ = false; queued_frames_ = 0; }
     void SetMasterVolume(int v) override { master_vol_ = v;

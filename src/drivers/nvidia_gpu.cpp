@@ -3,13 +3,15 @@
 #include "nvidia_gpu.h"
 #include "../hal/hal.h"
 #include "../drivers/serial.h"
-#include "../kernel/vmm.h"   // map the (possibly high 64-bit) bar before deref (satoru)
+#include "../kernel/vmm.h"   // map the (possibly high 64-bit) bar before deref
+#include "../virt/pci_passthrough.h"   // a gpu reserved for a guest is never touched
+#include "../kernel/pci.h"   // locked pci config access
 
 // identity-map a bar's register window as uncached mmio before any access.
 // nvidia bar0 (mmio register block) is 64-bit and is usually placed high above
 // the boot identity map, so ReadReg would #pf unmapped. mirrors nvme.cpp /
 // virtio_gpu.cpp; caps at 16mb (the pmc/pfb register block fits) + idempotent.
-// (satoru)
+//
 static void nvgpu_map_bar_window(uint64_t base, uint64_t size) {
     if (base == 0) return;
     uint64_t window = size ? size : 0x1000000ULL; // default 16mb if size unknown
@@ -25,9 +27,6 @@ NvidiaGPUInfo  NvidiaGPU::gpu_info = {};
 GpuDriverState NvidiaGPU::state = GPU_STATE_UNINITIALIZED;
 uint32_t       NvidiaGPU::last_fault_code = 0;
 bool           NvidiaGPU::has_fault = false;
-
-#define PCI_CONFIG_ADDR  0xCF8
-#define PCI_CONFIG_DATA  0xCFC
 
 #define PCI_VENDOR_ID    0x00
 #define PCI_DEVICE_ID    0x02
@@ -94,28 +93,16 @@ static void scpy(char* d, const char* s, int max) {
 
 //  pci configuration space access
 
-static inline void pci_outl(uint16_t port, uint32_t val) {
-    __asm__ __volatile__("outl %0, %w1" : : "a"(val), "Nd"(port));
-}
-
-static inline uint32_t pci_inl(uint16_t port) {
-    uint32_t val;
-    __asm__ __volatile__("inl %w1, %0" : "=a"(val) : "Nd"(port));
-    return val;
-}
-
 uint32_t NvidiaGPU::PciRead(uint8_t bus, uint8_t dev, uint8_t func, uint8_t offset) {
     uint32_t addr = (1u << 31) | ((uint32_t)bus << 16) | ((uint32_t)dev << 11)
                   | ((uint32_t)func << 8) | (offset & 0xFC);
-    pci_outl(PCI_CONFIG_ADDR, addr);
-    return pci_inl(PCI_CONFIG_DATA);
+    return PCI::Read32Raw(addr);
 }
 
 void NvidiaGPU::PciWrite(uint8_t bus, uint8_t dev, uint8_t func, uint8_t offset, uint32_t val) {
     uint32_t addr = (1u << 31) | ((uint32_t)bus << 16) | ((uint32_t)dev << 11)
                   | ((uint32_t)func << 8) | (offset & 0xFC);
-    pci_outl(PCI_CONFIG_ADDR, addr);
-    pci_outl(PCI_CONFIG_DATA, val);
+    PCI::Write32Raw(addr, val);
 }
 
 //  bar reading (supports 64-bit bars)
@@ -172,13 +159,18 @@ bool NvidiaGPU::ProbeDevice(uint8_t bus, uint8_t dev, uint8_t func) {
     uint16_t device = (vid_did >> 16) & 0xFFFF;
 
     if (vendor != NVIDIA_VENDOR_ID) return false;
+    // kurono.vm.gpu=nvidia / kurono.vm.pt reserved it for the debian guest: no
+    // bar sizing, no bus master, no mmio, no telemetry poll
+    if (PCIPassthrough::IsReserved(bus, dev, func)) {
+        SerialLogger::Log("[NVIDIA] reserved for a vm guest (kurono.vm.gpu / kurono.vm.pt): the host driver leaves it alone\r\n");
+        return false;
+    }
 
     // check class: 0x03 = display controller
     uint32_t class_reg = PciRead(bus, dev, func, PCI_CLASS);
     uint8_t base_class = (class_reg >> 24) & 0xFF;
     if (base_class != 0x03) return false;
 
-    // found an nvidia gpu!
     gpu_info.detected = true;
     gpu_info.vendor_id = vendor;
     gpu_info.device_id = device;
@@ -227,16 +219,16 @@ void NvidiaGPU::IdentifyGPU() {
     if ((did & 0xFF00) == 0x2B00) {
         gpu_info.arch = ARCH_BLACKWELL;
         gpu_info.mem_type = MEM_GDDR7;
-        if (did == NVIDIA_RTX_5090 || did == 0x2B84 || did == 0x2B85 || did == 0x2B86) {
+        if (did == NVIDIA_RTX_5090 || did == 0x2B84 || did == 0x2B86) {
             scpy(gpu_info.name, "NVIDIA GeForce RTX 5090", 64);
             gpu_info.vram_mb = 32768; // 32 gb
-        } else if (did == NVIDIA_RTX_5080 || did == 0x2B80 || did == 0x2B81) {
+        } else if (did == NVIDIA_RTX_5080 || did == 0x2B81) {
             scpy(gpu_info.name, "NVIDIA GeForce RTX 5080", 64);
             gpu_info.vram_mb = 16384; // 16 gb
-        } else if (did == NVIDIA_RTX_5070TI || did == 0x2B02 || did == 0x2B03) {
+        } else if (did == NVIDIA_RTX_5070TI || did == 0x2B03) {
             scpy(gpu_info.name, "NVIDIA GeForce RTX 5070 Ti", 64);
             gpu_info.vram_mb = 16384;
-        } else if (did == NVIDIA_RTX_5070 || did == 0x2B00 || did == 0x2B01) {
+        } else if (did == NVIDIA_RTX_5070 || did == 0x2B01) {
             scpy(gpu_info.name, "NVIDIA GeForce RTX 5070", 64);
             gpu_info.vram_mb = 12288;
         } else {
@@ -284,9 +276,9 @@ void NvidiaGPU::IdentifyGPU() {
         gpu_info.vram_mb = 0;
     }
 
-    // accel flags: NVIDIA discrete GPUs all expose hardware blit/3D engines
-    // when BAR0 is mapped, but the kernel doesn't ship a command-stream
-    // submitter yet - surface a conservative capability for the compositor.
+    // all nvidia discrete gpus expose hardware blit and 3d engines once bar0 is mapped. the
+    // kernel has no command stream submitter yet, so this reports a conservative capability
+    // to the compositor.
     gpu_info.has_2d_accel = (gpu_info.arch != ARCH_UNKNOWN);
     gpu_info.has_3d_accel = (gpu_info.arch != ARCH_UNKNOWN);
 }
@@ -412,6 +404,8 @@ bool NvidiaGPU::PrepareForPassthrough() {
     return true;
 }
 
+void NvidiaGPU::HandOver() { gpu_info.bar0 = 0; }
+
 bool NvidiaGPU::IsPassthroughReady() {
     return state == GPU_STATE_PASSTHROUGH;
 }
@@ -445,7 +439,7 @@ void NvidiaGPU::Init() {
 
     if (gpu_info.bar0) {
         // map the bar window before the first register read (GetBootDisplay) - 
-        // a high 64-bit bar isn't covered by the boot identity map. (satoru)
+        // a high 64-bit bar isn't covered by the boot identity map.
         nvgpu_map_bar_window(gpu_info.bar0, gpu_info.bar0_size);
         state = GPU_STATE_BARS_MAPPED;
         // read boot display register to verify bar0 access
@@ -497,7 +491,7 @@ void NvidiaGPU::DumpInfo(char* out, int maxo) {
         return;
     }
 
-    p = sa(out, p, maxo, "\033[36m═══ NVIDIA GPU ═══\033[0m\n");
+    p = sa(out, p, maxo, "\n  \033[1mNVIDIA graphics\033[0m\n\n");
     p = sa(out, p, maxo, "  Name : "); p = sa(out, p, maxo, gpu_info.name); p = sa(out, p, maxo, "\n");
     p = sa(out, p, maxo, "  Arch : "); p = sa(out, p, maxo, GetArchName()); p = sa(out, p, maxo, "\n");
     p = sa(out, p, maxo, "  PCI  : ");

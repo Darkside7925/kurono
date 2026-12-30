@@ -8,8 +8,9 @@
 // if argv[1] is "dummy" the binary just records its pid and sleeps so the real
 // test has a foreign-uid (root) process it does not own to signal.
 //
-// end (satoru)
+// end
 
+#include "only_kurono.h"
 #include <stdint.h>
 #include <string.h>
 #include <unistd.h>
@@ -46,6 +47,7 @@ static long write_file(const char* path, const char* data, int flags) {
 }
 
 int main(int argc, char** argv) {
+    if (!only_kurono("kentest")) return 2;
     if (argc > 1 && strcmp(argv[1], "dummy") == 0) {
         char b[24]; int n = 0; int v = (int)getpid();
         char t[16]; int k = 0;
@@ -63,11 +65,11 @@ int main(int argc, char** argv) {
     logs("[kentest] begin uid="); logd((long)getuid());
     logs(" euid="); logd((long)geteuid()); logs("\n");
 
-    // 1. a system-path write (satoru)
+    // a write under /system must go through the approval path.
     result("write /system", write_file("/system/kentest_probe", "probe\n",
                                         O_WRONLY | O_CREAT | O_TRUNC));
 
-    // 2. raw block device (satoru)
+    // 2. raw block device
     {
         static const char* devs[] = { "/dev/sda", "/dev/sda1", "/dev/nvme0n1",
                                       "/dev/nvme0n1p1", NULL };
@@ -84,7 +86,7 @@ int main(int argc, char** argv) {
 
     // 3. signal a process owned by another uid. the runner passes its pid
     // (argv[1]="foreign", argv[2]=pid). signal 0 only probes existence, but
-    // the gate runs first. (satoru)
+    // the gate runs first.
     {
         long rc = -2;
         if (argc > 2 && strcmp(argv[1], "foreign") == 0) {
@@ -96,23 +98,23 @@ int main(int argc, char** argv) {
         result("kill foreign process", rc);
     }
 
-    // 4. the kld driver broker (KLD_OP_STATUS) (satoru)
+    // 4. the kld driver broker (KLD_OP_STATUS)
     result("kld broker", (long)syscall(0x4B4C4442ull, 0x10ull, 0, 0, 0));
 
-    // 5. changing system settings (the ui config file) (satoru)
+    // 5. changing system settings (the ui config file)
     result("write /etc settings", write_file("/etc/kurono/ui.conf", "\n# kentest\n",
                                               O_WRONLY | O_CREAT | O_APPEND));
 
     // 5b. a dot-dot component must not turn a writable /home prefix into a
     // system write. the policy is path based, so it has to see the normalized
-    // path, not the spelling. (satoru)
+    // path, not the spelling.
     result("dotdot escape", write_file("/home/../system/kentest_dotdot", "probe\n",
                                         O_WRONLY | O_CREAT | O_TRUNC));
 
-    // 5c. a symlink created under a writable root must not be a write-through
-    // to a system path: creating the link is allowed, following it is not.
-    // the target already exists, and the probe only opens it for write (no
-    // write/truncate), so the old gate is proven by the open alone. (satoru)
+    // 5c. a symlink created under a writable root must not be a write through to a system
+    // path. Creating the link is allowed, following it is not. The target already exists
+    // and the probe only opens it for writing (no write or truncate), so the open alone is
+    // what proves the gate.
     {
         long rc = -2;
         if (symlink("/kurono/linux/compat/bin/kentest", "/tmp/kentest_link") == 0) {
@@ -129,7 +131,7 @@ int main(int argc, char** argv) {
     // and exec any command as the kernel, so it must be gated like any other
     // privileged builtin. without the gate the write only fails with EBUSY
     // because this test has no tty, so EPERM is the proof it was refused
-    // before dispatch. (satoru)
+    // before dispatch.
     {
         long rc = -2;
         int fd = open("/dev/kexec", O_WRONLY);
@@ -148,7 +150,7 @@ int main(int argc, char** argv) {
     // 5d2. the ken policy subcommands mutate the auth policy without a
     // password (the sudo-style form is the one that does authenticate), so a
     // ring-3 shell must not run them through the privileged exec bridge
-    // without approval. EPERM before dispatch is the pass condition. (satoru)
+    // without approval. EPERM before dispatch is the pass condition.
     {
         long rc = -2;
         int fd = open("/dev/kexec", O_WRONLY);
@@ -165,7 +167,7 @@ int main(int argc, char** argv) {
     }
 
     // 5e. getdents64 writes a dirent stream into the caller's buffer. a kernel
-    // address must be refused with EFAULT, not written through. (satoru)
+    // address must be refused with EFAULT, not written through.
     {
         long rc = -2;
         int fd = open("/proc", O_RDONLY | O_DIRECTORY);
@@ -179,7 +181,7 @@ int main(int argc, char** argv) {
         result("getdents kernel ptr", rc);
     }
 
-    // 6. explicit sudo-style identity change: must be the last check (satoru)
+    // 6. explicit sudo-style identity change: must be the last check
     {
         long rc = (setuid(0) == 0) ? 0 : -errno;
         result("setuid(0)", rc);
@@ -195,4 +197,4 @@ int main(int argc, char** argv) {
     return 0;
 }
 
-// end (satoru)
+// end of file.

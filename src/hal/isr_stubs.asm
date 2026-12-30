@@ -1,4 +1,3 @@
-; ═══════════════════════════════════════════════════════════════════════════
 ;  Kurono OS - ISR / IRQ Assembly Stubs (x86_64)
 ;
 ;  Each stub saves the full register state into an InterruptFrame on the
@@ -13,7 +12,6 @@
 ;
 ;  The C handler signature is:
 ;      extern "C" void isr_common_handler(InterruptFrame* frame);
-; ═══════════════════════════════════════════════════════════════════════════
 
 [BITS 64]
 section .text
@@ -93,22 +91,15 @@ ISR_NOERR 46   ; IRQ14 Primary ATA
 ISR_NOERR 47   ; IRQ15 Secondary ATA / Spurious
 ISR_NOERR 128  ; User syscall gate
 ISR_NOERR 64   ; per-AP LAPIC timer (smp phase 4)
-ISR_NOERR 65   ; tlb-shootdown ipi (smp thread dispatch) (satoru)
-ISR_NOERR 66   ; sched=2 resched ipi: wakes a halted ap (satoru)
-ISR_NOERR 80   ; kld broker msi vector 0x50 (satoru)
-ISR_NOERR 81   ; kld broker msi vector 0x51 (satoru)
-ISR_NOERR 82   ; kld broker msi vector 0x52 (satoru)
-ISR_NOERR 83   ; kld broker msi vector 0x53 (satoru)
-ISR_NOERR 84   ; kld broker msi vector 0x54 (satoru)
-ISR_NOERR 85   ; kld broker msi vector 0x55 (satoru)
-ISR_NOERR 86   ; kld broker msi vector 0x56 (satoru)
-ISR_NOERR 87   ; kld broker msi vector 0x57 (satoru)
+ISR_NOERR 65   ; tlb-shootdown ipi (smp thread dispatch)
+ISR_NOERR 66   ; sched=2 resched ipi: wakes a halted ap
+; kld broker msi vectors (the 0x50..0xdf pool) use the stray stubs below; see HAL::InitIDT.
 
 ; stray-vector stubs, one per vector 0..255, 16 bytes apart (isr_stray_base +
 ; 16*v). hal.cpp points every idt entry nothing else claimed at its stub, so an
 ; interrupt on a vector the kernel never set up (the laptop's 0xa9) reaches the
 ; c handler as a normal frame instead of a #gp on an empty gate. no error code:
-; a hardware interrupt never pushes one. (satoru)
+; a hardware interrupt never pushes one.
 align 16
 global isr_stray_base
 isr_stray_base:
@@ -121,8 +112,13 @@ isr_stray_base:
 %assign v v+1
 %endrep
 
-; ═══════════════════════════════════════════════════════════════════════════
 ;  Common handler - saves all GPRs, calls C, restores, iretq
+;
+;  SSE RULE: this path saves GPRs only, so xmm is NOT preserved for the
+;  interrupted kernel context. every IRQ-reachable TU must be built with
+;  -mno-sse -mno-mmx (src/Makefile: scheduler, kernel_processes, hal, serial,
+;  smp, vmm, kvfs, lockcheck, linux_*). a KLD irq handler is outside that
+;  rule and must fxsave/fxrstor if it uses SSE. see ui/blit_simd.h.
 ;
 ;  Stack layout on entry here (growing downward, RSP points to top):
 ;    [RSP+ 0]  vector number   (pushed by our stub)
@@ -133,9 +129,8 @@ isr_stray_base:
 ;    [RSP+40]  RSP             (pre-interrupt)
 ;    [RSP+48]  SS
 ;
-;  We push 15 GPRs (RAX..R15 minus RSP) → 15*8 = 120 bytes.
+; We push 15 GPRs (RAX..R15 minus RSP) -> 15*8 = 120 bytes.
 ;  Then RDI = RSP (pointer to InterruptFrame), call C handler.
-; ═══════════════════════════════════════════════════════════════════════════
 isr_common:
     ; Save all general-purpose registers
     push rax
@@ -159,14 +154,42 @@ isr_common:
     push rax
 
     ; Argument: RDI = pointer to InterruptFrame on stack
-    mov  rdi, rsp
     cld                         ; SysV ABI requires DF=0
 
-    call isr_common_handler
-    ; [ubchk] exit trace: rsp is &frame again, same alignment as the call above (satoru)
+    ; taken in ring 3: the user's fpu/sse state goes to current->fpu_state
+    ; before any c runs (proc/scheduler.cpp sched_user_fx_enter). [rsp+152] is
+    ; the frame's cs.
+    test qword [rsp + 152], 3
+    jz   .fx_in_done
+    extern sched_user_fx_enter
+    sub  rsp, 8                 ; see below
+    call sched_user_fx_enter
+    add  rsp, 8
+.fx_in_done:
+    ; the cpu puts its part on a 16 byte boundary and the whole frame is 184 bytes, so rsp is
+    ; 8 off here. c code must be called with rsp on the boundary: without the 8 more every
+    ; sse register it keeps on its stack is a #GP.
     mov  rdi, rsp
+    sub  rsp, 8
+
+    call isr_common_handler
+    ; [ubchk] exit trace
+    lea  rdi, [rsp + 8]
     extern ub_trace_isr_exit
     call ub_trace_isr_exit
+    add  rsp, 8                 ; rsp = &frame again
+
+    ; back to ring 3 (maybe as another task, the frame may have been
+    ; rewritten): its fpu_state goes back into the registers last, after every
+    ; piece of c that could have used them.
+    test qword [rsp + 152], 3
+    jz   .fx_out_done
+    cli                         ; no nested irq over the restored state; iretq reloads IF
+    extern sched_user_fx_exit
+    sub  rsp, 8
+    call sched_user_fx_exit
+    add  rsp, 8
+.fx_out_done:
 
     ; Pop CR2 (we don't write it back - it's read-only effectively)
     add  rsp, 8
@@ -203,7 +226,7 @@ isr_common:
     ; never mapped in either ring, so a RIP below 0x1000 is unambiguously
     ; garbage and this is safe for ring-3 returns too (firefox is PIE-mapped
     ; high). Catches 0x3, 0x0 and 0xA - every value this corruptor has produced.
-    ; (satoru)
+    ;
     cmp  qword [rsp], 0x1000
     jb   .frame_corrupt
     iretq
@@ -219,9 +242,7 @@ isr_common:
     hlt
     jmp  .frame_hang
 
-; ═══════════════════════════════════════════════════════════════════════════
 ;  ISR stub table - array of 48 function pointers for C to index
-; ═══════════════════════════════════════════════════════════════════════════
 section .rodata
 global isr_stub_table
 isr_stub_table:

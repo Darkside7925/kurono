@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-# regenerate src/kernel/kld_gt_allow.inc from a d4.2 model run directory.
-# usage: gen_gt_allow.py <regress_i915_model_... dir> <kld-i915.elf> (satoru)
+# regenerate src/kernel/kld_gt_allow.inc from an i915 model run directory.
+# usage: gen_gt_allow.py <regress_i915_model_... dir> <kld-i915.elf>
 import sys, re
 run, elf = sys.argv[1], sys.argv[2]
 log = open(run + '/serial.log', 'rb').read().decode('latin-1').replace('\r', '')
@@ -12,10 +12,10 @@ for line in log.split('\n'):
 offs = sorted(offs)
 with open('src/kernel/kld_gt_allow.inc', 'w') as o:
     o.write('// AUTO-GENERATED from a d4.2 model run by kld/tests/gen_gt_allow.py.\n')
-    o.write('// the non-display registers the i915 display path writes, path (a). (satoru)\n')
+    o.write('// the non-display registers the i915 display path writes, path (a).\n')
     o.write('static const uint32_t kGtAllow[] = {\n')
     for i in range(0, len(offs), 8):
         o.write('    ' + ', '.join('0x%06x' % x for x in offs[i:i+8]) + ',\n')
-    o.write('};\n// end (satoru)\n')
+    o.write('};\n// end\n')
 print(len(offs), 'registers')
-# end (satoru)
+# end

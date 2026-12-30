@@ -1,0 +1,67 @@
+<!doctype html><html><head><title>CALL START</title></head><body style="background:#101820;color:#fff;font:20px sans-serif">
+<h1>KURONO WEBRTC CALL</h1><div id="st">starting</div><pre id="log"></pre>
+<video id="rv" autoplay playsinline muted width="320" height="240" style="background:#000"></video>
+<audio id="ra" autoplay playsinline></audio>
+<script>
+const L=[]; function log(s){L.push(s);document.getElementById('log').textContent=L.join('\n');document.getElementById('st').textContent=s;try{dump('[call] '+s+'\n');}catch(e){} document.title=s;}
+const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+// one limit until the call stands and a new one for the 60 s it is measured: with one for both, a slow start alone
+// failed a call that worked
+let done=false, limit=0;
+function within(ms,what){ clearTimeout(limit); limit=setTimeout(()=>{if(!done){done=true;log('CALL FAIL timeout '+what);}},ms); }
+within(95000,'before the connection');
+(async function(){
+ try{
+  let stream=null,err=null;
+  for(let i=0;i<15;i++){ try{stream=await navigator.mediaDevices.getUserMedia({video:true,audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false}});break;}catch(e){err=e;log('gUM try '+i+' '+e.name+' '+e.message);await sleep(1000);} }
+  if(!stream){log('CALL FAIL gUM '+err);return;}
+  const vt=stream.getVideoTracks()[0], at=stream.getAudioTracks()[0];
+  log('gUM ok video='+stream.getVideoTracks().length+' audio='+stream.getAudioTracks().length+' vlabel='+vt.label+' alabel='+at.label);
+  const pc=new RTCPeerConnection();
+  pc.onconnectionstatechange=()=>log('pc '+pc.connectionState);
+  stream.getTracks().forEach(t=>pc.addTrack(t,stream));
+  let rv=0, raPeak=0, raSum=0, raN=0, raFrames=0, vw=0, vh=0;
+  let ac=null, an=null, abuf=null;
+  pc.ontrack=e=>{
+    const t=e.track; log('ontrack '+t.kind);
+    if(t.kind==='video'){
+      const m=new MediaStream([t]); const v=document.getElementById('rv'); v.srcObject=m; v.play().catch(()=>{});
+      const tick=()=>{ if(done)return; rv++; if(v.videoWidth){vw=v.videoWidth;vh=v.videoHeight;} if(v.requestVideoFrameCallback) v.requestVideoFrameCallback(tick); else setTimeout(tick,33); };
+      if(v.requestVideoFrameCallback) v.requestVideoFrameCallback(tick); else v.onplaying=()=>tick();
+    } else if(t.kind==='audio'){
+      try{
+        const m=new MediaStream([t]);
+        const au=document.getElementById('ra'); au.srcObject=m; au.play().catch(()=>{});
+        const AC=window.AudioContext||window.webkitAudioContext; ac=new AC();
+        const src=ac.createMediaStreamSource(m); an=ac.createAnalyser(); an.fftSize=2048; abuf=new Float32Array(an.fftSize); src.connect(an);
+        ac.resume().then(()=>log('audio ctx '+ac.state)).catch(()=>{});
+      }catch(e){log('audio analyser err '+e);}
+    }
+  };
+  const offer=await pc.createOffer(); await pc.setLocalDescription(offer);
+  if(pc.iceGatheringState!=='complete') await new Promise(r=>{ const t=setTimeout(r,2500); pc.addEventListener('icegatheringstatechange',()=>{if(pc.iceGatheringState==='complete'){clearTimeout(t);r();}}); });
+  log('offer ice='+pc.iceGatheringState+' sdp='+pc.localDescription.sdp.length);
+  const resp=await fetch('/offer',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({sdp:pc.localDescription.sdp,type:pc.localDescription.type})});
+  const ans=await resp.json(); await pc.setRemoteDescription(ans);
+  log('answer set');
+  for(let i=0;i<150;i++){ if(pc.connectionState==='connected'||pc.connectionState==='failed') break; await sleep(100); }
+  log('connected state='+pc.connectionState);
+  if(pc.connectionState!=='connected'){ done=true; log('CALL FAIL '+pc.connectionState); return; }
+  if(ac){ try{ await ac.resume(); }catch(e){} for(let i=0;i<30 && ac.state!=='running';i++) await sleep(100); log('audio ctx '+ac.state+' analyser='+(an?1:0)); }
+  within(95000,'while measuring');
+  const t0=Date.now();
+  while(Date.now()-t0<60000){
+    await sleep(100);
+    if(an && abuf){ an.getFloatTimeDomainData(abuf); raFrames++; for(let i=0;i<abuf.length;i++){ const v=Math.abs(abuf[i]); if(v>raPeak)raPeak=v; raSum+=abuf[i]*abuf[i]; raN++; } }
+    if(!an && document.getElementById('rv').readyState>=2) rv++;
+  }
+  const raRms=Math.sqrt(raSum/Math.max(1,raN));
+  const ok=(pc.connectionState==='connected'&&rv>100&&raPeak>0.005);
+  const cs={ok:ok, connected:pc.connectionState, remote_video_frames:rv, remote_video_size:[vw,vh], remote_audio_frames:raFrames, remote_audio_peak:raPeak, remote_audio_rms:raRms};
+  log('remote video frames='+rv+' '+vw+'x'+vh+' audio rms='+raRms.toFixed(5)+' peak='+raPeak.toFixed(5)+' aframes='+raFrames);
+  try{ await fetch('/clientstat',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(cs)}); }catch(e){log('clientstat err '+e);}
+  done=true; log(ok?'CALL PASS':'CALL FAIL');
+  pc.close(); stream.getTracks().forEach(t=>t.stop()); try{ac&&ac.close();}catch(e){}
+ }catch(e){done=true;log('CALL FAIL exception '+e);}
+})();
+</script></body></html>

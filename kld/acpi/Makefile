@@ -6,7 +6,7 @@
 #   make            host build (file mode: --tables DIR)
 #   make kurono     the same with the broker backend (runs inside Kurono)
 #
-# end (satoru)
+# end
 
 KVER    := $(shell cat ../KLD_KERNEL_VERSION)
 LINUX   := ../../third_party/linux-$(KVER)
@@ -19,9 +19,9 @@ OWN     := kld_acpi_osl.c kld_acpi_main.c kld_acpi_broker.c kld_acpi_i2chid.c
 OWN_OBJS:= $(patsubst %.c,$(BUILD)/%.o,$(OWN))
 
 # ACPI_PCI_CONFIGURED: the kernel-mode aclinux.h derives it from CONFIG_PCI=y
-# (pinned config); the userspace branch does not, so it is set here. (satoru)
+# (pinned config); the userspace branch does not, so it is set here.
 # upstream's own ccflags (-D_LINUX -DBUILDING_ACPICA), userspace mode (no
-# __KERNEL__), and the vendored include/ for <acpi/...>. (satoru)
+# __KERNEL__), and the vendored include/ for <acpi/...>.
 ACFLAGS := -D_LINUX -DBUILDING_ACPICA -DACPI_PCI_CONFIGURED -I$(BUILD)/inc -Ishim -I$(ACPICA) -O2 -g \
            -fno-strict-aliasing -Wno-unused -Wno-address-of-packed-member \
            -Wno-stringop-truncation -Wno-format-truncation
@@ -31,7 +31,7 @@ OWNFLAGS:= -D_LINUX -DACPI_PCI_CONFIGURED -DBUILDING_ACPICA -I$(BUILD)/inc -Ishi
 all: $(BUILD)/kld-acpi.elf
 
 # only include/acpi may be visible: putting the whole kernel include/ on the
-# path lets <linux/...> from the libc headers resolve to KERNEL headers. (satoru)
+# path lets <linux/...> from the libc headers resolve to KERNEL headers.
 $(BUILD)/inc/acpi:
 	@mkdir -p $(BUILD)/inc
 	ln -sfn $(abspath $(LINUX)/include/acpi) $@

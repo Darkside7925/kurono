@@ -1,6 +1,6 @@
 #!/bin/bash
 # generate the LPSS I2C controller's config image from THIS laptop.
-# read-only; the plain lspci works, sudo -n is only a fallback. (satoru)
+# read-only; the plain lspci works, sudo -n is only a fallback.
 set -eu
 BDF=${BDF:-80:15.1}
 OUT=${1:-$(dirname "$0")/lpss_i2c1_pci.h}
@@ -42,5 +42,5 @@ out.write('static const unsigned char lpss_pci_config[256] = {\n')
 for off in range(0,256,16):
     vals=', '.join('0x%02x' % bytes_.get(off+i,0) for i in range(16))
     out.write('    %s,%s\n' % (vals, '  // 0x%02x' % off))
-out.write('};\n\n#endif\n// end (satoru)\n')
+out.write('};\n\n#endif\n// end\n')
 PY

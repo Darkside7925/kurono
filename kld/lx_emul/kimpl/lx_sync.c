@@ -1,26 +1,3 @@
-// lx_emul: synchronisation, for real.
-//
-// The container is MULTI-THREADED now (irq threads, the napi thread, the timer
-// thread, workqueue workers, kthreads), so every Linux lock is a real lock. All
-// of them are built on one primitive: a 3-state futex mutex on a 32-bit word
-// (Drepper, "Futexes are tricky", mutex #2): 0 free, 1 locked, 2 locked with
-// waiters.
-//
-// Mapping of the Linux lock types onto it, using storage the real structs
-// already have, so static initialisers (__SPIN_LOCK_UNLOCKED, DEFINE_MUTEX)
-// still mean "unlocked" because they are all zero:
-//   spinlock_t / raw_spinlock_t : the qspinlock's 32-bit val
-//   struct mutex                : the low 32 bits of owner
-//   completion                  : done is the counter, waiters park on it
-//   wait_queue_head_t           : its spinlock + list, entries name lx_tasks
-//
-// "irqsave" means "exclude the interrupt handler". In a container the handler
-// runs on an irq THREAD, so taking the lock is exactly that exclusion; the
-// returned flags are a token. There is no "irqs off on this cpu" state to
-// emulate because nothing in the container is ever interrupted by its own
-// handler.
-//
-// end (satoru)
 
 #include <linux/kernel.h>
 #include <linux/spinlock.h>
@@ -28,11 +5,15 @@
 #include <linux/sched.h>
 #include <linux/completion.h>
 #include <linux/wait.h>
+#include <linux/wait_bit.h>
+#include <linux/sched/signal.h>
+#include <asm/thread_info.h>
 #include <linux/swait.h>
 #include <linux/rtnetlink.h>
 #include <linux/jiffies.h>
 #include <linux/rcupdate.h>
 #include <linux/preempt.h>
+#include <linux/refcount.h>
 
 #include "lx_kshim.h"
 
@@ -49,7 +30,7 @@ void lx_flock(volatile unsigned int *w)
     if (c == 0)
         return;
     // a short spin first: most driver critical sections are a few register
-    // accesses, and a futex round trip costs far more than that. (satoru)
+    // accesses, and a futex round trip costs far more than that.
     for (int i = 0; i < 100; i++) {
         __builtin_ia32_pause();
         c = lx_cas(w, 0, 1);
@@ -79,12 +60,8 @@ int lx_ftrylock(volatile unsigned int *w)
 
 #define LX_SPINW(l) ((volatile unsigned int *)&(l)->raw_lock.val.counter)
 
-// spinlocks
-// a held spinlock is an RCU read-side section in Linux: preemption is off and
-// call_rcu() must not free memory the holder can still reach. (satoru)
-// the preempt count is per thread now (see shim-include/asm/preempt.h), so
-// these out-of-line lock paths must maintain it exactly like
-// kernel/locking/spinlock.c does, or a lock/unlock pair leaks count. (satoru)
+// a held spinlock is an RCU read-side section, so preemption is off and call_rcu must not free
+// memory the holder can reach. preempt count is per thread, so these lock paths maintain it.
 void _raw_spin_lock(raw_spinlock_t *lock)
 {
     preempt_disable();
@@ -148,7 +125,7 @@ unsigned long __lockfunc _raw_spin_lock_irqsave(raw_spinlock_t *lock)
     preempt_disable();
     __rcu_read_lock();
     lx_flock(LX_SPINW(lock));
-    return 0x200;   // "interrupts were on" - the value is only ever handed back (satoru)
+    return 0x200;   // "interrupts were on" - the value is only ever handed back
 }
 
 void _raw_spin_unlock_irqrestore(raw_spinlock_t *lock, unsigned long flags)
@@ -186,6 +163,30 @@ void _raw_write_unlock(rwlock_t *lock)
     lx_funlock(LX_RWW(lock));
     __rcu_read_unlock();
     preempt_enable();
+}
+// the irq-irqsave forms (kernel/locking/spinlock.c): the irq state is a
+// no-op in the container (asm/irqflags.h), the lock is the real exclusion.
+void _raw_write_lock_irq(rwlock_t *lock)
+{
+    local_irq_disable();
+    _raw_write_lock(lock);
+}
+void _raw_write_unlock_irq(rwlock_t *lock)
+{
+    _raw_write_unlock(lock);
+    local_irq_enable();
+}
+unsigned long _raw_read_lock_irqsave(rwlock_t *lock)
+{
+    unsigned long flags = arch_local_irq_save();
+
+    _raw_read_lock(lock);
+    return flags;
+}
+void _raw_read_unlock_irqrestore(rwlock_t *lock, unsigned long flags)
+{
+    _raw_read_unlock(lock);
+    local_irq_restore(flags);
 }
 void _raw_read_lock_bh(rwlock_t *lock)
 {
@@ -247,22 +248,41 @@ void mutex_unlock(struct mutex *lock)      { lx_funlock(LX_MUTW(lock)); }
 int  mutex_trylock(struct mutex *lock)     { return lx_ftrylock(LX_MUTW(lock)); }
 int  mutex_lock_interruptible(struct mutex *lock) { lx_flock(LX_MUTW(lock)); return 0; }
 int  mutex_lock_killable(struct mutex *lock)      { lx_flock(LX_MUTW(lock)); return 0; }
+// same owner test as upstream's __mutex_owner() != NULL (see rtnl_is_locked below). It belongs
+// with the mutex layer rather than in the drm-only lx_drm_mm.c, so every family gets it.
+bool mutex_is_locked(struct mutex *lock) { return atomic_long_read(&lock->owner) != 0; }
 
 // rtnl
 // the routing-netlink lock serialises netdev configuration. there is no netlink
 // in the container, but the container itself configures the netdev from more
 // than one thread (bring-up vs the driver's reset task), so it is a real
-// mutex. (satoru)
+// mutex.
 static DEFINE_MUTEX(lx_rtnl_mutex);
-void rtnl_lock(void)   { mutex_lock(&lx_rtnl_mutex); }
-void rtnl_unlock(void) { mutex_unlock(&lx_rtnl_mutex); }
-int  rtnl_trylock(void) { return mutex_trylock(&lx_rtnl_mutex); }
+static volatile unsigned long long lx_rtnl_since;    // held since, 0 = free
+static void lx_rtnl_got(void) { __atomic_store_n(&lx_rtnl_since, lx_uptime_ns() | 1ull, __ATOMIC_RELAXED); }
+void rtnl_lock(void)   { mutex_lock(&lx_rtnl_mutex); lx_rtnl_got(); }
+void rtnl_unlock(void) { __atomic_store_n(&lx_rtnl_since, 0, __ATOMIC_RELAXED); mutex_unlock(&lx_rtnl_mutex); }
+int  rtnl_trylock(void) { int r = mutex_trylock(&lx_rtnl_mutex); if (r) lx_rtnl_got(); return r; }
+
+// is the driver waiting for something that will not come? asked by the heartbeat: its own
+// thread beats whatever happens to the driver, so one that was locked up looked healthy and
+// was never started again. a family with a service of its own marks that it is alive in
+// lx_service_alive_ns (0 = none runs).
+volatile unsigned long long lx_service_alive_ns;
+int lx_driver_stuck(unsigned long long now, const char **why)
+{
+    unsigned long long r = __atomic_load_n(&lx_rtnl_since, __ATOMIC_RELAXED);
+    unsigned long long s = __atomic_load_n(&lx_service_alive_ns, __ATOMIC_RELAXED);
+    if (r && now > r && now - r > 90000000000ull) { *why = "the network lock is held for over 90 s"; return 1; }
+    if (s && now > s && now - s > 150000000000ull) { *why = "its service does not move for over 150 s"; return 1; }
+    return 0;
+}
 int  rtnl_is_locked(void) { return atomic_long_read(&lx_rtnl_mutex.owner) != 0; }
 
 // completions
 // done counts completions; complete_all sets UINT_MAX like upstream. waiters
 // park on the done word itself, so a complete() is visible to the futex even
-// with no list bookkeeping. (satoru)
+// with no list bookkeeping.
 #define LX_DONEW(x) ((volatile unsigned int *)&(x)->done)
 
 void __init_swait_queue_head(struct swait_queue_head *q, const char *name,
@@ -316,6 +336,12 @@ static int lx_wait_done(struct completion *x, long long timeout_ns)
 
 void wait_for_completion(struct completion *x) { lx_wait_done(x, -1); }
 
+// wait_for_completion_io is the I/O-accounting flavour: upstream only marks the
+// task in_iowait while it sleeps (io_schedule). the container has no iowait
+// accounting, so the wait itself is identical to wait_for_completion(). blk-mq's
+// blk_wait_io() (blk_execute_rq) calls it for every synchronous request.
+void wait_for_completion_io(struct completion *x) { lx_wait_done(x, -1); }
+
 unsigned long wait_for_completion_timeout(struct completion *x, unsigned long timeout)
 {
     unsigned long long t0 = lx_os_now_ns();
@@ -342,7 +368,7 @@ bool completion_done(struct completion *x)
 // wait queues
 // the entry's private names the waiting task. DEFINE_WAIT-style inline
 // initialisers store `current`, which in the container is a shared dummy, so
-// prepare_to_wait*() always re-stamp it with the real calling task. (satoru)
+// prepare_to_wait*() always re-stamp it with the real calling task.
 void __init_waitqueue_head(struct wait_queue_head *wq_head, const char *name,
                            struct lock_class_key *key)
 {
@@ -364,6 +390,17 @@ int autoremove_wake_function(struct wait_queue_entry *wq_entry, unsigned mode, i
     if (ret)
         list_del_init_careful(&wq_entry->entry);
     return ret;
+}
+
+// kernel/sched/wait.c. n_tty's reader uses DEFINE_WAIT_FUNC(wait, woken_wake_function). The
+// WQ_FLAG_WOKEN bit matters here: i915's must_wait_woken() loops on that bit, not on the task
+// state, so a wake without it sleeps until the full timeout (guc tlb invalidation). This strong
+// definition overrides the weak address-only copy in lx_drm_addrfn.c for the drm families.
+int woken_wake_function(struct wait_queue_entry *wq_entry, unsigned mode, int sync, void *key)
+{
+    smp_mb();
+    wq_entry->flags |= WQ_FLAG_WOKEN;
+    return default_wake_function(wq_entry, mode, sync, key);
 }
 
 void init_wait_entry(struct wait_queue_entry *wq_entry, int flags)
@@ -390,7 +427,7 @@ long prepare_to_wait_event(struct wait_queue_head *wq_head, struct wait_queue_en
             list_add(&wq_entry->entry, &wq_head->head);
     }
     spin_unlock_irqrestore(&wq_head->lock, flags);
-    return 0;   // no signals in a container (satoru)
+    return 0;   // no signals in a container
 }
 
 void prepare_to_wait(struct wait_queue_head *wq_head, struct wait_queue_entry *wq_entry, int state)
@@ -422,6 +459,14 @@ void finish_wait(struct wait_queue_head *wq_head, struct wait_queue_entry *wq_en
 void add_wait_queue(struct wait_queue_head *wq_head, struct wait_queue_entry *wq_entry)
 {
     unsigned long flags;
+    // DEFINE_WAIT_FUNC's .private = current is the shared dummy in files built
+    // without shim-timer: put the real task there. any other private belongs to
+    // the entry's own wake function (i915_active keeps a fence in it).
+    if (wq_entry->private == (void *)lx_shared_task()) {
+        struct task_struct *ts = lx_task_ts(lx_current());
+        if (ts)
+            wq_entry->private = ts;
+    }
     wq_entry->flags &= ~WQ_FLAG_EXCLUSIVE;
     spin_lock_irqsave(&wq_head->lock, flags);
     list_add(&wq_entry->entry, &wq_head->head);
@@ -469,58 +514,163 @@ void __wake_up_locked(struct wait_queue_head *wq_head, unsigned int mode, int nr
     }
 }
 
+void lx_signal_abort_current(void)
+{
+    struct task_struct *ts = lx_task_ts(lx_current());
+    if (ts)
+        set_tsk_thread_flag(ts, TIF_SIGPENDING);
+}
+
+void lx_signal_clear_current(void)
+{
+    struct task_struct *ts = lx_task_ts(lx_current());
+    if (ts)
+        clear_tsk_thread_flag(ts, TIF_SIGPENDING);
+}
+
+extern int kdri_request_state(void) __attribute__((weak));
+
+// a thread serving a drm request polls whether its caller is gone while it
+// waits, so a killed caller does not leave the wait ioctl running to timeout.
+static int lx_park_checked(long long timeout_ns)
+{
+    if (!kdri_request_state)
+        return lx_task_park(timeout_ns);
+    struct lx_task *t = lx_current();
+    unsigned long long end = timeout_ns >= 0 ? lx_os_now_ns() + (unsigned long long)timeout_ns : 0;
+    for (;;) {
+        int st = kdri_request_state();
+        if (st == 2) {
+            struct task_struct *ts = lx_task_ts(t);
+            if (ts && (READ_ONCE(ts->__state) & TASK_INTERRUPTIBLE)) {
+                lx_signal_abort_current();
+                return 0;
+            }
+        }
+        long long slice = timeout_ns;
+        if (timeout_ns >= 0) {
+            unsigned long long now = lx_os_now_ns();
+            if (now >= end)
+                return 1;
+            slice = (long long)(end - now);
+        }
+        if (st == 1 && (slice < 0 || slice > 50000000ll))
+            slice = 50000000ll;
+        if (lx_task_wake_take(t))
+            return 0;
+        lx_task_wait_wake(t, st == 1 ? slice : (slice < 0 ? -1 : slice));
+        if (lx_task_wake_take(t))
+            return 0;
+        if (timeout_ns >= 0 && lx_os_now_ns() >= end)
+            return 1;
+        if (st == 0)
+            return 0;
+    }
+}
+
 // schedule
 // park the calling task until a wake_up_process / wait-queue wake. a wake that
 // lands between prepare_to_wait and schedule is NOT lost: the task's wake word
 // is sticky, so schedule returns at once and the caller's loop re-tests its
-// condition - the same contract as Linux's TASK_RUNNING race. (satoru)
+// condition - the same contract as Linux's TASK_RUNNING race.
 asmlinkage __visible void schedule(void)
 {
-    // a bare schedule() with task state TASK_RUNNING is a resched point, not a
-    // sleep. parking forever there stopped test_xarray (M1); a bare yield is
-    // not enough either: in a tight loop it is a yield-spinner for the kernel
-    // picker and starves the woken thread it is waiting for (M9/N1). block for
-    // one poll tick instead: bounded, never early, and other threads RUN.
-    // (satoru)
+    // a bare schedule() with TASK_RUNNING is a reschedule point, not a sleep; parking there stopped
+    // test_xarray. a bare yield spins and starves the thread it waits for. block for one poll tick.
     struct task_struct *ts = lx_task_ts(lx_current());
     if (!ts || READ_ONCE(ts->__state) == TASK_RUNNING) {
         lx_os_idle_ms(1);
         lx_jiffies_update();
         return;
     }
-    lx_task_park(-1);
+    lx_park_checked(-1);
     WRITE_ONCE(ts->__state, TASK_RUNNING);
 }
 
+// the real kernel/time/timer.c provides schedule_timeout and its wrappers in
+// the TIMER_UPCORE_FAMILIES; the shim keeps them only for the others.
+#ifndef KLD_TIMER_UPSTREAM
 long schedule_timeout(long timeout)
 {
     if (timeout == MAX_SCHEDULE_TIMEOUT) {
-        lx_task_park(-1);
+        lx_park_checked(-1);
         return timeout;
     }
     if (timeout <= 0)
         return 0;
     unsigned long long t0 = lx_os_now_ns();
-    lx_task_park((long long)jiffies_to_usecs((unsigned long)timeout) * 1000ll);
+    lx_park_checked((long long)jiffies_to_usecs((unsigned long)timeout) * 1000ll);
     unsigned long used = usecs_to_jiffies((unsigned int)((lx_os_now_ns() - t0) / 1000ull));
     return used >= (unsigned long)timeout ? 0 : timeout - (long)used;
 }
 
 long schedule_timeout_uninterruptible(long timeout) { return schedule_timeout(timeout); }
 long schedule_timeout_interruptible(long timeout)   { return schedule_timeout(timeout); }
+#endif // !KLD_TIMER_UPSTREAM
+
+// bit_wait_timeout is the wait function a timed wait_on_bit_timeout installs. btusb and btintel
+// reach it while polling a controller flag. it is address-taken in the wait table, keep it real.
+int bit_wait_timeout(struct wait_bit_key *word, int mode)
+{
+    unsigned long now = READ_ONCE(jiffies);
+
+    if (time_after_eq(now, word->timeout))
+        return -EAGAIN;
+    schedule_timeout(word->timeout - now);
+    if (signal_pending_state(mode, current))
+        return -EINTR;
+    return 0;
+}
 
 int wake_up_process(struct task_struct *p)
 {
     struct lx_task *t = lx_task_of(p);
     if (!t)
         return 0;
-    lx_sched_wake_start(p);   // a fresh kthread starts on its first wake (satoru)
+    lx_sched_wake_start(p);   // a fresh kthread starts on its first wake
     return lx_task_wake(t);
+}
+
+// lib/refcount.c: the mutex-held last-reference decrement
+// refcount_dec_not_one() is not exported as a separate symbol here; the local
+// copy below is the upstream body. The point of the helper is to avoid taking
+// the lock unless this call is the one that reaches zero.
+static bool lx_refcount_dec_not_one(refcount_t *r)
+{
+    unsigned int new, val = atomic_read(&r->refs);
+
+    do {
+        if (unlikely(val == REFCOUNT_SATURATED))
+            return true;
+        if (val == 1)
+            return false;
+        new = val - 1;
+        if (new > val) {
+            WARN_ONCE(new > val, "refcount_t: underflow; use-after-free.\n");
+            return true;
+        }
+    } while (atomic_cmpxchg(&r->refs, val, new) != val);
+
+    return true;
+}
+
+bool refcount_dec_and_mutex_lock(refcount_t *r, struct mutex *lock)
+{
+    if (lx_refcount_dec_not_one(r))
+        return false;
+
+    mutex_lock(lock);
+    if (!refcount_dec_and_test(r)) {
+        mutex_unlock(lock);
+        return false;
+    }
+
+    return true;
 }
 
 // NOTE: the __SCT__* static-call trampolines live in lx_emul/lx_sc.c, not here.
 // They have a declared static-call type in the kernel headers that conflicts
 // with a plain void(void) definition, so they must be defined OUTSIDE kernel
-// context. (satoru)
+// context.
 
-// end (satoru)
+// end of file.

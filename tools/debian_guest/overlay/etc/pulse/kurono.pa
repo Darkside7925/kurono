@@ -1,0 +1,9 @@
+# kurono debian guest pulseaudio: the only sink writes raw pcm into a fifo
+# that kwl-audio forwards to kurono's virtio console audio channel.
+.fail
+
+load-module module-native-protocol-unix socket=/run/pulse/native auth-anonymous=1
+
+load-module module-pipe-sink sink_name=kurono file=/run/kurono-audio format=s16le rate=48000 channels=2 use_system_clock_for_timing=yes
+
+# end

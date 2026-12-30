@@ -1,6 +1,6 @@
-// the calculator on libkurono-ui: this one file builds into the kernel (kui kernel backend) and as the (satoru)
-// ring-3 program /system/apps/calculator (KUI_BACKEND_WAYLAND). the drawing and the logic are the (satoru)
-// in-kernel calculator's, moved into a kui::AppHandler so each window owns its own state. (satoru)
+// the calculator on libkurono-ui: this one file builds into the kernel (kui kernel backend) and as the
+// ring-3 program /system/apps/calculator (KUI_BACKEND_WAYLAND). the drawing and the logic are the
+// in-kernel calculator's, moved into a kui::AppHandler so each window owns its own state.
 #include "calculator.h"
 #include "../kui/kui.h"
 
@@ -24,7 +24,7 @@ static bool calc_get_button_rect(int x0, int y0, int w, int h,
                                  int idx, int& bx, int& by, int& btn_w, int& btn_h) {
     if (idx < 0 || idx >= 16) return false;
 
-    // modern: a tall display and round keys with room around them (satoru)
+    // modern: a tall display and round keys with room around them
     const bool modern = calc_modern();
     int disp_h = modern ? 92 : 36;
     int pad = modern ? 14 : 6;
@@ -77,15 +77,15 @@ static bool calc_execute(int& stored, int& current, int op) {
     }
 }
 
-// the 8x16 / classic text helpers drew at a BASELINE y (FontTTF::DrawString); kui text takes the (satoru)
-// top of the line box, so lift by the ascent to keep the classic look. (satoru)
+// the 8x16 classic look measures from a baseline y, while kui text takes the
+// top of the line box, so lift by the ascent.
 static void calc_text_base(kui::Canvas& c, int x, int y, float px, const char* s, uint32_t col) {
     int top = kui::FontsReady() ? y - kui::Ascent(kui::Face::Sans, px) : y;
     c.Text(x, top, kui::Face::Sans, px, s, col);
 }
 
 static uint32_t calc_bg() {
-    if (!calc_modern()) return 0;   // classic keeps the wm's default body colour (satoru)
+    if (!calc_modern()) return 0;   // classic keeps the wm's default body colour
     return kui::CurrentTheme().pal.dark ? 0xFF1C1C21 : 0xFFF5F5F7;
 }
 
@@ -104,6 +104,7 @@ struct CalcApp : kui::AppHandler {
     CalcApp() { display_buffer[0] = '0'; display_buffer[1] = 0; }
 
     void OnCreate(kui::Window& w) override {
+        kui::DrawDiff(w, true);
         (void)w;
         kui::Log("calculator", "open");
     }
@@ -191,7 +192,7 @@ struct CalcApp : kui::AppHandler {
         press_button = idx;
         press_ms = kui::NowMs();
         ApplyButton(idx);
-        w.RequestAnimationFrame();   // the press flash settles over 220 ms (satoru)
+        w.RequestAnimationFrame();   // the press flash settles over 220 ms
     }
 
     bool OnEvent(kui::Window& w, const kui::Event& e) override {
@@ -241,7 +242,7 @@ struct CalcApp : kui::AppHandler {
         if (calc_modern()) {
             // modern: big right-aligned display, round keys: graphite digits,
             // light grey clear, amber operators (the settings palette, light or
-            // dark). (satoru)
+            // dark).
             const kui::Palette& P = kui::CurrentTheme().pal;
             uint32_t bg = P.dark ? 0xFF1C1C21 : 0xFFF5F5F7;
             c.FillRect(x0, y0, w, h, bg);
@@ -249,6 +250,11 @@ struct CalcApp : kui::AppHandler {
             uint32_t fn = P.dark ? 0xFFA5A6AE : 0xFFD9D9DE, fn_t = 0xFF1C1C1E;
             uint32_t op = 0xFFFF9F0A, op_t = 0xFFFFFFFF;
             uint32_t txt = error_state ? 0xFFFF6B61 : (P.dark ? 0xFFFFFFFF : 0xFF1C1C1E);
+            if (const kui::Theme& t = kui::CurrentTheme(); kui::Themed(t)) {
+                bg = t.app.win; dig = t.app.card; dig_t = fn_t = t.app.text; fn = t.app.sel;
+                op = t.app.accent; op_t = t.app.accent_ink; txt = error_state ? t.app.danger : t.app.text;
+                c.FillRect(x0, y0, w, h, bg);
+            }
             float px = 46.0f;
             while (px > 18.0f && kui::MeasureWidth(kui::Face::Sans, px, display_buffer) > w - 36) px -= 2.0f;
             int tw = kui::MeasureWidth(kui::Face::Sans, px, display_buffer);
@@ -263,7 +269,7 @@ struct CalcApp : kui::AppHandler {
                 int s = bw < bh ? bw : bh;
                 int cx = bx + bw / 2, cy = by + bh / 2;
                 int r = s / 2;
-                // hover lifts, a press flashes and settles over 220 ms (satoru)
+                // hover lifts, a press flashes and settles over 220 ms
                 int lift = 0;
                 if (idx == press_button && now - press_ms < 220) lift = (int)(90 * (220 - (now - press_ms)) / 220);
                 else if (idx == hover_button) lift = 22;
@@ -274,7 +280,7 @@ struct CalcApp : kui::AppHandler {
                 if (idx == selected_button && press_button != idx)
                     c.RoundOutline(cx - r - 2, cy - r - 2, 2 * r + 4, 2 * r + 4, r + 2, P.accent, 160);
                 const char* lb = calc_labels[idx];
-                // operators as drawn glyphs (crisper than the font's) (satoru)
+                // operators as drawn glyphs (crisper than the font's)
                 int g = s / 5;
                 switch (lb[0]) {
                 case '+': c.RoundRect(cx - g, cy - 1, 2 * g, 3, 1, tc, 255); c.RoundRect(cx - 1, cy - g, 3, 2 * g, 1, tc, 255); break;
@@ -343,8 +349,8 @@ struct CalcApp : kui::AppHandler {
 
 static kui::AppHandler* calc_make() { return new CalcApp; }
 
-// modern keys want room: a taller window. sizes are the old wm window (300x470 / 200x250) minus the (satoru)
-// title bar and border, so the keys land where they always did. (satoru)
+// modern keys want room: a taller window, with 300x470 or 200x250 of content
+// after the title bar and border.
 static kui::WindowSpec calc_spec() {
     const bool cm = calc_modern();
     kui::WindowSpec s;
@@ -363,4 +369,4 @@ static kui::WindowSpec calc_spec() {
 
 KUI_APP(calculator, calc_spec(), calc_make)
 
-// end (satoru)
+// end of file.

@@ -1,39 +1,7 @@
-// kurono os - mp4 / iso base media file format (isobmff) demuxer
-// =================================================================
-// industrial-grade demuxer for the iso base media file format
-// (iso/iec 14496-12), the container behind .mp4, .m4a, .m4v, .mov,
-// .3gp, .heif and .heic.  parses the entire box tree, builds a
-// per-track sample table, and lets you seek to any sample by index
-// or by composition time.
-//
-// what this DOES:
-//   * walks every top-level box (ftyp, moov, mdat, free, skip, ...)
-//   * parses moov → mvhd / trak{tkhd, mdia{mdhd, hdlr, minf{stbl{*}}}}
-//   * supports both 32-bit (stco) and 64-bit (co64) chunk offsets
-//   * supports versioned long-form atoms (mvhd v1, tkhd v1, mdhd v1)
-//   * decodes the sample-to-chunk run-length table (stsc)
-//   * decodes sample sizes (stsz, both fixed and per-sample)
-//   * decodes time-to-sample (stts), composition offset (ctts),
-//     and sync sample (stss) tables
-//   * exposes per-sample: file offset, size, dts, pts, is_keyframe
-//   * understands the codec fourcc inside stsd → avc1/avcC, mp4a/esds,
-//     hvc1/hvcC, mjpg/jpeg, opus, alaw, ulaw, pcm variants, kvid
-//   * extracts the codec-private data blob (avcC, hvcC, esds-decoder-
-//     specific-info) which downstream parsers consume to bring up the
-//     real codec
-//   * pure integer math, no fpu, freestanding-clean
-//
-// what this DOES NOT do (intentional - kept upstairs in the player):
-//   * actually decode video / audio samples (handled by codec modules)
-//   * fragmented mp4 (moof/mfra) - denji.mp4 is non-fragmented
-//   * encryption (cenc, pssh, sinf) - out of scope
-//   * edit lists (elst) - composition is taken straight from stts+ctts
-//
-// design notes:
-//   we parse once at Open() and cache everything.  the underlying byte
-//   buffer is borrowed (not copied), so the caller must keep it alive
-//   for the lifetime of the demuxer.  all sample-table arrays are
-//   heap-allocated via MPlat and freed in Close().
+// kurono os - mp4 / iso base media file format (isobmff) demuxer. the demuxer for the iso base media
+// file format (iso/iec 14496-12), the container behind .mp4, .m4a, .m4v, .mov, .3gp, .heif and .heic.
+// it parses the whole box tree, builds a per-track sample table, and seeks to any sample by index or
+// by composition time. it does:
 #pragma once
 #include <stdint.h>
 #include <stddef.h>

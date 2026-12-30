@@ -1,0 +1,15 @@
+# usbserial family properties, read by kld/tools/gen_match_table.sh and baked
+# into the generated match table the kernel embeds.
+name usbserial
+# the family owns the xhci controller (the same class id usbxhci matches) and
+# binds the usb-serial usb_INTERFACE driver beneath it. it contributes no pci
+# match rows of its own (ftdi_sio is a usb_driver), so this keeps the kernel
+# from expecting a pci id table from it. the controller is claimed through the
+# xhci driver already in DRVSRCS.
+usb_driver 1
+# QEMU's xhci keeps its MSI-X table/PBA inside BAR0, like the usbxhci family.
+needs_msix_table_page 1
+# xhci falls back to INTx when no MSI vector is available; the broker's line
+# irq path needs the family property.
+line_irq pci
+# end

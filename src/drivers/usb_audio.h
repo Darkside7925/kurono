@@ -3,12 +3,17 @@
 //
 //  descriptor parser + isochronous OUT streaming on top of the xhci driver
 //  (usb.cpp), exposed to the mixer as the "usbaudio" backend. one playback
-//  device at a time. see usb_audio.cpp for the design notes. (satoru)
+//  device at a time. see usb_audio.cpp for the design notes.
 #include "../kernel/types.h"
 
 namespace UsbAudio {
     // a usable playback device was found and parsed (not necessarily streaming)
-    bool Present();
+    void SetLeadMs(int ms);             // kurono.usbaudio.lead=N
+void SetPeriods(int n);              // kurono.usbaudio.periods=N
+void SetOldResync();                // kurono.usbaudio.resync=old
+void SetDeviceVolume(bool follow);  // kurono.usbaudio.devvol=1
+void SetDirectControl();            // kurono.usbaudio.ctl=direct
+bool Present();
     // backend is open and feeding the device
     bool Streaming();
     // multi-line status text for `audio status`
@@ -26,4 +31,4 @@ namespace UsbAudio {
     void NoteUserChoice();
 }
 
-// end (satoru)
+// end of file.

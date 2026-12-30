@@ -1,25 +1,9 @@
 #!/bin/bash
-# KLD firmware store regression (M8): no firmware in the kernel image, the
-# container gets it from a small KURONO FAT32 disk on demand.
-#
-# Three boots of the apitest family, each with its own 48 MiB GPT+FAT32 disk
-# carrying the store built by kld/tools/pack_firmware.sh:
-#   - the pnvm is served from the store and the apitest firmware test passes
-#     (size, first/last bytes, sha256 checked on the host against MANIFEST.TXT)
-#   - a missing name returns -ENOENT and logs "[kld-fw] <family>/<name>: not in store"
-#   - "../../../etc/passwd" is refused and logged as a plain-name violation
-#
-#   REGRESS fwstore: PASS
-#   REGRESS fwstore: FAIL <reason>
-#
-# env: LINUX, KLD_SCRATCH, KLD_REG_TIMEOUT (default 300), KLD_SMP (4),
-#      KLD_MEM_MB (2048)
-# end (satoru)
 set -u
 
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 KVER=$(cat "$ROOT/kld/KLD_KERNEL_VERSION")
-SCRATCH_ROOT=${KLD_SCRATCH:-/mnt/windows/Users/ibrah/kw/scratch/kld}
+SCRATCH_ROOT=${KLD_SCRATCH:-$HOME/kw/scratch/kld}
 STAMP=$(date -u +%Y%m%d_%H%M%S)_$$
 SCRATCH="$SCRATCH_ROOT/regress_fwstore_$STAMP"
 TIMEOUT=${KLD_REG_TIMEOUT:-300}
@@ -62,7 +46,7 @@ done
 if [ -z "${LINUX:-}" ]; then
     for c in "$ROOT/../third_party/linux-$KVER" \
              "$SCRATCH_ROOT/linux-$KVER" \
-             "/mnt/windows/Users/ibrah/Downloads/OS/third_party/linux-$KVER"; do
+             "$HOME/kurono/third_party/linux-$KVER"; do
         if [ -d "$c/include/linux" ]; then LINUX="$c"; break; fi
     done
 fi
@@ -92,7 +76,7 @@ echo "[regress] store: $name -> $store83 $size bytes sha256 $host_sha" >&2
 echo "[regress] building the ISO WITHOUT KURONO_KLD_FW" >&2
 make -C "$ROOT/src" iso -j"$(nproc)" KURONO_KERNEL_BASE=0x14000000 \
     KURONO_KLD_EMBED=1 \
-    KURONO_EXTRA_CMDLINE='kurono.kld=apitest kurono.diskguard=1 kurono.sched=2' \
+    KURONO_EXTRA_CMDLINE='kurono.kld.iommu=0 kurono.kld=apitest kurono.diskguard=1 kurono.sched=2' \
     >"$SCRATCH/iso.log" 2>&1 || fail "iso build (see $SCRATCH/iso.log)"
 [ -f "$ROOT/build/kurono.iso" ] || fail "iso missing after build"
 
@@ -174,4 +158,4 @@ echo "[regress] logs kept under $SCRATCH" >&2
 echo "REGRESS fwstore: PASS"
 exit 0
 
-# end (satoru)
+# end

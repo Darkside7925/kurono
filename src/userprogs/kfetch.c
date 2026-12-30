@@ -1,4 +1,4 @@
-// kfetch - tiny https/http downloader for kurono's package manager (satoru)
+// kfetch - tiny https/http downloader for kurono's package manager
 //
 // kpkg's in-kernel http client speaks plain http only. anthropic's release
 // storage (downloads.claude.ai) is https-only, so kpkg runs this ring 3
@@ -8,10 +8,11 @@
 // caller can verify before anything is installed. no credentials of any kind
 // are read, sent or logged; the request carries only a host and a path.
 //
-//   kfetch [-q] [-r FIRST-LAST] URL OUT
+//   kfetch [-q] [-a] [-r FIRST-LAST] URL OUT
 //
 //   -r asks for a byte range (inclusive) and insists on a 206 answer, so a
 //   huge file can be pulled in slices and each slice retried on its own.
+//   -a appends to OUT instead of overwriting it (resume slices).
 //
 //   exit 0   body complete (content-length honoured), status 200
 //   exit 2   usage / bad url        exit 3  dns or connect failed
@@ -111,7 +112,7 @@ static int host_connect(const char *host, const char *port)
 }
 
 // kurono's sockets are non-blocking: connect gives EINPROGRESS, read and
-// write give EAGAIN until ready. wait for readiness, never treat as fatal. (satoru)
+// write give EAGAIN until ready. wait for readiness, never treat as fatal.
 static int sock_wait(int fd, short ev)
 {
     struct pollfd pfd;
@@ -208,10 +209,10 @@ static int conn_open(conn_t *c, int tls, const char *host, const char *port)
     // pin the validation clock. a dead or unset rtc otherwise shows up as
     // BR_ERR_X509_EXPIRED / NOT_YET_VALID, which reads like a broken server
     // certificate and sends you looking in the wrong place. say so plainly,
-    // and fall back to the build date when the clock is clearly bogus. (satoru)
+    // and fall back to the build date when the clock is clearly bogus.
     {
         time_t now = time(NULL);
-        if (now < 1767225600L) {          // 2026-01-01, older than this build
+        if (now < 1767225600L) {
             fprintf(stderr, "kfetch: system clock reads %ld (implausible), using a fallback date for certificate checks\n", (long)now);
             now = 1793000000L;             // late 2026
         }
@@ -260,7 +261,7 @@ static void conn_close(conn_t *c)
 
 // url
 
-typedef struct { int tls; char host[256]; char port[8]; char path[1024]; } url_t;
+typedef struct { int tls; char host[256]; char port[8]; char path[2048]; } url_t;
 
 static int url_parse(const char *u, url_t *o)
 {
@@ -287,7 +288,7 @@ static int url_parse(const char *u, url_t *o)
 // http
 
 // buffered reader over the connection so headers and chunk framing can be read
-// a byte at a time without a syscall each. (satoru)
+// a byte at a time without a syscall each.
 static unsigned char g_rb[16384];
 static size_t g_rb_pos, g_rb_len;
 
@@ -324,6 +325,7 @@ static unsigned long long g_next_prog;
 static int g_out = -1;
 static int g_quiet;
 static const char *g_range;     // "first-last" or NULL
+static int g_append;            // -a: keep what OUT already holds
 static br_sha256_context g_sha;
 
 static int out_write(const unsigned char *p, size_t n)
@@ -380,20 +382,20 @@ static int read_body_close(conn_t *c)
     }
 }
 
-// one request. returns 0 done, 1 redirect (loc filled), else an exit code. (satoru)
+// one request. returns 0 done, 1 redirect (loc filled), else an exit code.
 static int fetch_once(const url_t *u, const char *outpath, char *loc, size_t locmax)
 {
     int rc = conn_open(&g_conn, u->tls, u->host, u->port);
     if (rc) return rc;
-    char req[1400];
+    char req[2600];
     char rng[64] = "";
     if (g_range) snprintf(rng, sizeof rng, "Range: bytes=%s\r\n", g_range);
     int rl = snprintf(req, sizeof req,
-        "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: kurono-kpkg\r\nAccept: */*\r\nAccept-Encoding: identity\r\n%sConnection: close\r\n\r\n",
+        "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: kfetch/1.0\r\nAccept: */*\r\nAccept-Encoding: identity\r\n%sConnection: close\r\n\r\n",
         u->path, u->host, rng);
     if (conn_write_all(&g_conn, req, (size_t)rl) < 0) { conn_close(&g_conn); return u->tls ? 4 : 3; }
 
-    char line[2048];
+    char line[3072];
     g_rb_pos = g_rb_len = 0;
     if (rb_line(&g_conn, line, sizeof line) < 0) { conn_close(&g_conn); return u->tls ? 4 : 6; }
     int status = 0;
@@ -423,7 +425,7 @@ static int fetch_once(const url_t *u, const char *outpath, char *loc, size_t loc
         return 5;
     }
 
-    g_out = open(outpath, O_WRONLY | O_CREAT, 0644);
+    g_out = open(outpath, O_WRONLY | O_CREAT | (g_append ? O_APPEND : 0), 0644);
     if (g_out < 0) {
         fprintf(stderr, "kfetch: cannot open %s: %s\n", outpath, strerror(errno));
         conn_close(&g_conn);
@@ -447,6 +449,7 @@ int main(int argc, char **argv)
     int ai = 1;
     for (;;) {
         if (ai < argc && !strcmp(argv[ai], "-q")) { g_quiet = 1; ai++; continue; }
+        if (ai < argc && !strcmp(argv[ai], "-a")) { g_append = 1; ai++; continue; }
         if (ai + 1 < argc && !strcmp(argv[ai], "-r")) {
             g_range = argv[ai + 1];
             for (const char *q = g_range; *q; q++)
@@ -456,13 +459,13 @@ int main(int argc, char **argv)
         break;
     }
     if (argc - ai != 2) {
-        fprintf(stderr, "usage: kfetch [-q] [-r FIRST-LAST] URL OUT\n");
+        fprintf(stderr, "usage: kfetch [-q] [-a] [-r FIRST-LAST] URL OUT\n");
         return 2;
     }
-    char cur[1100];
+    char cur[2200];
     snprintf(cur, sizeof cur, "%s", argv[ai]);
     const char *outpath = argv[ai + 1];
-    char loc[1100];
+    char loc[2200];
     for (int hop = 0; hop <= MAX_HOP; hop++) {
         url_t u;
         if (url_parse(cur, &u) < 0) { fprintf(stderr, "kfetch: unsupported url\n"); return 2; }
@@ -477,7 +480,7 @@ int main(int argc, char **argv)
             return 0;
         }
         if (rc != 1) return rc;
-        // redirects: absolute urls only, and https may not drop to http. (satoru)
+        // redirects: absolute urls only, and https may not drop to http.
         if (strncmp(loc, "http://", 7) && strncmp(loc, "https://", 8)) { fprintf(stderr, "kfetch: relative redirect refused\n"); return 5; }
         if (u.tls && !strncmp(loc, "http://", 7)) { fprintf(stderr, "kfetch: https to http redirect refused\n"); return 5; }
         snprintf(cur, sizeof cur, "%s", loc);
@@ -485,4 +488,4 @@ int main(int argc, char **argv)
     fprintf(stderr, "kfetch: too many redirects\n");
     return 5;
 }
-// end (satoru)
+// end of file.

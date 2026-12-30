@@ -1,15 +1,17 @@
 #include "installer.h"
-#include "../drivers/blockdev.h"   // scan every disk, not just nvme (satoru)
-#include "../drivers/ahci.h"       // sata probe, registers into BlockDev (satoru)
+#include "../drivers/blockdev.h"   // scan every disk, not just nvme
+#include "../drivers/ahci.h"       // sata probe, registers into BlockDev
 #include "../drivers/nvme.h"
 #include "../drivers/serial.h"
 #include "../kernel/heap.h"
-#include "../kernel/pmm.h"   // page-aligned dma buffers for nvme reads/writes (satoru)
+#include "../kernel/pmm.h"   // page-aligned dma buffers for nvme reads/writes
 #include "../fs/kvfs.h"
 #include "../fs/fat32.h"
 #include "../linux/ext4.h"
 #include "../shell/shell.h"
-#include "installer_disk.h"   // os detection + running-disk check for the write window (satoru)
+#include "../drivers/fat_label.h"
+#include "../drivers/disklog.h"
+#include "installer_disk.h"   // os detection + running-disk check for the write window
 
 extern "C" {
     extern uint8_t _binary_kurono_installer_kernel_elf_start[] __attribute__((weak));
@@ -155,12 +157,8 @@ static void utf16le_to_ascii(char* out, int mx, const uint16_t* in, int in_chars
     out[p] = 0;
 }
 
-// which BlockDev index the partition scan is currently walking. the fs probe
-// below used to call NVMe:: directly, which is why a sata disk enumerated zero
-// partitions even once ahci registered it. (satoru)
-// udev's partition-naming rule: a "p" separator only when the disk name already
-// ends in a digit. nvme0n1 -> nvme0n1p1, but sda -> sda1, NOT sdap1. appending
-// "p" unconditionally produced "sdap1" on the first sata run. (satoru)
+// the partition scan walks BlockDev instead of calling NVMe directly, so sata disks are seen
+// too. a partition name gets the udev p suffix only when the disk name already ends in a digit.
 static void part_sep(char* name, int cap) {
     int n = 0;
     while (name[n] && n < cap - 1) n++;
@@ -233,7 +231,7 @@ static bool nvme_read_bytes(uint64_t byte_offset, uint32_t len, void* buf, void*
 // the choke point for the legacy ext4/fat32 writers. every write they send to
 // the nvme disk must lie inside one of these byte extents (the chosen target
 // partition, the esp of that same disk, or a whole data disk that already
-// carries an ext4 superblock). with no extent set nothing is written. (satoru)
+// carries an ext4 superblock). with no extent set nothing is written.
 struct WrWindow {
     uint64_t lo[3], hi[3];
     int n;
@@ -248,7 +246,7 @@ static bool win_add(uint64_t lo, uint64_t hi) {
     return true;
 }
 
-// restores the previous window when a scope ends (satoru)
+// restores the previous window when a scope ends
 struct WinScope {
     WrWindow saved;
     WinScope() : saved(s_win) { s_win.n = 0; }
@@ -380,15 +378,18 @@ static uint32_t payload_size(uint8_t* start, uint8_t* end) {
 // and mounts a whole-disk raw ext4 (superblock at offset 0) so the kvfs.img
 // save/restore path works on a normal boot, not just after an install. the ext4
 // block callbacks live in the anonymous namespace above; they're visible here in
-// the same TU. (satoru)
+// the same TU.
 bool Installer::MountDataDisk() {
     if (Ext4::IsMounted()) return true;            // already mounted (installed system)
     if (!NVMe::IsDetected()) NVMe::Init();
     if (!NVMe::IsDetected()) return false;          // no nvme data disk attached
+    // a whole-disk ext4 on a real ssd is someone's linux data disk, not a kurono
+    // test disk: only qemu's controller gets the raw data-disk mount
+    if (!NVMe::IsQemu()) return false;
     // Ext4::Mount validates the superblock magic, so a non-ext4 / partitioned
-    // disk fails cleanly here rather than mis-mounting. (satoru)
+    // disk fails cleanly here rather than mis-mounting.
     // the whole data disk is the allowed extent, but only once it proved to be an
-    // ext4 filesystem that starts at byte 0. (satoru)
+    // ext4 filesystem that starts at byte 0.
     {
         uint32_t ssz = NVMe::GetLBASize() ? NVMe::GetLBASize() : 512;
         s_win.n = 0;
@@ -419,10 +420,8 @@ void Installer::Rescan() {
     disk_count = 0;
     part_count = 0;
 
-    // probe both storage drivers, then walk whatever registered. this used to
-    // hardcode a single nvme disk, so a machine with a sata ssd reported "no
-    // supported disks" even though the gpt parser below was perfectly capable
-    // of reading it. (satoru)
+    // probe both storage drivers, then walk whatever registered, so a sata disk is found as
+    // well as an nvme one.
     if (!NVMe::IsDetected()) NVMe::Init();
     if (NVMe::IsDetected() && !BlockDev::FindByName("nvme0n1")) {
         BlockDevice nb = {};
@@ -453,7 +452,7 @@ void Installer::Rescan() {
     const int this_disk = disk_count - 1;
     d->present = true;
     // the driver string is the only thing that tells the three apart here; a
-    // usb disk must not be listed as a sata one. (satoru)
+    // usb disk must not be listed as a sata one.
     if (bdev->driver[0] == 'n')       d->type = INST_DISK_NVME;
     else if (bdev->driver[0] == 'u')  d->type = INST_DISK_USB;
     else                              d->type = INST_DISK_SATA;
@@ -520,6 +519,16 @@ void Installer::Rescan() {
                     char fs_label[64]; fs_label[0] = 0;
                     p->fs_type = detect_fs_type(p->start_lba, d->sector_size, fs_label, sizeof(fs_label), &fs_esp_hint);
                     if (p->label[0] == 0 && fs_label[0]) s_cpy(p->label, fs_label, sizeof(p->label));
+                    {   // KURONO is KURONO whatever the partition table calls it: the one this system runs from,
+                        // and a fat32 windows labelled (root directory only).
+                        uint64_t klo = 0, kend = 0;
+                        char root[12];
+                        const bool running = d->name[0] == 'n' && d->name[1] == 'v' && DiskLog::PartitionRange(&klo, &kend) &&
+                                             p->start_lba == klo && p->last_lba + 1 == kend;
+                        if (running || (Fat32RootLabel(bd, p->start_lba, d->sector_size, root) && root[0] == 'K' && root[1] == 'U' &&
+                                        root[2] == 'R' && root[3] == 'O' && root[4] == 'N' && root[5] == 'O' && !root[6]))
+                            s_cpy(p->label, "KURONO", sizeof(p->label));
+                    }
                     if (fs_esp_hint) p->esp = true;
                     if (p->esp) d->has_esp = true;
                     part_count++;
@@ -560,7 +569,7 @@ void Installer::Rescan() {
     }
 
     KernelHeap::Free(lba0);
-    }  // per-device loop (satoru)
+    }  // per-device loop
 
     g_scan_dev = -1;
     SerialLogger::Log("[Installer] Disk scan complete: ");
@@ -580,8 +589,8 @@ int Installer::FindESPPartition() {
     return -1;
 }
 
-// first ext4 partition on one disk only; the gui used to take the first ext4
-// partition of any disk, which could be another system's root. (satoru)
+// the first ext4 partition on this one disk only. picking the first ext4
+// partition of any disk could choose another system's root.
 int Installer::FindFirstExt4PartitionOnDisk(int disk_index) {
     for (int i = 0; i < part_count; i++)
         if (parts[i].present && parts[i].disk_index == disk_index && parts[i].fs_type == INST_FS_EXT4) return i;
@@ -677,9 +686,14 @@ int Installer::InstallToPartition(int partition_index, char* out, int max_out, b
     if (!disk) return out_a(out, 0, max_out, "Target disk missing\n");
 
     // the block callbacks above only know the first nvme controller, so any
-    // other disk would silently be written through the wrong device. (satoru)
+    // other disk would silently be written through the wrong device.
     if (disk->type != INST_DISK_NVME || !s_eq(disk->name, "nvme0n1"))
         return out_a(out, 0, max_out, "This installer path can only write to the first nvme disk\n");
+    // this path writes into an existing ext4 partition and replaces the shared esp's
+    // \EFI\BOOT\BOOTX64.EFI. the disk write guard is off by default, so the path refuses it
+    // on a hardware disk itself.
+    if (!NVMe::IsQemu())
+        return out_a(out, 0, max_out, "This old installer path writes into an existing partition and the shared EFI partition; on a real disk use Kurono Setup instead\n");
     BlockDevice* tbd = BlockDev::FindByName(disk->name);
     int tdev = -1;
     for (int i = 0; i < BlockDev::Count(); i++) if (BlockDev::Get(i) == tbd) tdev = i;
@@ -693,8 +707,18 @@ int Installer::InstallToPartition(int partition_index, char* out, int max_out, b
         return p;
     }
 
+    // an installer built with KURONO_ISO_FILE_KERNELS=1 carries no kernel of its own: the
+    // setup loader passes kurono_base.elf as an MB2 module and this path writes that. if
+    // booted directly there is nothing to write /boot/kurono.elf, so refuse the install.
+    uint32_t kernel_payload_sz = 0;
+    const uint8_t* kernel_payload_data = installer_kernel_payload(&kernel_payload_sz);
+    if (!kernel_payload_data || kernel_payload_sz == 0)
+        return out_a(out, 0, max_out,
+                     "This installer has no kernel image to write: start it from Kurono Setup "
+                     "(the setup loader passes kurono_base.elf) or build with KURONO_ISO_FILE_KERNELS=0\n");
+
     // from here on only the chosen partition, and the esp of this same disk,
-    // may be written. (satoru)
+    // may be written.
     WinScope win_scope;
     win_add(target->start_lba * disk->sector_size, (target->last_lba + 1) * disk->sector_size);
     int esp_here = -1;
@@ -707,8 +731,8 @@ int Installer::InstallToPartition(int partition_index, char* out, int max_out, b
         return out_a(out, 0, max_out, "Failed to mount ext4 target\n");
     }
 
-    ext4_mkdirs("/system");                  // KLS linux-subsystem rootfs (satoru)
-    ext4_mkdirs("/kurono");                   // kurono-native namespace (satoru)
+    ext4_mkdirs("/system");                  // KLS linux-subsystem rootfs
+    ext4_mkdirs("/kurono");                   // kurono-native namespace
     ext4_mkdirs("/kurono/var");
     ext4_mkdirs("/kurono/var/log");
     ext4_mkdirs("/kurono/var/lib");
@@ -781,8 +805,6 @@ int Installer::InstallToPartition(int partition_index, char* out, int max_out, b
     Ext4::WriteString("/system/assets/assets.list",
         "logo\nwallpaper\ndenji.mp4\n");
 
-    uint32_t kernel_payload_sz = payload_size(_binary_kurono_installer_kernel_elf_start,
-                                              _binary_kurono_installer_kernel_elf_end);
     uint32_t efi_payload_sz = payload_size(_binary_kurono_installer_efi_efi_start,
                                            _binary_kurono_installer_efi_efi_end);
     uint32_t emergency_payload_sz = payload_size(_binary_kurono_installer_emergency_efi_start,
@@ -790,19 +812,19 @@ int Installer::InstallToPartition(int partition_index, char* out, int max_out, b
 
     if (kernel_payload_sz > 0) {
         Ext4::WriteFile("/boot/kurono.elf",
-            _binary_kurono_installer_kernel_elf_start,
+            kernel_payload_data,
             kernel_payload_sz);
     }
 
     Ext4::WriteString("/boot/grub/grub.cfg",
-        "menuentry 'Kurono OS' {\n"
+        "menuentry 'Kurono' {\n"
         "  chainloader /EFI/KURONO/KURONO.EFI\n"
         "}\n"
-        "menuentry 'Kurono OS (Emergency)' {\n"
+        "menuentry 'Kurono (rescue mode)' {\n"
         "  chainloader /EFI/KURONO/KEMERG.EFI\n"
         "}\n");
 
-    int esp = esp_here;   // never the esp of another disk (satoru)
+    int esp = esp_here;   // never the esp of another disk
     char esp_note[512];
     esp_note[0] = 0;
     s_cat(esp_note, "Detected ESP: ", sizeof(esp_note));
@@ -848,6 +870,15 @@ int Installer::InstallToPartition(int partition_index, char* out, int max_out, b
                 FAT32::WriteFile("/EFI/KURONO/KEMERG.EFI",
                     _binary_kurono_installer_emergency_efi_start,
                     emergency_payload_sz);
+            }
+            // a file-mode loader reads \KURONO.ELF from the volume it boots from,
+            // which here is the ESP; write it beside the loader. an embedded
+            // loader carries the kernel and needs nothing. the two loader kinds
+            // differ 500x in size, so that is the test.
+            if (efi_payload_sz > 0 && efi_payload_sz < (1u << 20) && kernel_payload_sz > 0) {
+                FAT32::WriteFile("/KURONO.ELF",
+                    kernel_payload_data,
+                    kernel_payload_sz);
             }
             FAT32::WriteFile("/EFI/KURONO/README.TXT",
                 esp_readme,

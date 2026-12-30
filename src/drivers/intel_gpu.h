@@ -63,7 +63,7 @@ public:
     // best-effort panel backlight (0..100). finds an enabled legacy/PCH pwm
     // register pair and rewrites only its duty cycle, preserving the frequency.
     // returns false when no known backlight register is lit, so the caller can
-    // fall back to the compositor's software dim. (satoru)
+    // fall back to the compositor's software dim.
     static bool SetBacklightPercent(int pct);
     static int  GetBacklightPercent();
 

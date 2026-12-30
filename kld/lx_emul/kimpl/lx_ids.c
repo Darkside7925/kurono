@@ -12,7 +12,7 @@
 // output per line (lowercase hex, PCI_ANY_ID as ffffffff):
 //   <driver name> <vendor> <device> <subvendor> <subdevice> <class> <class_mask>
 //
-// end (satoru)
+// end
 
 #include <linux/kernel.h>
 #include <linux/pci.h>
@@ -21,6 +21,7 @@
 #include "drivers/net/wireless/intel/iwlwifi/iwl-config.h"
 
 #include "lx_kshim.h"
+#include "lx_broker.h"
 
 void lx_dma_init(void);
 void lx_corelib_init(void);
@@ -33,7 +34,7 @@ extern int  kld_family_init(void) __attribute__((weak));
 extern int  init_module(void)     __attribute__((weak));
 
 // kernel context cannot include libc, and the ids are a machine-read table, so
-// a raw host write(2) syscall is the whole output path. (satoru)
+// a raw host write(2) syscall is the whole output path.
 static long host_write(int fd, const char *p, unsigned long n)
 {
     long ret;
@@ -114,14 +115,9 @@ static int ids_eq(const char *a, const char *b)
     return *a == *b;
 }
 
-// --kld-fw: iwlwifi's id entries carry a struct iwl_cfg pointer in
-// driver_data, or a trans cfg pointer with bit 0 set (TRANS_CFG_MARKER). for
-// the latter the probe resolves the full cfg through iwl_dev_info_table using
-// the card's mac/rf/step registers; a host run cannot know those, so print
-// every table candidate for that pci id. list_firmware.sh turns the fields
-// into file names. (satoru)
-// only the iwlwifi container has pcie/drv.c; other families link these as
-// null/zero and never call this path. (satoru)
+// for iwlwifi id entries, print every candidate config for a pci id. a host run
+// cannot read the card's mac, rf and step registers to resolve the marker entry.
+#ifndef KLD_LX618   // iwlwifi is built from the 6.12.99 tree only
 extern const struct iwl_dev_info iwl_dev_info_table[] __attribute__((weak));
 extern const unsigned int iwl_dev_info_table_size __attribute__((weak));
 
@@ -167,7 +163,7 @@ static void ids_iwl_extra(const struct pci_device_id *id, const char *driver)
                 continue;
             // the trans cfg in this id entry fixes the device family; the
             // probe still has to read mac/rf steps, so every full cfg of the
-            // same family is a possible answer. (satoru)
+            // same family is a possible answer.
             if (di->cfg->trans.device_family != tc->device_family)
                 continue;
             bool dup = false;
@@ -209,15 +205,24 @@ static void ids_iwl_extra(const struct pci_device_id *id, const char *driver)
     }
     ids_cfg_fields(cfg, "");
 }
+#else
+static void ids_iwl_extra(const struct pci_device_id *id, const char *driver)
+{
+    (void)id; (void)driver;
+}
+#endif
 
 int lx_ids_run(int with_extra)
 {
     int i, entries = 0;
 
-    // pci bus disabled: registration only, no probe, no broker call. (satoru)
+    // pci bus disabled: registration only, no probe, no broker call.
     lx_pci_set_bus_disabled(true);
+    // the host has no broker: answer every reachability probe locally so a
+    // driver's dma-availability check cannot issue a (counted) syscall.
+    lx_broker_set_host_mode(1);
 
-    // same prerequisites the normal container start-up provides. (satoru)
+    // same prerequisites the normal container start-up provides.
     lx_dma_init();
     lx_corelib_init();
 
@@ -236,7 +241,7 @@ int lx_ids_run(int with_extra)
             continue;
         // the linux terminator test (drivers/pci/pci-driver.c pci_match_id),
         // not merely vendor==0: a class-only entry is still a real entry.
-        // (satoru)
+        //
         for (id = drv->id_table;
              id->vendor || id->subvendor || id->class_mask; id++) {
             ids_str(drv->name ? drv->name : "?");
@@ -252,14 +257,23 @@ int lx_ids_run(int with_extra)
     }
     ids_flush();
 
-    lx_log("[kld-ids] drivers=");
-    lx_log_u((unsigned long)lx_pci_driver_count());
-    lx_log(" entries=");
-    lx_log_u((unsigned long)entries);
-    lx_log(" broker calls=");
-    lx_log_u(lx_broker_call_count);
-    lx_log("\n");
+    // one write for the whole line: a driver thread logging in the middle of it made
+    // gen_match_table miss "broker calls=0" and fail the build on a busy host.
+    char sum[128];
+    unsigned long n = 0;
+    const char *txt[3] = { "[kld-ids] drivers=", " entries=", " broker calls=" };
+    unsigned long val[3] = { (unsigned long)lx_pci_driver_count(), (unsigned long)entries,
+                             (unsigned long)lx_broker_call_count };
+    for (int k = 0; k < 3; k++) {
+        for (const char *s = txt[k]; *s; s++) sum[n++] = *s;
+        char d[24]; int m = 0; unsigned long v = val[k];
+        do { d[m++] = (char)('0' + v % 10); v /= 10; } while (v);
+        while (m) sum[n++] = d[--m];
+    }
+    sum[n++] = '\n';
+    sum[n] = 0;
+    lx_log(sum);
     return lx_broker_call_count ? 1 : 0;
 }
 
-// end (satoru)
+// end of file.

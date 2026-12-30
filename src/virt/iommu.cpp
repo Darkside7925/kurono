@@ -1,11 +1,13 @@
 //  kurono os - intel vt-d / iommu implementation
 //  dma remapping for pci device passthrough (gpu passthrough to linux guests)
+#include "../hyper/load.h"
 #include "iommu.h"
-#include "../kernel/kimage.h"   // heap direct-map pointers -> phys (satoru)
+#include "../kernel/kimage.h"   // heap direct-map pointers -> phys
 #include "vmm.h"
 #include "../drivers/nvidia_gpu.h"
 #include "../drivers/serial.h"
 #include "../kernel/heap.h"
+#include "../kernel/pci.h"   // locked 0xcf8/0xcfc access
 
 IOMMUType       IOMMU::type = IOMMU_NONE;
 IOMMUState      IOMMU::iommu_state = IOMMU_STATE_OFF;
@@ -65,17 +67,17 @@ bool IOMMU::WaitForStatus(uint64_t base, uint32_t bit, bool set, int timeout_us)
 //  detection
 
 bool IOMMU::DetectVTd() {
-    // check if running under a hypervisor that exposes vt-d
-    // in bare-metal, we'd parse the acpi dmar table.
-    // for qemu with -machine q35,kernel-irqchip=split -device intel-iommu:
-    //   dmar table is at a known mmio address.
+    // check whether we run under a hypervisor that exposes vt-d.
+    // on bare metal the acpi dmar table would be parsed.
+    // under qemu with -machine q35,kernel-irqchip=split and -device intel-iommu
+    // the dmar table sits at a known mmio address.
 
     // quick cpuid check: does the cpu support vt-d?
     // vt-d is signaled by cpuid leaf 0x07, ecx bit (varies by cpu)
     // more reliable: check for acpi dmar table
 
-    // scan for acpi rsdp/rsdt/xsdt → find dmar table
-    // for now, try probing a known qemu intel-iommu mmio base
+    // scan the acpi rsdp, rsdt and xsdt to find the dmar table.
+    // this probes the known qemu intel-iommu mmio base instead.
     // qemu intel-iommu default: 0xfed90000 (if enabled via -device intel-iommu)
 
     uint64_t probe_bases[] = {
@@ -109,26 +111,20 @@ bool IOMMU::DetectAMDVi() {
     // scan pci bus for amd iommu device (vendor 0x1022, class 0x0806xx)
     for (uint8_t slot = 0; slot < 32; slot++) {
         uint32_t addr = (1u << 31) | (0u << 16) | ((uint32_t)slot << 11) | 0;
-        asm volatile("outl %0, %1" : : "a"(addr), "Nd"((uint16_t)0xCF8));
-        uint32_t id;
-        asm volatile("inl %1, %0" : "=a"(id) : "Nd"((uint16_t)0xCFC));
+        uint32_t id = PCI::Read32Raw(addr);
         
         uint16_t vendor = id & 0xFFFF;
         if (vendor != 0x1022) continue;  // not amd
         
         // read class code
         addr = (1u << 31) | (0u << 16) | ((uint32_t)slot << 11) | 0x08;
-        asm volatile("outl %0, %1" : : "a"(addr), "Nd"((uint16_t)0xCF8));
-        uint32_t cls;
-        asm volatile("inl %1, %0" : "=a"(cls) : "Nd"((uint16_t)0xCFC));
+        uint32_t cls = PCI::Read32Raw(addr);
         uint16_t class_sub = (cls >> 16) & 0xFFFF;
         
         if (class_sub == 0x0806) {
             // found amd iommu - read bar0 for mmio base
             addr = (1u << 31) | (0u << 16) | ((uint32_t)slot << 11) | 0x10;
-            asm volatile("outl %0, %1" : : "a"(addr), "Nd"((uint16_t)0xCF8));
-            uint32_t bar0;
-            asm volatile("inl %1, %0" : "=a"(bar0) : "Nd"((uint16_t)0xCFC));
+            uint32_t bar0 = PCI::Read32Raw(addr);
             
             uint64_t mmio_base = bar0 & 0xFFFFF000;
             if (mmio_base == 0) {
@@ -196,8 +192,8 @@ void IOMMU::SetupRootTable(uint64_t reg_base) {
         memset(root_table, 0, 4096);
     }
 
-    // allocate context tables (one per bus = 256 buses × 4kb each)
-    // for simplicity, allocate a block for buses we actually use
+    // allocate context tables (one per bus: 256 buses, 4 kb each).
+    // for simplicity, one block is allocated for the buses we actually use.
     if (!context_tables) {
         // allocate context table for bus 0 (most common)
         context_tables = (IOMMUContextEntry*)KernelHeap::Alloc(4096 + 4095);
@@ -298,7 +294,7 @@ bool IOMMU::AssignDevice(uint8_t bus, uint8_t dev, uint8_t func, uint16_t domain
     if (assign_count >= MAX_DEVICE_ASSIGNS) return false;
     if (!context_tables) return false;
 
-    // only bus 0 context table allocated for now
+    // only the context table for bus 0 is allocated.
     if (bus != 0) {
         SerialLogger::Log("[IOMMU] Only bus 0 supported currently\r\n");
         return false;
@@ -365,9 +361,9 @@ bool IOMMU::IsDeviceAssigned(uint8_t bus, uint8_t dev, uint8_t func) {
 //  identity domain (for dma passthrough)
 
 bool IOMMU::SetupIdentityDomain(uint16_t domain_id, uint64_t phys_start, uint64_t phys_size) {
-    // in pass-through mode (translation type 0x02), the iommu performs
-    // identity 1:1 mapping - no page tables needed.
-    // just record the domain for tracking purposes.
+    // in pass-through mode (translation type 0x02) the iommu maps 1:1,
+    // so no page tables are needed.
+    // the domain id is only recorded for tracking.
     (void)domain_id;
     (void)phys_start;
     (void)phys_size;
@@ -426,6 +422,7 @@ bool IOMMU::TeardownGPUPassthrough() {
 //  initialization
 
 void IOMMU::Init() {
+    if (Hyper::DmaUnits()) return;      // the hypervisor owns the units, their registers are out of reach
     type = IOMMU_NONE;
     iommu_state = IOMMU_STATE_OFF;
     drhd_count = 0;
@@ -488,7 +485,7 @@ IOMMUState IOMMU::GetState() {
 
 void IOMMU::DumpInfo(char* out, int maxo) {
     int p = 0;
-    p = iommu_sa(out, p, maxo, "\033[36m═══ IOMMU Status ═══\033[0m\n");
+    p = iommu_sa(out, p, maxo, "\n  \033[1mIOMMU\033[0m\n\n");
     p = iommu_sa(out, p, maxo, "  Type : ");
     switch (type) {
         case IOMMU_INTEL_VTD: p = iommu_sa(out, p, maxo, "Intel VT-d"); break;

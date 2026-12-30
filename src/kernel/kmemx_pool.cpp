@@ -3,40 +3,33 @@
 #include "../drivers/serial.h"
 #include "../proc/spinlock.h"
 
-//  KMemX pool allocator - see kmemx_pool.h. (satoru)
-//
-//  each 2mb chunk is an independent heap managed by an intrusive singly-linked
-//  free-list, sorted by address so coalescing on free is O(n) over free blocks
-//  (n is tiny). a free block stores a FreeHdr at its start; an allocated block
-//  carries no header (the owner tracks the size in page metadata), so the blob
-//  bytes are not stolen by allocator overhead. requested sizes are rounded up to
-//  GRAIN and to at least sizeof(FreeHdr) so a freed block can always hold a
-//  header. (satoru)
+// the compressor's pool allocator. each 2mb chunk is an independent heap with a
+// sorted free list, and allocated blocks carry no header so the blob keeps its bytes.
 
 namespace KMemXPool {
 
 namespace {
 
 struct FreeHdr {
-    uint32_t next;   // intra-chunk byte offset of the next free block, or NIL (satoru)
-    uint32_t size;   // size of this free block in bytes (satoru)
+    uint32_t next;   // intra-chunk byte offset of the next free block, or NIL
+    uint32_t size;   // size of this free block in bytes
 };
 constexpr uint32_t NIL = 0xFFFFFFFFu;
 
 struct Chunk {
-    uint64_t base;        // identity-mapped physical/virtual base of the 2mb chunk (satoru)
-    uint32_t free_head;   // intra-chunk offset of the first free block, or NIL (satoru)
-    uint32_t free_bytes;  // total free bytes in this chunk (satoru)
+    uint64_t base;        // identity-mapped physical/virtual base of the 2mb chunk
+    uint32_t free_head;   // intra-chunk offset of the first free block, or NIL
+    uint32_t free_bytes;  // total free bytes in this chunk
 };
 
 Chunk    g_chunks[MAX_CHUNKS];
-uint32_t g_chunk_count = 0;      // slot high-water mark; a slot with base 0 is a hole (satoru)
-uint32_t g_present     = 0;      // chunks currently reserved (satoru)
+uint32_t g_chunk_count = 0;      // slot high-water mark; a slot with base 0 is a hole
+uint32_t g_present     = 0;      // chunks currently reserved
 uint64_t g_total_bytes = 0;
 uint64_t g_used_bytes  = 0;
 Spinlock g_lock;
 
-constexpr uint32_t MIN_BLOCK = (uint32_t)sizeof(FreeHdr);   // 8 bytes (satoru)
+constexpr uint32_t MIN_BLOCK = (uint32_t)sizeof(FreeHdr);   // 8 bytes
 
 static inline uint32_t round_up(uint32_t n) {
     if (n < MIN_BLOCK) n = MIN_BLOCK;
@@ -47,7 +40,7 @@ static inline FreeHdr* hdr_at(const Chunk& c, uint32_t intra) {
     return (FreeHdr*)(uintptr_t)(c.base + intra);
 }
 
-// initialise a fresh chunk as one big free block. (satoru)
+// initialise a fresh chunk as one big free block.
 static void chunk_init(Chunk& c, uint64_t base) {
     c.base = base;
     c.free_head = 0;
@@ -58,7 +51,7 @@ static void chunk_init(Chunk& c, uint64_t base) {
 }
 
 // mark a slot as a hole: unreachable by Alloc (no free bytes), Ptr and Free
-// (base 0). (satoru)
+// (base 0).
 static void chunk_clear(Chunk& c) {
     c.base = 0;
     c.free_head = NIL;
@@ -68,8 +61,8 @@ static void chunk_clear(Chunk& c) {
 }  // namespace
 
 uint64_t Reserve(uint64_t want_bytes) {
-    // kept for the api. the boot path no longer reserves a pool (the engine
-    // grows it under pressure), so this is a logged GrowTo. (satoru)
+    // kept for the api: the boot path does not reserve a pool because the engine grows it
+    // under pressure, so this is a logged GrowTo.
     uint64_t total = GrowTo(want_bytes);
     SerialLogger::Log("[kmemx-pool] reserved chunks=");
     SerialLogger::LogDec((int)g_present);
@@ -90,11 +83,11 @@ uint64_t GrowTo(uint64_t want_bytes) {
         if (!more) break;
         // 512 frames == 2mb, contiguous + identity-mapped. the pmm scan and its
         // 2mb zero fill run with the pool lock dropped, so a fault-path Free or
-        // a compress never waits behind a grow. (satoru)
-        uint64_t base = PMM::AllocContiguous(CHUNK_BYTES / 4096);
-        if (base == 0) break;   // pmm exhausted; keep what we got (satoru)
+        // a compress never waits behind a grow.
+        uint64_t base = PMM::AllocContiguousIdentity(CHUNK_BYTES / 4096);
+        if (base == 0) break;   // pmm exhausted; keep what we got
         g_lock.LockIrqSave(&f);
-        // refill the lowest hole first, else append a slot. (satoru)
+        // refill the lowest hole first, else append a slot.
         uint32_t slot = MAX_CHUNKS;
         for (uint32_t i = 0; i < g_chunk_count; i++) {
             if (g_chunks[i].base == 0) { slot = i; break; }
@@ -119,11 +112,11 @@ int ReleaseEmpty(int max_chunks, uint64_t keep_bytes, uint64_t* bases_out) {
     uint64_t f;
     g_lock.LockIrqSave(&f);
     // highest slots first: Alloc fills the lowest chunk that fits, so the top
-    // of the arena is the part that empties first. (satoru)
+    // of the arena is the part that empties first.
     for (uint32_t i = g_chunk_count; i > 0 && n < max_chunks; i--) {
         Chunk& c = g_chunks[i - 1];
         if (c.base == 0) continue;
-        if (c.free_bytes != (uint32_t)CHUNK_BYTES) continue;   // still holds a blob (satoru)
+        if (c.free_bytes != (uint32_t)CHUNK_BYTES) continue;   // still holds a blob
         if (g_total_bytes < keep_bytes + CHUNK_BYTES) break;
         bases_out[n++] = c.base;
         chunk_clear(c);
@@ -150,7 +143,7 @@ uint64_t UsedBytes()  { return g_used_bytes; }
 uint32_t ChunkCount() { return g_present; }
 
 // best-fit within one chunk: walk its free-list, pick the smallest block that
-// fits, split the remainder back into the list. (satoru)
+// fits, split the remainder back into the list.
 static uint32_t alloc_in_chunk(Chunk& c, uint32_t chunk_idx, uint32_t need) {
     uint32_t prev = NIL, cur = c.free_head;
     uint32_t best = NIL, best_prev = NIL, best_size = 0xFFFFFFFFu;
@@ -158,7 +151,7 @@ static uint32_t alloc_in_chunk(Chunk& c, uint32_t chunk_idx, uint32_t need) {
         FreeHdr* h = hdr_at(c, cur);
         if (h->size >= need && h->size < best_size) {
             best = cur; best_prev = prev; best_size = h->size;
-            if (h->size == need) break;   // perfect fit (satoru)
+            if (h->size == need) break;   // perfect fit
         }
         prev = cur; cur = h->next;
     }
@@ -168,14 +161,14 @@ static uint32_t alloc_in_chunk(Chunk& c, uint32_t chunk_idx, uint32_t need) {
     uint32_t bnext = bh->next;
     uint32_t remainder = bh->size - need;
     if (remainder >= MIN_BLOCK) {
-        // split: the tail stays free. (satoru)
+        // split: the tail stays free.
         uint32_t tail = best + need;
         FreeHdr* th = hdr_at(c, tail);
         th->size = remainder;
         th->next = bnext;
         if (best_prev == NIL) c.free_head = tail; else hdr_at(c, best_prev)->next = tail;
     } else {
-        // consume the whole block (the slack < a header stays attached). (satoru)
+        // consume the whole block (the slack < a header stays attached).
         need = bh->size;
         if (best_prev == NIL) c.free_head = bnext; else hdr_at(c, best_prev)->next = bnext;
     }
@@ -187,12 +180,12 @@ static uint32_t alloc_in_chunk(Chunk& c, uint32_t chunk_idx, uint32_t need) {
 uint32_t Alloc(uint32_t n) {
     if (n == 0) return KMEMX_POOL_NULL;
     uint32_t need = round_up(n);
-    if (need > CHUNK_BYTES) return KMEMX_POOL_NULL;   // never spans a chunk (satoru)
+    if (need > CHUNK_BYTES) return KMEMX_POOL_NULL;   // never spans a chunk
 
     uint64_t f;
     g_lock.LockIrqSave(&f);
     // first-chunk-that-fits, then best-fit inside it. spreads load + keeps the
-    // search bounded. (satoru)
+    // search bounded.
     for (uint32_t i = 0; i < g_chunk_count; i++) {
         if (g_chunks[i].free_bytes < need) continue;
         uint32_t off = alloc_in_chunk(g_chunks[i], i, need);
@@ -216,10 +209,10 @@ void Free(uint32_t pool_off, uint32_t n) {
     // the actual block size: if Alloc consumed a whole block (slack < header),
     // `need` may understate it, but coalescing tolerates that - we always
     // reinsert exactly `need` and let neighbour-merge absorb adjacency. to stay
-    // exact, clamp need so the block never overruns the chunk. (satoru)
+    // exact, clamp need so the block never overruns the chunk.
     if (intra + need > CHUNK_BYTES) need = (uint32_t)CHUNK_BYTES - intra;
 
-    // insert into the address-sorted free-list, coalescing with neighbours. (satoru)
+    // insert into the address-sorted free-list, coalescing with neighbours.
     uint32_t prev = NIL, cur = c.free_head;
     while (cur != NIL && cur < intra) { prev = cur; cur = hdr_at(c, cur)->next; }
 
@@ -228,13 +221,13 @@ void Free(uint32_t pool_off, uint32_t n) {
     nh->next = cur;
     if (prev == NIL) c.free_head = intra; else hdr_at(c, prev)->next = intra;
 
-    // coalesce with the next block if adjacent. (satoru)
+    // coalesce with the next block if adjacent.
     if (cur != NIL && intra + nh->size == cur) {
         FreeHdr* ch = hdr_at(c, cur);
         nh->size += ch->size;
         nh->next = ch->next;
     }
-    // coalesce with the previous block if adjacent. (satoru)
+    // coalesce with the previous block if adjacent.
     if (prev != NIL) {
         FreeHdr* ph = hdr_at(c, prev);
         if (prev + ph->size == intra) {
@@ -253,7 +246,7 @@ void* Ptr(uint32_t pool_off) {
     uint32_t intra     = pool_off % (uint32_t)CHUNK_BYTES;
     if (chunk_idx >= g_chunk_count) return nullptr;
     uint64_t base = g_chunks[chunk_idx].base;
-    if (base == 0) return nullptr;   // a released hole (satoru)
+    if (base == 0) return nullptr;   // a released hole
     return (void*)(uintptr_t)(base + intra);
 }
 
@@ -287,4 +280,4 @@ void ResetForTest() {
 
 }  // namespace KMemXPool
 
-// end (satoru)
+// end of file.

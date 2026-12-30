@@ -1,17 +1,5 @@
-// i915 register model group 6 (d4.1b): vblank interrupts and the pipe crc.
-// a model thread is the display engine's frame clock: every 16.67 ms, for
-// each pipe whose transcoder is enabled, it counts a frame (PIPE_FRMCOUNT),
-// latches the vblank bit in DE_PIPE_IIR when it is unmasked and enabled, and
-// with PIPE_CRC_CTL enabled computes the pipe crc of the plane. when an iir
-// holds a pending bit and both master enables are set, it raises the device's
-// interrupt through the shim's interrupt path (lx_irq_inject), exactly where
-// the msi would land.
-// the crc: the plane's PLANE_SURF ggtt offset is walked through the ggtt ptes
-// the driver wrote (bar0 + 8 MiB); only if every pte maps the registered
-// scanout object's pages in order are the visible rows hashed (fnv-1a over
-// 32-bit words, not the hardware crc polynomial); otherwise the result is
-// 0xbad0bad0 and the mismatch is logged. what this does NOT prove: real
-// interrupt timing, msi routing on the device, hardware crc values. (satoru)
+// group 6 adds the vblank frame clock and the pipe crc. an enabled pipe counts a
+// frame every 16.67 ms and injects an interrupt, and the crc hashes the rows.
 
 #include <linux/kernel.h>
 #include <linux/types.h>
@@ -35,7 +23,7 @@ static unsigned int g_irq;
 static volatile int g_thread_on;
 
 // the scanout object the family registered (its cpu view and page dma
-// addresses). (satoru)
+// addresses).
 static const u8 *g_sc_va;
 static const u64 *g_sc_dma;
 static unsigned long g_sc_pages;
@@ -115,7 +103,7 @@ static int vblank_thread(void *arg)
     return 0;
 }
 
-// called by the family once the driver requested its interrupt. (satoru)
+// called by the family once the driver requested its interrupt.
 void i915_model_irq_start(unsigned int irq)
 {
     g_irq = irq;
@@ -125,4 +113,4 @@ void i915_model_irq_start(unsigned int irq)
     }
 }
 
-// end (satoru)
+// end of file.

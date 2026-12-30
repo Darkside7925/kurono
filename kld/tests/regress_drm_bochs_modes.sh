@@ -1,30 +1,7 @@
 #!/bin/bash
-# d3 mode-change gate for the KLD bochs family: the kernel pattern mode drives
-# 20 runtime mode changes (1024x768 -> 1920x1080 -> 1280x800 ...) through the
-# translator while the bridge is attached, with kurono.ptaudit=1. for every
-# change the host takes DEVICE-side evidence from the QEMU monitor:
-#   A  a screendump right away (vm running),
-#   then the vm is stopped and the bochs dispi registers are read (xres, yres,
-#   bpp, enable, virt_width, x/y offset) to compute the scanout start,
-#   VRAM is saved at that start, at offset 0 and at the previous change's
-#   start, B a screendump while stopped, the vm continues,
-#   C a screendump 2 s later.
-# a change passes when the kernel scanout check is exact, the device is in the
-# requested mode, its scanout start equals the buffer object offset the
-# container reported for that commit and the offset of the pointer the
-# translator copies into, and both the vram at the scanout start and B match
-# the pattern with that change's own counter colour. the pmm used-frame count
-# brackets the loop.
-#
-#   REGRESS drm_bochs_modes: PASS n/20
-#   REGRESS drm_bochs_modes: FAIL <reason>
-#
-# env: LINUX, KLD_SCRATCH, KLD_REG_TIMEOUT (750), KLD_SMP (4), KLD_MEM_MB (2048),
-#      KLD_EXTRA (more kernel args), KLD_NOBUILD=1 (reuse the built container).
-# end (satoru)
 set -u
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
-SCRATCH_ROOT=${KLD_SCRATCH:-/mnt/windows/Users/ibrah/kw/scratch/kld}
+SCRATCH_ROOT=${KLD_SCRATCH:-$HOME/kw/scratch/kld}
 STAMP=$(date -u +%Y%m%d_%H%M%S)_$$
 SCRATCH="$SCRATCH_ROOT/regress_drm_bochs_modes_$STAMP"
 LOG="$SCRATCH/serial.log"
@@ -34,7 +11,7 @@ TIMEOUT=${KLD_REG_TIMEOUT:-750}
 SMP=${KLD_SMP:-4}
 MEM=${KLD_MEM_MB:-2048}
 NEED_KB=$((MEM * 1024 + 6 * 1024 * 1024))
-LINUX=${LINUX:-/mnt/windows/Users/ibrah/kw/scratch/kld/linux-6.12.99}
+LINUX=${LINUX:-$HOME/kw/scratch/kld/linux-6.12.99}
 QP=
 mkdir -p "$SCRATCH"
 
@@ -54,7 +31,7 @@ if [ "${KLD_NOBUILD:-0}" != 1 ]; then
     cp "$ROOT/kld/build/bochs/kld-bochs.elf" "$ROOT/src/userprogs/kld_bochs.elf" || fail "copy container"
 fi
 make -C "$ROOT/src" iso -j"$(nproc)" KURONO_KERNEL_BASE=0x14000000 KURONO_KLD_EMBED=1 \
-    KURONO_EXTRA_CMDLINE="kurono.kld=auto kurono.kld.take=1234:1111@0:4.0 kurono.kld.display=pattern kurono.kld.display.patterncycle=1 kurono.ptaudit=1 ${KLD_EXTRA:-}" \
+    KURONO_EXTRA_CMDLINE="kurono.kld.iommu=0 kurono.kld=auto kurono.kld.take=1234:1111@0:4.0 kurono.kld.display=pattern kurono.kld.display.patterncycle=1 kurono.ptaudit=1 ${KLD_EXTRA:-}" \
     > "$SCRATCH/build_iso.log" 2>&1 || fail "iso build (see $SCRATCH/build_iso.log)"
 cp "$ROOT/build/kurono.iso" "$ISO" || fail "copy iso"
 
@@ -176,7 +153,7 @@ while time.time() < deadline and seen < 20:
     hmp('screendump %s bochs0' % pa, 0.4)
     hmp('stop', 0.2)
     # the capture is valid only if the guest has not started the next change.
-    # (satoru)
+    #
     after = read()[m.end():]
     late = ('[kdrm] setmode' in after) or ('mode change acked' in after)
     r = regs(bar2)
@@ -227,7 +204,7 @@ while time.time() < deadline and seen < 20:
 t = read()
 s0 = re.search(r'pattern cycle start pmm_used_frames=(\d+)', t)
 s1 = re.search(r'pattern cycle end pmm_used_frames=(\d+)', t)
-aud = len(re.findall(r'\[PTAUDIT\] \S+ va=', t))   # not the 'armed' banner (satoru)
+aud = len(re.findall(r'\[PTAUDIT\] \S+ va=', t))   # not the 'armed' banner
 warn = [l for l in t.splitlines() if '[kld-warn]' in l]
 stub = len(re.findall(r'\[kld-stub\]', t))
 print('[regress] changes seen %d device-proven %d pmm_used_frames start=%s end=%s ptaudit=%d kld-warn=%d kld-stub=%d' %
@@ -240,4 +217,4 @@ kill "$QP" 2>/dev/null; wait "$QP" 2>/dev/null; QP=
 if [ "$rc" -eq 0 ]; then echo "REGRESS drm_bochs_modes: PASS 20/20 (log $LOG)"; else echo "REGRESS drm_bochs_modes: FAIL rc=$rc (log $LOG)"; fi
 exit $rc
 
-# end (satoru)
+# end

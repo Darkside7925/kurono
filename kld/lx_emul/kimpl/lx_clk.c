@@ -1,9 +1,5 @@
-// lx_clk: the fixed-rate clock provider LPSS registers and the designware
-// driver consumes. a container has no clock tree; every clock reports a fixed
-// rate and enable/prepare succeed. the objects are real so the probe path never
-// reaches a stub. (satoru)
-//
-// end (satoru)
+// a container has no clock tree, so every clock is fixed-rate and enable succeeds.
+// the objects are real, so the probe never reaches a stub.
 
 #include <linux/kernel.h>
 #include <linux/clk.h>
@@ -111,6 +107,26 @@ struct clk *devm_clk_get_optional(struct device *dev, const char *id)
     return (struct clk *)&g_fixed_default;
 }
 
+// upstream (drivers/clk/clk-devres.c): get the optional clock, then prepare and
+// enable it if one was found. Every clock in this shim is the fixed default,
+// so the enable succeeds and the caller gets a usable clock.
+struct clk *devm_clk_get_optional_enabled(struct device *dev, const char *id)
+{
+    struct clk *clk = devm_clk_get_optional(dev, id);
+    int ret;
+
+    if (IS_ERR_OR_NULL(clk))
+        return clk;
+
+    ret = clk_prepare(clk);
+    if (!ret)
+        ret = clk_enable(clk);
+    if (ret)
+        return ERR_PTR(ret);
+
+    return clk;
+}
+
 struct clk_lookup *clkdev_create(struct clk *clk, const char *con_id,
                                  const char *dev_fmt, ...)
 {
@@ -128,4 +144,4 @@ struct clk_lookup *clkdev_hw_create(struct clk_hw *hw, const char *con_id,
 void clkdev_add(struct clk_lookup *cl) { (void)cl; }
 void clkdev_drop(struct clk_lookup *cl) { kfree(cl); }
 
-// end (satoru)
+// end of file.

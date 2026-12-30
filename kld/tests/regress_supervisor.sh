@@ -11,7 +11,7 @@
 # env: LINUX (configured 6.12.99 tree), KLD_SCRATCH, KLD_REG_TIMEOUT (default
 # 240), KLD_SMP (default 4), KLD_MEM_MB (default 2048), KLD_SKIP_BUILD=1 reuses
 # the container ELF already in src/userprogs, KLD_ISO=<iso> boots that
-# iso instead of building one. (satoru)
+# iso instead of building one.
 set -u
 
 MODE=${1:-segv}
@@ -19,7 +19,7 @@ case "$MODE" in segv|hang|nobeat|exit0) INJ=$MODE ;; always) INJ=segv-always ;;
     *) echo "usage: $0 segv|hang|nobeat|always|exit0"; exit 2 ;; esac
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 KVER=$(cat "$ROOT/kld/KLD_KERNEL_VERSION")
-SCRATCH_ROOT=${KLD_SCRATCH:-/mnt/windows/Users/ibrah/kw/scratch/recov}
+SCRATCH_ROOT=${KLD_SCRATCH:-$HOME/kw/scratch/recov}
 STAMP=$(date -u +%Y%m%d_%H%M%S)_$$
 SCRATCH="$SCRATCH_ROOT/regress_sup_${MODE}_$STAMP"
 LOG="$SCRATCH/serial.log"
@@ -45,8 +45,8 @@ trap cleanup EXIT
 
 if [ -z "${LINUX:-}" ]; then
     for c in "$ROOT/../third_party/linux-$KVER" \
-             "/mnt/windows/Users/ibrah/kw/scratch/kld/linux-$KVER" \
-             "/mnt/windows/Users/ibrah/Downloads/OS/third_party/linux-$KVER"; do
+             "$HOME/kw/scratch/kld/linux-$KVER" \
+             "$HOME/kurono/third_party/linux-$KVER"; do
         if [ -d "$c/include/linux" ]; then LINUX="$c"; break; fi
     done
 fi
@@ -64,7 +64,7 @@ if [ -n "${KLD_ISO:-}" ]; then
 else
 echo "[regress] building the ISO" >&2
 make -C "$ROOT/src" iso -j"$(nproc)" KURONO_KERNEL_BASE=0x14000000 KURONO_KLD_EMBED=1 \
-    KURONO_EXTRA_CMDLINE="kurono.kld=auto kurono.kld.take=8086:10d3 kurono.sched=2 kurono.kld.sup=1 kurono.faultinject=kld:e1000e:$INJ" \
+    KURONO_EXTRA_CMDLINE="kurono.kld.iommu=0 kurono.kld=auto kurono.kld.take=8086:10d3 kurono.sched=2 kurono.kld.sup=1 kurono.faultinject=kld:e1000e:$INJ" \
     >"$SCRATCH/iso.log" 2>&1 || fail "iso build (see $SCRATCH/iso.log)"
 cp "$ROOT/build/kurono.iso" "$ISO" || fail "copy iso"
 fi
@@ -88,7 +88,7 @@ while [ "$SECONDS" -lt "$deadline" ]; do
     sleep 1
 done
 # always / exit0: keep the guest 20 s more, to see it keeps running and that
-# nothing restarts. (satoru)
+# nothing restarts.
 if [ "$ok" = 1 ] && [ "$MODE" != segv ] && [ "$MODE" != hang ] && [ "$MODE" != nobeat ]; then sleep 20; fi
 kill "$QP" 2>/dev/null; sleep 1; kill -9 "$QP" 2>/dev/null; wait "$QP" 2>/dev/null; QP=
 [ -f "$LOG" ] || fail "no serial log"
@@ -113,7 +113,7 @@ always)
     grep -aq '\[kld-sup\] e1000e stopped (rc=.*), restart 1 of 2 in 1 s' "$LOG" || fail "no restart 1 of 2 line"
     grep -aq '\[kld-sup\] e1000e stopped (rc=.*), restart 2 of 2 in 4 s' "$LOG" || fail "no restart 2 of 2 line"
     [ "$(cnt '\[kld\] faultinject: segv now')" -ge 3 ] || fail "fewer than 3 crashing starts"
-    # the system keeps running: some log line after the give-up line. (satoru)
+    # the system keeps running: some log line after the give-up line.
     awk '/FAILED after 2 restarts/{f=1;next} f&&/^\[[0-9]+\]/{n++} END{exit !(n>0)}' "$LOG" || fail "no log activity after give-up"
     ;;
 exit0)
@@ -125,4 +125,4 @@ echo "[regress] serial log kept at $LOG" >&2
 echo "REGRESS supervisor $MODE: PASS"
 exit 0
 
-# end (satoru)
+# end

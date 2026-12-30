@@ -1,7 +1,7 @@
 // KLD display bridge implementation. see kld_display.h for the contract.
-// (satoru)
 //
-// end (satoru)
+//
+// end
 
 #include "kld_display.h"
 #include "../drivers/serial.h"
@@ -12,10 +12,10 @@
 #include "../drivers/display_mgr.h"
 #include "kld_broker.h"
 #include "../kernel/vmm.h"
-#include "pmm.h"   // PhysToVirt for the direct map (satoru)
+#include "pmm.h"   // PhysToVirt for the direct map
 #include "../ui/window_manager.h"
 #include "../apps/system_settings.h"
-#include "../linux/linux_syscall.h"   // KlsDropAll around the setup-race rig sleep (satoru)
+#include "../linux/linux_syscall.h"   // KlsDropAll around the setup-race rig sleep
 #include "../ui/gfx_bench.h"
 
 extern int LinuxSyscallFutexWakePhys(uint64_t phys_key, int max);
@@ -42,12 +42,12 @@ uint32_t g_current_mode;
 
 // kernel-private copy of the container's mode table: every value is copied
 // ONCE under the lock and validated; nothing after MODES reads the ring for
-// geometry. (satoru)
+// geometry.
 DispMode g_modes[KLD_DISP_MAX_MODES];
 uint32_t g_mode_n;
 
-uint32_t g_disp_id;          // broker display instance (D2.8) (satoru)
-uint32_t g_success_attach;   // only successful attaches count toward 32/boot (satoru)
+uint32_t g_disp_id;          // broker display instance id
+uint32_t g_success_attach;   // only successful attaches count toward 32/boot
 bool     g_attach_lockout_logged;
 
 bool     g_fuzz;
@@ -61,12 +61,12 @@ bool     g_attach_unlimited;
 bool     g_modedelay;
 bool     g_setupfail;
 bool     g_badcount;
-int      g_detachdelay_ms;   // rig: widen the exit->detach window (satoru)
-int      g_freedelay_ms;     // rig: hold the final free between batches (satoru)
-bool     g_killonsetup;      // rig: exit the container as setup starts (satoru)
+int      g_detachdelay_ms;   // rig: widen the exit->detach window
+int      g_freedelay_ms;     // rig: hold the final free between batches
+bool     g_killonsetup;      // rig: exit the container as setup starts
 bool     g_killonsetup_sent;
-bool     g_badunmap;      // rig: hostile munmap/madvise loop (satoru)
-bool     g_patterncycle;  // rig: 20 translator mode changes in pattern mode (satoru)
+bool     g_badunmap;      // rig: hostile munmap/madvise loop
+bool     g_patterncycle;  // rig: 20 translator mode changes in pattern mode
 bool     g_killpre_sent;
 uint32_t g_attach_refusals;
 
@@ -78,7 +78,7 @@ bool     g_frame_in_flight;
 bool     g_logged_no_route;
 bool send_frame_locked(bool full, const DispRect* rects, uint32_t nr, uint32_t* seq_out);
 
-// d2.2 desktop state. (satoru)
+// desktop state.
 bool     g_desktop_configured;
 bool     g_setup_failed;
 bool     g_restore_pending;
@@ -89,7 +89,7 @@ bool     g_killtest;
 bool     g_killloop;
 int      g_windowtest_frames = -1;
 int      g_killtest_frames = -1;
-int      g_exitdelay_ms;              // rig: exit this long after the desktop is up (satoru)
+int      g_exitdelay_ms;              // rig: exit this long after the desktop is up
 bool     g_exitdelay_sent;
 uint64_t g_desktop_up_ms;
 int      g_pending_mode = -1;
@@ -170,7 +170,7 @@ void pending_add(int x, int y, int w, int h)
     if (g_pending_full)
         return;
     if (g_pending_count >= KLD_PENDING_MAX) {
-        // coalesce the whole accumulated damage into one box. (satoru)
+        // coalesce the whole accumulated damage into one box.
         int x0 = g_pending[0].x, y0 = g_pending[0].y;
         int x1 = x0 + (int)g_pending[0].w, y1 = y0 + (int)g_pending[0].h;
         for (uint32_t i = 1; i < g_pending_count; i++) {
@@ -213,7 +213,7 @@ bool send_control_locked(uint32_t kind, uint32_t mode_index, uint32_t* seq_out)
     g_frame_in_flight = true;
     // a control message also occupies the one in-flight slot; it needs its own
     // start timestamp or the frame watchdog fires immediately after attach
-    // resets the field. (satoru)
+    // resets the field.
     g_frame_started_ms = Scheduler::NowMs();
     if (kind == DOWN_SET_MODE) {
         g_mode_inflight_seq = seq;
@@ -266,14 +266,14 @@ void kld_gfx_hook(const Graphics::Rect* rects, int count, bool full)
                 pending_add_full();
             } else if (Graphics::GetPresentDamage(&px, &py, &pw, &ph)) {
                 // the published box is already clipped and in physical pixels
-                // (ui scale), unlike the logical dirty rects. (satoru)
+                // (ui scale), unlike the logical dirty rects.
                 pending_add((int)px, (int)py, (int)pw, (int)ph);
             } else {
                 for (int i = 0; i < count; i++)
                     pending_add(rects[i].x, rects[i].y, rects[i].w, rects[i].h);
             }
         }
-        // mirror/extend damage came through kld_out_aux during scatter_rect. (satoru)
+        // mirror/extend damage came through kld_out_aux during scatter_rect.
         flush_pending_locked();
         uint64_t now = Scheduler::NowMs();
         if (g_stat_last_ms == 0)
@@ -403,7 +403,7 @@ void fill(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t color)
 
 uint32_t frame_color(unsigned int f)
 {
-    // exact through xr24 -> rgb16 too. (satoru)
+    // exact through xr24 -> rgb16 too.
     return (((f * 8u) & 0xf8u) << 16) | (((f * 4u) & 0xfcu) << 8) |
            ((f * 8u) & 0xf8u);
 }
@@ -490,7 +490,7 @@ void BootInit(const char* boot_cmdline)
         else
             g_mode = MODE_OFF;
     }
-    // kurono.kld.display.setmode=WxH and .killtest=1 (rig hooks). (satoru)
+    // kurono.kld.display.setmode=WxH and .killtest=1 (rig hooks).
     {
         const char* k = "kurono.kld.display.setmode=";
         unsigned kl = 27;
@@ -531,7 +531,7 @@ void BootInit(const char* boot_cmdline)
     g_patterncycle = cmdline_has(boot_cmdline, "kurono.kld.display.patterncycle=1");
     g_killonsetup = cmdline_has(boot_cmdline, "kurono.kld.display.killonsetup=1");
     // kurono.kld.display.freedelay=<ms>: rig, hold disp_run_free between two
-    // batches so the address-space teardown can run concurrently. (satoru)
+    // batches so the address-space teardown can run concurrently.
     {
         const char* k = "kurono.kld.display.freedelay=";
         unsigned kl = 29;
@@ -553,7 +553,7 @@ void BootInit(const char* boot_cmdline)
             if (v >= 5 && v <= 2000) g_freedelay_ms = v;
         }
     }
-    // kurono.kld.display.detachdelay=<ms>: rig, default 200 for "=1". (satoru)
+    // kurono.kld.display.detachdelay=<ms>: rig, default 200 for "=1".
     {
         const char* k = "kurono.kld.display.detachdelay=";
         unsigned kl = 31;
@@ -578,7 +578,7 @@ void BootInit(const char* boot_cmdline)
     }
     // kurono.kld.display.exitdelay=<ms>: rig only. one exit, this long after
     // the desktop first came up, so the host can screendump before and after
-    // the re-attach. (satoru)
+    // the re-attach.
     {
         const char* k = "kurono.kld.display.exitdelay=";
         unsigned kl = 29;
@@ -682,7 +682,7 @@ int64_t Attach(uint32_t id, uint64_t as, uint64_t ring_phys,
     g_ring_phys = ring_phys;
     g_scanout_phys = scanout_phys;
     g_scanout_pages = scanout_pages;
-    // pmm frames are reached through the direct map when it is on. (satoru)
+    // pmm frames are reached through the direct map when it is on.
     g_ring = (DispRing*)PMM::PhysToVirt(ring_phys);
     g_scanout = (uint8_t*)PMM::PhysToVirt(scanout_phys);
     g_attached = true;
@@ -720,13 +720,13 @@ int64_t Attach(uint32_t id, uint64_t as, uint64_t ring_phys,
     g_ring->attachloop = g_attachloop ? 1u : 0u;
     // one shot: the hostile loop is a rig, and the restarted container must
     // come up as a normal display so the test can see the desktop recover.
-    // (satoru)
+    //
     g_attachloop = false;
     g_ring->modedelay = g_modedelay ? 1u : 0u;
     g_ring->badcount = g_badcount ? 1u : 0u;
     g_ring->setupfail = g_setupfail ? 1u : 0u;
     g_ring->badunmap = g_badunmap ? 1u : 0u;
-    g_badunmap = false;   // one shot: the restarted container serves normally (satoru)
+    g_badunmap = false;   // one shot: the restarted container serves normally
     SerialLogger::Log("[klddisp] attached, scanout ");
     SerialLogger::LogDec((int)(KLD_DISP_SCANOUT_BYTES / (1024 * 1024)));
     SerialLogger::Log(" MiB\n");
@@ -980,12 +980,8 @@ static void remove_added_outputs()
     }
 }
 
-// The gui proc is the only owner of the compositor references. Restore only
-// what setup actually did; a detach before the modes message or an aborted
-// setup must not reinitialise the compositor with stale values. The broker
-// instance owns the frames; this function releases its ref exactly once and
-// keeps the mapping ref until the container exits (or the explicit detach
-// path unmaps it). (satoru)
+// the gui process is the only one holding the compositor references, so restore
+// only what setup did. a detach before the modes message must not reinitialise.
 static void reinit_keep_scale(uintptr_t addr, uint32_t w, uint32_t h,
                               uint32_t pitch, uint8_t bpp)
 {
@@ -994,10 +990,28 @@ static void reinit_keep_scale(uintptr_t addr, uint32_t w, uint32_t h,
     if (Graphics::GetUIScale() != sc) {
         // Init dropped the scale because the old back buffer was gone. the
         // scale needs double buffering, so restore that first; every caller
-        // wants it anyway. (satoru)
+        // wants it anyway.
         Graphics::SetRenderMode(Graphics::DOUBLE_BUFFER);
         Graphics::SetUIScale(sc);
     }
+}
+
+// the framebuffer the single-output desktop goes back to: the one live
+// hardware output's own buffer, never the virtual desktop ram buffer that
+// RelayoutOutputs/LeaveMultiOutput may already have freed.
+static bool live_output_fb(uintptr_t* addr, uint32_t* w, uint32_t* h,
+                           uint32_t* pitch, uint8_t* bpp)
+{
+    for (int i = 0; i < Outputs::Total(); i++) {
+        const Output* o = Outputs::Get(i);
+        if (!o || !o->present || !o->connected || o->kld || o->ram) continue;
+        if (!o->fb || o->pw <= 0 || o->ph <= 0) continue;
+        *addr = (uintptr_t)o->fb;
+        *w = (uint32_t)o->pw; *h = (uint32_t)o->ph;
+        *pitch = o->pitch; *bpp = o->bpp;
+        return true;
+    }
+    return false;
 }
 
 static void restore_desktop(bool aborted)
@@ -1028,13 +1042,13 @@ static void restore_desktop(bool aborted)
             remove_added_outputs();
             if (unchanged) {
                 // nothing the user owns changed while we were attached: put
-                // back exactly the layout mode setup found. (satoru)
+                // back exactly the layout mode setup found.
                 if (!g_had_custom)
                     Outputs::Arrange(nullptr, nullptr);
                 Outputs::Layout(g_had_vertical);
             } else {
                 // the user rearranged another output meanwhile; keep the mode
-                // and placement the user chose and only drop our output. (satoru)
+                // and placement the user chose and only drop our output.
                 Outputs::Layout(Outputs::Vertical());
             }
             if (Outputs::Multi()) {
@@ -1045,7 +1059,11 @@ static void restore_desktop(bool aborted)
             } else {
                 if (Graphics::MultiActive())
                     Graphics::LeaveMultiOutput();
-                if (g_fw_addr) {
+                uintptr_t a = 0; uint32_t aw = 0, ah = 0, ap = 0; uint8_t ab = 0;
+                if (live_output_fb(&a, &aw, &ah, &ap, &ab)) {
+                    reinit_keep_scale(a, aw, ah, ap, ab);
+                    Graphics::SetRenderMode(Graphics::DOUBLE_BUFFER);
+                } else if (g_fw_addr) {
                     reinit_keep_scale(g_fw_addr, g_fw_w, g_fw_h,
                                       g_fw_pitch, g_fw_bpp);
                     Graphics::SetRenderMode(Graphics::DOUBLE_BUFFER);
@@ -1057,10 +1075,16 @@ static void restore_desktop(bool aborted)
                     Graphics::RelayoutOutputs();
                 else
                     Graphics::EnableMultiOutput();
-            } else if (g_fw_addr) {
-                reinit_keep_scale(g_fw_addr, g_fw_w, g_fw_h,
-                                  g_fw_pitch, g_fw_bpp);
-                Graphics::SetRenderMode(Graphics::DOUBLE_BUFFER);
+            } else {
+                uintptr_t a = 0; uint32_t aw = 0, ah = 0, ap = 0; uint8_t ab = 0;
+                if (live_output_fb(&a, &aw, &ah, &ap, &ab)) {
+                    reinit_keep_scale(a, aw, ah, ap, ab);
+                    Graphics::SetRenderMode(Graphics::DOUBLE_BUFFER);
+                } else if (g_fw_addr) {
+                    reinit_keep_scale(g_fw_addr, g_fw_w, g_fw_h,
+                                      g_fw_pitch, g_fw_bpp);
+                    Graphics::SetRenderMode(Graphics::DOUBLE_BUFFER);
+                }
             }
         }
     }
@@ -1113,19 +1137,19 @@ static bool setup_desktop(uint32_t inst, int mode, uint32_t w, uint32_t h,
     if (g_setupfail) {
         // one shot: the first setup after the boot fails, so the container
         // can exercise the abort path and a later restart really re-attaches.
-        // (satoru)
+        //
         g_setupfail = false;
         g_setup_failed = true;
         restore_desktop(true);
         return false;
     }
     if (g_setuprdelay)
-        Scheduler::SleepMs(400);   // widens the detach-racing-setup window (test) (satoru)
+        Scheduler::SleepMs(400);   // widens the detach-racing-setup window (test)
     if (g_killonsetup && !g_killonsetup_sent) {
         // rig: the container's serve thread has had the delay window to start;
         // ask it to exit now, then finish setup so the exit path's DYING lands
         // between our first alive check and the publication. the in-flight
-        // frame slot is stolen for the control message, test boots only. (satoru)
+        // frame slot is stolen for the control message, test boots only.
         g_killonsetup_sent = true;
         {
             SpinLockGuard g(g_lock);
@@ -1135,7 +1159,7 @@ static bool setup_desktop(uint32_t inst, int mode, uint32_t w, uint32_t h,
         }
         // stay inside setup long enough for the container to process the exit.
         // the gui loop holds kls across this function, so drop it for the rig
-        // sleep or the container's exit syscall could never run here. (satoru)
+        // sleep or the container's exit syscall could never run here.
         int kls_depth = LinuxSyscall::KlsDropAll();
         Scheduler::SleepMs(300);
         LinuxSyscall::KlsRestore(kls_depth);
@@ -1213,7 +1237,7 @@ static bool setup_desktop(uint32_t inst, int mode, uint32_t w, uint32_t h,
     }
 
     // final instance check: a detach that arrived while the outputs/front
-    // buffer were being built must abort before anything is published. (satoru)
+    // buffer were being built must abort before anything is published.
     {
         SpinLockGuard g(g_lock);
         alive = g_attached && g_instance == inst && !g_restore_pending;
@@ -1256,12 +1280,12 @@ static bool setup_desktop(uint32_t inst, int mode, uint32_t w, uint32_t h,
 void ApplyPendingDesktop()
 {
     if (g_mode == MODE_OFF)
-        return;   // the bridge was never enabled: no locks, no clock (satoru)
+        return;   // the bridge was never enabled: no locks, no clock
 
     // liveness: a mode change in flight is governed by the 2000 ms mode
     // timeout only; a real modeset can take longer than 500 ms. frames use the
     // 500 ms timeout when no control message occupies the in-flight slot.
-    // (satoru)
+    //
     {
         bool fault = false, dropped = false;
         uint64_t now = Scheduler::NowMs();
@@ -1283,10 +1307,10 @@ void ApplyPendingDesktop()
                 if (g_consec_drops >= 5)
                     fault = true;
                 if (fault) {
-                    g_stall = false;   // one-shot test flag (satoru)
+                    g_stall = false;   // one-shot test flag
                     // detach fully: a later setup or request must never see the
                     // bridge still naming frames the restore is about to free.
-                    // (satoru)
+                    //
                     g_attached = false;
                     g_modes_ok = false;
                     g_frame_in_flight = false;
@@ -1314,7 +1338,7 @@ void ApplyPendingDesktop()
                 id = g_disp_id;
             }
             if (id)
-                KldBroker::MarkDisplayDying(id);   // the state machine owns the later exit (satoru)
+                KldBroker::MarkDisplayDying(id);   // the state machine owns the later exit
         }
     }
 
@@ -1390,7 +1414,7 @@ void ApplyPendingDesktop()
             RequestExitForTest();
         }
         // let the serve thread process the exit before the setup pass.
-        // (satoru)
+        //
         Scheduler::SleepMs(1500);
     }
     if (g_desktop_configured) {
@@ -1490,13 +1514,8 @@ void SelfCheck()
     SerialLogger::Log(pass == total ? " PASS\n" : " FAIL\n");
 }
 
-// after a mode change ack the bridge itself queues one full frame of the
-// scanout as it is at that moment (Done -> pending_add_full), and that frame
-// can still be in flight while the pattern is redrawn: the container then
-// copies a half-drawn scanout (the d3 device dump showed old pixels in the
-// top rows of the later bars) and the pattern's own full frame is refused as
-// "in flight" and never sent. so: wait until nothing is in flight or pending,
-// draw, then send with a bounded retry and wait for the flip. (satoru)
+// after a mode ack the bridge queues a full scanout frame, which can still be in
+// flight while the pattern is redrawn. wait for nothing pending, draw, then retry the flip.
 static bool pattern_full_frame(unsigned int frame, uint32_t* seq_out)
 {
     for (int i = 0; i < 3000; i++) {
@@ -1523,7 +1542,7 @@ static bool pattern_full_frame(unsigned int frame, uint32_t* seq_out)
     return sent && wait_done(s, 3000);
 }
 
-// ctr: the counter block colour (frame_color of the frame drawn). (satoru)
+// ctr: the counter block colour (frame_color of the frame drawn).
 static int pattern_exact(uint32_t* fb, uint32_t pitch, uint32_t w, uint32_t h,
                          uint32_t ctr)
 {
@@ -1557,10 +1576,9 @@ void PatternEntry()
         SpinLockGuard g(g_lock);
         g_pattern_busy = true;
     }
-    // wait for attach + a mode. the container can start after this process
-    // (the boot pattern used to give up on the first not-yet-attached pass and
-    // then ran its frames against nothing). only a container that was attached
-    // once and then died ends the wait early, and there is a total bound. (satoru)
+    // wait for attach and a mode. the container can start after this process; only
+    // a container that was attached once and then died ends the wait early, and there
+    // is a total bound.
     {
         bool ever = false;
         int waits = 0;
@@ -1593,17 +1611,13 @@ void PatternEntry()
     SerialLogger::LogDec((int)g_h);
     SerialLogger::Log(done ? "\n" : " (no flip-done)\n");
 
-    // hold the pattern for the host screendump. (satoru)
+    // hold the pattern for the host screendump.
     Scheduler::SleepMs(20000);
 
     uint32_t rw = 0, rh = 0;
     if (g_patterncycle) {
-        // 20 translator-driven mode changes among the three d3 sizes. after each
-        // ack the pattern is redrawn and every scanout pixel is checked, and the
-        // 12 s hold gives the host time to stop the vm, read the device
-        // registers and vram, and take its screendumps (guest time keeps
-        // running while the vm is stopped).
-        // the used frame count brackets the loop for the leak check. (satoru)
+        // this makes 20 translator-driven mode changes among the three d3 sizes. after
+        // each ack the pattern is redrawn, and a 12 s hold lets the host take dumps.
         static const uint32_t cyc[3][2] = {
             { 1024, 768 }, { 1920, 1080 }, { 1280, 800 },
         };
@@ -1645,7 +1659,7 @@ void PatternEntry()
             }
             // the counter block carries the change number, so the host can
             // tell this change's frame from an older one of the same size.
-            // (satoru)
+            //
             uint32_t s2 = 0;
             bool flipped = pattern_full_frame((unsigned int)(k + 1), &s2);
             if (!flipped)
@@ -1653,7 +1667,7 @@ void PatternEntry()
             int exact = 0, total = 0;
             {
                 // the facts under the lock, the scan outside it: the pattern
-                // process owns this instance until it ends. (satoru)
+                // process owns this instance until it ends.
                 uint8_t* sc;
                 uint32_t sp, sw, sh;
                 {
@@ -1689,7 +1703,7 @@ void PatternEntry()
                 Scheduler::SleepMs(1);
             if (g_gen != gen0) {
                 uint32_t s2 = 0;
-                pattern_full_frame(0, &s2);   // same race as the cycle (satoru)
+                pattern_full_frame(0, &s2);   // same race as the cycle
                 int exact = 0, total = 0;
                 if (g_scanout && g_pitch && g_w && g_h) {
                     exact = pattern_exact((uint32_t*)g_scanout, g_pitch, g_w, g_h, 0);
@@ -1754,15 +1768,14 @@ void PatternEntry()
     {
         SpinLockGuard g(g_lock);
         g_pattern_busy = false;
-        g_restore_pending = true;   // the gui releases the instance (D2.8) (satoru)
+        g_restore_pending = true;   // the gui releases the instance.
     }
-    // a kernel process entry must never return: the seeded frame has no
-    // caller, so a return pops the alignment pad as rip and runs off the top
-    // of this stack into the next guard page (the d2/d3 pattern-mode "kernel
-    // stack overflow in timekeeper" panic right after this line). (satoru)
+    // a kernel process entry must never return: the seeded frame has no caller, so a
+    // return pops the alignment pad as rip and runs off the top of this stack into the
+    // next guard page.
     for (;;) Scheduler::SleepMs(60000);
 }
 
 }  // namespace KldDisplay
 
-// end (satoru)
+// end of file.

@@ -1,16 +1,7 @@
-// findtest - a parallel tree walk over the kurono vfs, shaped like the file
-// searches claude code runs for its skill/Glob/Grep lookups: many worker
-// processes call getdents64, fstatat/newfstatat (both dirfd-relative and by
-// absolute path), readlinkat and openat/read while a mutator creates and
-// removes cache files in the home tree. prints one progress line every 4096
-// entries per worker and a final "FINDTEST PASS" (or FAIL/TIMEOUT) marker to
-// stderr. built musl-static for the ring-3 linux abi.
-//
-// usage: findtest [workers] [rounds] [read] [mutate] [ndirs] [nfiles] [nthreads]
-// ndirs > 0 first builds a synthetic skill-tree under /tmp/bigtree (ndirs
-// directories in small parents, nfiles files in each), so the walk covers
-// a tree the size of a real project/home directory rather than the seed fs.
-// (satoru)
+// findtest - a parallel tree walk over the kurono vfs. It has the shape of the file searches Claude
+// Code runs for its skill, Glob and Grep lookups. Many worker processes call getdents64, fstatat and
+// newfstatat (both dirfd relative and by absolute path), readlinkat and openat with read, while a
+// mutator creates and removes cache files in the home tree.
 #define _GNU_SOURCE
 #include <stdint.h>
 #include <stddef.h>
@@ -198,7 +189,7 @@ static unsigned long g_made;
 
 // build a wide skill tree the search tools then have to walk. every directory
 // gets nfiles files plus a nested level, so dirfd-relative getdents/fstatat
-// exercise both flat and nested lookups. (satoru)
+// exercise both flat and nested lookups.
 static void ft_build_tree(void) {
     if (g_ndirs <= 0) return;
     mkdir("/tmp/bigtree", 0755);
@@ -207,7 +198,7 @@ static void ft_build_tree(void) {
     for (int i = 0; i < g_ndirs; i++) {
         // group the leaves below a small number of parents: kvfs caps one
         // directory at 512 children, so a flat 1200-entry list would silently
-        // stop at the cap. (satoru)
+        // stop at the cap.
         char grp[128];
         char* g = grp;
         memcpy(g, "/tmp/bigtree/g", 14); g += 14;
@@ -248,7 +239,7 @@ static int ft_worker(int wid, int rounds) {
     memset(&st, 0, sizeof(st));
     st.wid = wid;
     // a private cache dir per worker, the way claude's session writes skill and
-    // project caches while its search tools run. (satoru)
+    // project caches while its search tools run.
     memset(g_tmpdir, 0, sizeof(g_tmpdir));
     if (g_mutate) {
         strcpy(g_tmpdir, "/home/user/.findtest");
@@ -300,7 +291,7 @@ static void* ft_thread_entry(void* arg) {
 
 // one worker process: nthreads threads walk the same roots in parallel, the
 // way ripgrep's walker threads and bun's worker pool run file syscalls inside
-// one address space and one fd table. (satoru)
+// one address space and one fd table.
 static int ft_parallel_worker(int wid, int rounds) {
     int nt = g_nthreads - 1;
     if (nt > 6) nt = 6;
@@ -308,7 +299,7 @@ static int ft_parallel_worker(int wid, int rounds) {
     struct ft_tharg ta[6];
     pthread_attr_t at;
     pthread_attr_init(&at);
-    pthread_attr_setstacksize(&at, 512 * 1024);   // deep tree recursion (satoru)
+    pthread_attr_setstacksize(&at, 512 * 1024);   // deep tree recursion
     int made = 0;
     for (int t = 0; t < nt; t++) {
         ta[t].wid = wid * 8 + t + 1;
@@ -376,7 +367,7 @@ int main(int argc, char** argv) {
     }
 
     // the parent joins the walk too, so the tree is read from one more process
-    // while the children run. (satoru)
+    // while the children run.
     (void)ft_parallel_worker(workers < 16 ? workers : 15, rounds);
 
     int bad = 0;
@@ -397,4 +388,4 @@ int main(int argc, char** argv) {
     return 0;
 }
 
-// end (satoru)
+// end of file.

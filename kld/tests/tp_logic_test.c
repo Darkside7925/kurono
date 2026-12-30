@@ -1,6 +1,6 @@
 // tp_logic_test: pure-function expectations for the touchpad pointer logic.
 // one-finger dx/dy sums, tap click count, two-finger scroll count, palm ignore
-// and physical button pass-through. (satoru)
+// and physical button pass-through.
 
 #include <linux/kernel.h>
 #include <linux/string.h>
@@ -144,6 +144,84 @@ static void button(void)
     result("physical_button", down == 1 && up == 1, "press+release");
 }
 
+static void two_finger_tap(void)
+{
+    struct tp_state s;
+    struct tp_frame f;
+    struct tp_event e[8];
+    int n, right = 0, left = 0;
+
+    clear(&s);
+    memset(&f, 0, sizeof(f));
+    f.n = 2; f.c[0].active = 1; f.c[1].active = 1;
+    f.c[0].x = 100; f.c[0].y = 100; f.c[1].x = 140; f.c[1].y = 100;
+    f.now_ms = 10; tp_logic_frame(&s, &f, e, 8);
+    f.n = 1; f.c[0].active = 0; f.now_ms = 60; tp_logic_frame(&s, &f, e, 8);
+    f.n = 0; f.c[1].active = 0; f.now_ms = 80;
+    n = tp_logic_frame(&s, &f, e, 8);
+    for (int i = 0; i < n; i++) if (e[i].type == TP_EV_BUTTON) { if (e[i].buttons == 2) right++; if (e[i].buttons == 1) left++; }
+    result("two_finger_tap_right", right == 1 && left == 0 && n == 2, "right press+release");
+}
+
+static void two_finger_click(void)
+{
+    struct tp_state s;
+    struct tp_frame f;
+    struct tp_event e[8];
+    int n, down = 0, up = 0;
+
+    clear(&s);
+    memset(&f, 0, sizeof(f));
+    f.n = 2; f.c[0].active = 1; f.c[1].active = 1;
+    f.c[0].x = 100; f.c[0].y = 100; f.c[1].x = 140; f.c[1].y = 100;
+    f.now_ms = 10; tp_logic_frame(&s, &f, e, 8);
+    f.buttons = 1; f.now_ms = 20; n = tp_logic_frame(&s, &f, e, 8);
+    for (int i = 0; i < n; i++) if (e[i].type == TP_EV_BUTTON && e[i].buttons == 2) down++;
+    f.n = 1; f.c[1].active = 0; f.now_ms = 30; n = tp_logic_frame(&s, &f, e, 8);
+    f.buttons = 0; f.now_ms = 40; n = tp_logic_frame(&s, &f, e, 8);
+    for (int i = 0; i < n; i++) if (e[i].type == TP_EV_BUTTON && e[i].buttons == 0) up++;
+    result("two_finger_click_right", down == 1 && up == 1, "right press+release");
+}
+
+static void lift_no_jump(void)
+{
+    struct tp_state s;
+    struct tp_frame f;
+    struct tp_event e[16];
+    int n, moves = 0;
+
+    clear(&s);
+    memset(&f, 0, sizeof(f));
+    f.n = 2; f.c[0].active = 1; f.c[1].active = 1;
+    f.c[0].x = 100; f.c[0].y = 100; f.c[1].x = 600; f.c[1].y = 100;
+    f.now_ms = 10; tp_logic_frame(&s, &f, e, 16);
+    f.n = 1; f.c[0].active = 0; f.now_ms = 20;
+    n = tp_logic_frame(&s, &f, e, 16);
+    for (int i = 0; i < n; i++) if (e[i].type == TP_EV_MOVE) moves++;
+    result("lift_one_of_two_no_jump", moves == 0, "no move");
+}
+
+static void palm_rest(void)
+{
+    struct tp_state s;
+    struct tp_frame f;
+    struct tp_event e[16];
+    int n, dx = 0, clicks = 0;
+
+    clear(&s);
+    memset(&f, 0, sizeof(f));
+    f.n = 2; f.c[0].active = 1; f.c[0].x = 50; f.c[0].y = 700; f.c[0].palm = 1;
+    f.c[1].active = 1; f.c[1].x = 500; f.c[1].y = 300;
+    f.now_ms = 10; tp_logic_frame(&s, &f, e, 16);
+    f.c[1].x = 540; f.now_ms = 20;
+    n = tp_logic_frame(&s, &f, e, 16);
+    for (int i = 0; i < n; i++) { if (e[i].type == TP_EV_MOVE) dx += e[i].dx; if (e[i].type == TP_EV_BUTTON) clicks++; }
+    f.n = 0; f.c[0].active = 0; f.c[1].active = 0; f.now_ms = 40;
+    n = tp_logic_frame(&s, &f, e, 16);
+    clicks += n;
+    result("palm_resting_finger_moves", dx == 40 && clicks == 0, "dx=40 no click");
+}
+
 int kld_test_main(int argc, char **argv)
 {
     (void)argc; (void)argv;
@@ -153,6 +231,10 @@ int kld_test_main(int argc, char **argv)
     palm();
     button();
     fast_swipe();
+    two_finger_tap();
+    two_finger_click();
+    lift_no_jump();
+    palm_rest();
     lx_log("[tp_logic] ");
     lx_log_u((unsigned long)g_pass);
     lx_log("/");
@@ -161,4 +243,4 @@ int kld_test_main(int argc, char **argv)
     return g_pass == g_total ? 0 : 1;
 }
 
-// end (satoru)
+// end of file.

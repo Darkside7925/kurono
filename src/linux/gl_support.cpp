@@ -1,7 +1,7 @@
 //  native software gl support for job gl (see gl_support.h)
 //  installs an alpine v3.24 mesa tree from a root tar on the KURONO fat32
 //  partition and runs its unmodified binaries through ld-kurono + the real
-//  musl interpreter, exactly like the firefox payload. (satoru)
+//  musl interpreter, exactly like the firefox payload.
 
 #include "gl_support.h"
 #include "../shell/shell.h"
@@ -15,6 +15,7 @@
 #include "../drivers/serial.h"
 #include "../drivers/timer.h"
 #include "../packages/pkgmgr.h"
+#include "gpu_env.h"
 #include "ld_kurono.h"
 #include "linux_syscall.h"
 
@@ -23,7 +24,7 @@ namespace {
 constexpr int GL_OUT_MAX = 8192;
 
 // kld dev harness: a deadline cancel probe for the glrun CYCLES loop. the
-// detached launcher polls it every 5 ms and kills the program's group. (satoru)
+// detached launcher polls it every 5 ms and kills the program's group.
 static uint64_t g_glcyc_kill_at = 0;
 static bool glcyc_cancel_probe() {
     return g_glcyc_kill_at != 0 && Timer::GetRealMs64() >= g_glcyc_kill_at;
@@ -54,7 +55,7 @@ bool str_start(const char* s, const char* p) {
 }
 
 // read one 8.3 root file from the KURONO partition and unpack it at kvfs /.
-// same source and extractor FIREFOX.TAR uses (pkgmgr.cpp:1434). (satoru)
+// same source and extractor FIREFOX.TAR uses (pkgmgr.cpp:1434).
 bool install_one(const char name83[11], const char* label, char* out, int& p, int mx) {
     uint64_t sz = 0;
     int rc = DiskLog::StatRootFile(name83, &sz);
@@ -102,7 +103,7 @@ bool install_one(const char name83[11], const char* label, char* out, int& p, in
 }
 
 // recreate the soname links the ustar extractor drops. the table was packed
-// into the tar as system/lib/gl-symlinks.txt ("<link>\t<target>" per line). (satoru)
+// into the tar as system/lib/gl-symlinks.txt ("<link>\t<target>" per line).
 int make_links(char* out, int p, int mx) {
     int sz = KVFS::GetFileSize("/system/lib/gl-symlinks.txt");
     if (sz <= 0 || sz > 65536) return p;
@@ -139,7 +140,7 @@ int make_links(char* out, int p, int mx) {
 }
 
 // ld-kurono reads PT_INTERP /lib/ld-musl-x86_64.so.1 straight from kvfs, not
-// through the linux /lib -> /system/lib mapping: point it at the tar copy. (satoru)
+// through the linux /lib -> /system/lib mapping: point it at the tar copy.
 void make_interp_link() {
     if (!KVFS::Resolve("/lib/ld-musl-x86_64.so.1")) {
         int lr = KVFS::Symlink("/lib/ld-musl-x86_64.so.1",
@@ -172,7 +173,7 @@ int CmdSetup(KuronoShell* sh, int argc, const char** argv, char* out, int mx) {
         p = make_links(out, p, mx);
         make_interp_link();
     }
-    // optional game tree: only when the disk carries it and it is not up yet. (satoru)
+    // optional game tree: only when the disk carries it and it is not up yet.
     uint64_t gsz = 0;
     if (!KVFS::Resolve("/system/bin/supertux2") &&
         DiskLog::StatRootFile(kGameTar, &gsz) == 0 && gsz > 0) {
@@ -184,7 +185,7 @@ int CmdSetup(KuronoShell* sh, int argc, const char** argv, char* out, int mx) {
 
 int CmdRun(KuronoShell* sh, int argc, const char** argv, char* out, int mx) {
     (void)sh;
-    // leading KEY=VALUE words override the default environment. (satoru)
+    // leading KEY=VALUE words override the default environment.
     char envbuf[2048];
     int ep = 0;
     char* envp[48];
@@ -204,12 +205,14 @@ int CmdRun(KuronoShell* sh, int argc, const char** argv, char* out, int mx) {
     putenv("WAYLAND_DISPLAY=wayland-0");
     putenv("XDG_DATA_DIRS=/system/share:/system/local/share");
     putenv("LD_LIBRARY_PATH=/system/lib:/apps/firefox/lib:/apps/firefox");
-    putenv("LIBGL_ALWAYS_SOFTWARE=1");
-    putenv("GALLIUM_DRIVER=llvmpipe");
-    putenv("MESA_LOADER_DRIVER_OVERRIDE=llvmpipe");
+    {
+        const char* soft[8];
+        int sn = GpuEnv::Put(soft, 0, 8);
+        for (int i = 0; i < sn; i++) putenv(soft[i]);
+    }
     putenv("EGL_PLATFORM=wayland");
     putenv("SDL_VIDEODRIVER=wayland");
-    // the in-kernel pulse server (pulse_server.cpp); openal/sdl clients use it (satoru)
+    // the in-kernel pulse server (pulse_server.cpp); openal/sdl clients use it
     putenv("PULSE_SERVER=unix:/system/run/user/1000/pulse/native");
     int ai = 1;
     int cycles = 0, killms = 0;
@@ -249,7 +252,7 @@ int CmdRun(KuronoShell* sh, int argc, const char** argv, char* out, int mx) {
         k = ga(path, k, sizeof(path), argv[ai]);
     }
     // dev harness convenience: first use in a boot installs the tree from the
-    // KURONO root tar, so one boot can test one program. (satoru)
+    // KURONO root tar, so one boot can test one program.
     if (!KVFS::Resolve("/system/lib/libEGL.so.1") || !KVFS::Resolve(path)) {
         int sp = CmdSetup(nullptr, 0, nullptr, out, mx);
         if (sp > 0) {
@@ -381,4 +384,4 @@ int CmdRun(KuronoShell* sh, int argc, const char** argv, char* out, int mx) {
 
 }  // namespace GlSupport
 
-// end (satoru)
+// end of file.

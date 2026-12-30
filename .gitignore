@@ -41,21 +41,26 @@ serial_*.log
 qemu_err.log
 qmp_*.py
 
-# session work notes + recoverable WIP diff (not for commit) (satoru)
+# session work notes + recoverable WIP diff (not for commit)
 NOTES.md
 kpkg-daemon-freeze-fix.diff
 
-# capability audit + worklist. local
-# reference only, regenerable, not part of the tracked os tree (satoru)
+# It is a local reference only and can be regenerated, so it is not part of the tracked os tree.
 /CAPABILITIES.md
 /NEEDTODO.md
 
+# ai instruction files, and keeping them out of the repo stops a malicious PR from
+# at the repo root and is intentionally NOT under here, so it is still tracked.
 
-# feature brainstorm/planning workspace (libraries vendored here; not for the repo) (satoru)
+# feature brainstorm/planning workspace (libraries vendored here; not for the repo)
 feats/
 
-# session debugging artifacts (firefox bring-up + misc)  -  dev-machine only,
-# not part of the os tree (satoru)
+# generated QEMU runner output (disk images, backing files, the host http doc);
+# the runners themselves are tracked under notes/kld/.
+notes/kld/runs/
+
+# ai/session debugging artifacts (firefox bring-up + misc)  -  dev-machine only,
+# not part of the os tree
 /ROADMAP.md
 /ff_*.sh
 /ff_*.png
@@ -72,7 +77,7 @@ feats/
 /oracle/
 
 # host-side binary blobs from the firefox bring-up (unstripped libxul for
-# symbolization, icu data, cursor/font tars, patched libs) (satoru)
+# symbolization, icu data, cursor/font tars, patched libs)
 /libxul*.so
 /libxul*.so.gz
 /icudt78l.dat
@@ -83,7 +88,7 @@ feats/
 /firefox-esr.APKBUILD
 /src/assets_fonts.tar
 
-# wallpaper conversion experiments + qmp screendumps at the repo root (satoru)
+# wallpaper conversion experiments + qmp screendumps at the repo root
 /2nd_wallpaper*
 /new_wallpaper*
 /replace_new_wallpaper.jpg
@@ -92,7 +97,7 @@ feats/
 /res_*.png
 /res3_*.png
 
-# stray ssh public keys  -  never commit key material of any kind (satoru)
+# stray ssh public keys  -  never commit key material of any kind
 ssh-key-*
 
 # KLD: the vendored linux tree is upstream + reproducible from KLD_KERNEL_VERSION
@@ -100,19 +105,46 @@ ssh-key-*
 third_party/linux-*/
 kld/build/
 kld/lx_emul/shim-include/generated/
-kld/lx_emul/shim-include/asm/
+kld/lx_emul/shim-include/asm/*
+!kld/lx_emul/shim-include/asm/irqflags.h
+!kld/lx_emul/shim-include/asm/bug.h
+!kld/lx_emul/shim-include/asm/preempt.h
+!kld/lx_emul/shim-include/asm/io.h
+!kld/lx_emul/shim-include/asm/jump_label.h
 # the KLD container is build output of kld/Makefile, staged for embedding
 src/userprogs/kld_*.elf
 # prebuilt third-party test blob for kurono.bbtest=1 (currently a musl ntfsfix), not source
 src/userprogs/busybox.elf
-# built recovery toolbox tar (scratchpad/build_rtools.sh), not source
+# built recovery toolbox tar, not source
 src/userprogs/recovery_tools.tar
 # packet captures written by the qemu test scripts
 *.pcap
 
-# local-only media clips and junk
+# KLD firmware blobs fetched from the host (kld/tools/fetch_firmware.sh): never commit
+kld/firmware/
+
+# local-only media clips (not redistributable) and junk
 src/media/*.kvid
 src/media/*.mp4
 *.orig
 __pycache__/
 *.pyc
+# the devkit toolchain pack (tools/devkit/mkdevkit.sh), copied by make pack
+/devkit/
+
+# the setup clips (tools/setup/mk_setup_video.sh makes them)
+src/assets/setup/*.kvd
+tools/ktest/web/wlclip
+tools/ktest/web/swap/
+tools/ktest/web/pulseplay
+tools/ktest/web/rtstress
+tools/ktest/web/lowmap
+tools/ktest/web/badptr
+tools/ktest/web/goneread
+tools/ktest/web/sigowner
+tools/ktest/web/badelf*
+tools/ktest/web/guestcall
+tools/ktest/web/squeeze
+tools/ktest/web/pipegrow
+tools/ktest/web/maplag
+tools/ktest/web/hintmap

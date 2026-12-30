@@ -1,5 +1,5 @@
 // intel gt (blitter engine) logic for xe-lpg. see intel_gt_calc.h. every
-// layout cites the linux source it transcribes (v7.1-rc3, drivers/gpu/drm). (satoru)
+// layout cites the linux source it transcribes (v7.1-rc3, drivers/gpu/drm).
 #include "intel_gt_calc.h"
 #include <stddef.h>
 
@@ -7,20 +7,20 @@ namespace IgpuGt {
 
 namespace {
 
-constexpr uint64_t PAGE_PRESENT = 1ull << 0, PAGE_RW = 1ull << 1;       // xe_gtt_defs.h (satoru)
+constexpr uint64_t PAGE_PRESENT = 1ull << 0, PAGE_RW = 1ull << 1;       // xe_gtt_defs.h
 constexpr uint64_t PPGTT_PTE_PAT0 = 1ull << 3, PPGTT_PTE_PAT1 = 1ull << 4;
 constexpr uint64_t PPGTT_PTE_PAT2 = 1ull << 7, PPGTT_PTE_PAT3 = 1ull << 62;
 constexpr uint64_t PPGTT_ADDR = 0x0000FFFFFFFFF000ull;
 
 // i915 intel_lrc.c dg2_xcs_offsets (the table i915 uses for every non render
 // engine from 12.55 on, the blitter of 12.70 included), written out: the
-// offsets of the registers each MI_LOAD_REGISTER_IMM of the image loads. (satoru)
+// offsets of the registers each MI_LOAD_REGISTER_IMM of the image loads.
 const uint16_t LRI_A[15] = { 0x244, 0x034, 0x030, 0x038, 0x03c, 0x168, 0x140, 0x110,
                              0x1c0, 0x1c4, 0x1c8, 0x180, 0x2b4, 0x120, 0x124 };
 const uint16_t LRI_B[9] = { 0x3a8, 0x28c, 0x288, 0x284, 0x280, 0x27c, 0x278, 0x274, 0x270 };
 
 inline uint32_t lri_header(uint32_t count) {
-    // MI_LRI_NUM_REGS(x) = XE_INSTR_NUM_DW(2x + 1) = 2x - 1 (satoru)
+    // MI_LRI_NUM_REGS(x) = XE_INSTR_NUM_DW(2x + 1) = 2x - 1
     return MI_LOAD_REGISTER_IMM | MI_LRI_LRM_CS_MMIO | MI_LRI_FORCE_POSTED | (2u * count - 1u);
 }
 
@@ -28,7 +28,7 @@ inline uint32_t lri_header(uint32_t count) {
 
 uint32_t MocsControl(int index) {
     // xe_mocs.c mtl_mocs_desc control values: IG_PAT bit 8, l4 policy bits 3:2
-    // (0 wb, 1 wt, 3 uc). an unused index takes entry 1 (unused_entries_index). (satoru)
+    // (0 wb, 1 wt, 3 uc). an unused index takes entry 1 (unused_entries_index).
     constexpr uint32_t IG_PAT = 1u << 8, L4_WT = 1u << 2, L4_UC = 3u << 2;
     switch (index) {
         case 0: return 0;
@@ -41,33 +41,33 @@ uint32_t MocsControl(int index) {
 void LrcBuild(uint32_t* state, const LrcParams& p) {
     for (int i = 0; i < CTX_STATE_DWORDS; i++) state[i] = 0;
     int i = 0;
-    state[i++] = MI_NOOP;                                   // NOP(1) (satoru)
+    state[i++] = MI_NOOP;                                   // NOP(1)
     state[i++] = lri_header(15);
     for (int k = 0; k < 15; k++) { state[i] = p.mmio_base + LRI_A[k]; i += 2; }
-    state[i++] = MI_NOOP;                                   // NOP(1) (satoru)
+    state[i++] = MI_NOOP;                                   // NOP(1)
     state[i++] = lri_header(9);
     for (int k = 0; k < 9; k++) { state[i] = p.mmio_base + LRI_B[k]; i += 2; }
-    state[i] = MI_BATCH_BUFFER_END | 1u;                    // set_offsets' terminator (satoru)
+    state[i] = MI_BATCH_BUFFER_END | 1u;                    // set_offsets' terminator
 
     // xe_lrc.c set_context_control: no synchronous context switch, and the
-    // engine state of this (never saved) image must not be restored. (satoru)
+    // engine state of this (never saved) image must not be restored.
     state[CTX_CONTEXT_CONTROL] = MaskedEnable(CTX_CTRL_INHIBIT_SYN_CTX_SWITCH | CTX_CTRL_ENGINE_CTX_RESTORE_INHIBIT);
-    // reset_stop_ring: the saved MI_MODE comes back with STOP_RING cleared (satoru)
+    // reset_stop_ring: the saved MI_MODE comes back with STOP_RING cleared
     state[CTX_MI_MODE_SLOT + 1] = STOP_RING << 16;
-    // xe_lrc_ctx_init (satoru)
+    // xe_lrc_ctx_init
     state[CTX_RING_START] = p.ring_ggtt;
     state[CTX_RING_HEAD] = 0;
     state[CTX_RING_TAIL] = 0;
-    state[CTX_RING_CTL] = (p.ring_bytes - 4096u) | RING_VALID;   // RING_CTL_SIZE (satoru)
+    state[CTX_RING_CTL] = (p.ring_bytes - 4096u) | RING_VALID;   // RING_CTL_SIZE
     state[CTX_TIMESTAMP] = 0;
-    state[CTX_PDP0_UDW] = (uint32_t)(p.pml4_phys >> 32);          // xe_lrc_set_ppgtt (satoru)
+    state[CTX_PDP0_UDW] = (uint32_t)(p.pml4_phys >> 32);          // xe_lrc_set_ppgtt
     state[CTX_PDP0_LDW] = (uint32_t)p.pml4_phys;
 }
 
 uint64_t CtxDescriptor(uint32_t lrc_ggtt, uint32_t ctx_id) {
     // xe_lrc.c: LRC_VALID bit 0, LRC_ADDRESSING_MODE 4:3 = LRC_LEGACY_64B_CONTEXT
     // (3), LRC_PRIVILEGE bit 8 (set for a context with a vm: "it really just
-    // means ppgtt mode"). xe_execlist.c: XEHP_SW_CTX_ID at bit 39, 16 wide. (satoru)
+    // means ppgtt mode"). xe_execlist.c: XEHP_SW_CTX_ID at bit 39, 16 wide.
     uint64_t d = 1ull | (3ull << 3) | (1ull << 8);
     d |= (uint64_t)(ctx_id & 0xFFFFu) << 39;
     d |= (uint64_t)(lrc_ggtt & 0xFFFFF000u);
@@ -75,7 +75,7 @@ uint64_t CtxDescriptor(uint32_t lrc_ggtt, uint32_t ctx_id) {
 }
 
 uint64_t PpgttPte(uint64_t phys, int pat_index) {
-    // xe_vm.c xelp_pte_encode_addr + pte_encode_pat_index, level 0 (satoru)
+    // xe_vm.c xelp_pte_encode_addr + pte_encode_pat_index, level 0
     uint64_t pte = (phys & PPGTT_ADDR) | PAGE_PRESENT | PAGE_RW;
     if (pat_index & 1) pte |= PPGTT_PTE_PAT0;
     if (pat_index & 2) pte |= PPGTT_PTE_PAT1;
@@ -86,7 +86,7 @@ uint64_t PpgttPte(uint64_t phys, int pat_index) {
 
 uint64_t PpgttPde(uint64_t table_phys) {
     // xe_vm.c xelp_pde_encode_bo: present, rw, and pde_encode_pat_index of the
-    // write-back index (3 on xe-lpg: the tables live in ordinary ram) (satoru)
+    // write-back index (3 on xe-lpg: the tables live in ordinary ram)
     return (table_phys & PPGTT_ADDR) | PAGE_PRESENT | PAGE_RW | PPGTT_PTE_PAT0 | PPGTT_PTE_PAT1;
 }
 
@@ -135,7 +135,7 @@ int EmitJob(uint32_t* dw, uint32_t mmio_base, uint32_t start_seqno_ggtt, uint32_
     // xe_ring_ops.c __emit_job_gen12_simple with ring_ops_flush_tlb: the
     // preparser is held off around a flush that invalidates the tlbs and
     // stores the start seqno, so page tables written since the last job are
-    // seen. (satoru)
+    // seen.
     dw[i++] = PREPARSER_DISABLE | 1u;
     dw[i++] = MI_FLUSH_DW | MI_FLUSH_DW_OP_STOREDW | MI_INVALIDATE_TLB | (4u - 2u);
     dw[i++] = start_seqno_ggtt | MI_FLUSH_DW_USE_GTT;
@@ -145,27 +145,27 @@ int EmitJob(uint32_t* dw, uint32_t mmio_base, uint32_t start_seqno_ggtt, uint32_
     // xe_hw_engine.c BLIT_CCTL_default_MOCS: XY_FAST_COPY_BLT has no mocs
     // field and takes the index from this register. linux loads it once into
     // the default context image; this context is never restored from a saved
-    // engine state, so every job loads it. (satoru)
+    // engine state, so every job loads it.
     dw[i++] = MI_LOAD_REGISTER_IMM | 1u;
     dw[i++] = mmio_base + BLIT_CCTL;
     dw[i++] = BLIT_CCTL_VALUE;
     dw[i++] = MI_BATCH_BUFFER_START | MI_BB_PPGTT | 1u;
     dw[i++] = (uint32_t)batch_va;
     dw[i++] = (uint32_t)(batch_va >> 32);
-    dw[i++] = MI_ARB_ON_OFF;                                  // off: the seqno write is not preempted (satoru)
+    dw[i++] = MI_ARB_ON_OFF;                                  // off: the seqno write is not preempted
     dw[i++] = MI_FLUSH_DW | MI_FLUSH_DW_OP_STOREDW | (4u - 2u);
     dw[i++] = seqno_ggtt | MI_FLUSH_DW_USE_GTT;
     dw[i++] = 0;
     dw[i++] = seqno;
     dw[i++] = MI_ARB_ON_OFF | MI_ARB_ENABLE;
     dw[i++] = MI_ARB_CHECK;
-    dw[i++] = MI_NOOP;                                        // the tail is qword aligned (satoru)
+    dw[i++] = MI_NOOP;                                        // the tail is qword aligned
     return i;
 }
 
 bool BlitRectOk(uint32_t pitch, int x, int y, int w, int h) {
     if (x < 0 || y < 0 || w <= 0 || h <= 0) return false;
-    if (x + w > 0x7FFF || y + h > 0x7FFF) return false;       // signed 16 bit corners (satoru)
+    if (x + w > 0x7FFF || y + h > 0x7FFF) return false;       // signed 16 bit corners
     if (pitch == 0 || (pitch & 3) || pitch > 0xFFFF) return false;
     if ((uint64_t)(x + w) * 4u > pitch) return false;
     return true;
@@ -173,14 +173,14 @@ bool BlitRectOk(uint32_t pitch, int x, int y, int w, int h) {
 
 int EmitFill(uint32_t* b, int i, uint64_t dst_va, uint32_t dst_pitch, int x, int y, int w, int h, uint32_t color) {
     // i915 intel_migrate.c emit_clear / xe_migrate.c emit_clear_main_copy, the
-    // 16 dword form of graphics >= 12.50, with a real rectangle. (satoru)
+    // 16 dword form of graphics >= 12.50, with a real rectangle.
     b[i++] = XY_FAST_COLOR_BLT | XY_FAST_COLOR_BLT_DEPTH_32 | (uint32_t)(XY_FAST_COLOR_BLT_DW - 2);
     b[i++] = ((uint32_t)MOCS_UC_INDEX << 22) | (dst_pitch - 1u);
     b[i++] = ((uint32_t)y << 16) | (uint32_t)x;
     b[i++] = ((uint32_t)(y + h) << 16) | (uint32_t)(x + w);
     b[i++] = (uint32_t)dst_va;
     b[i++] = (uint32_t)(dst_va >> 32);
-    b[i++] = 1u << 31;                                        // system memory, not local memory (satoru)
+    b[i++] = 1u << 31;                                        // system memory, not local memory
     b[i++] = color;
     for (int k = 0; k < 8; k++) b[i++] = 0;
     return i;
@@ -190,7 +190,7 @@ int EmitCopy(uint32_t* b, int i, uint64_t dst_va, uint32_t dst_pitch, int dx, in
              uint64_t src_va, uint32_t src_pitch, int sx, int sy, int w, int h) {
     // i915 intel_migrate.c emit_copy, the XY_FAST_COPY_BLT branch (the one a
     // 12.70 part without flat ccs takes), with real rectangles. linear on
-    // both sides, so no tiling bits. (satoru)
+    // both sides, so no tiling bits.
     b[i++] = XY_FAST_COPY_BLT | (uint32_t)(XY_FAST_COPY_BLT_DW - 2);
     b[i++] = XY_FAST_COPY_BLT_DEPTH_32 | dst_pitch;
     b[i++] = ((uint32_t)dy << 16) | (uint32_t)dx;
@@ -218,7 +218,7 @@ int EmitBatchEnd(uint32_t* b, int i) {
     return i;
 }
 
-// software model (satoru)
+// software model
 namespace {
 
 struct Sim {
@@ -307,7 +307,7 @@ struct Sim {
                 uint32_t op = h & MI_OPCODE_MASK;
                 if (op == MI_BATCH_BUFFER_END) return true;
                 if (h == MI_NOOP) { va += 4; continue; }
-                // a flush between dependent blits: the model copies in order, nothing to drain (satoru)
+                // a flush between dependent blits: the model copies in order, nothing to drain
                 if (op == MI_FLUSH_DW && (h & 0x3F) == 2) { va += 16; continue; }
                 return fail("batch: unexpected mi command", h);
             }
@@ -412,9 +412,9 @@ bool SimSubmit(const SimEnv& env, uint32_t mmio_base, uint64_t descriptor, SimRe
         return s.fail("ring: unknown mi command", h);
     }
     if (head != tail) return s.fail("ring: did not reach the tail", head);
-    st[CTX_RING_HEAD] = head;       // what a context save writes back (satoru)
+    st[CTX_RING_HEAD] = head;       // what a context save writes back
     return true;
 }
 
 } // namespace IgpuGt
-// end (satoru)
+// end of file.

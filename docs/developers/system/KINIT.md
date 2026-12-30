@@ -5,7 +5,7 @@ kinit is the service and init manager, Kurono's answer to systemd. It isolates b
 the desktop never blocks, sequences services by dependency through boot targets, and supervises
 them with crash-restart backoff.
 
-## What it actually is (read this first)
+## What kinit is
 
 Kurono is not Linux. The core services already run as in-kernel kernel-processes and in-kernel
 servers, brought up by the kernel before kinit exists:
@@ -18,18 +18,17 @@ servers, brought up by the kernel before kinit exists:
 | `kwayland` (compositor) | the Wayland server plus the GUI kernel-process | `src/ui/wayland_server.cpp` |
 | `kaudio` (audio) | the audio-server and mixer pump kernel-process | `src/drivers/audio_server.cpp` |
 
-So kinit does not rewrite those into separate Linux processes. It supervises two honestly
-distinct unit kinds:
+So kinit does not turn those into separate Linux processes. It supervises two kinds of unit:
 
 - `KUNIT_INKERNEL`: an existing in-kernel subsystem. kinit adopts it as an already-running unit,
-  tracks state, runs a periodic health probe, and can restart it through a hook. It is not a
-  separate address space, and neither the code nor this doc pretends otherwise.
-- `KUNIT_PROCESS`: a genuine isolated Linux user process spawned through fork/exec (ld-kurono
-  `ExecPIE`). Each one gets its own supervisor kernel-process. This is the only kind that is a
-  real separate address space.
+  tracks its state, runs a periodic health probe, and can restart it through a hook. It is not a
+  separate address space.
+- `KUNIT_PROCESS`: an isolated Linux user process, spawned through fork/exec (ld-kurono
+  `ExecPIE`). Each one gets its own supervisor kernel-process. This is the only kind with its own
+  address space.
 
-The split is deliberate: a working, non-regressing init today, with a clean path to fuller
-process isolation as the dynamic-exec runtime matures.
+The split is deliberate. Init works today, and fuller process isolation can come later, as the
+dynamic-exec runtime matures.
 
 ## Boot targets
 
@@ -170,12 +169,12 @@ blocking. They don't. The pkgmgr download loop already gates its UI pump to abou
 didn't change the rate. kpkg-daemon buys process isolation, meaning the GUI never blocks during a
 download. It does not raise MB/s.
 
-The real cap is the download path itself: in the QEMU dev environment most likely SLIRP user-mode
-networking, plus `KVFS::WriteFile` and tar-extract speed for large artifacts. `TCPStack::Recv` in
-`src/net/tcpip.cpp` drains a 64KB RX ring and the advertised window is a 16-bit field clamped to
-64KB. The byte-by-byte ring copy in `Recv` is memcpy-equivalent and not itself the bottleneck. No
-speedup has been measured or is claimed here. Raising the rate is a separate, measure-first task:
-window size, KVFS large and incremental write behaviour, host networking.
+The real limit is the download path itself: in the QEMU dev environment most likely SLIRP
+user-mode networking, plus `KVFS::WriteFile` and tar-extract speed for large artifacts.
+`TCPStack::Recv` in `src/net/tcpip.cpp` drains a 64KB RX ring, and the advertised window is a
+16-bit field clamped to 64KB. The byte-by-byte ring copy in `Recv` is memcpy-equivalent and is not
+the bottleneck. No speedup has been measured. Raising the rate needs measurement first: window
+size, KVFS large and incremental write behaviour, host networking.
 
 ## Files
 

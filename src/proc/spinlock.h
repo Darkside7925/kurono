@@ -1,20 +1,20 @@
 #pragma once
-//  kurono os - spinlock primitive (header-only)
-//
-//  Lightweight spinlock with optional cli/sti save+restore for protecting
-//  shared kernel state under preemptive multitasking.  The lock is a
-//  uint32_t test-and-set word manipulated with `lock; xchg`, which is the
-//  cheapest atomic test-and-set on x86_64.
-//
-//  Two flavours of acquire:
-//    * Spinlock::Lock()   - bare spin (caller already manages IF)
-//    * Spinlock::LockIrqSave(out_flags) - disables IF, returns prior state
-//
-//  RAII helper SpinLockGuard automatically saves/restores rflags so that
-//  the same critical section can run with or without interrupts already
-//  disabled (e.g. nested IRQ handlers vs process context).
+// a lightweight spinlock. the lock is a uint32_t word taken with `lock; xchg`, the cheapest test and
+// set on x86_64. Lock() spins and leaves the interrupt flag to the caller. LockIrqSave(out) clears IF
+// and returns the previous state. SpinLockGuard saves and restores rflags, so one critical section
+// works with and without interrupts already off, for example in nested irq handlers.
 
 #include "../kernel/types.h"
+// lockdep-lite hooks (kurono.lockcheck). kernel builds are freestanding; the
+// ring-3 (musl, hosted) builds reuse this header but do not link the kernel
+// checker, so the hooks compile away there.
+#if defined(__STDC_HOSTED__) && __STDC_HOSTED__
+#define KURONO_NO_LOCKCHECK 1
+#else
+#include "lockcheck.h"
+#define KURONO_LC_ACQ(lock)  if (__builtin_expect(g_lockcheck_on, 0)) LockCheck::OnAcquire((lock), (uint64_t)__builtin_return_address(0))
+#define KURONO_LC_REL(lock)  if (__builtin_expect(g_lockcheck_on, 0)) LockCheck::OnRelease((lock))
+#endif
 
 class Spinlock {
 public:
@@ -25,6 +25,9 @@ public:
             uint32_t expected = 0;
             if (__atomic_compare_exchange_n(&value_, &expected, 1u, false,
                                             __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+#ifndef KURONO_NO_LOCKCHECK
+                KURONO_LC_ACQ(this);
+#endif
                 return;
             }
             // Test-then-test-and-set: cache-friendly spin with pause hint.
@@ -38,13 +41,23 @@ public:
 
     inline bool TryLock() {
         uint32_t expected = 0;
-        return __atomic_compare_exchange_n(&value_, &expected, 1u, false,
-                                           __ATOMIC_ACQUIRE, __ATOMIC_RELAXED);
+        bool ok = __atomic_compare_exchange_n(&value_, &expected, 1u, false,
+                                              __ATOMIC_ACQUIRE, __ATOMIC_RELAXED);
+#ifndef KURONO_NO_LOCKCHECK
+        if (ok) KURONO_LC_ACQ(this);
+#endif
+        return ok;
     }
 
     inline void Unlock() {
+#ifndef KURONO_NO_LOCKCHECK
+        KURONO_LC_REL(this);
+#endif
         __atomic_store_n(&owner_pid_, 0u, __ATOMIC_RELAXED);
         __atomic_store_n(&value_, 0u, __ATOMIC_RELEASE);
+#ifndef KURONO_NO_LOCKCHECK
+        if (__builtin_expect(g_lockcheck_on, 0)) LockCheck::OnReleased();   // another cpu gets in here
+#endif
     }
 
     // IRQ-save variant: writes the prior IF state into out_flags so the
@@ -69,6 +82,9 @@ public:
             } while (__atomic_load_n(&value_, __ATOMIC_RELAXED) != 0);
             __asm__ __volatile__("cli" ::: "memory");
         }
+#ifndef KURONO_NO_LOCKCHECK
+        KURONO_LC_ACQ(this);
+#endif
         if (out_flags) *out_flags = flags;
     }
 

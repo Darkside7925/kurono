@@ -1,10 +1,10 @@
 // editor_edit.inc: typing, deleting, indentation, clipboard, undo, caret movement, bracket
-// matching and the layout arithmetic behind caret visibility. included by text_editor.cpp. (satoru)
+// matching and the layout arithmetic behind caret visibility. included by text_editor.cpp.
 
 void TextEditorApp::InsertTyped(kui::Window& w, const char* s, int n) {
     ed::Doc* d = D();
     // electric dedent: a closing bracket typed on an otherwise blank indented line
-    // first loses one indent level, so blocks close where they opened. (satoru)
+    // first loses one indent level, so blocks close where they opened.
     if (!ed::edx_has_sel(d) && n == 1 && (s[0] == '}' || s[0] == ']' || s[0] == ')')) {
         int row = ed::edx_line_of(d, d->cur);
         int ls = ed::edx_line_start(d, row);
@@ -39,7 +39,7 @@ void TextEditorApp::InsertNewlineAuto() {
     }
     ind[indn] = 0;
     // a line that starts with a closing bracket carries one indent level less, so pressing
-    // enter on it does not keep nesting deeper and deeper. (satoru)
+    // enter on it does not keep nesting deeper and deeper.
     {
         int fn = 0;
         while (fn < ed::edx_line_len(d, row)) {
@@ -179,7 +179,7 @@ void TextEditorApp::CopySel() {
 }
 
 // copy the active selection (or current line when there is none) into the
-// clipboard or the primary selection used by middle click. (satoru)
+// clipboard or the primary selection used by middle click.
 void TextEditorApp::CopySelTo(bool primary) {
     ed::Doc* d = D();
     int a, b;
@@ -251,7 +251,7 @@ void TextEditorApp::PasteClip() {
     if (win) SyncTitle(*win);
 }
 
-// insert the primary selection text at the cursor, used by middle click. (satoru)
+// insert the primary selection text at the cursor, used by middle click.
 void TextEditorApp::PastePrimary() {
     if (!kui::Clipboard::HasPrimaryText()) return;
     const char* s = kui::Clipboard::GetPrimaryText();
@@ -320,6 +320,7 @@ void TextEditorApp::MoveLines(int delta, bool extend) {
     int col = want < ll ? want : ll;
     if (goal_col < 0) goal_col = want;
     int pos = ed::edx_line_start(d, nr) + col;
+    while (col > 0 && ((unsigned char)ed::edx_at(d, pos) & 0xC0) == 0x80) { pos--; col--; }   // not inside a character
     ed::edx_select(d, pos, extend);
     last_key_ms = kui::NowMs();
     EnsureCaretVisible();
@@ -340,7 +341,7 @@ void TextEditorApp::GotoLine(kui::Window& w) {
 }
 
 void TextEditorApp::ApplyAutoIndent() {
-    // the newline path does the work; kept for the header contract. (satoru)
+    // the newline path does the work; kept for the header contract.
 }
 
 static bool is_open_bracket(char c) { return c == '(' || c == '[' || c == '{'; }
@@ -409,11 +410,24 @@ int TextEditorApp::CursorDisplayCol(const ed::Doc* d) {
     return DispAtByte(d, row, d->cur - ed::edx_line_start(d, row), 1 << 20);
 }
 
+// how many rows a wrapped line takes, and which of them holds disp_col: counted the way it is drawn
+int TextEditorApp::RowSegs(const ed::Doc* d, int row, int disp_col, int* seg) {
+    static char disp[16384];
+    const int len = BuildDisplay(d, row, disp, sizeof(disp), nullptr), cols = MaxCols();
+    int n = 0, at = 0;
+    if (seg) *seg = 0;
+    for (;;) {
+        const int e = WrapNext(disp, len, at, cols);
+        if (seg && disp_col >= at) *seg = n;
+        n++;
+        if (e >= len) return n;
+        at = e;
+    }
+}
+
 int TextEditorApp::RowVisualCount(const ed::Doc* d, int row, int max_cols) {
-    if (max_cols < 2) return 1;
-    int len = LineDisplayCols(d, row, nullptr);
-    if (len <= max_cols) return 1;
-    return (len + max_cols - 1) / max_cols;
+    (void)max_cols;
+    return RowSegs(d, row, 0, nullptr);
 }
 
 void TextEditorApp::EnsureCaretVisible() {
@@ -421,15 +435,16 @@ void TextEditorApp::EnsureCaretVisible() {
     int row = ed::edx_line_of(d, d->cur);
     if (d->top < 0) d->top = 0;
     if (d->top >= d->nlines) d->top = d->nlines - 1;
-    int max_cols = (ed_w - 2) / char_w;
-    if (max_cols < 2) max_cols = 2;
+    const int max_cols = MaxCols();
     int vis = ed_h / line_h;
     if (vis < 1) vis = 1;
     if (wrap) {
         d->xcol = 0;
         if (row < d->top) d->top = row;
         int dispcol = CursorDisplayCol(d);
-        int seg = dispcol / max_cols;
+        int seg = 0;
+        RowSegs(d, row, dispcol, &seg);
+        if (row - d->top > vis) d->top = row - vis;
         int need = seg;
         for (int r = d->top; r < row; r++) need += RowVisualCount(d, r, max_cols);
         while (need >= vis && d->top < row) {
@@ -443,10 +458,13 @@ void TextEditorApp::EnsureCaretVisible() {
         if (row >= d->top + vis) d->top = row - vis + 1;
         if (d->top < 0) d->top = 0;
         int dispcol = CursorDisplayCol(d);
-        if (dispcol < d->xcol) d->xcol = dispcol;
-        if (dispcol >= d->xcol + max_cols) d->xcol = dispcol - max_cols + 2;
+        // back to the start of the line as soon as the caret fits there. the view kept the caret on its left edge and the
+        // words before it stayed out of sight
+        if (dispcol < max_cols - 2) d->xcol = 0;
+        else if (dispcol < d->xcol) d->xcol = dispcol - max_cols / 2;
+        else if (dispcol >= d->xcol + max_cols - 2) d->xcol = dispcol - max_cols + 4;
         if (d->xcol < 0) d->xcol = 0;
     }
 }
 
-// end (satoru)
+// end of file.

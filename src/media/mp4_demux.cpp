@@ -10,9 +10,7 @@
 
 namespace MP4 {
 
-// =========================================================================
 // big-endian integer readers (mp4 is exclusively big-endian on the wire)
-// =========================================================================
 namespace {
 
 struct Reader {
@@ -64,9 +62,9 @@ struct Reader {
     }
 };
 
-// box header: 4-byte size, 4-byte type.  size==1 → 8-byte large size
-// follows.  size==0 → box runs to eof.  if type==uuid (we ignore those)
-// 16 more bytes of extended type follow.
+// box header: a 4 byte size and a 4 byte type. when size is 1, an 8 byte large size
+// follows. when size is 0, the box runs to the end of the file. for a uuid type, 16
+// more bytes of extended type follow, and those boxes are ignored.
 struct BoxHeader {
     uint64_t       payload_size;   // bytes of payload after header
     uint32_t       type;           // fourcc
@@ -114,9 +112,7 @@ uint32_t MinU32(uint32_t a, uint32_t b) { return a < b ? a : b; }
 
 } // anon namespace
 
-// =========================================================================
 // box parsers - each parses one container or leaf box and updates state
-// =========================================================================
 
 namespace {
 
@@ -375,9 +371,7 @@ bool ParseTrakChild(ParserState* st, BoxHeader& bh) {
     }
 }
 
-// =========================================================================
 // sample table builder - combines stts + ctts + stsc + stsz + stco + stss
-// =========================================================================
 
 // re-find a child box of given type inside a container box list.
 const uint8_t* FindBox(const uint8_t* start, const uint8_t* end,
@@ -542,7 +536,8 @@ bool BuildSampleTable(const uint8_t* file, uint32_t file_size,
                 sample_i++;
             }
         }
-        // any tail samples without a chunk → drop sample_count to what we filled
+        // samples without a chunk at the end are dropped, so sample_count shrinks to what
+        // was filled.
         if (sample_i < sample_count) sample_count = sample_i;
     }
 
@@ -623,9 +618,7 @@ fail:
 
 } // anon namespace
 
-// =========================================================================
 // public api
-// =========================================================================
 
 bool Open(const uint8_t* data, uint32_t size, Movie& mv) {
     mv = Movie{};
@@ -652,7 +645,8 @@ bool Open(const uint8_t* data, uint32_t size, Movie& mv) {
     }
     if (!saw_moov) return false;
 
-    // first pass: parse moov tree → fill movie + tracks (no sample tables)
+    // first pass: parse the moov tree and fill in the movie and tracks, without the
+    // sample tables.
     ParserState st{};
     st.file_base = data;
     st.file_size = size;

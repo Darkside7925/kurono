@@ -1,17 +1,19 @@
-//  kurono os - multiboot2 guest loader (see mb2_boot.h) (satoru)
+//  kurono os - multiboot2 guest loader (see mb2_boot.h)
 #include "mb2_boot.h"
 #include "guest_mem.h"
+#include "work_chan.h"
 #include "../drivers/serial.h"
 
 namespace {
     const char* g_err = "";
-    uint64_t g_fb = 0;
+    uint64_t g_fb = 0, g_chan = 0;
+    bool g_want_chan = false;
 
     uint16_t rd16(const uint8_t* p) { return (uint16_t)(p[0] | (p[1] << 8)); }
     uint32_t rd32(const uint8_t* p) { return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24); }
     uint64_t rd64(const uint8_t* p) { return (uint64_t)rd32(p) | ((uint64_t)rd32(p + 4) << 32); }
 
-    // zero a guest range in bounded pieces (satoru)
+    // zero a guest range in bounded pieces
     bool zero_guest(uint64_t gpa, uint64_t len) {
         while (len) {
             uint32_t n = len > (1u << 20) ? (1u << 20) : (uint32_t)len;
@@ -29,7 +31,7 @@ namespace {
         return true;
     }
 
-    // the info is built in a host buffer, then copied in one piece (satoru)
+    // the info is built in a host buffer, then copied in one piece
     uint8_t g_info[4096];
     uint32_t g_ilen = 0;
     uint8_t* tag_begin(uint32_t type) {
@@ -51,15 +53,17 @@ namespace {
 
 const char* MB2Boot::Error() { return g_err; }
 uint64_t MB2Boot::FramebufferGPA() { return g_fb; }
+void MB2Boot::WantChannel(bool on) { g_want_chan = on; }
+uint64_t MB2Boot::ChannelGPA() { return g_chan; }
 
 bool MB2Boot::Load(const uint8_t* elf, uint64_t size, const char* cmdline,
                    uint32_t* entry, uint32_t* mbi) {
-    g_fb = 0;
+    g_fb = 0; g_chan = 0;
     if (!elf || size < 64 || elf[0] != 0x7F || elf[1] != 'E' || elf[2] != 'L' || elf[3] != 'F' || elf[4] != 2) {
         g_err = "not an ELF64 file"; return false;
     }
     if (rd16(elf + 18) != 62) { g_err = "not an x86_64 ELF"; return false; }
-    // a multiboot2 header in the first 32 KiB of the file, 8-byte aligned (satoru)
+    // a multiboot2 header in the first 32 KiB of the file, 8-byte aligned
     bool mb2 = false;
     for (uint64_t o = 0; o + 16 <= size && o < 32768; o += 8) {
         if (rd32(elf + o) != 0xE85250D6u) continue;
@@ -76,7 +80,7 @@ bool MB2Boot::Load(const uint8_t* elf, uint64_t size, const char* cmdline,
     int loads = 0;
     for (uint16_t i = 0; i < phnum; i++) {
         const uint8_t* ph = elf + phoff + (uint64_t)i * phent;
-        if (rd32(ph) != 1) continue;   // PT_LOAD (satoru)
+        if (rd32(ph) != 1) continue;   // PT_LOAD
         uint64_t off = rd64(ph + 8), pa = rd64(ph + 24), fsz = rd64(ph + 32), msz = rd64(ph + 40);
         if (msz == 0) continue;
         if (off + fsz > size || fsz > msz) { g_err = "segment outside the file"; return false; }
@@ -87,30 +91,47 @@ bool MB2Boot::Load(const uint8_t* elf, uint64_t size, const char* cmdline,
     }
     if (!loads) { g_err = "no PT_LOAD segments"; return false; }
 
-    // framebuffer: the top 4 MB of guest RAM, kept out of the memory map (satoru)
+    // framebuffer and channel: 6 MB near the top of guest RAM, kept out of the memory map.
+    // 2 MB of plain ram stay above them: the guest maps memory up to its last ram page
+    const uint64_t RSV = 6ull << 20;
     uint64_t fb_len = (uint64_t)FB_PITCH * FB_H;
-    uint64_t fb = (ram_top - (4ull << 20)) & ~((2ull << 20) - 1);
+    static_assert((uint64_t)FB_PITCH * FB_H <= (4ull << 20), "the framebuffer has 4 MB");
+    uint64_t fb = (ram_top - RSV - (2ull << 20)) & ~((2ull << 20) - 1);
     if (fb <= img_end + (1ull << 20)) { g_err = "not enough guest RAM for the image + framebuffer"; return false; }
     zero_guest(fb, fb_len);
     g_fb = fb;
+    if (g_want_chan) {
+        g_chan = fb + (4ull << 20);
+        zero_guest(g_chan, WORK_LEN);
+        WorkChan c = {};
+        const char* m = "KWCHAN1";
+        for (int i = 0; i < 8; i++) c.magic[i] = m[i];
+        c.version = WORK_VER; c.len = WORK_LEN;
+        GuestMemoryManager::WriteGuestPhys(g_chan, &c, sizeof(c));
+    }
 
-    // info goes one page past the image; the guest copies what it keeps (satoru)
+    // info goes one page past the image; the guest copies what it keeps
     uint64_t info_gpa = (img_end + 0x1FFF) & ~0xFFFull;
     g_ilen = 8;   // total_size + reserved, filled in last
     for (int i = 0; i < 8; i++) g_info[i] = 0;
     {   // 1: command line
         uint8_t* t = tag_begin(1);
-        for (int i = 0; cmdline && cmdline[i] && g_ilen < 1024; i++) put8((uint8_t)cmdline[i]);
+        for (int i = 0; cmdline && cmdline[i] && g_ilen < 2048; i++) put8((uint8_t)cmdline[i]);
         put8(0);
         tag_end(t);
     }
-    {   // 4: basic memory info (KiB) (satoru)
+    if (g_chan) {   // the workshop's channel
+        uint8_t* t = tag_begin(WORK_TAG);
+        put64(g_chan); put32(WORK_LEN); put32(WORK_VER);
+        tag_end(t);
+    }
+    {   // 4: basic memory info (KiB)
         uint8_t* t = tag_begin(4);
         put32(640);
         put32((uint32_t)((fb - GUEST_HIGH_RAM_START) >> 10));
         tag_end(t);
     }
-    {   // 6: memory map from the hypervisor's e820, framebuffer cut out (satoru)
+    {   // 6: memory map from the hypervisor's e820, framebuffer cut out
         uint8_t* t = tag_begin(6);
         put32(24); put32(0);
         int n = GuestMemoryManager::GetE820Count();
@@ -118,10 +139,10 @@ bool MB2Boot::Load(const uint8_t* elf, uint64_t size, const char* cmdline,
         for (int i = 0; i < n && g_ilen + 48 < sizeof(g_info) - 256; i++) {
             uint64_t b = e[i].base, l = e[i].length, end = b + l;
             uint32_t ty = e[i].type;
-            if (ty == 1 && b < fb + (4ull << 20) && end > fb) {
+            if (ty == 1 && b < fb + RSV && end > fb) {
                 if (fb > b) { put64(b); put64(fb - b); put32(1); put32(0); }
-                put64(fb); put64(4ull << 20); put32(2); put32(0);
-                uint64_t after = fb + (4ull << 20);
+                put64(fb); put64(RSV); put32(2); put32(0);
+                uint64_t after = fb + RSV;
                 if (end > after) { put64(after); put64(end - after); put32(1); put32(0); }
                 continue;
             }
@@ -129,7 +150,7 @@ bool MB2Boot::Load(const uint8_t* elf, uint64_t size, const char* cmdline,
         }
         tag_end(t);
     }
-    {   // 8: framebuffer, direct rgb, 32 bpp, x8r8g8b8 (satoru)
+    {   // 8: framebuffer, direct rgb, 32 bpp, x8r8g8b8
         uint8_t* t = tag_begin(8);
         put64(fb); put32(FB_PITCH); put32(FB_W); put32(FB_H);
         put8((uint8_t)FB_BPP); put8(1); put8(0); put8(0);   // bpp, type rgb, reserved(2)
@@ -157,4 +178,4 @@ bool MB2Boot::Load(const uint8_t* elf, uint64_t size, const char* cmdline,
     return true;
 }
 
-// end (satoru)
+// end of file.

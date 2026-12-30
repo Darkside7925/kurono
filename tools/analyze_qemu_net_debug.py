@@ -231,7 +231,6 @@ def main():
 
     syn_sample = outbound_syns[0] if outbound_syns else {}
 
-    #region debug log
     emit(
         args.debug_log,
         args.run_id,
@@ -250,7 +249,6 @@ def main():
     )
     #endregion
 
-    #region debug log
     emit(
         args.debug_log,
         args.run_id,
@@ -271,7 +269,6 @@ def main():
     )
     #endregion
 
-    #region debug log
     emit(
         args.debug_log,
         args.run_id,
@@ -288,7 +285,6 @@ def main():
     )
     #endregion
 
-    #region debug log
     emit(
         args.debug_log,
         args.run_id,
@@ -305,7 +301,6 @@ def main():
     )
     #endregion
 
-    #region debug log
     emit(
         args.debug_log,
         args.run_id,
@@ -322,7 +317,6 @@ def main():
     )
     #endregion
 
-    #region debug log
     emit(
         args.debug_log,
         args.run_id,
@@ -338,7 +332,6 @@ def main():
     )
     #endregion
 
-    #region debug log
     emit(
         args.debug_log,
         args.run_id,
@@ -351,7 +344,6 @@ def main():
     )
     #endregion
 
-    #region debug log
     emit(
         args.debug_log,
         args.run_id,
@@ -365,7 +357,6 @@ def main():
     )
     #endregion
 
-    #region debug log
     emit(
         args.debug_log,
         args.run_id,
@@ -378,7 +369,6 @@ def main():
     )
     #endregion
 
-    #region debug log
     emit(
         args.debug_log,
         args.run_id,

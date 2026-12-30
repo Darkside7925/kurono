@@ -1,6 +1,6 @@
 // editor_event.inc: keyboard and pointer routing, mouse selection and drag, wheel scrolling,
 // tab switching, the find bar interaction and the app entry points. included by
-// text_editor.cpp only. (satoru)
+// text_editor.cpp only.
 
 bool TextEditorApp::HandleShortcut(kui::Window& w, int key, bool ctrl, bool shift) {
     if (!ctrl) return false;
@@ -28,6 +28,7 @@ bool TextEditorApp::HandleShortcut(kui::Window& w, int key, bool ctrl, bool shif
         if (shift) OpenDialog(ED_DLG_SAVEAS, active, ED_ACT_NONE);
         else SaveDoc(active, nullptr, false);
         return true;
+    case 'p': PrintDoc(active); return true;
     case 'o': OpenDialog(ED_DLG_OPEN, active, ED_ACT_NONE); return true;
     case 'n': AddDoc(nullptr); return true;
     case 'w': PromptCloseDoc(w, active, false); return true;
@@ -42,12 +43,12 @@ bool TextEditorApp::HandleShortcut(kui::Window& w, int key, bool ctrl, bool shif
     case 'v': PasteClip(); return true;
     case 'b': sidebar = !sidebar; return true;
     case '=': case '+':
-        if (zoom_pct < 200) { zoom_pct += 10; UpdateMetrics(); EnsureCaretVisible(); }
+        Zoom(zoom_pct + 10);
         return true;
-    case '-':
-        if (zoom_pct > 70) { zoom_pct -= 10; UpdateMetrics(); EnsureCaretVisible(); }
+    case '-': case '_':
+        Zoom(zoom_pct - 10);
         return true;
-    case '0': zoom_pct = 100; UpdateMetrics(); EnsureCaretVisible(); return true;
+    case '0': Zoom(100); return true;
     default: break;
     }
     return false;
@@ -62,6 +63,7 @@ bool TextEditorApp::OnEvent(kui::Window& w, const kui::Event& e) {
     case kui::EventType::Blur:
         focused = false;
         dragging = false;
+        bar_drag = false;
         return true;
     case kui::EventType::PointerLeave:
         pointer_inside = false;
@@ -79,6 +81,12 @@ bool TextEditorApp::OnEvent(kui::Window& w, const kui::Event& e) {
     case kui::EventType::PointerMove: {
         mx = e.x; my = e.y;
         pointer_inside = true;
+        if (ctx_on) {
+            const int row = e.x >= ctx_x && e.x < ctx_x + 180 && e.y >= ctx_y + 4 ? (e.y - ctx_y - 4) / 28 : -1;
+            const int was = ctx_hover;
+            ctx_hover = row < 4 ? row : -1;
+            return was != ctx_hover;
+        }
         if (menu_open >= 0 && my < menu_h) {
             static const char* labels[4] = { "File", "Edit", "View", "Help" };
             for (int i = 0; i < 4; i++) {
@@ -86,6 +94,7 @@ bool TextEditorApp::OnEvent(kui::Window& w, const kui::Event& e) {
                 if (In(menu_x[i], 2, bw, menu_h - 4, mx, my)) { menu_open = i; break; }
             }
         }
+        if (bar_drag) { BarTo(my); return true; }
         if (dragging && drag_in_text) {
             ed::Doc* d = D();
             if (my < ed_y && d->top > 0) d->top--;
@@ -100,6 +109,20 @@ bool TextEditorApp::OnEvent(kui::Window& w, const kui::Event& e) {
     }
     case kui::EventType::PointerDown:
         mx = e.x; my = e.y;
+        if (ctx_on) {   // a row picks, anywhere else closes
+            const int row = e.x >= ctx_x && e.x < ctx_x + 180 && e.y >= ctx_y + 4 ? (e.y - ctx_y - 4) / 28 : -1;
+            ctx_on = false;
+            if (row == 0) CutSel(); else if (row == 1) CopySel(); else if (row == 2) PasteClip(); else if (row == 3) SelectAll();
+            return true;
+        }
+        if (e.button == kui::Button::Right && dlg == ED_DLG_NONE && e.y >= ed_y - 4 && e.y < body_y + (ch - body_y - status_h)) {
+            if (!ed::edx_has_sel(D())) ed::edx_select(D(), XYToPos(e.x, e.y), false);
+            const kui::Size cs = w.ContentSize();
+            ctx_x = e.x + 180 > cs.w ? cs.w - 180 : e.x;
+            ctx_y = e.y + 120 > cs.h ? cs.h - 120 : e.y;
+            ctx_on = true; ctx_hover = -1; ctx_t0 = kui::NowMs();
+            return true;
+        }
         if (e.button == kui::Button::Middle) {
             bool cl = false;
             int t = TabAt(e.x, e.y, &cl);
@@ -113,6 +136,7 @@ bool TextEditorApp::OnEvent(kui::Window& w, const kui::Event& e) {
         return false;
     case kui::EventType::PointerUp:
         mx = e.x; my = e.y;
+        if (bar_drag) { bar_drag = false; return true; }
         if (dragging) {
             dragging = false;
             drag_in_text = false;
@@ -121,11 +145,34 @@ bool TextEditorApp::OnEvent(kui::Window& w, const kui::Event& e) {
         }
         return false;
     case kui::EventType::Scroll: {
-        if (dlg != ED_DLG_NONE) return false;
-        int steps = e.scroll_steps;
-        if (steps == 0) steps = e.dy > 0 ? 1 : (e.dy < 0 ? -1 : 0);
+        // ctrl and the wheel zoom
+        static float zpart = 0;
+        if (e.scroll_end) zpart = 0;
+        else if ((e.mods & kui::M_CTRL) && dlg == ED_DLG_NONE) {
+            if (!e.finger) zpart = 0;
+            zpart += (e.finger || e.scroll_steps == 0 ? e.dy : (float)e.scroll_steps);
+            const int zs = (int)zpart;
+            zpart -= (float)zs;
+            if (zs) Zoom(zoom_pct + zs * 10);
+            return zs != 0;
+        }
+        // a notch is three lines, as in the terminal and in files. up is positive in
+        // kui while a row number grows downward, and under two fingers each line comes
+        // when its part of the way is done.
+        static float part = 0;
+        if (e.scroll_end) { part = 0; return false; }
+        if (!e.finger) part = 0;
+        part -= (e.finger || e.scroll_steps == 0 ? e.dy : (float)e.scroll_steps) * 3.0f;
+        int steps = (int)part;
+        part -= (float)steps;
         if (steps == 0) return false;
         mx = e.x; my = e.y;
+        if (dlg != ED_DLG_NONE) {   // the file lists stood still under the wheel
+            if (dlg != ED_DLG_OPEN && dlg != ED_DLG_SAVEAS && dlg != ED_DLG_FOLDER) return false;
+            const int most = dlg_count - dl.list_h / row_h;
+            dlg_scroll = clampi(dlg_scroll + steps, 0, most > 0 ? most : 0);
+            return true;
+        }
         if (sidebar && mx < side_w && my >= body_y) {
             int rows = (side_h - 64) / row_h;
             if (rows < 1) rows = 1;
@@ -140,7 +187,10 @@ bool TextEditorApp::OnEvent(kui::Window& w, const kui::Event& e) {
         if (wrap) {
             d->top = clampi(d->top + steps, 0, d->nlines - 1);
         } else if (e.mods & kui::M_SHIFT) {
-            d->xcol = clampi(d->xcol + steps * 4, 0, 1 << 20);
+            int most = 0;   // to the end of the longest line in view, not into the empty
+            for (int r = d->top; r < d->nlines && r <= d->top + ed_h / line_h; r++) { const int n = LineDisplayCols(d, r, nullptr); if (n > most) most = n; }
+            most -= MaxCols() - 4;
+            d->xcol = clampi(d->xcol + steps * 4, 0, most > 0 ? most : 0);
         } else {
             d->top = clampi(d->top + steps, 0, d->nlines - 1);
         }
@@ -165,22 +215,19 @@ bool TextEditorApp::OnEvent(kui::Window& w, const kui::Event& e) {
                 last_key_ms = kui::NowMs();
                 return true;
             }
-            if (In(fb_case_x, fb_qy, 30, fb_h - 8, x, y)) {
+            if (In(fb_case_x, fb_qy, fb_tog_w, fb_h - 8, x, y)) {
                 find_case = !find_case; FindCompile(); have_match = false;
                 return true;
             }
-            if (In(fb_regex_x, fb_qy, 30, fb_h - 8, x, y)) {
+            if (In(fb_regex_x, fb_qy, fb_tog_w, fb_h - 8, x, y)) {
                 find_regex = !find_regex; FindCompile(); have_match = false;
                 return true;
             }
-            if (In(fb_prev_x, fb_qy, 26, fb_h - 8, x, y)) { FindNext(true, true); return true; }
-            if (In(fb_next_x, fb_qy, 26, fb_h - 8, x, y)) { FindNext(false, true); return true; }
-            if (In(fb_close_x, fb_qy, 26, fb_h - 8, x, y)) { FindClose(); return true; }
+            if (In(fb_prev_x, fb_qy, fb_nav_w, fb_h - 8, x, y)) { FindNext(true, true); return true; }
+            if (In(fb_next_x, fb_qy, fb_nav_w, fb_h - 8, x, y)) { FindNext(false, true); return true; }
+            if (In(fb_close_x, fb_qy, fb_close_w, fb_h - 8, x, y)) { FindClose(); return true; }
             if (find_replace) {
-                int scale = kui::CurrentTheme().ui_scale;
-                int all_w = 38 * scale / 100; if (all_w < 30) all_w = 30;
-                int ax = fb_case_x - all_w - 8;
-                if (x >= ax && x < ax + all_w && y >= fb_qy && y < fb_qy + fb_h - 8) { ReplaceAll(); return true; }
+                if (x >= fb_all_x && x < fb_all_x + fb_all_w && y >= fb_qy && y < fb_qy + fb_h - 8) { ReplaceAll(); return true; }
             }
             return true;
         }
@@ -198,6 +245,7 @@ bool TextEditorApp::OnEvent(kui::Window& w, const kui::Event& e) {
         if (sidebar && e.x < side_w && e.y >= body_y) return SidebarClick(e.x, e.y);
         if (e.y >= ed_y - 4 && e.y < body_y + (ch - body_y - status_h)) {
             ed::Doc* d = D();
+            if (e.x >= cw - 12 && d->nlines > ed_h / line_h) { bar_drag = true; BarTo(e.y); return true; }   // the scroll bar
             int pos = XYToPos(e.x, e.y);
             if (e.clicks >= 2 && e.mods == 0) {
                 ed::edx_select(d, pos, false);
@@ -215,6 +263,8 @@ bool TextEditorApp::OnEvent(kui::Window& w, const kui::Event& e) {
         return true;
     }
     case kui::EventType::KeyDown: {
+        if (ctx_on) ctx_on = false;
+        if (ctx_on) ctx_on = false;
         int key = e.key;
         if (key == kui::K_SHIFT || key == kui::K_CTRL || key == kui::K_ALT || key == kui::K_SUPER) return false;
         bool ctrl = (e.mods & kui::M_CTRL) != 0;
@@ -245,6 +295,18 @@ bool TextEditorApp::OnEvent(kui::Window& w, const kui::Event& e) {
             return true;
         }
         last_key_ms = kui::NowMs();
+        // with the find bar open the clipboard keys are its field's
+        if (find_open && FieldClip::Action(key, ctrl, shift, kui::K_INS)) {
+            kui::Event k2 = e;
+            k2.key = key; if (ctrl) k2.mods |= kui::M_CTRL;
+            EdInput* in = find_cur();
+            const bool was_q = find_field == 0;
+            InputKey(in, k2);
+            if (was_q) { FindCompile(); have_match = false; }
+            return true;
+        }
+        if (shift && !ctrl && key == kui::K_INS) { PasteClip(); return true; }
+        if (ctrl && !shift && key == kui::K_INS) { CopySel(); return true; }
         if (ctrl) {
             if (key == kui::K_TAB || key == kui::K_BTAB) return HandleShortcut(w, key, ctrl, shift);
             if (HandleShortcut(w, key, ctrl, shift)) return true;
@@ -335,7 +397,7 @@ bool TextEditorApp::OnEvent(kui::Window& w, const kui::Event& e) {
     return false;
 }
 
-// entry points (satoru)
+// entry points
 
 static kui::AppHandler* MakeEditor() {
     TextEditorApp* app = new TextEditorApp;
@@ -374,4 +436,4 @@ int TextEditorApp::OpenFile(const char* path) {
 }
 #endif
 
-// end (satoru)
+// end of file.

@@ -19,6 +19,11 @@
 constexpr int      MAX_VPCI_DEVS    = 16;
 constexpr uint64_t VPCI_MMIO_BASE   = 0xC0000000ULL;   // below 4 gb mmio hole
 constexpr uint64_t VPCI_MMIO_SIZE   = 0x10000000ULL;   // 256 mb of bar space
+// 64-bit window for big passed-through bars (a gpu's vram aperture is 16 gb
+// with resizable bar). above any guest ram (guest ram stays below 4 gb) and
+// inside a 39-bit physical address space
+constexpr uint64_t VPCI_MMIO64_BASE = 0x1000000000ULL;  // 64 gb
+constexpr uint64_t VPCI_MMIO64_SIZE = 0x1000000000ULL;  // 64 gb of bar space
 constexpr int      VPCI_MAX_BARS    = 6;
 constexpr int      VPCI_CFG_SIZE    = 256;             // standard pci cfg
 
@@ -65,7 +70,24 @@ struct VPCIBar {
     bool     is_mmio;       // false = io space (unused for virtio modern)
     bool     is_64bit;      // 64-bit memory bar (occupies two slots)
     bool     prefetch;      // prefetchable
+    // big keeps the padding byte so the layout stays as built. bits 0 to 6 hold log2 of
+    // a size 4 gb or more, and bit 7 places the bar in the 64-bit window; zero means the
+    // plain size. use VPCIBarSize and VPCISetBar.
+    uint8_t  big;
 };
+static_assert(sizeof(VPCIBar) == 16, "VPCIBar layout is shared with objects built without header deps (satoru)");
+
+inline uint64_t VPCIBarSize(const VPCIBar& b) {
+    return b.size ? (uint64_t)b.size : ((b.big & 0x7F) ? (1ull << (b.big & 0x7F)) : 0);
+}
+inline bool VPCIBarHigh(const VPCIBar& b) { return (b.big & 0x80) != 0; }
+// a power-of-two size of any width, and the 64-bit window flag
+inline void VPCISetBar(VPCIBar& b, uint64_t size, bool high) {
+    uint8_t lg = 0;
+    if (size > 0x80000000ull) { while (lg < 63 && (1ull << lg) < size) lg++; b.size = 0; }
+    else b.size = (uint32_t)size;
+    b.big = (uint8_t)(lg | (high ? 0x80 : 0));
+}
 
 struct VPCIDevice {
     bool     present;
@@ -120,6 +142,7 @@ private:
     static VPCIDevice  devices[MAX_VPCI_DEVS];
     static int         device_count;
     static uint64_t    next_bar_base;     // bump allocator within VPCI_MMIO_*
+    static uint64_t    next_bar64_base;   // bump allocator within VPCI_MMIO64_*
     static uint32_t    cfg_address;        // last value written to 0xcf8
 
     static uint32_t ReadConfig(uint8_t bus, uint8_t dev, uint8_t func,

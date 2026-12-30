@@ -1,11 +1,12 @@
 //  kurono os - text editor application implementation
 #include "text_editor.h"
+#include "../kui/field_clip.h"
 // the editor is a kui app: one source serves the in-kernel window manager and the ring 3
 // wayland build, with tabs, a file sidebar, syntax highlighting, regex find and replace,
-// multi level undo, word wrap, bracket matching and modal save prompts. (satoru)
+// multi level undo, word wrap, bracket matching and modal save prompts.
 #ifndef KUI_BACKEND_WAYLAND
 #include "../system/logging.h"
-#include "../kernel/taskmem.h"   // kurono.taskmem=1 app scopes (satoru)
+#include "../kernel/taskmem.h"   // kurono.taskmem=1 app scopes
 #define ED_APPLOG(ev, detail) RuntimeLog::LogAppEvent("editor", (ev), (detail))
 #else
 #define ED_APPLOG(ev, detail) kui::Log("editor", (ev))
@@ -20,4 +21,4 @@
 #include "editor/editor_draw.inc"
 #include "editor/editor_event.inc"
 
-// end (satoru)
+// end of file.

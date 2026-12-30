@@ -3,9 +3,9 @@
 // schedule runs a tasklet once even if it is scheduled repeatedly (the header's
 // TASKLET_STATE_SCHED bit already gives us the once part). tasklet_kill removes
 // a pending tasklet and waits for a running one. a disabled tasklet (count > 0)
-// stays queued and is retried until tasklet_enable() drops the count. (satoru)
+// stays queued and is retried until tasklet_enable() drops the count.
 //
-// end (satoru)
+// end
 
 #include <linux/kernel.h>
 #include <linux/interrupt.h>
@@ -38,12 +38,19 @@ static int lx_tasklet_thread(void *arg)
     for (;;) {
         unsigned int kick = __atomic_load_n(&g_tl_kick, __ATOMIC_ACQUIRE);
         struct lx_tl *rec = NULL;
+        struct tasklet_struct *t = NULL;
         lx_flock(&g_tl_lock);
         struct lx_tl *r, *tmp;
         list_for_each_entry_safe(r, tmp, &g_tl_list, link) {
             if (atomic_read(&r->t->count) == 0) {
                 list_del_init(&r->link);
                 rec = r;
+                t = r->t;
+                // claim RUN before dropping the list lock: tasklet_disable()
+                // increments count and waits for RUN, so it cannot return while
+                // this callback is still about to run.
+                set_bit(TASKLET_STATE_RUN, &t->state);
+                clear_bit(TASKLET_STATE_SCHED, &t->state);
                 break;
             }
         }
@@ -52,9 +59,6 @@ static int lx_tasklet_thread(void *arg)
             lx_os_futex_wait(&g_tl_kick, kick, 1000000);
             continue;
         }
-        struct tasklet_struct *t = rec->t;
-        set_bit(TASKLET_STATE_RUN, &t->state);
-        clear_bit(TASKLET_STATE_SCHED, &t->state);
         lx_softirq_enter();
         if (t->use_callback) {
             if (t->callback)
@@ -134,7 +138,7 @@ void tasklet_unlock_wait(struct tasklet_struct *t)
 void tasklet_kill(struct tasklet_struct *t)
 {
     // upstream warns if a tasklet reschedules itself; ours would spin forever
-    // too, so bound it and report. (satoru)
+    // too, so bound it and report.
     for (int guard = 0; guard < 100000; guard++) {
         lx_flock(&g_tl_lock);
         struct lx_tl *r, *tmp;
@@ -154,4 +158,4 @@ void tasklet_kill(struct tasklet_struct *t)
     lx_log("[lx_emul] tasklet_kill: tasklet keeps rescheduling\n");
 }
 
-// end (satoru)
+// end of file.

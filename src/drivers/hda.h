@@ -59,13 +59,13 @@
 
 // 4-bit verb form (verb in [19:16], 16-bit payload in [15:0]). produces the
 // identical dword as HDA_VERB(cad,nid,0x300,payload) for the pre-shifted 0x3xx
-// constants, but keeps the spec verb id (0x3) explicit at the call site. (satoru)
+// constants, but keeps the spec verb id (0x3) explicit at the call site.
 #define HDA_VERB4(cad, nid, verb4, payload) \
     (((uint32_t)(cad) << 28) | ((uint32_t)(nid) << 20) | (((uint32_t)(verb4) & 0xF) << 16) | ((uint32_t)(payload) & 0xFFFF))
 
 // round v up to the next multiple of a (a must be a power of two). the hda spec
 // requires 128-byte alignment for corb/rirb/bdl dma structures; KernelHeap only
-// guarantees 16-byte, so we over-allocate and align the usable pointer. (satoru)
+// guarantees 16-byte, so we over-allocate and align the usable pointer.
 static inline uint64_t hda_align_up(uint64_t v, uint64_t a) { return (v + (a - 1)) & ~(a - 1); }
 
 #define HDA_VERB_GET_PARAM     0xF00
@@ -79,8 +79,8 @@ static inline uint64_t hda_align_up(uint64_t v, uint64_t a) { return (v + (a - 1
 #define HDA_VERB_GET_CONNLIST  0xF02
 #define HDA_VERB_GET_CONNSEL   0xF01
 #define HDA_VERB_SET_CONNSEL   0x701
-#define HDA_VERB_GET_CONFIG_DEF 0xF1C  // get configuration default (pin config) (satoru)
-#define HDA_VERB_SET_AMP_GAIN4  0x3    // 4-bit form of set amp gain/mute (satoru)
+#define HDA_VERB_GET_CONFIG_DEF 0xF1C  // get configuration default (pin config)
+#define HDA_VERB_SET_AMP_GAIN4  0x3    // 4-bit form of set amp gain/mute
 
 #define HDA_PARAM_VENDOR_ID    0x00
 #define HDA_PARAM_NODE_COUNT   0x04
@@ -122,7 +122,7 @@ struct HDAStreamFormat {
     uint8_t  channels;      // 1=mono, 2=stereo
 };
 
-#define HDA_MAX_CODECS   15   // statests has 15 codec address bits (satoru)
+#define HDA_MAX_CODECS   15   // statests has 15 codec address bits
 #define HDA_MAX_NODES    32
 #define HDA_BDL_ENTRIES  32
 #define HDA_BUFFER_SIZE  (HDA_BDL_ENTRIES * 4096)  // 128kb
@@ -133,7 +133,7 @@ public:
     static bool IsDetected();
 
     // re-run controller + codec bring-up and restart the stream without a
-    // reboot ("audio restart"). (satoru)
+    // reboot ("audio restart").
     static bool Restart();
 
     // codec info
@@ -161,23 +161,35 @@ public:
     // copies a period into the next chunk and the controller picks it up
     // on the next BDL turn.  No per-call DMA restart.
     static bool     StartStream();
+    static void     Hold(bool on);      // the machine stands still: no sound, and a fresh start of the ring afterwards
     static uint32_t WriteRing(const void* data, uint32_t bytes);
     static uint32_t RingQueuedBytes();
+    static uint32_t RingQueuedCached();                          // as of the last RingQueuedBytes and WriteRing
+    static void     DryStats(uint32_t* times, uint32_t* ms);     // how often and how long the card had nothing
     static uint32_t RingChunkBytes();
 
     // idle housekeeping: blank the cyclic buffer behind the dma position so a
     // stopped mixer does not leave the controller replaying stale samples.
-    // returns true while another call is needed. (satoru)
+    // returns true while another call is needed.
     static bool     ScrubIdle(bool first);
 
+    // capture (microphone) DMA path on the first input stream descriptor.
+    // StartCapture programs the analog input path and arms cyclic DMA;
+    // ReadCapture copies the available 16-bit stereo 48 kHz frames out.
+    static bool     CaptureAvailable();
+    static bool     StartCapture();
+    static uint32_t ReadCapture(void* out, uint32_t max_bytes);
+    static void     StopCapture();
+    static bool     IsCapturing();
+
 private:
-    friend struct HdaImpl;   // bring-up / codec scan helpers in hda.cpp (satoru)
+    friend struct HdaImpl;   // bring-up / codec scan helpers in hda.cpp
     static bool detected;
     static volatile uint8_t* bar0;
 
     // corb/rirb. the *_raw pointers hold the un-aligned heap allocations (kept
     // so nothing is leaked / for completeness); corb & rirb are the 128-byte
-    // aligned usable pointers actually programmed into the controller. (satoru)
+    // aligned usable pointers actually programmed into the controller.
     static void*     corb_raw;
     static void*     rirb_raw;
     static uint32_t* corb;
@@ -194,7 +206,7 @@ private:
     static int codec_addr;     // active codec address
 
     // stream state. bdl_raw is the un-aligned heap base; bdl is the 128-byte
-    // aligned bdl actually programmed into the stream descriptor. (satoru)
+    // aligned bdl actually programmed into the stream descriptor.
     static void* bdl_raw;
     static HDA_BDL_Entry* bdl;
     static void* dma_buffer;
@@ -204,10 +216,16 @@ private:
 
     // stream base offset
     static uint32_t stream_base;
+    static uint32_t cap_stream_base;
+    static int      input_nid;
+    static int      input_pin;
+    static void*    cap_bdl_raw;
+    static HDA_BDL_Entry* cap_bdl;
+    static void*    cap_dma_buffer;
 
-    // calibrated busy-waits. DelayUs spins on the 24 mhz hda wall clock so the
-    // wait survives -O2 (the old for(volatile) loops compiled to nothing and
-    // codec power-up never completed); DelayMs defers to the pit timer. (satoru)
+    // calibrated busy-waits. DelayUs spins on the 24 mhz hda wall clock so the wait
+    // survives -O2; a volatile loop can compile to nothing and codec power-up would never
+    // complete. DelayMs defers to the pit timer.
     static void DelayUs(uint32_t us);
     static void DelayMs(uint32_t ms);
 
@@ -225,7 +243,7 @@ private:
     static bool WaitRIRB(uint32_t* response, int timeout);
 
     // codec discovery
-    static int  FindAFG(int cad);          // locate the audio function group node (satoru)
+    static int  FindAFG(int cad);          // locate the audio function group node
 
     // stream setup
     static uint16_t EncodeFormat(uint32_t sample_rate, uint8_t bits, uint8_t channels);

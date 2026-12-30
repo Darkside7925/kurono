@@ -6,18 +6,8 @@
 #include "../proc/scheduler.h"
 #include "../proc/smp.h"
 
-// kurono.taskmem=1, see taskmem.h. three side tables, all mutated only with
-// the kernel heap lock held (the heap hooks run inside it, the rest go through
-// KernelHeap::LockedCall), so the counters need no atomics of their own:
-//   recs  - owner records (pid or app), name, live heap bytes / blocks, frames
-//   keys  - open-addressed key -> record index (key = pid or APP_KEY|app)
-//   tags  - open-addressed payload address -> record index, one per tagged
-//           live block. linear probing with backward-shift deletion, so there
-//           are no tombstones and a lookup is bounded by the longest probe
-//           any entry needed (normally a handful of slots).
-// an untagged block is charged to "kernel": the free of a block that has no
-// tag subtracts from kernel_bytes, so kernel_bytes stays the sum of the live
-// untagged blocks (the enable-time baseline covers the ones from before). (satoru)
+// kurono.taskmem=1 keeps three side tables under the heap lock, so no atomics are
+// needed. records hold owner, name, bytes and frames, keys map pid or app, and tags map payload.
 
 namespace TaskMem {
 
@@ -27,15 +17,15 @@ namespace {
 
 bool g_req = false;
 bool g_bench = false;
-uint32_t g_bench_rec = 0;                       // boot microbenchmark: owner of every alloc (satoru)
+uint32_t g_bench_rec = 0;                       // boot microbenchmark: owner of every alloc
 
-constexpr uint32_t REC_CAP   = 4096;            // owner records (index 0 = kernel) (satoru)
-constexpr uint32_t KEY_CAP   = 8192;            // key map slots, 2x records (satoru)
-constexpr uint32_t PROBE_MAX = 32;              // insert probe bound before falling back to kernel (satoru)
+constexpr uint32_t REC_CAP   = 4096;            // owner records (index 0 = kernel)
+constexpr uint32_t KEY_CAP   = 8192;            // key map slots, 2x records
+constexpr uint32_t PROBE_MAX = 32;              // insert probe bound before falling back to kernel
 constexpr uint32_t CPU_CAP   = SMP_MAX_CPUS;
 
 struct Rec {
-    uint32_t key;          // 0 = free slot (satoru)
+    uint32_t key;          // 0 = free slot
     uint32_t pid;
     char     name[24];
     uint64_t heap_bytes;
@@ -45,37 +35,37 @@ struct Rec {
 };
 
 Rec*      g_rec = nullptr;
-uint32_t  g_rec_used = 1;                       // slots ever handed out incl. 0 (satoru)
-uint64_t* g_keys = nullptr;                     // (key << 16) | rec, 0 = empty (satoru)
+uint32_t  g_rec_used = 1;                       // slots ever handed out incl. 0
+uint64_t* g_keys = nullptr;                     // (key << 16) | rec, 0 = empty
 
-uint64_t* g_tag = nullptr;                      // ((payload >> 4) << 16) | rec, 0 = empty (satoru)
+uint64_t* g_tag = nullptr;                      // ((payload >> 4) << 16) | rec, 0 = empty
 uint64_t  g_tag_cap = 0, g_tag_mask = 0;
 uint32_t  g_tag_shift = 0;
 uint64_t  g_tag_live = 0;
-uint32_t  g_tag_dist = 0;                       // longest displacement of any live entry (satoru)
+uint32_t  g_tag_dist = 0;                       // longest displacement of any live entry
 uint64_t  g_tag_max_cap = 0;
 
 uint64_t  g_heap_live = 0, g_kernel_bytes = 0, g_kernel_frames = 0;
 uint64_t  g_overflow = 0, g_stale = 0, g_sweeps = 0, g_grow_fail = 0;
-uint64_t  g_grow_retry_at = 0;                  // after a failed grow, wait for more live tags (satoru)
-uint32_t  g_gen = 1;                            // bumped when records are recycled (satoru)
+uint64_t  g_grow_retry_at = 0;                  // after a failed grow, wait for more live tags
+uint32_t  g_gen = 1;                            // bumped when records are recycled
 
-// per-cpu: last resolved owner, interrupt mark, app scope (satoru)
+// per-cpu: last resolved owner, interrupt mark, app scope
 uint32_t  g_cache_key[CPU_CAP], g_cache_rec[CPU_CAP], g_cache_gen[CPU_CAP];
 volatile uint64_t g_irq_sp[CPU_CAP];
-Process* volatile g_irq_proc[CPU_CAP];          // task interrupted when the mark went up (satoru)
-volatile uint32_t g_scope_key[CPU_CAP], g_scope_pid[CPU_CAP];   // key: APP_KEY|app or the ui task pid (satoru)
-volatile uint32_t g_ui_pid = 0;                 // the gui task (SetUiTask) (satoru)
+Process* volatile g_irq_proc[CPU_CAP];          // task interrupted when the mark went up
+volatile uint32_t g_scope_key[CPU_CAP], g_scope_pid[CPU_CAP];   // key: APP_KEY|app or the ui task pid
+volatile uint32_t g_ui_pid = 0;                 // the gui task (SetUiTask)
 char              g_ui_name[24];
 
-// pmm blocks charged with ChargeFrames (few, long lived) (satoru)
+// pmm blocks charged with ChargeFrames (few, long lived)
 constexpr int FR_CAP = 64;
 struct FrameCharge { uint64_t block; uint64_t bytes; uint32_t rec; };
 FrameCharge g_fr[FR_CAP];
 
-// window id -> app (satoru)
+// window id -> app
 constexpr int WIN_CAP = 128;
-volatile uint64_t g_win[WIN_CAP];               // (id << 8) | app, 0 = empty (satoru)
+volatile uint64_t g_win[WIN_CAP];               // (id << 8) | app, 0 = empty
 
 const char* const k_app_names[APP_COUNT] = {
     "-", "Terminal", "Files", "Text Editor", "Settings", "Task Manager",
@@ -87,7 +77,7 @@ inline uint32_t hash_tag(uint64_t k) {
     return (uint32_t)((k * 0x9E3779B97F4A7C15ull) >> g_tag_shift);
 }
 inline uint32_t hash_key(uint32_t k) {
-    return (uint32_t)(((uint64_t)k * 0x9E3779B97F4A7C15ull) >> 51) & (KEY_CAP - 1);   // 13 bits (satoru)
+    return (uint32_t)(((uint64_t)k * 0x9E3779B97F4A7C15ull) >> 51) & (KEY_CAP - 1);   // 13 bits
 }
 
 void copy_name(char* dst, const char* src) {
@@ -96,7 +86,7 @@ void copy_name(char* dst, const char* src) {
     dst[i] = 0;
 }
 
-// key map (satoru)
+// key map
 uint32_t key_find(uint32_t key) {
     uint32_t h = hash_key(key);
     for (uint32_t i = 0; i < KEY_CAP; i++) {
@@ -115,7 +105,7 @@ void key_put(uint32_t key, uint32_t rec) {
 }
 
 // recycle records that hold nothing; their tasks get a fresh record if they
-// allocate again. the key map is rebuilt and every cpu cache invalidated. (satoru)
+// allocate again. the key map is rebuilt and every cpu cache invalidated.
 void sweep() {
     g_sweeps++;
     for (uint32_t i = 1; i < g_rec_used; i++) {
@@ -135,7 +125,7 @@ uint32_t rec_new(uint32_t key, uint32_t pid, const char* name) {
             for (uint32_t i = 1; i < REC_CAP; i++) if (!g_rec[i].key) { idx = i; break; }
             if (!idx && pass == 0) sweep();
         }
-        if (!idx) return 0;   // every record holds memory: charge to kernel (satoru)
+        if (!idx) return 0;   // every record holds memory: charge to kernel
     }
     Rec& r = g_rec[idx];
     r.key = key; r.pid = pid; copy_name(r.name, name);
@@ -144,10 +134,10 @@ uint32_t rec_new(uint32_t key, uint32_t pid, const char* name) {
     return idx;
 }
 
-// owner of an allocation made right now on `cpu` (heap lock held) (satoru)
+// owner of an allocation made right now on `cpu` (heap lock held)
 inline Process* current_on(uint32_t cpu) {
     if (cpu != 0) { PerCpu* pc = SMP::ByIndex(cpu); return pc ? pc->current : nullptr; }
-    return Scheduler::current_process;   // same rule as Scheduler::GetCurrentProcess (satoru)
+    return Scheduler::current_process;   // same rule as Scheduler::GetCurrentProcess
 }
 
 uint32_t resolve(uint32_t cpu) {
@@ -158,7 +148,7 @@ uint32_t resolve(uint32_t cpu) {
     if (isp && p == g_irq_proc[cpu]) {
         // interrupt work: still the interrupted task and still on the stack
         // below its interrupt frame. a handler that switched tasks leaves the
-        // mark up, but the next task differs (or sits on another stack). (satoru)
+        // mark up, but the next task differs (or sits on another stack).
         uint64_t sp; __asm__ __volatile__("mov %%rsp, %0" : "=r"(sp));
         if (sp < isp && isp - sp < 128 * 1024) return 0;
     }
@@ -178,10 +168,10 @@ uint32_t resolve(uint32_t cpu) {
     return rec;
 }
 
-// tag table (satoru)
+// tag table
 // 0 = no room within `limit` slots, 1 = new entry, 2 = replaced a stale entry
 // for the same address (a block that left the heap without a free hook; its
-// old owner keeps those bytes, counted in g_stale) (satoru)
+// old owner keeps those bytes, counted in g_stale)
 int tag_insert_raw(uint64_t* tab, uint64_t mask, uint64_t k, uint32_t rec, uint32_t limit, uint32_t* dist) {
     uint32_t h = (uint32_t)((k * 0x9E3779B97F4A7C15ull) >> g_tag_shift);
     for (uint32_t i = 0; i < limit; i++) {
@@ -198,14 +188,14 @@ int tag_insert_raw(uint64_t* tab, uint64_t mask, uint64_t k, uint32_t rec, uint3
 }
 
 // double the table (heap lock held; pmm under the heap lock is the existing
-// order, see heap_grow). a failed allocation just leaves the table as it is. (satoru)
+// order, see heap_grow). a failed allocation just leaves the table as it is.
 void tag_grow() {
     uint64_t ncap = g_tag_cap * 2;
     if (ncap > g_tag_max_cap) return;
     // set the retry point first: a failing pmm allocation logs, and the log
-    // path can re-enter the heap (and this hook) on the same cpu (satoru)
+    // path can re-enter the heap (and this hook) on the same cpu
     g_grow_retry_at = g_tag_live + g_tag_cap / 8;
-    uint64_t* nt = (uint64_t*)PMM::AllocBytes((size_t)(ncap * 8));   // zeroed by AllocContiguous (satoru)
+    uint64_t* nt = (uint64_t*)PMM::AllocBytes((size_t)(ncap * 8));   // zeroed by AllocContiguous
     if (!nt) { g_grow_fail++; return; }
     g_grow_retry_at = 0;
     uint32_t oshift = g_tag_shift;
@@ -220,7 +210,7 @@ void tag_grow() {
     PMM::FreeBytes(old, (size_t)obytes);
 }
 
-// remove the entry for k; returns its record + 1, or 0 when untagged (satoru)
+// remove the entry for k; returns its record + 1, or 0 when untagged
 uint32_t tag_take(uint64_t k) {
     uint32_t h = hash_tag(k);
     uint64_t pos = 0; bool found = false;
@@ -234,7 +224,7 @@ uint32_t tag_take(uint64_t k) {
     uint32_t rec = (uint32_t)(g_tag[pos] & 0xFFFF);
     // backward-shift deletion: pull later entries of the cluster into the hole
     // when the hole lies between their home slot and where they sit. an entry
-    // only ever moves toward its home, so g_tag_dist stays a valid bound. (satoru)
+    // only ever moves toward its home, so g_tag_dist stays a valid bound.
     uint64_t i = pos, j = pos;
     for (;;) {
         j = (j + 1) & g_tag_mask;
@@ -251,7 +241,7 @@ uint32_t tag_take(uint64_t k) {
     return rec + 1;
 }
 
-// locked bodies for LockedCall (satoru)
+// locked bodies for LockedCall
 struct SnapArgs { Row* out; int max; int n; Totals* t; };
 void snap_body(void* a) {
     SnapArgs* s = (SnapArgs*)a;
@@ -285,7 +275,7 @@ void frame_body(void* a) {
             if (rec) g_rec[rec].frame_bytes += f->bytes; else g_kernel_frames += f->bytes;
             return;
         }
-        return;   // table full: this block is not tracked at all (satoru)
+        return;   // table full: this block is not tracked at all
     }
     for (int i = 0; i < FR_CAP; i++) {
         if (g_fr[i].block != f->block) continue;
@@ -300,8 +290,8 @@ void frame_body(void* a) {
 struct EnableArgs { bool ok; };
 void enable_body(void* a) {
     // baseline: everything live now is kernel's; from here on every alloc and
-    // free goes through the hooks, so the counters stay exact. (satoru)
-    uint64_t used = KernelHeap::GetUsed();   // the heap guard nests on this cpu (satoru)
+    // free goes through the hooks, so the counters stay exact.
+    uint64_t used = KernelHeap::GetUsed();   // the heap guard nests on this cpu
     g_heap_live = used; g_kernel_bytes = used;
     g_on = true;
     ((EnableArgs*)a)->ok = true;
@@ -335,7 +325,7 @@ uint32_t g_log_s = 0;
     }
 }
 
-}  // namespace (satoru)
+}  // namespace
 
 void Request() { g_req = true; }
 void RequestBench() { g_bench = true; }
@@ -346,7 +336,7 @@ inline uint64_t rdtsc_now() { uint32_t lo, hi; __asm__ __volatile__("lfence; rdt
 // kurono.taskmem.bench=1: alloc/free cost with accounting off vs on, at boot
 // (one cpu, no scheduler). two patterns: a tight alloc+free pair, and 4096
 // live blocks allocated then freed in a scrambled order (the tag table holds
-// them all). sizes cycle 24..4 kb. cycles per alloc+free, best of 5. (satoru)
+// them all). sizes cycle 24..4 kb. cycles per alloc+free, best of 5.
 void bench_run(const char* tag) {
     static void* live[4096];
     static const uint32_t sizes[8] = {24, 48, 100, 256, 512, 1000, 2048, 4096};
@@ -369,18 +359,18 @@ void bench_run(const char* tag) {
     log_u(best_batch / 4096);
     SerialLogger::Log("\r\n");
 }
-}  // namespace (satoru)
+}  // namespace
 
 void Init() {
     if (!g_req || g_on) return;
     uint64_t ram = PMM::GetTotalMemory();
     uint64_t heap = KernelHeap::GetTotal();
     // start at ~1 tag slot per 2 kb of heap arena (128 k slots minimum, 1 mb),
-    // grow by doubling when half full, up to ram / 64 of table. (satoru)
+    // grow by doubling when half full, up to ram / 64 of table.
     uint64_t cap = 1ull << 17;
     while (cap < heap / 2048 && cap < (1ull << 22)) cap <<= 1;
     // cap the table at ram / 256 and 8 m slots (64 mb): a rehash runs under the
-    // heap lock with interrupts off, so it must stay a few ms at most (satoru)
+    // heap lock with interrupts off, so it must stay a few ms at most
     g_tag_max_cap = 1ull << 17;
     while (g_tag_max_cap * 8 * 2 <= ram / 256 && g_tag_max_cap < (1ull << 23)) g_tag_max_cap <<= 1;
     if (cap > g_tag_max_cap) cap = g_tag_max_cap;
@@ -469,14 +459,14 @@ uint64_t IrqEnter(const void* frame, uint32_t* cpu_out) {
     uint32_t c = cur_cpu();
     *cpu_out = c;
     uint64_t prev = g_irq_sp[c];
-    if (!prev) {   // nested: keep the outer (higher) frame (satoru)
+    if (!prev) {   // nested: keep the outer (higher) frame
         g_irq_proc[c] = current_on(c);
         g_irq_sp[c] = (uint64_t)(uintptr_t)frame;
     }
     return prev;
 }
 void IrqLeave(uint32_t cpu, uint64_t prev) {
-    // the cpu the mark went up on, even if the handler resumed elsewhere (satoru)
+    // the cpu the mark went up on, even if the handler resumed elsewhere
     if (cpu < CPU_CAP) g_irq_sp[cpu] = prev;
 }
 
@@ -492,7 +482,7 @@ void UnchargeFrames(const void* block) {
 }
 
 namespace {
-// set a per-cpu charge key for the calling task; returns false when off (satoru)
+// set a per-cpu charge key for the calling task; returns false when off
 bool scope_push(uint32_t key, uint32_t* cpu, uint32_t* prev_key, uint32_t* prev_pid) {
     uint32_t pid = cur_pid();
     if (!pid) return false;
@@ -502,7 +492,7 @@ bool scope_push(uint32_t key, uint32_t* cpu, uint32_t* prev_key, uint32_t* prev_
     g_scope_key[*cpu] = key;
     return true;
 }
-}  // namespace (satoru)
+}  // namespace
 
 AppScope::AppScope(uint32_t app) : cpu(0), prev_app(0), prev_pid(0), armed(false) {
     if (!g_on || app == APP_NONE || app >= APP_COUNT) return;
@@ -512,7 +502,7 @@ AppScope::~AppScope() {
     if (!armed) return;
     // restore on the cpu the scope was set on. a task that migrated mid-scope
     // (kernel tasks are pinned, so this is belt and braces) leaves a scope whose
-    // pid check fails for everyone else on that cpu. (satoru)
+    // pid check fails for everyone else on that cpu.
     g_scope_key[cpu] = prev_app;
     g_scope_pid[cpu] = prev_pid;
 }
@@ -551,7 +541,7 @@ void BindWindow(int window_id) {
         int s = (h + i) & (WIN_CAP - 1);
         if (g_win[s] == 0) { g_win[s] = v; return; }
     }
-    g_win[h] = v;   // full of stale ids: take the home slot (satoru)
+    g_win[h] = v;   // full of stale ids: take the home slot
 }
 void UnbindWindow(int window_id) {
     if (!g_on || window_id <= 0) return;
@@ -613,7 +603,7 @@ void GetTotals(Totals* t) {
 
 void LogTop(const char* why) {
     if (!g_on) return;
-    static volatile uint32_t s_busy = 0;   // the report buffers are static: one report at a time (satoru)
+    static volatile uint32_t s_busy = 0;   // the report buffers are static: one report at a time
     if (__atomic_exchange_n(&s_busy, 1u, __ATOMIC_ACQUIRE)) return;
     static Row rows[1024];
     Totals t{};
@@ -630,7 +620,7 @@ void LogTop(const char* why) {
     SerialLogger::Log(" stale="); log_u(t.stale);
     SerialLogger::Log(" sweeps="); log_u(t.sweeps);
     SerialLogger::Log("\r\n");
-    // top 16 by bytes (satoru)
+    // top 16 by bytes
     static bool used[1024];
     for (int i = 0; i < 1024; i++) used[i] = false;
     for (int k = 0; k < 16; k++) {
@@ -662,6 +652,6 @@ void StartPeriodicLog(uint32_t secs) {
     Scheduler::SpawnKernelProcess("taskmem", periodic_entry, PRIO_LOW, 64, 256);
 }
 
-}  // namespace TaskMem (satoru)
+}  // namespace TaskMem
 
-// end (satoru)
+// end of file.

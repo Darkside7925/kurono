@@ -5,11 +5,11 @@
 
 // see kvdso.h. the field offsets in VdsoTime MUST match the hand-assembled
 // userspace reader stubs in ld_kurono.cpp build_vdso (seq@0, mono_sec@8,
-// mono_nsec@16, real_sec@24, real_nsec@32). do not reorder. (satoru)
+// mono_nsec@16, real_sec@24, real_nsec@32). do not reorder.
 namespace KernelVdso {
 namespace {
     struct VdsoTime {
-        volatile uint32_t seq;        // +0  seqlock: odd = mid-update (satoru)
+        volatile uint32_t seq;        // +0  seqlock: odd = mid-update
         uint32_t          pad;        // +4
         volatile uint64_t mono_sec;   // +8
         volatile uint64_t mono_nsec;  // +16
@@ -31,10 +31,10 @@ void Init() {
     // g_page keeps the direct-map pointer the clock writes go through; g_phys
     // must be the frame number even when AllocBytes returns a direct-map
     // address, or RetainFrame ignores it and the first process teardown frees
-    // the global clock page while Tick keeps writing into whoever reuses it. (satoru)
+    // the global clock page while Tick keeps writing into whoever reuses it.
     g_phys = PMM::VirtToPhys(pg);
     g_page = (VdsoTime*)pg;
-    PMM::RetainFrame(g_phys);   // one permanent extra reference: process teardown must never free it (satoru)
+    PMM::RetainFrame(g_phys);   // one permanent extra reference: process teardown must never free it
     Tick();
 }
 
@@ -43,7 +43,7 @@ void Tick() {
     // monotonic ms from the tsc-based clock (no port io -> irq-safe). realtime =
     // the whole-second base (rtc epoch + ntp) plus the monotonic uptime; sub-ms
     // precision is not needed for firefox's deadline polls (coarse, like linux
-    // CLOCK_*_COARSE). (satoru)
+    // CLOCK_*_COARSE).
     uint64_t ms      = Timer::GetRealMs64();
     uint64_t mono_s  = ms / 1000ull;
     uint64_t mono_ns = (ms % 1000ull) * 1000000ull;
@@ -52,7 +52,7 @@ void Tick() {
     // seqlock write: bump odd, publish data, bump even. volatile fields + x86
     // TSO keep store order; the release fences are compiler barriers here. a
     // userspace reader that samples an odd seq (or a changed seq across the
-    // read) retries. (satoru)
+    // read) retries.
     uint32_t s = g_page->seq;
     g_page->seq = s + 1;                              // odd
     __atomic_thread_fence(__ATOMIC_RELEASE);
@@ -66,4 +66,4 @@ void Tick() {
 
 }  // namespace KernelVdso
 
-// end (satoru)
+// end of file.

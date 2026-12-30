@@ -34,7 +34,7 @@ namespace {
 
     // datapath fast-gate: true only when some chain has a rule or a non-ACCEPT
     // policy. the packet paths read this once per packet and skip Evaluate
-    // while it is false, so an unconfigured firewall costs one load. (satoru)
+    // while it is false, so an unconfigured firewall costs one load.
     bool g_engaged = false;
 
     void recompute_engaged() {
@@ -140,8 +140,8 @@ Action Evaluate(Hook h,
 {
     if (h >= HOOK_COUNT) return NF_ACCEPT;
     Chain& c = g_chains[h];
-    // Periodically resort rules by hit count so the most-frequent matches
-    // are checked first - turns the hot path into an O(1) lookup.
+    // Periodically resort rules by hit count so the most frequent matches are checked first.
+    // This shortens the average scan. It does not make the lookup O(1).
     if (((++g_eval_count[h]) & 0x7FF) == 0 && c.rule_count > 1) {
         resort_chain(c);
     }

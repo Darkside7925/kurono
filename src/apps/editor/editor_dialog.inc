@@ -1,5 +1,5 @@
 // editor_dialog.inc: the modal open, save as, folder, go to line, help and unsaved change
-// prompts. included by text_editor.cpp only. (satoru)
+// prompts. included by text_editor.cpp only.
 
 void TextEditorApp::InputSet(EdInput* in, const char* s) {
     scpy(in->text, s ? s : "", (int)sizeof(in->text));
@@ -9,21 +9,35 @@ void TextEditorApp::InputSet(EdInput* in, const char* s) {
 
 bool TextEditorApp::InputKey(EdInput* in, const kui::Event& e) {
     int key = e.key;
-    if (key == kui::K_LEFT) { if (in->cursor > 0) in->cursor--; return true; }
-    if (key == kui::K_RIGHT) { if (in->cursor < in->len) in->cursor++; return true; }
+    if (key == kui::K_LEFT) { if (in->cursor > 0) in->cursor--; while (in->cursor > 0 && ((unsigned char)in->text[in->cursor] & 0xC0) == 0x80) in->cursor--; return true; }
+    if (key == kui::K_RIGHT) { if (in->cursor < in->len) in->cursor++; while (in->cursor < in->len && ((unsigned char)in->text[in->cursor] & 0xC0) == 0x80) in->cursor++; return true; }
     if (key == kui::K_HOME) { in->cursor = 0; return true; }
     if (key == kui::K_END) { in->cursor = in->len; return true; }
     if (key == kui::K_BS || key == kui::K_DEL_ASCII) {
         if (in->cursor > 0) {
-            memmove(in->text + in->cursor - 1, in->text + in->cursor, (size_t)(in->len - in->cursor + 1));
-            in->cursor--; in->len--;
+            int k = 1;   // a whole character
+            while (k < in->cursor && ((unsigned char)in->text[in->cursor - k] & 0xC0) == 0x80) k++;
+            memmove(in->text + in->cursor - k, in->text + in->cursor, (size_t)(in->len - in->cursor + 1));
+            in->cursor -= k; in->len -= k;
         }
         return true;
     }
     if (key == kui::K_DEL) {
         if (in->cursor < in->len) {
-            memmove(in->text + in->cursor, in->text + in->cursor + 1, (size_t)(in->len - in->cursor));
-            in->len--;
+            int k = 1;
+            while (in->cursor + k < in->len && ((unsigned char)in->text[in->cursor + k] & 0xC0) == 0x80) k++;
+            memmove(in->text + in->cursor, in->text + in->cursor + k, (size_t)(in->len - in->cursor - k + 1));
+            in->len -= k;
+        }
+        return true;
+    }
+    // ctrl+c/x/v in the find bar and the dialog fields
+    if (const int a = FieldClip::Action(key, (e.mods & kui::M_CTRL) != 0, (e.mods & kui::M_SHIFT) != 0, kui::K_INS)) {
+        if (a != FieldClip::PASTE) kui::Clipboard::SetText(in->text);
+        if (a == FieldClip::CUT) { in->len = 0; in->cursor = 0; in->text[0] = 0; }
+        if (a == FieldClip::PASTE) {
+            in->len = FieldClip::Append(in->text, (int)sizeof(in->text), in->len, kui::Clipboard::GetText());
+            in->cursor = in->len;
         }
         return true;
     }
@@ -44,15 +58,20 @@ bool TextEditorApp::InputKey(EdInput* in, const kui::Event& e) {
 }
 
 bool TextEditorApp::InputClick(EdInput* in, int x, int y, int w) {
-    (void)y; (void)w;
-    int cx = 0;
-    for (int i = 0; i < in->len; i++) {
-        char t[2] = { in->text[i], 0 };
-        int cw = UiWidth(t);
-        if (x < cx + cw / 2) { in->cursor = i; return true; }
-        cx += cw;
+    (void)y;
+    char pre[ED_PATH_MAX];
+    auto width = [&](int n) { for (int i = 0; i < n; i++) pre[i] = in->text[i]; pre[n] = 0; return UiWidth(pre); };
+    const int over = 20 + width(in->cursor) - w;   // a long path is drawn moved to the left
+    if (over > 0) x += over;
+    int at = 0, left = 0;
+    while (at < in->len) {
+        int nx = at + 1;
+        while (nx < in->len && ((unsigned char)in->text[nx] & 0xC0) == 0x80) nx++;
+        const int r = width(nx);
+        if (x * 2 < left + r) break;
+        at = nx; left = r;
     }
-    in->cursor = in->len;
+    in->cursor = at;
     return true;
 }
 
@@ -64,6 +83,7 @@ void TextEditorApp::OpenDialog(int kind, int target, int action) {
     dlg_sel = -1;
     dlg_scroll = 0;
     dlg_msg[0] = 0;
+    over_ok[0] = 0;
     menu_open = -1;
     if (kind == ED_DLG_OPEN || kind == ED_DLG_SAVEAS) {
         ed::Doc* d = (target >= 0 && target < ntabs) ? &docs[target] : D();
@@ -102,16 +122,28 @@ void TextEditorApp::CloseDialog() {
 void TextEditorApp::DialogLoadDir(const char* dir) {
     char p[ED_PATH_MAX];
     scpy(p, dir && dir[0] ? dir : "/home/user", ED_PATH_MAX);
-    int n = kui::Fs::ListDir(p, dlg_entries, ED_DLG_ENTRIES);
+    int n = kui::Fs::ListDir(p, dlg_entries, ED_DLG_ENTRIES - 1);
     if (n < 0) {
         scpy(dlg_msg, "Cannot open this folder", sizeof(dlg_msg));
         n = 0;
     }
     sort_entries(dlg_entries, n);
+    if (!seq(p, "/") && !(n > 0 && seq(dlg_entries[0].name, ".."))) {   // the way up
+        for (int i = n; i > 0; i--) dlg_entries[i] = dlg_entries[i - 1];
+        memset(&dlg_entries[0], 0, sizeof(dlg_entries[0]));
+        scpy(dlg_entries[0].name, "..", sizeof(dlg_entries[0].name));
+        dlg_entries[0].dir = true;
+        n++;
+    }
     dlg_count = n;
     scpy(dlg_dir, p, ED_PATH_MAX);
     dlg_sel = -1;
     dlg_scroll = 0;
+}
+
+void TextEditorApp::DialogEntryPath(int idx, char* out) {
+    if (seq(dlg_entries[idx].name, "..")) path_parent(dlg_dir, out, ED_PATH_MAX);
+    else path_join(dlg_dir, dlg_entries[idx].name, out, ED_PATH_MAX);
 }
 
 void TextEditorApp::LayoutDialog(int content_w, int content_h) {
@@ -169,7 +201,7 @@ void TextEditorApp::DrawInput(kui::Canvas& c, EdInput* in, int x, int y, int w, 
     int shift = 0;
     if (10 + curx > w - 10) shift = 10 + curx - (w - 10);
     c.PushClip(x + 2, y + 2, w - 4, h - 4);
-    int ty = y + (h - (int)px_ui) / 2 - 2;
+    int ty = UiTop(y, h);
     if (ty < y + 2) ty = y + 2;
     UiText(c, x + 10 - shift, ty, in->text, col.text);
     if (active_field) {
@@ -186,7 +218,7 @@ void TextEditorApp::Button(kui::Canvas& c, int x, int y, int w, int h, const cha
     if (!primary) c.RoundOutline(x, y, w, h, 7, col.line, 255);
     int tw = UiWidth(label);
     uint32_t tc = primary ? col.button_text : col.text;
-    UiText(c, x + (w - tw) / 2, y + (h - (int)px_ui) / 2 - 2, label, tc);
+    UiText(c, x + (w - tw) / 2, UiTop(y, h), label, tc);
 }
 
 void TextEditorApp::DialogDraw(kui::Canvas& c) {
@@ -212,7 +244,7 @@ void TextEditorApp::DialogDraw(kui::Canvas& c) {
         else sapp(msg, "Untitled", sizeof(msg));
         sapp(msg, "?", sizeof(msg));
         UiText(c, dl.x + 20, dl.y + 54, msg, col.text);
-        UiText(c, dl.x + 20, dl.y + 82, "Your changes will be lost if you don't save them.", col.text2);
+        UiText(c, dl.x + 20, dl.y + 82, dlg_msg[0] ? dlg_msg : "Your changes will be lost if you don't save them.", dlg_msg[0] ? col.err : col.text2);
         bool h0 = In(dl.btn_x[0], dl.btn_y[0], dl.btn_w[0], dl.btn_h, mx, my);
         bool h1 = In(dl.btn_x[1], dl.btn_y[1], dl.btn_w[1], dl.btn_h, mx, my);
         bool h2 = In(dl.btn_x[2], dl.btn_y[2], dl.btn_w[2], dl.btn_h, mx, my);
@@ -224,7 +256,14 @@ void TextEditorApp::DialogDraw(kui::Canvas& c) {
     if (dlg == ED_DLG_HELP) {
         int y = dl.y + 54;
         for (int i = 0; kShortcutHelp[i] && y < dl.y + dl.h - 60; i++) {
-            UiText(c, dl.x + 24, y, kShortcutHelp[i], i == 0 ? col.text : col.text2);
+            char keys[40];   // two columns, the letters are not all as wide as a space
+            int k = 0;
+            const char* line = kShortcutHelp[i];
+            while (line[k] && !(line[k] == ' ' && line[k + 1] == ' ') && k < 39) { keys[k] = line[k]; k++; }
+            keys[k] = 0;
+            while (line[k] == ' ') k++;
+            UiText(c, dl.x + 24, y, keys, col.text);
+            UiText(c, dl.x + 24 + UiWidth("Ctrl+Shift+Tab") + 28, y, line + k, col.text2);
             y += (int)(px_ui + 10);
         }
         bool h0 = In(dl.btn_x[0], dl.btn_y[0], dl.btn_w[0], dl.btn_h, mx, my);
@@ -267,12 +306,12 @@ void TextEditorApp::DialogDraw(kui::Canvas& c) {
             char nm[96];
             scpy(nm, e->name, sizeof(nm));
             if (e->dir) sapp(nm, "/", sizeof(nm));
-            UiTextFit(c, ix + 22, ry + (row_h - (int)px_ui) / 2 - 2, nm,
+            UiTextFit(c, ix + 22, UiTop(ry, row_h), nm,
                       e->dir ? col.text : col.text2, dl.list_w - (ix - dl.list_x) - 30);
         }
         c.PopClip();
     }
-    if (dlg_msg[0]) UiTextFit(c, dl.x + 20, dl.y + dl.h - (int)px_ui - 44, dlg_msg, col.err, dl.w - 240);
+    if (dlg_msg[0]) UiTextFit(c, dl.x + 20, UiTop(dl.btn_y[0], dl.btn_h), dlg_msg, col.err, dl.w - 240);
     const char* ok = (dlg == ED_DLG_SAVEAS) ? "Save" : (dlg == ED_DLG_FOLDER ? "Open Folder" : "Open");
     bool h0 = In(dl.btn_x[0], dl.btn_y[0], dl.btn_w[0], dl.btn_h, mx, my);
     bool h1 = In(dl.btn_x[1], dl.btn_y[1], dl.btn_w[1], dl.btn_h, mx, my);
@@ -281,7 +320,18 @@ void TextEditorApp::DialogDraw(kui::Canvas& c) {
 }
 
 void TextEditorApp::DialogCancel() {
+    for (int i = 0; i < ED_MAX_TABS; i++) { if (dropped[i] && i < ntabs) docs[i].modified = true; dropped[i] = false; }
     CloseDialog();
+}
+
+// when the window closes the document has to count as done, else the same question came back for ever
+void TextEditorApp::DialogDiscard(kui::Window& w) {
+    dlg = ED_DLG_NONE;
+    if (dlg_action == ED_ACT_CLOSE_WINDOW && dlg_target >= 0 && dlg_target < ntabs) {
+        docs[dlg_target].modified = false;
+        dropped[dlg_target] = true;
+    }
+    AfterSaveAction(w);
 }
 
 void TextEditorApp::DialogAccept(kui::Window& w) {
@@ -328,7 +378,7 @@ void TextEditorApp::DialogAccept(kui::Window& w) {
         trim_tail(path);
         if (dlg_sel >= 0 && dlg_sel < dlg_count) {
             char selp[ED_PATH_MAX];
-            path_join(dlg_dir, dlg_entries[dlg_sel].name, selp, ED_PATH_MAX);
+            DialogEntryPath(dlg_sel, selp);
             if (!path[0] || seq(path, selp)) scpy(path, selp, ED_PATH_MAX);
         }
         if (!path[0]) { scpy(dlg_msg, "Enter a path", sizeof(dlg_msg)); return; }
@@ -344,9 +394,11 @@ void TextEditorApp::DialogAccept(kui::Window& w) {
             ed::Doc* d = D();
             bool blank = !d->named && !d->modified && ed::edx_len(d) == 0;
             if (blank) {
-                if (!LoadInto(active, path)) { scpy(dlg_msg, "Cannot read this file", sizeof(dlg_msg)); return; }
-            } else {
-                AddDoc(path);
+                if (!LoadInto(active, path)) { scpy(dlg_msg, load_err, sizeof(dlg_msg)); return; }
+            } else if (FindDocByPath(path) >= 0) {
+                active = FindDocByPath(path);
+            } else if (!AddDoc(path)) {
+                scpy(dlg_msg, load_err, sizeof(dlg_msg)); return;
             }
             char dir[ED_PATH_MAX];
             dir_name(path, dir, ED_PATH_MAX);
@@ -357,12 +409,22 @@ void TextEditorApp::DialogAccept(kui::Window& w) {
         }
         if (dlg == ED_DLG_SAVEAS) {
             if (kui::Fs::IsDir(path)) {
+                // a folder opens. it was saved into at once, under a name nobody chose
+                ed::Doc* t = Dn(dlg_target);
                 char p[ED_PATH_MAX];
-                path_join(path, "untitled.txt", p, ED_PATH_MAX);
-                scpy(path, p, ED_PATH_MAX);
+                DialogLoadDir(path);
+                path_join(path, t && t->named ? base_name(t->path) : "untitled.txt", p, ED_PATH_MAX);
+                InputSet(&dlg_input, p);
+                return;
             }
             int act = dlg_action;
             int target = dlg_target;
+            ed::Doc* td = Dn(target);
+            if (kui::Fs::Exists(path) && !(td && td->named && seq(td->path, path)) && !seq(over_ok, path)) {
+                scpy(over_ok, path, ED_PATH_MAX);
+                scpy(dlg_msg, "This file exists. Save again to replace it.", sizeof(dlg_msg));
+                return;
+            }
             if (!SaveDocContent(target, path)) { scpy(dlg_msg, "Save failed", sizeof(dlg_msg)); return; }
             CloseDialog();
             dlg_action = act;
@@ -386,10 +448,7 @@ bool TextEditorApp::DialogClick(kui::Window& w, int x, int y, int clicks) {
     if (dlg == ED_DLG_UNSAVED) {
         if (In(dl.btn_x[0], dl.btn_y[0], dl.btn_w[0], dl.btn_h, x, y)) { DialogAccept(w); return true; }
         if (In(dl.btn_x[1], dl.btn_y[1], dl.btn_w[1], dl.btn_h, x, y)) {
-            int act = dlg_action, target = dlg_target;
-            dlg_action = act; dlg_target = target;
-            dlg = ED_DLG_NONE;
-            AfterSaveAction(w);
+            DialogDiscard(w);
             return true;
         }
         if (In(dl.btn_x[2], dl.btn_y[2], dl.btn_w[2], dl.btn_h, x, y)) { DialogCancel(); return true; }
@@ -413,7 +472,7 @@ bool TextEditorApp::DialogClick(kui::Window& w, int x, int y, int clicks) {
             dlg_field = 1;
             dlg_sel = idx;
             char p[ED_PATH_MAX];
-            path_join(dlg_dir, dlg_entries[idx].name, p, ED_PATH_MAX);
+            DialogEntryPath(idx, p);
             InputSet(&dlg_input, p);
             if (clicks >= 2) DialogAccept(w);
         }
@@ -434,10 +493,7 @@ bool TextEditorApp::DialogKey(kui::Window& w, const kui::Event& e, bool* redraw)
         char c = lowerc(e.text[0] ? e.text[0] : (char)key);
         if (c == 's') { DialogAccept(w); return true; }
         if (c == 'd') {
-            int act = dlg_action, target = dlg_target;
-            dlg_action = act; dlg_target = target;
-            dlg = ED_DLG_NONE;
-            AfterSaveAction(w);
+            DialogDiscard(w);
             return true;
         }
         if (c == 'c') { DialogCancel(); return true; }
@@ -468,7 +524,7 @@ bool TextEditorApp::DialogKey(kui::Window& w, const kui::Event& e, bool* redraw)
             if (dlg_sel < 0) dlg_sel = 0; else if (dlg_sel > 0) dlg_sel--;
             if (dlg_sel < dlg_scroll) dlg_scroll = dlg_sel;
             char p[ED_PATH_MAX];
-            path_join(dlg_dir, dlg_entries[dlg_sel].name, p, ED_PATH_MAX);
+            DialogEntryPath(dlg_sel, p);
             InputSet(&dlg_input, p);
             dlg_field = 1;
         }
@@ -481,7 +537,7 @@ bool TextEditorApp::DialogKey(kui::Window& w, const kui::Event& e, bool* redraw)
             if (rows < 1) rows = 1;
             if (dlg_sel >= dlg_scroll + rows) dlg_scroll = dlg_sel - rows + 1;
             char p[ED_PATH_MAX];
-            path_join(dlg_dir, dlg_entries[dlg_sel].name, p, ED_PATH_MAX);
+            DialogEntryPath(dlg_sel, p);
             InputSet(&dlg_input, p);
             dlg_field = 1;
         }
@@ -540,14 +596,67 @@ void TextEditorApp::RequestExit(kui::Window& w) {
     w.Close();
 }
 
+// kos swap: "<active>" then per named document "<index> <cursor> <first line shown> <path>". unsaved
+// text is never carried or dropped here: OnClose asks first, a discarded document comes back from disk.
+static void ed_num(char* o, int& n, int max, int v) { char t[12]; int k = 0; if (v < 0) v = 0; do { t[k++] = (char)('0' + v % 10); v /= 10; } while (v && k < 11); while (k && n < max - 1) o[n++] = t[--k]; }
+static void ed_chr(char* o, int& n, int max, char c) { if (n < max - 1) o[n++] = c; }
+static int ed_int(const char*& p) { int v = 0; while (*p == ' ') p++; while (*p >= '0' && *p <= '9' && v < 100000000) { v = v * 10 + (*p - '0'); p++; } return v; }
+int TextEditorApp::SaveState(char* out, int max) {
+    int n = 0;
+    ed_num(out, n, max, active); ed_chr(out, n, max, '\n');
+    for (int i = 0; i < ntabs && n < max - ED_PATH_MAX - 40; i++) {
+        if (!docs[i].named) continue;
+        ed_num(out, n, max, i); ed_chr(out, n, max, ' ');
+        ed_num(out, n, max, docs[i].cur); ed_chr(out, n, max, ' ');
+        ed_num(out, n, max, docs[i].top); ed_chr(out, n, max, ' ');
+        for (const char* c = docs[i].path; *c; c++) ed_chr(out, n, max, *c);
+        ed_chr(out, n, max, '\n');
+    }
+    return n;
+}
+void TextEditorApp::RestoreState(kui::Window& w, const char* s) {
+    const char* p = s;
+    int want = ed_int(p), show = -1;
+    while (*p == '\n' && p[1]) {
+        p++;
+        int idx = ed_int(p), cur = ed_int(p), top = ed_int(p);
+        if (*p != ' ') break;
+        p++;
+        char path[ED_PATH_MAX];
+        int len = 0;
+        while (*p && *p != '\n' && len < (int)sizeof(path) - 1) path[len++] = *p++;
+        path[len] = 0;
+        if (!len) break;
+        if (LoadFile(path)) {
+            ed::Doc* d = D();
+            int total = ed::edx_len(d);
+            d->cur = d->anchor = cur < total ? cur : total;
+            d->top = top;
+            if (idx == want) show = active;
+        }
+    }
+    if (show >= 0) active = show;
+    SyncTitle(w);
+    w.Invalidate();
+}
+
+bool TextEditorApp::CanLeave(char* why, int max) {
+    for (int i = 0; i < ntabs; i++) if (docs[i].modified) {
+        const char* t = "there is unsaved text in the editor";
+        int n = 0; for (; t[n] && n < max - 1; n++) why[n] = t[n];
+        why[n] = 0;
+        return false;
+    }
+    return true;
+}
 bool TextEditorApp::OnClose(kui::Window& w) {
     for (int i = 0; i < ntabs; i++) {
         if (docs[i].modified) {
             PromptCloseDoc(w, i, true);
-            return false;   // ring 3: keep the window for the prompt; the kernel closes anyway. (satoru)
+            return false;   // ring 3: keep the window for the prompt; the kernel closes anyway.
         }
     }
     return true;
 }
 
-// end (satoru)
+// end of file.

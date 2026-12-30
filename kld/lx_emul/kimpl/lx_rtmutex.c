@@ -3,7 +3,7 @@
 // the container has no PI scheduler; the lock is the same futex mutex the rest
 // of the shim uses, stored in the rt_mutex's own wait_lock word so no side
 // table is needed. i2c transfers never nest, which is the only user here.
-// (satoru)
+//
 
 #include <linux/kernel.h>
 #include <linux/rtmutex.h>
@@ -36,4 +36,4 @@ void rt_mutex_unlock(struct rt_mutex *lock)
     lx_funlock(LX_RTMW(lock));
 }
 
-// end (satoru)
+// end of file.

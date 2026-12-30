@@ -1,0 +1,15 @@
+# drivers the census matrix covers (kld/tools/census_matrix.sh). one per line:
+#   <name>   # note
+# a name must have a DRVDIR_<name> / DRVSRCS_<name> entry in kld/Makefile.
+e1000e      # Intel PRO/1000 PCIe: the net bridge reference, runs on real cards
+iwlwifi     # Intel Wi-Fi (BE200): runs on a real card in the VFIO rig
+drmcirrus   # QEMU cirrus display via DRM
+bochs       # QEMU bochs display via DRM
+i915        # Intel display, register-model only
+i2chid      # I2C-HID touchpad stack
+mt7921e     # MediaTek Wi-Fi: link only
+rtw89       # Realtek Wi-Fi 6: link only
+igb         # Intel 82575/6 + i350 (QEMU has -device igb)
+igc         # Intel i225/i226 (the native igc.cpp covers some of this)
+e1000       # Intel PRO/1000 PCI (QEMU -device e1000)
+r8169       # Realtek RTL8111/8125: the most common PC NIC; QEMU has no model

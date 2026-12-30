@@ -1,20 +1,16 @@
-// usb audio feedback (sync endpoint) math, shared by the kernel driver and the
-// host unit test. usb audio 2.0 5.12.4.2: a full speed sink reports the rate in
-// 10.14 format in 3 bytes as samples per 1 ms frame; a high speed sink reports
-// 16.16 in 4 bytes as samples per 125 us microframe. linux sound/usb/endpoint.c
-// snd_usb_handle_sync_urb auto-detects the format by shifting the first value
-// until it is near the nominal rate, then clamps it; the same rules are used
-// here so devices with a non-standard format still lock on. (satoru)
+// usb audio feedback math shared by the driver and host test. full speed reports 10.14 in 3 bytes
+// per 1 ms frame, high speed 16.16 in 4 bytes per 125 us microframe. like linux, shift until near
+// the nominal rate, then clamp so odd formats still lock.
 #pragma once
 #include <stdint.h>
 
 namespace UsbAudioFb {
 
-// int_min: the format shift has not been detected yet (satoru)
+// int_min: the format shift has not been detected yet
 constexpr int32_t kShiftAuto = -2147483647 - 1;
 
 // nominal frequency in q16.16 samples per feedback frame (per 1 ms frame at
-// full speed, per 125 us microframe at high speed), rounded like linux. (satoru)
+// full speed, per 125 us microframe at high speed), rounded like linux.
 inline uint32_t Nominal(uint32_t rate, bool high_speed) {
     if (!rate) return 0;
     if (high_speed) return (uint32_t)((((uint64_t)rate << 10) + 62) / 125);
@@ -30,7 +26,7 @@ inline uint32_t Le32(const uint8_t* p) {
 
 // parse one feedback packet. returns 0 when the packet is unusable (short,
 // zero, or so far from nominal that the shift is wrong). freqshift is the
-// per-endpoint autodetect state and must start at kShiftAuto. (satoru)
+// per-endpoint autodetect state and must start at kShiftAuto.
 inline uint32_t Parse(const uint8_t* p, uint32_t len, uint32_t freqn, int32_t* freqshift) {
     if (!p || !freqn || !freqshift || len < 3) return 0;
     uint32_t f = (len == 3) ? (Le24(p) & 0x00FFFFFFu) : (Le32(p) & 0x0FFFFFFFu);
@@ -47,7 +43,7 @@ inline uint32_t Parse(const uint8_t* p, uint32_t len, uint32_t freqn, int32_t* f
         f >>= -sh;
     }
     // linux trusts only [nominal - 12.5%, nominal + 50%]; anything else means
-    // the format guess was wrong, so detect again on the next packet. (satoru)
+    // the format guess was wrong, so detect again on the next packet.
     if (f < freqn - freqn / 8 || f > freqn + freqn / 2) {
         *freqshift = kShiftAuto;
         return 0;
@@ -57,7 +53,7 @@ inline uint32_t Parse(const uint8_t* p, uint32_t len, uint32_t freqn, int32_t* f
 
 // one-pole smoothing of the feedback value. feedback arrives every service
 // interval and jitters by a sample or two; feeding that straight into the
-// packet pacer would modulate the packet size at the jitter rate. (satoru)
+// packet pacer would modulate the packet size at the jitter rate.
 struct Smooth {
     uint32_t cur;
     bool init;
@@ -68,7 +64,7 @@ struct Smooth {
         if (!init) { cur = f; init = true; return cur; }
         int64_t d = (int64_t)f - (int64_t)cur;
         // round the one-pole step; a plain arithmetic shift floors negative
-        // differences and biases the tracked rate low in steady state. (satoru)
+        // differences and biases the tracked rate low in steady state.
         int64_t step = d >= 0 ? (d + 8) / 16 : -((-d + 8) / 16);
         cur = (uint32_t)((int64_t)cur + step);
         return cur;
@@ -79,25 +75,25 @@ struct Smooth {
 // packet pacer: the frames in one service interval are the (smoothed) feedback
 // frequency times the number of feedback frames in that interval (1 << shift).
 // the fraction carries in q16.16, so the long-run frame count stays exact even
-// when the device rate is not a whole number of frames per packet. (satoru)
+// when the device rate is not a whole number of frames per packet.
 struct Pacer {
     uint32_t phase;
     Pacer() : phase(0) {}
     void Reset() { phase = 0; }
-    // peek the next packet size without advancing the fraction (satoru)
+    // peek the next packet size without advancing the fraction
     uint32_t Peek(uint32_t freq, uint32_t shift, uint32_t max_frames) const {
         uint64_t acc = (uint64_t)phase + ((uint64_t)freq << (shift & 31));
         uint32_t f = (uint32_t)(acc >> 16);
         if (max_frames && f > max_frames) f = max_frames;
         return f;
     }
-    // advance the fraction for a packet that was actually queued (satoru)
+    // advance the fraction for a packet that was actually queued
     void Commit(uint32_t freq, uint32_t shift, uint32_t max_frames) {
         uint64_t acc = (uint64_t)phase + ((uint64_t)freq << (shift & 31));
         uint32_t f = (uint32_t)(acc >> 16);
         if (max_frames && f > max_frames) {
             // the device cannot take the excess; drop it instead of banking
-            // samples that were never sent. (satoru)
+            // samples that were never sent.
             phase = 0;
         } else {
             phase = (uint32_t)(acc & 0xFFFFu);
@@ -107,4 +103,4 @@ struct Pacer {
 
 } // namespace UsbAudioFb
 
-// end (satoru)
+// end of file.

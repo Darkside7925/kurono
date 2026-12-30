@@ -1,14 +1,12 @@
 #!/usr/bin/env bash
-# ═══════════════════════════════════════════════════════════════════════════
-#  Kurono OS - Linux launcher (KVM).  Linux equivalent of start.ps1. (satoru)
+#  Kurono OS - Linux launcher (KVM).  Linux equivalent of start.ps1.
 #  Builds the ISO and boots it in QEMU with a real GTK window.
-# ═══════════════════════════════════════════════════════════════════════════
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SRC="$ROOT/src"
 ISO="$ROOT/build/kurono.iso"
 # boot from a native tmpfs copy: ATAPI CD reads of the ~470MB iso off a fuse
-# mount (e.g. /mnt/...) fail under KVM ("Could not read from CDROM"). (satoru)
+# mount (e.g. /mnt/...) fail under KVM ("Could not read from CDROM").
 RUN_ISO="/tmp/kurono_run.iso"
 
 # defaults
@@ -90,15 +88,13 @@ fi
 
 [ -f "$ISO" ] || { echo "  [!] ISO not found at $ISO (build first)"; exit 1; }
 
-# inject the raw-mouse cmdline by patching grub.cfg + repacking (no Makefile var). (satoru)
+# inject the raw-mouse cmdline by patching grub.cfg + repacking (no Makefile var).
 if [ "$RAW_MOUSE" -eq 1 ]; then
   echo "  [*] enabling raw 1:1 mouse (kurono.mouse.raw=1)"
   sed -i 's#kurono.autologin=1#kurono.autologin=1 kurono.mouse.raw=1#' "$ROOT/build/isodir/boot/grub/grub.cfg" 2>/dev/null || true
   grub-mkrescue -o "$ISO" "$ROOT/build/isodir" >/dev/null 2>&1 || true
 fi
 
-# smp phase 3d: run user processes on the application processors (opt-in). same
-# grub.cfg-patch + repack trick. (satoru)
 if [ "$APSCHED" -eq 1 ]; then
   echo "  [*] enabling AP user-thread scheduling (kurono.apsched)"
   sed -i 's#kurono.autologin=1#kurono.autologin=1 kurono.apsched#' "$ROOT/build/isodir/boot/grub/grub.cfg" 2>/dev/null || true
@@ -118,7 +114,7 @@ VGA="virtio"; [ "$GPU" -eq 0 ] && VGA="std"
 # pc (i440fx) + vmport=off: kurono's vmware-vmmouse path is broken (it doesn't read
 # the host pointer position, so the cursor never moves); vmport=off disables the
 # vmware backdoor so the input stack uses the native USB tablet (absolute) /PS2
-# instead. (satoru)
+# instead.
 MACHINE="pc,vmport=off"
 
 # persistent data disk
@@ -127,7 +123,7 @@ MACHINE="pc,vmport=off"
 # /var/lib/kurono/kvfs.img there, so files survive a reboot. created + formatted on
 # the host the first time (the kernel has no mkfs); conservative features only
 # (no journal/csum/64bit) so the kernel's ext4 driver reads + writes it cleanly.
-# --no-persist skips it; --wipe-disk recreates it. (satoru)
+# --no-persist skips it; --wipe-disk recreates it.
 KDISK="${KURONO_DISK:-$HOME/.kurono/data.img}"
 if [ "$PERSIST" -eq 1 ]; then
   [ "$WIPE_DISK" -eq 1 ] && rm -f "$KDISK"
@@ -150,13 +146,8 @@ if [ "$PERSIST" -eq 1 ]; then
 fi
 
 QARGS=(
-  # -smp: the old ~8s deadlock under -smp >1 is FIXED - it was a scheduler bug,
-  # not an AP race (the APs never start; no SIPI is sent). the preemptive
-  # scheduler + x86_64 SYSCALL-path frame switching resolved it. verified headless:
-  # the desktop stays live (differing frames, 0 watchdog hangs, 0 panics) and the
-  # pthread test passes under both -smp 2 and -smp 4. note the APs still park in
-  # wait-for-sipi, so extra cores are present + stable but the bsp does all the
-  # scheduling - true multi-core task execution is still future work. (satoru)
+  # the APs park in wait-for-sipi and no SIPI is sent, so the bsp runs all the scheduling. The desktop
+  # stays live and the pthread test passes under -smp 2 and -smp 4.
   -machine "$MACHINE" -cpu host -smp "$CPUS"
   -m "$MEM"
   -cdrom "$RUN_ISO"
@@ -175,7 +166,7 @@ fi
 # USB: default to an xHCI controller with a tablet+keyboard so kurono's native
 # USB HID driver binds them. the tablet is an ABSOLUTE pointer, so the gtk-window
 # cursor tracks the host mouse 1:1 with no grab. --no-usb falls back to a plain
-# UHCI tablet (kurono ignores it -> PS/2 relative, needs click-to-grab). (satoru)
+# UHCI tablet (kurono ignores it -> PS/2 relative, needs click-to-grab).
 if [ "$NO_USB" -eq 1 ]; then
   QARGS+=(-usb -device usb-tablet)
   echo "  [*] USB: off (PS/2 relative input; click the window to grab the mouse)"
@@ -188,7 +179,7 @@ fi
 # audio: prefer the NATIVE pipewire backend (the host runs pipewire). the pa
 # (pulseaudio-compat) shim spams "set_sink_input_volume failed: Invalid argument"
 # and adds latency; native pipewire is clean + lower-latency. fall back to pa, then
-# silent. (satoru)
+# silent.
 PULSE_SOCK="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/pulse/native"
 PW_SOCK="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/pipewire-0"
 if [ -S "$PW_SOCK" ] && qemu-system-x86_64 -audiodev help 2>/dev/null | grep -q pipewire; then
@@ -202,7 +193,7 @@ else
   echo "  [*] audio: none (no audio server found)"
 fi
 # one HDA codec is enough; the guest auto-selects HDA. dropping AC97/sb16 avoids
-# extra emulated-device cpu cost on the single core. (satoru)
+# extra emulated-device cpu cost on the single core.
 QARGS+=(-device intel-hda -device hda-duplex,audiodev=snd0)
 
 # UEFI (OVMF)
@@ -222,7 +213,7 @@ fi
 # terminal. with -serial stdio the boot log + per-frame video/debug spam floods the
 # terminal emulator, and that constant text re-rendering steals cpu/gpu from qemu on
 # a laptop -> laggy desktop + crackly audio. a quiet terminal = smooth. use
-# --log-stdio to stream it live for debugging. (satoru)
+# --log-stdio to stream it live for debugging.
 SERIAL_LOG="/tmp/kurono-serial.log"
 if [ "$HEADLESS" -eq 1 ]; then
   QARGS+=(-display none -serial stdio -qmp "unix:/tmp/kurono.qmp,server,nowait")
@@ -237,4 +228,4 @@ fi
 
 echo "  [+] launching..."; echo "  ──────────────────────────────────────"
 exec qemu-system-x86_64 "${QARGS[@]}"
-# end (satoru)
+# end

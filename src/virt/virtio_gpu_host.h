@@ -1,29 +1,3 @@
-//  kurono os - virtio-gpu host device emulator
-//
-//  presents a virtio 1.0+ pci gpu to the guest vm so the alpine/debian
-//  guest can load its in-tree virtio_gpu drm driver and render to the
-//  kurono compositor.
-//
-//  layout (single-bar modern virtio):
-//      bar4 (mmio, 64-bit, prefetchable, 64 kb total)
-//          0x0000 - 0x0FFF  common cfg     (virtio_pci_common_cfg)
-//          0x1000 - 0x1FFF  isr cfg        (1 byte)
-//          0x2000 - 0x2FFF  device cfg     (virtio_gpu_config)
-//          0x3000 - 0x3FFF  notify region  (per-queue doorbells)
-//
-//  pci capabilities chained in cfg space at offset 0x40 describe the
-//  bar offsets to the linux virtio_pci modern driver.
-//
-//  supported virtio-gpu commands (subset adequate for fbdev/drm):
-//      VIRTIO_GPU_CMD_GET_DISPLAY_INFO
-//      VIRTIO_GPU_CMD_RESOURCE_CREATE_2D
-//      VIRTIO_GPU_CMD_RESOURCE_UNREF
-//      VIRTIO_GPU_CMD_SET_SCANOUT
-//      VIRTIO_GPU_CMD_RESOURCE_FLUSH
-//      VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D
-//      VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING
-//      VIRTIO_GPU_CMD_RESOURCE_DETACH_BACKING
-//      VIRTIO_GPU_CMD_GET_EDID
 #pragma once
 #include "../kernel/types.h"
 #include "vpci.h"
@@ -120,7 +94,7 @@ public:
     static uint32_t FrameCount();
 
     static bool IsRegistered();
-    // vpci is rebuilt for every vm, so the device must register again (satoru)
+    // vpci is rebuilt for every vm, so the device must register again
     static void ForgetRegistration() { registered = false; }
 
 private:

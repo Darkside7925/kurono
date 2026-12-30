@@ -3,7 +3,7 @@
 //  see kexec.h. a thin, documented facade over the existing subsystems so kdf/udf
 //  drivers + the rest of the kernel call named executive services rather than
 //  reaching into internals. each namespace forwards to the real implementation;
-//  the only state kexec OWNS is the small Config key/value store. (satoru)
+//  the only state kexec OWNS is the small Config key/value store.
 
 #include "kexec.h"
 #include "pmm.h"
@@ -44,14 +44,18 @@ namespace Memory {
 void* AllocPages(uint64_t pages) {
     if (pages == 0) pages = 1;
     uint64_t phys = PMM::AllocContiguous(pages);
-    return (void*)(uintptr_t)phys;   // identity-mapped below 16gb (satoru)
+    // the direct-map pointer (identity with kurono.directmap=0): guest ram can
+    // land on a released image-window frame a fixed user image shadows.
+    return phys ? PMM::PhysToVirt(phys) : nullptr;
 }
 void FreePages(void* p, uint64_t pages) {
     if (!p || pages == 0) return;
     PMM::FreeContiguous((uint64_t)(uintptr_t)p, pages);
 }
 uint64_t PhysOf(void* virt) {
-    return KernelVMM::QueryMapping((uint64_t)(uintptr_t)virt);
+    uint64_t a = (uint64_t)(uintptr_t)virt;
+    if (PMM::DirectMapOn() && PMM::VirtToPhys(a) != a) return PMM::VirtToPhys(a);
+    return KernelVMM::QueryMapping(a);
 }
 bool MapMMIO(uint64_t paddr, uint64_t bytes, uint64_t flags) {
     return KernelVMM::MapRange(paddr & ~0xFFFULL, paddr & ~0xFFFULL,
@@ -98,13 +102,13 @@ int64_t WriteBlocks(const char* device, uint64_t lba, uint32_t count, const void
 namespace Security {
 int CurrentLevel() {
     int sid = KEN::GetCurrentSession();
-    if (sid < 0) return 0;                   // no session = guest (satoru)
+    if (sid < 0) return 0;                   // no session = guest
     return (int)KEN::GetLevel(sid);
 }
 bool CheckCapability(uint32_t cap) {
     int lvl = CurrentLevel();
     // hardware access requires admin; net/fs/gui require at least a logged-in
-    // user; this mirrors kinit's capability gate, centralized here. (satoru)
+    // user; this mirrors kinit's capability gate, centralized here.
     if (cap & CAP_HARDWARE) return lvl >= (int)KEN_ADMIN;
     return lvl >= (int)KEN_USER;
 }
@@ -163,7 +167,7 @@ void Init() {
     if (g_inited) return;
     g_inited = true;
     // record a couple of executive facts in the config store for introspection.
-    // (satoru)
+    //
     Config::SetString("kexec.version", "1");
     Config::SetU64("kexec.mem.free.mb", PMM::GetFreeMemory() / (1024 * 1024));
     SerialLogger::Log("[KExec] kernel executive initialized (Mm/Ps/Io/Se/Cm)\r\n");
@@ -185,4 +189,4 @@ int Status(char* out, int mx) {
 
 }  // namespace KExec
 
-// end (satoru)
+// end of file.

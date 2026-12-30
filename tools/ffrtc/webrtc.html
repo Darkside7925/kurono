@@ -1,0 +1,36 @@
+<!doctype html><html><head><title>RTC START</title></head><body style="background:#102030;color:#fff;font:26px sans-serif">
+<h1>KURONO WEBRTC TEST</h1><div id="st">starting</div>
+<input id="inp" autofocus style="width:600px;font-size:24px" oninput="try{fetch('/typed?q='+encodeURIComponent(this.value))}catch(e){}">
+<pre id="log"></pre>
+<script>
+const L=[]; function log(s){L.push(s);document.getElementById('log').textContent=L.join('\n');try{dump('[webrtc] '+s+'\n');}catch(e){} document.getElementById('st').textContent=s;}
+let done=false; setTimeout(()=>{if(!done){log('FAIL timeout '+document.getElementById('st').textContent);document.title='FAIL';}},22000);
+(async function(){
+ try{
+  log('RTCPeerConnection='+(typeof RTCPeerConnection));
+  log('navigator.mediaDevices='+(navigator.mediaDevices?'yes':'no'));
+  if(!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia){log('FAIL no getUserMedia');document.title='FAIL';return;}
+  const stream=await navigator.mediaDevices.getUserMedia({video:true,audio:true});
+  log('gUM ok video='+stream.getVideoTracks().length+' audio='+stream.getAudioTracks().length);
+  const pc1=new RTCPeerConnection(); const pc2=new RTCPeerConnection();
+  let c1=0,c2=0;
+  const hook=(pc,tag,n)=>{pc.onicecandidate=e=>{if(e.candidate){log(tag+' cand len='+e.candidate.candidate.length+' s='+e.candidate.candidate+' addr='+e.candidate.address+':'+e.candidate.port+' proto='+e.candidate.protocol+' typ='+e.candidate.type+' json='+JSON.stringify(e.candidate));if(tag==='pc1')pc2.addIceCandidate(e.candidate).catch(()=>{});else pc1.addIceCandidate(e.candidate).catch(()=>{});}else log(tag+' gather done');}; pc.onicecandidateerror=e=>log(tag+' canderr '+e.errorCode+' '+e.url+' '+e.errorText); pc.onicegatheringstatechange=()=>log(tag+' gatherstate '+pc.iceGatheringState); pc.oniceconnectionstatechange=()=>log(tag+' ice '+pc.iceConnectionState+' conn '+pc.connectionState); pc.onconnectionstatechange=()=>log(tag+' conn '+pc.connectionState);};
+  hook(pc1,'pc1');hook(pc2,'pc2');
+  let remoteTracks=0;
+  pc2.ontrack=e=>{remoteTracks++;log('ontrack '+e.track.kind);};
+  stream.getTracks().forEach(t=>pc1.addTrack(t,stream));
+  const offer=await pc1.createOffer(); await pc1.setLocalDescription(offer); await pc2.setRemoteDescription(offer);
+  const answer=await pc2.createAnswer(); await pc2.setLocalDescription(answer); await pc1.setRemoteDescription(answer); log('sdp1 cands='+((pc1.localDescription.sdp.match(/^a=candidate/gm)||[]).length)+' sdp2 cands='+((pc2.localDescription.sdp.match(/^a=candidate/gm)||[]).length));
+  let ok=false;
+  for(let i=0;i<120;i++){
+    if(pc1.connectionState==='connected'&&pc2.connectionState==='connected'){ok=true;break;}
+    if(pc1.connectionState==='failed'||pc2.connectionState==='failed'){break;}
+    await new Promise(r=>setTimeout(r,100));
+  }
+  log('pc1='+pc1.connectionState+' pc2='+pc2.connectionState+' remoteTracks='+remoteTracks);
+  if(ok&&remoteTracks>=1){done=true;log('WEBRTC PASS');document.title='PASS';}
+  else{done=true;log('WEBRTC FAIL');document.title='FAIL';}
+  pc1.close();pc2.close();stream.getTracks().forEach(t=>t.stop());
+ }catch(e){log('FAIL exception '+e);document.title='FAIL';}
+})();
+</script></body></html>

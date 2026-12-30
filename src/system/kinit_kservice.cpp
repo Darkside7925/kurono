@@ -19,7 +19,7 @@
 //  the parser is allocation-free and bounds every copy; an unknown key or a
 //  malformed line is skipped rather than rejected so a future key never breaks
 //  an older parser. WantedBy maps onto a KTarget; Restart onto KRestartPolicy.
-//  (satoru)
+//
 
 #include "kinit.h"
 #include "kpaths.h"
@@ -30,7 +30,7 @@ namespace KInit {
 
 namespace {
 
-// tiny freestanding string helpers (no libc) (satoru)
+// tiny freestanding string helpers (no libc)
 int ks_len(const char* s) { int n = 0; while (s && s[n]) n++; return n; }
 
 void ks_cpy(char* d, const char* s, int mx) {
@@ -40,7 +40,7 @@ void ks_cpy(char* d, const char* s, int mx) {
 }
 
 bool ks_ieq(const char* a, const char* b) {
-    // case-insensitive ascii equality (keys/values are ascii). (satoru)
+    // case-insensitive ascii equality (keys/values are ascii).
     while (*a && *b) {
         char ca = *a, cb = *b;
         if (ca >= 'A' && ca <= 'Z') ca = (char)(ca - 'A' + 'a');
@@ -64,7 +64,7 @@ uint32_t ks_atou(const char* s) {
 
 // parse a memory size into kib. accepts a bare number (bytes) or a K/M/G suffix
 // (case-insensitive, optional trailing 'B'): "64M" -> 65536 kib, "512K" -> 512,
-// "1G" -> 1048576. a bare "65536" is treated as bytes (-> 64 kib). (satoru)
+// "1G" -> 1048576. a bare "65536" is treated as bytes (-> 64 kib).
 uint32_t ks_atomem_kb(const char* s) {
     while (*s == ' ' || *s == '\t') s++;
     uint64_t v = 0;
@@ -75,25 +75,25 @@ uint32_t ks_atomem_kb(const char* s) {
     if (suf == 'G')      kb = v * 1024ULL * 1024ULL;
     else if (suf == 'M') kb = v * 1024ULL;
     else if (suf == 'K') kb = v;
-    else                 kb = (v + 1023ULL) / 1024ULL;   // bare = bytes (satoru)
+    else                 kb = (v + 1023ULL) / 1024ULL;   // bare = bytes
     if (kb > 0xFFFFFFFFULL) kb = 0xFFFFFFFFULL;
     return (uint32_t)kb;
 }
 
 // parse a CPUQuota value to a percent: "50%" -> 50, "200%" -> 200, "50" -> 50.
-// (satoru)
+//
 uint32_t ks_atopct(const char* s) {
-    return ks_atou(s);   // the trailing '%' is ignored by ks_atou (satoru)
+    return ks_atou(s);   // the trailing '%' is ignored by ks_atou
 }
 
 KTarget target_from_wantedby(const char* v) {
-    // accept "<stage>.target" or a bare "<stage>". (satoru)
+    // accept "<stage>.target" or a bare "<stage>".
     if (ks_ieq(v, "kernel.target")  || ks_ieq(v, "kernel"))  return KTGT_KERNEL;
     if (ks_ieq(v, "network.target") || ks_ieq(v, "network")) return KTGT_NETWORK;
     if (ks_ieq(v, "dbus.target")    || ks_ieq(v, "dbus"))    return KTGT_DBUS;
     if (ks_ieq(v, "desktop.target") || ks_ieq(v, "desktop")) return KTGT_DESKTOP;
     if (ks_ieq(v, "user.target")    || ks_ieq(v, "user"))    return KTGT_USER;
-    return KTGT_USER;   // default to the latest stage if unknown (satoru)
+    return KTGT_USER;   // default to the latest stage if unknown
 }
 
 KRestartPolicy restart_from_str(const char* v) {
@@ -102,7 +102,7 @@ KRestartPolicy restart_from_str(const char* v) {
     return KRESTART_NO;
 }
 
-// trim leading/trailing ascii whitespace in place by adjusting [start,end). (satoru)
+// trim leading/trailing ascii whitespace in place by adjusting [start,end).
 void trim(const char* s, int& start, int& end) {
     while (start < end && (s[start] == ' ' || s[start] == '\t' ||
                            s[start] == '\r' || s[start] == '\n')) start++;
@@ -115,34 +115,34 @@ void trim(const char* s, int& start, int& end) {
 bool ParseKService(const char* text, int len, KService* out) {
     if (!text || !out) return false;
 
-    // zero the struct, then set sane defaults. (satoru)
+    // zero the struct, then set sane defaults.
     for (int i = 0; i < (int)sizeof(KService); i++) ((char*)out)[i] = 0;
-    out->kind = KUNIT_PROCESS;       // .kservice files describe real processes (satoru)
+    out->kind = KUNIT_PROCESS;       // .kservice files describe real processes
     out->type = KTYPE_SIMPLE;
     out->target = KTGT_USER;
     out->restart = KRESTART_NO;
     out->restart_delay_ms = 2000;
     out->enabled = true;
     out->state = KSVC_INACTIVE;
-    out->listen_sd = -1;             // sentinel: no socket (satoru)
+    out->listen_sd = -1;             // sentinel: no socket
 
     bool have_name = false;
-    int section = 0;   // 0=none, 1=[Service], 2=[Capabilities], 3=[Limits] (satoru)
+    int section = 0;   // 0=none, 1=[Service], 2=[Capabilities], 3=[Limits]
 
     int i = 0;
     while (i < len) {
-        // grab one line [line_start, line_end). (satoru)
+        // grab one line [line_start, line_end).
         int line_start = i;
         while (i < len && text[i] != '\n') i++;
         int line_end = i;
-        if (i < len) i++;   // step past the newline (satoru)
+        if (i < len) i++;   // step past the newline
 
         int ls = line_start, le = line_end;
         trim(text, ls, le);
-        if (le <= ls) continue;                       // blank line (satoru)
-        if (text[ls] == '#' || text[ls] == ';') continue;  // comment (satoru)
+        if (le <= ls) continue;                       // blank line
+        if (text[ls] == '#' || text[ls] == ';') continue;  // comment
 
-        // section header? (satoru)
+        // section header?
         if (text[ls] == '[' && text[le - 1] == ']') {
             char sec[24];
             int n = le - 1 - (ls + 1);
@@ -157,7 +157,7 @@ bool ParseKService(const char* text, int len, KService* out) {
             continue;
         }
 
-        // key=value. (satoru)
+        // key=value.
         int eq = -1;
         for (int k = ls; k < le; k++) { if (text[k] == '=') { eq = k; break; } }
         if (eq < 0) continue;
@@ -185,22 +185,22 @@ bool ParseKService(const char* text, int len, KService* out) {
             else if (ks_ieq(key, "Enabled"))      out->enabled = ks_truthy(val);
             else if (ks_ieq(key, "Type")) {
                 // "oneshot" marks a run-once unit; "notify" defers "started" until
-                // sd_notify READY=1; everything else is a simple daemon. (satoru)
+                // sd_notify READY=1; everything else is a simple daemon.
                 if (ks_ieq(val, "oneshot"))     out->kind = KUNIT_ONESHOT;
                 else if (ks_ieq(val, "notify")) out->type = KTYPE_NOTIFY;
             }
             // resource limits may appear directly in [Service] (systemd style) or
-            // in a dedicated [Limits] section; accept both. (satoru)
+            // in a dedicated [Limits] section; accept both.
             else if (ks_ieq(key, "MemoryMax"))   out->limits.memory_max_kb = ks_atomem_kb(val);
             else if (ks_ieq(key, "CPUQuota"))    out->limits.cpu_quota_pct = ks_atopct(val);
             else if (ks_ieq(key, "LimitNOFILE")) out->limits.limit_nofile  = ks_atou(val);
-            // socket activation: only start on first connect to this AF_UNIX path. (satoru)
+            // socket activation: only start on first connect to this AF_UNIX path.
             else if (ks_ieq(key, "ListenStream")) ks_cpy(out->listen_path, val, sizeof(out->listen_path));
-            // watchdog: missing WATCHDOG=1 within this many seconds -> kill+restart. (satoru)
+            // watchdog: missing WATCHDOG=1 within this many seconds -> kill+restart.
             else if (ks_ieq(key, "WatchdogSec"))  out->watchdog_sec = ks_atou(val);
-            // conservative true isolation opt-in (only honoured for safe units). (satoru)
+            // conservative true isolation opt-in (only honoured for safe units).
             else if (ks_ieq(key, "Isolate"))      out->isolate = ks_truthy(val);
-            // per-user session unit owner (also set from the per-user dir scan). (satoru)
+            // per-user session unit owner (also set from the per-user dir scan).
             else if (ks_ieq(key, "User"))         ks_cpy(out->owner_user, val, sizeof(out->owner_user));
         } else if (section == 2) {
             if (ks_ieq(key, "Network"))         out->caps.network = ks_truthy(val);
@@ -218,7 +218,7 @@ bool ParseKService(const char* text, int len, KService* out) {
     // a unit whose name ends in '@' is a TEMPLATE: it is never started directly,
     // only instantiated as "name@instance". record it so the loader marks it. the
     // trailing '@' is kept in the stored name so InstantiateTemplate can find it.
-    // (satoru)
+    //
     int nl = ks_len(out->name);
     if (nl > 0 && out->name[nl - 1] == '@') out->is_template = true;
     return true;
@@ -226,7 +226,7 @@ bool ParseKService(const char* text, int len, KService* out) {
 
 int LoadServiceDir() {
     // the canonical services dir is /kurono/system/services. ensure it exists so
-    // a fresh boot has somewhere to drop unit files. (satoru)
+    // a fresh boot has somewhere to drop unit files.
     const char* services_dir = "/kurono/system/services";
     KVFS::Mkdirs(services_dir);
 
@@ -242,11 +242,11 @@ int LoadServiceDir() {
         if (!entries[e]) continue;
         const char* fname = entries[e]->name;
         int fl = ks_len(fname);
-        // only *.kservice files. (satoru)
+        // only *.kservice files.
         if (fl < 10) continue;
         if (!ks_ieq(fname + fl - 9, ".kservice")) continue;
 
-        // build the full path. (satoru)
+        // build the full path.
         int p = 0;
         for (int k = 0; services_dir[k] && p < (int)sizeof(path) - 1; k++) path[p++] = services_dir[k];
         if (p < (int)sizeof(path) - 1) path[p++] = '/';
@@ -262,7 +262,7 @@ int LoadServiceDir() {
 
         // register the whole parsed struct so every key (limits, sockets, notify,
         // watchdog, template/isolate flags) is preserved; dedup + live-state reset
-        // live in RegisterService. (satoru)
+        // live in RegisterService.
         int idx = RegisterService(&svc);
         if (idx >= 0) {
             registered++;
@@ -277,4 +277,4 @@ int LoadServiceDir() {
 
 }  // namespace KInit
 
-// end (satoru)
+// end of file.

@@ -1,7 +1,5 @@
-# ═══════════════════════════════════════════════════════════════════════════
 #  Kurono OS - Start Script
 #  Build and launch Kurono OS in QEMU
-# ═══════════════════════════════════════════════════════════════════════════
 
 param(
     [switch]$NoBuild,       # Skip build, just run
@@ -13,7 +11,7 @@ param(
     [switch]$KVM,           # Use KVM (Linux host)
     [switch]$BareMetal,     # Create bootable ISO for bare-metal boot
     [switch]$UEFI,          # Boot with OVMF UEFI firmware (no SeaBIOS)
-    [switch]$Gpu,           # use the virtio-gpu accelerated display backend -vga virtio (satoru)
+    [switch]$Gpu,           # use the virtio-gpu accelerated display backend -vga virtio
     [string]$Memory = "10G" # RAM allocation
 )
 
@@ -36,7 +34,7 @@ Write-Host ""
 
 # Build
 if (-not $NoBuild) {
-    $makeCmd = "cd /mnt/c/Users/ibrah/Downloads/OS/src && "
+    $makeCmd = "cd $HOME/kurono/src && "
     $makeArgs = @()
     if ($Clean) {
         Write-Status "Cleaning previous build..."
@@ -77,7 +75,6 @@ if ($Cli -and $UEFI) {
     Write-Status "CLI profile defaults the GRUB multiboot path; omit -UEFI for automated CLI boots."
 }
 
-# Verify ISO
 if (-not (Test-Path $Iso)) {
     Write-Err "ISO not found at $Iso"
     Write-Err "Run without -NoBuild to build first."
@@ -124,7 +121,7 @@ $audioBackend = if ($useWSL) { "pa,id=hostaudio,server=unix:/mnt/wslg/PulseServe
 # -Gpu picks the virtio-gpu accelerated backend: the kernel renders into guest
 # ram and hands the host a transfer+flush over a virtqueue, far cheaper under
 # whpx/kvm. the kernel auto-detects the virtio-gpu device and routes the
-# display through it; no other flag needed. (satoru)
+# display through it; no other flag needed.
 $vga = if ($Gpu) { "virtio" } else { "std" }
 if ($Gpu) { Write-Status "Display backend: virtio-gpu (accelerated) -- -vga virtio" }
 
@@ -140,10 +137,10 @@ $qemuArgs = @(
     "-device", "hda-duplex,audiodev=hostaudio",
     "-device", "AC97,audiodev=hostaudio",
     "-device", "e1000,netdev=net0",
-    # SLIRP defaults: guest 10.0.2.15 / gw 10.0.2.2 / dns 10.0.2.3 - matches
-    # the IPs hardcoded in src/net/network.cpp.  Overriding `net=` here used
-    # to put SLIRP on 10.0.0.0/24 while the kernel still claimed 10.0.2.15,
-    # which silently broke every packet after the first ARP reply.
+    # the slirp defaults are guest 10.0.2.15, gateway 10.0.2.2 and dns 10.0.2.3, the same
+    # addresses src/net/network.cpp hardcodes. Overriding net= here moves slirp to 10.0.0.0/24
+    # while the kernel still claims 10.0.2.15, which silently breaks every packet after the
+    # first ARP reply.
     "-netdev", "user,id=net0,hostfwd=tcp::8080-:80",
     "-no-reboot",
     "-no-shutdown"
@@ -184,12 +181,10 @@ if ($BareMetal) {
     $qemuArgs += @("-cpu", "host", "-smp", "4", "-enable-kvm", "-machine", "type=q35")
     Write-Status "Running with KVM acceleration"
 } else {
-    # WHPX - Windows Hypervisor Platform (hardware-accelerated).
-    # Auto-detect host CPU vendor to pick the correct virt extension.
-    # Intel hosts → expose VT-x (+vmx) for nested virtualisation
-    # AMD hosts   → expose SVM (+svm) for nested virtualisation
-    # Using 'qemu64' base model avoids VP exit code 4 that '-cpu host'
-    # or '-cpu max' triggers under WHPX.
+    # WHPX is the Windows Hypervisor Platform, which gives hardware acceleration. The host CPU vendor
+    # is detected to pick the extension: Intel hosts expose VT-x (+vmx), AMD hosts expose SVM (+svm),
+    # both for nested virtualisation. The qemu64 base model avoids VP exit code 4, which -cpu host or
+    # -cpu max triggers under WHPX.
 
     $cpuVendor = (Get-CimInstance Win32_Processor | Select-Object -First 1).Manufacturer
     if ($cpuVendor -match "AMD|Advanced") {

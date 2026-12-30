@@ -1,44 +1,5 @@
-// intel display stage 2: light an external dp sink on a type-c port through
-// pipe b. see intel_modeset.h for the contract. (satoru)
-//
-// linux sources (torvalds/linux master, drivers/gpu/drm/i915/display/
-// unless noted), cited per step below:
-//  - intel_display.c: hsw_crtc_enable, hsw_configure_cpu_transcoder,
-//    intel_set_transcoder_timings, intel_set_pipe_src_size,
-//    bdw_set_pipe_misc, hsw_set_transconf, intel_enable_transcoder,
-//    intel_disable_transcoder, icl_set_pipe_chicken, hsw_set_linetime_wm,
-//    intel_link_compute_m_n, intel_set_m_n.
-//  - intel_ddi.c: mtl_ddi_pre_enable_dp, intel_ddi_init_dp_buf_reg,
-//    mtl_port_buf_ctl_io_selection, mtl_port_buf_ctl_program,
-//    mtl_ddi_prepare_link_retrain, mtl_ddi_enable_d2d / _disable_d2d,
-//    intel_ddi_buf_enable / _disable, intel_ddi_enable,
-//    intel_ddi_enable_transcoder_clock, intel_ddi_config_transcoder_func,
-//    intel_ddi_transcoder_func_reg_val_get, intel_ddi_set_dp_msa,
-//    intel_ddi_set_link_train, intel_ddi_set_idle_link_train,
-//    intel_ddi_post_disable_dp, intel_ddi_disable_transcoder_func.
-//  - intel_cx0_phy.c (+ _regs.h): intel_cx0pll_enable / _disable,
-//    intel_program_port_clock_ctl, intel_cx0_phy_lane_reset,
-//    intel_cx0_powerdown_change_sequence, intel_cx0_setup_powerdown,
-//    intel_c20_pll_program, intel_c20_program_vdr_params,
-//    intel_cx0_program_phy_lane, intel_cx0_phy_set_signal_levels, the
-//    message bus (__intel_cx0_read_once / __intel_cx0_write_once,
-//    intel_cx0_bus_reset, intel_cx0_wait_for_ack), mtl_c20_dp_tables.
-//  - intel_tc.c: get_pin_assignment, mtl_get_max_lane_count,
-//    tc_phy_load_fia_params (modular fia); intel_mg_phy_regs.h fia bases.
-//  - intel_dp_link_training.c / intel_dp.c: see intel_dp_lt.cpp;
-//    intel_dp_set_power, intel_dp_init_lttpr_and_dprx_caps.
-//  - skl_universal_plane.c: icl_plane_update_noarm / _arm,
-//    skl_write_plane_wm, skl_plane_ctl, glk_plane_color_ctl.
-//  - skl_watermark.c: skl_compute_plane_wm, skl_crtc_allocate_plane_ddb,
-//    adlp_allowed_dbufs, mbus_ddb_offset, pipe_mbus_dbox_ctl,
-//    mtl_read_wm_latency, intel_sagv_block_time.
-//  - intel_display_power.c: gen9_dbuf_slice_set, gen12_dbuf_slices_config.
-//  - intel_pmdemand.c: intel_pmdemand_program_params (pre plane rule).
-//  - intel_color.c: icl_color_commit_arm, icl_gamma_mode (no lut).
-//  - gt/intel_ggtt.c: gen6_gttadr_offset, ggtt_probe_common,
-//    mtl_ggtt_pte_encode; i915_utils.c i915_direct_stolen_access
-//    (wa_22018444074); i915_pci.c MTL_CACHELEVEL; gem/i915_gem_domain.c
-//    (scanout uses i915_cache_none without edram). (satoru)
+// stage 2 of intel display setup: light an external displayport sink on a type-c port
+// through pipe b. the steps follow linux i915 and are cited in intel_modeset.cpp.
 #include "intel_modeset.h"
 #include "intel_modeset_calc.h"
 #include "intel_dp_lt.h"
@@ -60,30 +21,30 @@ using DpEdid::Txt;
 using IgpuCalc::Mode;
 using IgpuCalc::LinkCfg;
 
-// global registers (intel_display_regs.h unless noted) (satoru)
-constexpr uint32_t R_PWR_WELL_CTL2 = 0x45404;     // req 2*idx+1, state 2*idx (satoru)
+// global registers (intel_display_regs.h unless noted)
+constexpr uint32_t R_PWR_WELL_CTL2 = 0x45404;     // req 2*idx+1, state 2*idx
 constexpr int PW_1 = 0, PW_2 = 1, PW_A = 5, PW_B = 6;
 constexpr uint32_t R_DC_STATE_EN = 0x45504;
 constexpr uint32_t R_PICA_ISR = 0x16fe50;
-constexpr uint32_t R_TCSS_DDI_STATUS = 0x161500;  // + 4 * tc_port (satoru)
-constexpr uint32_t R_CDCLK_CTL = 0x46000;         // decimal 10:0 = (cdclk - 1000) / 500 (satoru)
-constexpr uint32_t R_DISP_ARB_CTL2 = 0x45004;     // disp_ipc_enable bit 3 (satoru)
+constexpr uint32_t R_TCSS_DDI_STATUS = 0x161500;  // + 4 * tc_port
+constexpr uint32_t R_CDCLK_CTL = 0x46000;         // decimal 10:0 = (cdclk - 1000) / 500
+constexpr uint32_t R_DISP_ARB_CTL2 = 0x45004;     // disp_ipc_enable bit 3
 constexpr uint32_t R_PMDEMAND0 = 0x45230, R_PMDEMAND1 = 0x45234;
 constexpr uint32_t PMDEMAND_REQ_ENABLE = 1u << 31;
-constexpr uint32_t R_DCPR_STATUS_1 = 0x46440;     // pmdemand inflight bit 26 (satoru)
-// skl_watermark_regs.h (satoru)
-constexpr uint32_t R_MBUS_CTL = 0x4438C;          // mbus_join bit 31 (satoru)
-constexpr uint32_t R_DBUF_CTL[4] = { 0x45008, 0x44FE8, 0x44300, 0x44304 };   // dbuf_ctl_s(0..3) (satoru)
+constexpr uint32_t R_DCPR_STATUS_1 = 0x46440;     // pmdemand inflight bit 26
+// skl_watermark_regs.h
+constexpr uint32_t R_MBUS_CTL = 0x4438C;          // mbus_join bit 31
+constexpr uint32_t R_DBUF_CTL[4] = { 0x45008, 0x44FE8, 0x44300, 0x44304 };   // dbuf_ctl_s(0..3)
 constexpr uint32_t DBUF_POWER_REQUEST = 1u << 31, DBUF_POWER_STATE = 1u << 30;
-constexpr uint32_t DBUF_TRACKERS_MASK = (0x1Fu << 19) | (0x7u << 16);   // tracker 23:19, min tracker 18:16 (satoru)
+constexpr uint32_t DBUF_TRACKERS_MASK = (0x1Fu << 19) | (0x7u << 16);   // tracker 23:19, min tracker 18:16
 constexpr uint32_t R_MTL_LATENCY[3] = { 0x45780, 0x45784, 0x45788 };
 constexpr uint32_t R_MTL_LATENCY_SAGV = 0x4578c;
-// ggtt (i915_reg.h) (satoru)
-constexpr uint32_t R_MTL_PCODE_STOLEN_ACCESS = 0x138914;   // == 1: firmware allows direct gsm access (satoru)
-constexpr uint32_t R_GEN6_GSMBASE = 0x108100;              // 64 bit, gen11_bdsm_mask 63:20 (satoru)
-constexpr uint64_t GGTT_BAR_OFFSET = 8ull << 20;           // gen6_gttadr_offset: 16 mb gttmmadr / 2 (satoru)
+// ggtt (i915_reg.h)
+constexpr uint32_t R_MTL_PCODE_STOLEN_ACCESS = 0x138914;   // == 1: firmware allows direct gsm access
+constexpr uint32_t R_GEN6_GSMBASE = 0x108100;              // 64 bit, gen11_bdsm_mask 63:20
+constexpr uint64_t GGTT_BAR_OFFSET = 8ull << 20;           // gen6_gttadr_offset: 16 mb gttmmadr / 2
 
-// pipe a, read only (snapshot before / after) (satoru)
+// pipe a, read only (snapshot before / after)
 struct ARef { const char* name; uint32_t off; };
 const ARef PIPE_A_REGS[] = {
     { "transconf_a", 0x70008 }, { "plane_ctl_a1", 0x70180 }, { "plane_surf_a1", 0x7019c },
@@ -95,15 +56,15 @@ const ARef PIPE_A_REGS[] = {
 };
 constexpr int N_PIPE_A_REGS = (int)(sizeof(PIPE_A_REGS) / sizeof(PIPE_A_REGS[0]));
 
-// transcoder b / pipe b (trans offset 0x61000, pipe offset 0x71000) (satoru)
+// transcoder b / pipe b (trans offset 0x61000, pipe offset 0x71000)
 constexpr uint32_t TB = 0x61000, PB = 0x71000;
 constexpr uint32_t T_HTOTAL = TB + 0x00, T_HBLANK = TB + 0x04, T_HSYNC = TB + 0x08, T_VTOTAL = TB + 0x0c;
 constexpr uint32_t T_VBLANK = TB + 0x10, T_VSYNC = TB + 0x14, T_PIPESRC = TB + 0x1c, T_VSYNCSHIFT = TB + 0x28;
 constexpr uint32_t T_MULT = TB + 0x2c, T_DATA_M1 = TB + 0x30, T_DATA_N1 = TB + 0x34, T_LINK_M1 = TB + 0x40;
 constexpr uint32_t T_LINK_N1 = TB + 0x44, T_SCL = TB + 0x7c, T_DP2_CTL = TB + 0xa0;
 constexpr uint32_t T_DDI_FUNC = TB + 0x400, T_DDI_FUNC2 = TB + 0x404, T_MSA_MISC = TB + 0x410;
-constexpr uint32_t T_CHICKEN = TB + 0x4e0;        // _mtl_chicken_trans_b 0x614e0 (satoru)
-constexpr uint32_t T_DP_TP_CTL = TB + 0x540, T_DP_TP_STATUS = TB + 0x544;   // tgl_dp_tp_ctl/status(b) (satoru)
+constexpr uint32_t T_CHICKEN = TB + 0x4e0;        // _mtl_chicken_trans_b 0x614e0
+constexpr uint32_t T_DP_TP_CTL = TB + 0x540, T_DP_TP_STATUS = TB + 0x544;   // tgl_dp_tp_ctl/status(b)
 constexpr uint32_t P_DSL = PB + 0x00, P_TRANSCONF = PB + 0x08, P_MISC = PB + 0x30, P_BOTTOM = PB + 0x34;
 constexpr uint32_t P_CHICKEN = PB + 0x38, P_DBOX = PB + 0x3c, P_CUR_CTL = PB + 0x80;
 constexpr uint32_t PL_CTL = PB + 0x180, PL_STRIDE = PB + 0x188, PL_POS = PB + 0x18c, PL_SIZE = PB + 0x190;
@@ -113,34 +74,34 @@ constexpr uint32_t PL_CUS_CTL = PB + 0x1c8, PL_COLOR_CTL = PB + 0x1cc, PL_WM0 = 
 constexpr uint32_t PL_WM_SAGV = PB + 0x258, PL_WM_SAGV_TRANS = PB + 0x25c, PL_WM_TRANS = PB + 0x268;
 constexpr uint32_t PL_BUF_CFG = PB + 0x27c;
 constexpr uint32_t R_TRANS_CLK_SEL_B = 0x46144, R_WM_LINETIME_B = 0x45274;
-constexpr uint32_t R_GAMMA_MODE_B = 0x4ac80, R_CSC_MODE_B = 0x49128;   // intel_color_regs.h (satoru)
-constexpr uint32_t R_DSS_CTL1_B = 0x78200;        // intel_vdsc_regs.h _icl_pipe_dss_ctl1_pb (satoru)
+constexpr uint32_t R_GAMMA_MODE_B = 0x4ac80, R_CSC_MODE_B = 0x49128;   // intel_color_regs.h
+constexpr uint32_t R_DSS_CTL1_B = 0x78200;        // intel_vdsc_regs.h _icl_pipe_dss_ctl1_pb
 constexpr uint32_t TRANSCONF_ENABLE = 1u << 31, TRANSCONF_STATE = 1u << 30;
 
-// trans_ddi_func_ctl (satoru)
+// trans_ddi_func_ctl
 constexpr uint32_t DDI_FUNC_ENABLE = 1u << 31, DDI_FUNC_PORT_MASK = 0xFu << 27, DDI_FUNC_MODE_MASK = 7u << 24;
 constexpr uint32_t DDI_MODE_DP_SST = 2u << 24, DDI_BPC_8 = 0, DDI_PVSYNC = 1u << 17, DDI_PHSYNC = 1u << 16;
-// dp_tp_ctl (satoru)
+// dp_tp_ctl
 constexpr uint32_t TP_ENABLE = 1u << 31, TP_ENHANCED = 1u << 18, TP_TRAIN_MASK = 7u << 8;
 constexpr uint32_t TP_PAT1 = 0u << 8, TP_PAT2 = 1u << 8, TP_IDLE = 2u << 8, TP_NORMAL = 3u << 8;
 constexpr uint32_t TP_PAT3 = 4u << 8, TP_PAT4 = 5u << 8;
 constexpr uint32_t TP_STATUS_IDLE_DONE = 1u << 25;
-// chicken_trans (satoru)
+// chicken_trans
 constexpr uint32_t CT_FRAME_START_DELAY_MASK = 3u << 27, CT_FECSTALL_DIS = 1u << 23;
 constexpr uint32_t CT_DP_FEC_BS_JITTER_WA = 1u << 15, CT_DSC_INSERT_SF_EOL_WA = 1u << 4;
 // pipe_chicken: per_pixel_alpha_bypass bit 7, pixel_rounding_trunc_fb_passthru 15,
-// underrun_recovery_disable_adlp 30 (satoru)
+// underrun_recovery_disable_adlp 30
 constexpr uint32_t PIPE_CHICKEN_SET = (1u << 7) | (1u << 15) | (1u << 30);
-// plane (skl_universal_plane_regs.h) (satoru)
+// plane (skl_universal_plane_regs.h)
 constexpr uint32_t PLANE_CTL_ENABLE = 1u << 31, PLANE_FMT_XRGB8888 = 4u << 24;
 constexpr uint32_t PLANE_COLOR_PLANE_GAMMA_DISABLE = 1u << 13;
 
 // type-c port registers (intel_cx0_phy_regs.h, display ver 14 index =
-// enum port: tc1 = 3) (satoru)
+// enum port: tc1 = 3)
 struct Port {
-    int tc;                 // 1..4 (satoru)
-    int port;               // enum port, tc1 = 3 (satoru)
-    uint32_t base;          // xelpdp usbc block 0x16f200 + 0x200 * (tc - 1) (satoru)
+    int tc;                 // 1..4
+    int port;               // enum port, tc1 = 3
+    uint32_t base;          // xelpdp usbc block 0x16f200 + 0x200 * (tc - 1)
     uint32_t buf1, buf2, buf3, aux, m2p[2], p2m[2], timer[2], clk;
     uint32_t ddi_buf, valfreq;
     uint32_t fia_pa1; int fia_idx;
@@ -153,52 +114,52 @@ void make_port(int tc, Port* p) {
     p->buf1 = p->base + 0x00; p->buf2 = p->base + 0x04; p->buf3 = p->base + 0x08;
     p->aux = p->base + 0x10;
     for (int l = 0; l < 2; l++) {
-        p->m2p[l] = p->base + 0x40 + 4u * (uint32_t)l;     // xelpdp_port_m2p_msgbus_ctl (satoru)
-        p->p2m[l] = p->base + 0x48 + 4u * (uint32_t)l;     // xelpdp_port_p2m_msgbus_status (satoru)
-        p->timer[l] = p->base + 0x58 + 4u * (uint32_t)l;   // xelpdp_port_msgbus_timer (satoru)
+        p->m2p[l] = p->base + 0x40 + 4u * (uint32_t)l;     // xelpdp_port_m2p_msgbus_ctl
+        p->p2m[l] = p->base + 0x48 + 4u * (uint32_t)l;     // xelpdp_port_p2m_msgbus_status
+        p->timer[l] = p->base + 0x58 + 4u * (uint32_t)l;   // xelpdp_port_msgbus_timer
     }
-    p->clk = p->base + 0x60;                               // xelpdp_port_clock_ctl (satoru)
-    p->ddi_buf = 0x64000 + 0x100u * (uint32_t)p->port;      // ddi_buf_ctl (ddi_ctl_de) (satoru)
-    p->valfreq = 0x64030 + 0x100u * (uint32_t)p->port;      // ddi_clk_valfreq (satoru)
+    p->clk = p->base + 0x60;                               // xelpdp_port_clock_ctl
+    p->ddi_buf = 0x64000 + 0x100u * (uint32_t)p->port;      // ddi_buf_ctl (ddi_ctl_de)
+    p->valfreq = 0x64030 + 0x100u * (uint32_t)p->port;      // ddi_clk_valfreq
     // modular fia: fia = tc_port / 2, idx = tc_port % 2 (tc_phy_load_fia_params);
     // fia1 0x163000, fia2 0x16e000, fia3 0x16f000 (intel_mg_phy_regs.h);
-    // port_tx_dflexpa1 = fia + 0x880 (satoru)
+    // port_tx_dflexpa1 = fia + 0x880
     int tcp = tc - 1, fia = tcp / 2;
     uint32_t fia_base = fia == 0 ? 0x163000u : (fia == 1 ? 0x16E000u : 0x16F000u);
     p->fia_pa1 = fia_base + 0x880;
     p->fia_idx = tcp % 2;
 }
 
-// port_buf_ctl1 bits (satoru)
+// port_buf_ctl1 bits
 constexpr uint32_t BUF1_D2D_ENABLE = 1u << 29, BUF1_D2D_STATE = 1u << 28, BUF1_SOC_PHY_READY = 1u << 24;
 constexpr uint32_t BUF1_DATA_WIDTH_MASK = 3u << 18, BUF1_REVERSAL = 1u << 16, BUF1_IO_TBT = 1u << 11;
 constexpr uint32_t BUF1_PHY_IDLE = 1u << 7, BUF1_TC_OWNED = 1u << 6, BUF1_TCSS_PWR_ST = 1u << 4;
 constexpr uint32_t BUF1_WIDTH_MASK = 7u << 1;
-// port_buf_ctl2 (satoru)
+// port_buf_ctl2
 inline uint32_t lane_pipe_reset(int lane) { return lane ? 1u << 30 : 1u << 31; }
 inline uint32_t lane_cur_status(int lane) { return lane ? 1u << 28 : 1u << 29; }
 inline uint32_t lane_pd_update(int lane) { return lane ? 1u << 24 : 1u << 25; }
 inline uint32_t lane_pd_state(int lane, uint32_t v) { return lane ? (v & 0xF) << 16 : (v & 0xF) << 20; }
 constexpr uint32_t P2_STATE_READY = 0x2, P2_STATE_RESET = 0x2, P4PG_STATE_DISABLE = 0xC;
-// port_clock_ctl (satoru)
+// port_clock_ctl
 inline uint32_t pclk_pll_req(int lane) { return 1u << (31 - lane * 4); }
 inline uint32_t pclk_pll_ack(int lane) { return 1u << (30 - lane * 4); }
 inline uint32_t pclk_refclk_req(int lane) { return 1u << (29 - lane * 4); }
 inline uint32_t pclk_refclk_ack(int lane) { return 1u << (28 - lane * 4); }
 constexpr uint32_t CLK_DDI_SEL_MASK = 0xFu << 12, CLK_DDI_SEL_MAXPCLK = 0x8u << 12;
 constexpr uint32_t CLK_FWD_UNGATE = 1u << 10, CLK_LANE1_PHY_SEL = 1u << 8, CLK_SSC_A = 1u << 1, CLK_SSC_B = 1u << 0;
-// message bus (satoru)
+// message bus
 constexpr uint32_t M2P_PENDING = 1u << 31, M2P_RESET = 1u << 15;
 constexpr uint32_t M2P_CMD_WRITE_UNCOMMITTED = 1u << 27, M2P_CMD_WRITE_COMMITTED = 2u << 27, M2P_CMD_READ = 3u << 27;
 constexpr uint32_t P2M_RESPONSE_READY = 1u << 31, P2M_ERROR = 1u << 15;
 constexpr uint32_t P2M_READ_ACK = 0x4, P2M_WRITE_ACK = 0x5;
 constexpr uint8_t LANE0 = 1, LANE1 = 2, BOTH_LANES = 3;
-// phy registers behind the bus (satoru)
+// phy registers behind the bus
 constexpr uint16_t C20_WR_ADDR_L = 0xC02, C20_WR_ADDR_H = 0xC03, C20_WR_DATA_L = 0xC04, C20_WR_DATA_H = 0xC05;
 constexpr uint16_t C20_VDR_SERDES = 0xD00, C20_VDR_WIDTH = 0xD02, C10_VDR_OVRD = 0xD71;
 constexpr uint8_t C20_IS_HDMI_FRL = 1u << 7, C20_IS_DP = 1u << 6, C20_DP_RATE_MASK = 0xF << 1, C20_CONTEXT_TOGGLE = 1;
 
-// output (satoru)
+// output
 char* g_out = nullptr;
 int g_out_max = 0, g_out_pos = 0;
 
@@ -224,8 +185,8 @@ struct Ln {
 
 void say(const char* s) { emit(s); }
 
-// "[igpu-tc]" lines: the legacy type-c milestones the owner's boot log is
-// read for (kurono.igpu.legacytc=1). (satoru)
+// [igpu-tc] lines, the legacy type-c steps the boot log is checked for
+// (kurono.igpu.legacytc=1).
 void emit_tc(const char* line) {
     SerialLogger::Log("[igpu-tc] ");
     SerialLogger::Log(line);
@@ -246,7 +207,7 @@ struct TLn {
     void go() { emit_tc(b); }
 };
 
-// time: same tsc / io-delay clock as stage 1 (satoru)
+// time: same tsc / io-delay clock as stage 1
 uint64_t g_tpu = 0;
 bool g_clock_init = false;
 
@@ -279,14 +240,14 @@ void udelay(uint32_t us) {
 uint64_t now_us() { return g_tpu ? tsc() / g_tpu : 0; }
 
 // the whole Light run gets this wall budget; steps check it between waits.
-// a wait in progress is still bounded by its own timeout. (satoru)
+// a wait in progress is still bounded by its own timeout.
 constexpr uint64_t RUN_BUDGET_US = 4000000;
 uint64_t g_run_deadline = 0;
 bool over_budget() { return g_tpu && g_run_deadline && now_us() > g_run_deadline; }
 
-// mmio with the write allowlist (satoru)
+// mmio with the write allowlist
 volatile uint8_t* g_mmio = nullptr;
-struct Range { uint32_t lo, hi; };   // inclusive (satoru)
+struct Range { uint32_t lo, hi; };   // inclusive
 Range g_allow[16];
 int g_nallow = 0;
 int g_writes = 0, g_blocked = 0;
@@ -301,9 +262,9 @@ bool allowed(uint32_t off) {
 
 void build_allowlist(const Port& p) {
     allow_reset();
-    allow_add(TB, TB + 0xFFF);                      // transcoder b (satoru)
-    allow_add(PB, PB + 0xFFF);                      // pipe b, its planes and cursor (satoru)
-    allow_add(p.base, p.base + 0xFF);               // the type-c port block (buf_ctl, aux, msgbus, clock) (satoru)
+    allow_add(TB, TB + 0xFFF);                      // transcoder b
+    allow_add(PB, PB + 0xFFF);                      // pipe b, its planes and cursor
+    allow_add(p.base, p.base + 0xFF);               // the type-c port block (buf_ctl, aux, msgbus, clock)
     allow_add(p.ddi_buf, p.ddi_buf);
     allow_add(p.valfreq, p.valfreq);
     allow_add(R_TRANS_CLK_SEL_B, R_TRANS_CLK_SEL_B);
@@ -314,7 +275,7 @@ void build_allowlist(const Port& p) {
     allow_add(R_DBUF_CTL[2], R_DBUF_CTL[2]);
     allow_add(R_DBUF_CTL[3], R_DBUF_CTL[3]);
     allow_add(R_PMDEMAND0, R_PMDEMAND1);
-    allow_add(R_PWR_WELL_CTL2, R_PWR_WELL_CTL2);    // only the pw_b request bit is ever set, see power_wells (satoru)
+    allow_add(R_PWR_WELL_CTL2, R_PWR_WELL_CTL2);    // only the pw_b request bit is ever set, see power_wells
 }
 
 inline uint32_t rd(uint32_t off) { return *(volatile uint32_t*)(g_mmio + off); }
@@ -341,7 +302,7 @@ bool rmw(uint32_t off, uint32_t clear, uint32_t set) {
     return wr(off, n);
 }
 
-// quiet variants for the message bus and polling, still allowlisted (satoru)
+// quiet variants for the message bus and polling, still allowlisted
 bool wr_q(uint32_t off, uint32_t v) {
     bool save = g_log_writes;
     g_log_writes = false;
@@ -352,7 +313,7 @@ bool wr_q(uint32_t off, uint32_t v) {
 bool rmw_q(uint32_t off, uint32_t clear, uint32_t set) { return wr_q(off, (rd(off) & ~clear) | set); }
 
 // intel_de_wait: (val & mask) == want within timeout_us. bounded by the tsc
-// and an iteration cap (each poll costs at least one mmio read). (satoru)
+// and an iteration cap (each poll costs at least one mmio read).
 bool wait_reg(uint32_t off, uint32_t mask, uint32_t want, uint32_t timeout_us, uint32_t* last = nullptr) {
     uint64_t start = now_us();
     uint32_t v = rd(off);
@@ -366,7 +327,7 @@ bool wait_reg(uint32_t off, uint32_t mask, uint32_t want, uint32_t timeout_us, u
     return (v & mask) == want;
 }
 
-// state (satoru)
+// this holds the state for one render pipe.
 enum Step : uint32_t {
     S_GGTT = 1u << 0, S_PMDEMAND = 1u << 1, S_DBUF = 1u << 2, S_AUXPWR = 1u << 3, S_PLL = 1u << 4,
     S_IOSEL = 1u << 5, S_TRANS_CLK = 1u << 6, S_FUNC_CFG = 1u << 7, S_SINK_D0 = 1u << 8, S_DDI_BUF = 1u << 9,
@@ -379,21 +340,21 @@ struct State {
     Port port;
     Mode mode;
     LinkCfg link;
-    uint8_t owned;          // phy lane mask (satoru)
+    uint8_t owned;          // phy lane mask
     int max_lanes;
-    char pin;               // dp-alt pin assignment letter (satoru)
-    // framebuffer (satoru)
+    char pin;               // dp-alt pin assignment letter
+    // framebuffer
     uint64_t fb_phys;
-    uint64_t fb_bytes;      // 2 mb multiple (satoru)
+    uint64_t fb_bytes;      // 2 mb multiple
     uint32_t pitch;
     int fb_w, fb_h;
-    // ggtt (satoru)
+    // ggtt
     uint64_t gsm_phys;
     bool gsm_direct;
-    uint32_t ggtt_off;      // window start (ggtt address) (satoru)
+    uint32_t ggtt_off;      // window start (ggtt address)
     uint32_t npte;
-    uint64_t saved_pte;     // the uniform value the window held (satoru)
-    // misc (satoru)
+    uint64_t saved_pte;     // the uniform value the window held
+    // misc
     bool aux_was_on;
     uint32_t pipe_a_before[N_PIPE_A_REGS];
     uint8_t dpcd[16];
@@ -404,31 +365,31 @@ struct State {
     uint8_t train_set[4];
     char last_result[96];
     // the decoded sink edid, kept so the live rate switch and the settings
-    // page can list the timings it offers without another aux session. (satoru)
+    // page can list the timings it offers without another aux session.
     DpEdid::Edid edid;
     bool edid_ok;
     // kurono.igpu.legacytc=1: the port is a type-c port in legacy mode,
     // connected by IntelDpAux::LegacyTcConnect (4 lanes, both phy lanes, no
     // fia pin assignment). sink_locked: the sink reported channel eq + lock
-    // after the pipe came up. (satoru)
+    // after the pipe came up.
     bool legacy;
     bool sink_locked;
 };
 
 State g_s;
-bool g_mapped_gsm_pages[2048];   // which 4 kb pages of the 8 mb gsm we remapped uc (satoru)
+bool g_mapped_gsm_pages[2048];   // which 4 kb pages of the 8 mb gsm we remapped uc
 
-// message bus (intel_cx0_phy.c) (satoru)
+// message bus (intel_cx0_phy.c)
 bool g_mb_err = false;
 int g_mb_ops = 0;
 
 void mb_clear_response(int lane) {
-    // intel_cx0_clear_response_ready_flag: rmw set response_ready | error (w1c) (satoru)
+    // intel_cx0_clear_response_ready_flag: rmw set response_ready | error (w1c)
     rmw_q(g_s.port.p2m[lane], 0, P2M_RESPONSE_READY | P2M_ERROR);
 }
 
 void mb_bus_reset(int lane) {
-    // intel_cx0_bus_reset (satoru)
+    // intel_cx0_bus_reset
     wr_q(g_s.port.m2p[lane], M2P_RESET);
     if (!wait_reg(g_s.port.m2p[lane], M2P_RESET, 0, 1000)) {
         Ln l; l.t.s("msgbus lane "); l.t.d((uint64_t)lane); l.t.s(" failed to go idle after reset"); l.go();
@@ -438,7 +399,7 @@ void mb_bus_reset(int lane) {
 }
 
 int mb_wait_ack(int lane, uint32_t cmd, uint32_t* val) {
-    // intel_cx0_wait_for_ack (xelpdp_msgbus_timeout_ms = 1) (satoru)
+    // intel_cx0_wait_for_ack (xelpdp_msgbus_timeout_ms = 1)
     if (!wait_reg(g_s.port.p2m[lane], P2M_RESPONSE_READY, P2M_RESPONSE_READY, 1000, val)) { mb_bus_reset(lane); return -1; }
     if (*val & P2M_ERROR) { mb_bus_reset(lane); return -2; }
     if (((*val >> 27) & 0xF) != cmd) { mb_bus_reset(lane); return -3; }
@@ -446,7 +407,7 @@ int mb_wait_ack(int lane, uint32_t cmd, uint32_t* val) {
 }
 
 int mb_read_once(int lane, uint16_t addr) {
-    // __intel_cx0_read_once (satoru)
+    // __intel_cx0_read_once
     uint32_t val = 0;
     if (!wait_reg(g_s.port.m2p[lane], M2P_PENDING, 0, 1000)) { mb_bus_reset(lane); return -1; }
     mb_clear_response(lane);
@@ -454,7 +415,7 @@ int mb_read_once(int lane, uint16_t addr) {
     int ack = mb_wait_ack(lane, P2M_READ_ACK, &val);
     if (ack < 0) return ack;
     mb_clear_response(lane);
-    mb_bus_reset(lane);   // display ver < 30 settle workaround (satoru)
+    mb_bus_reset(lane);   // display ver < 30 settle workaround
     return (int)((val >> 16) & 0xFF);
 }
 
@@ -470,7 +431,7 @@ int mb_read(int lane, uint16_t addr) {
 }
 
 bool mb_write_once(int lane, uint16_t addr, uint8_t data, bool committed) {
-    // __intel_cx0_write_once (satoru)
+    // __intel_cx0_write_once
     uint32_t val = 0;
     if (!wait_reg(g_s.port.m2p[lane], M2P_PENDING, 0, 1000)) { mb_bus_reset(lane); return false; }
     mb_clear_response(lane);
@@ -501,7 +462,7 @@ void cx0_write(uint8_t mask, uint16_t addr, uint8_t data, bool committed) {
 }
 
 void cx0_rmw(uint8_t mask, uint16_t addr, uint8_t clear, uint8_t set, bool committed, bool log) {
-    // intel_cx0_rmw -> __intel_cx0_rmw: read, write only when it changes (satoru)
+    // intel_cx0_rmw -> __intel_cx0_rmw: read, write only when it changes
     for (int lane = 0; lane < 2; lane++) {
         if (!(mask & (1u << lane))) continue;
         int old = mb_read(lane, addr);
@@ -516,7 +477,7 @@ void cx0_rmw(uint8_t mask, uint16_t addr, uint8_t clear, uint8_t set, bool commi
 }
 
 void c20_sram_write(uint16_t addr, uint16_t data) {
-    // intel_c20_sram_write on lane 0 (satoru)
+    // intel_c20_sram_write on lane 0
     cx0_write(LANE0, C20_WR_ADDR_H, (uint8_t)(addr >> 8), false);
     cx0_write(LANE0, C20_WR_ADDR_L, (uint8_t)(addr & 0xFF), false);
     cx0_write(LANE0, C20_WR_DATA_H, (uint8_t)(data >> 8), false);
@@ -525,13 +486,13 @@ void c20_sram_write(uint16_t addr, uint16_t data) {
 
 void msgbus_timer() {
     // intel_cx0_program_msgbus_timer (in intel_cx0_phy_transaction_begin):
-    // timer field 23:0 = 0xa000 on both lanes (satoru)
+    // timer field 23:0 = 0xa000 on both lanes
     for (int lane = 0; lane < 2; lane++) rmw_q(g_s.port.timer[lane], 0xFFFFFF, 0xA000);
 }
 
-// c20 phy / pll (satoru)
+// c20 phy / pll
 void powerdown_change(uint8_t mask, uint32_t state) {
-    // intel_cx0_powerdown_change_sequence (satoru)
+    // intel_cx0_powerdown_change_sequence
     const Port& p = g_s.port;
     uint32_t clr = lane_pd_state(0, 0xF) | lane_pd_state(1, 0xF), set = 0, upd = 0;
     for (int lane = 0; lane < 2; lane++) if (mask & (1u << lane)) { set |= lane_pd_state(lane, state); upd |= lane_pd_update(lane); }
@@ -549,7 +510,7 @@ void set_signal_levels(const uint8_t ts[4], int lanes) {
     // intel_cx0_phy_set_signal_levels, c20 branch: per dp lane ln, phy lane
     // ln / 2, tx ln % 2, vdrovrd ctl 0xd80 + ((lane ^ tx) * 0x10) + control
     // (0 pre cursor, 1 vswing, 2 post cursor), field 5:0, then the override
-    // enables tx1 | tx2 in 0xd71 (satoru)
+    // enables tx1 | tx2 in 0xd71
     msgbus_timer();
     for (int ln = 0; ln < lanes; ln++) {
         int level = IgpuCalc::TrainSetToLevel(ts[ln]);
@@ -577,7 +538,7 @@ void set_signal_levels(const uint8_t ts[4], int lanes) {
 bool pll_enable(const IgpuCalc::C20Pll& pll, uint32_t rate, int lanes) {
     // intel_cx0pll_enable for a c20 phy in dp-alt or legacy mode (no lane
     // reversal: the vbt is not read, so legacy assumes the non-reversed
-    // wiring) (satoru)
+    // wiring)
     const Port& p = g_s.port;
     const uint8_t owned = g_s.owned;
     g_mb_err = false;
@@ -591,11 +552,11 @@ bool pll_enable(const IgpuCalc::C20Pll& pll, uint32_t rate, int lanes) {
         Ln l; l.t.s("pll: msgbus timer ln0 0x"); l.t.x(rd(p.timer[0]), 8); l.t.s(" ln1 0x"); l.t.x(rd(p.timer[1]), 8); l.go();
     }
     // 1. intel_program_port_clock_ctl: no reversal, forward clock ungate,
-    // ddi clock select maxpclk, ssc off (no vbt says otherwise) (satoru)
+    // ddi clock select maxpclk, ssc off (no vbt says otherwise)
     rmw(p.buf1, BUF1_REVERSAL, 0);
     rmw(p.clk, CLK_LANE1_PHY_SEL | CLK_FWD_UNGATE | CLK_DDI_SEL_MASK | CLK_SSC_A | CLK_SSC_B,
         CLK_FWD_UNGATE | CLK_DDI_SEL_MAXPCLK);
-    // 2. intel_cx0_phy_lane_reset (satoru)
+    // 2. intel_cx0_phy_lane_reset
     uint32_t last = 0;
     if (!wait_reg(p.buf1, BUF1_SOC_PHY_READY, BUF1_SOC_PHY_READY, 1000, &last)) {
         Ln l; l.t.s("pll: phy not out of soc reset (buf_ctl1 0x"); l.t.x(last, 8); l.t.s(")"); l.go();
@@ -615,7 +576,7 @@ bool pll_enable(const IgpuCalc::C20Pll& pll, uint32_t rate, int lanes) {
     }
     powerdown_change(BOTH_LANES, P2_STATE_RESET);
     // intel_cx0_setup_powerdown: power_state_ready 7:4 = p2, buf_ctl3
-    // power_state_active 3:0 = p0, lane staggering delay 15:8 = 0 (satoru)
+    // power_state_active 3:0 = p0, lane staggering delay 15:8 = 0
     rmw(p.buf2, 0xFu << 4, P2_STATE_READY << 4);
     rmw(p.buf3, 0xFu | (0xFFu << 8), 0);
     rmw(p.buf2, pipe_reset, 0);
@@ -623,17 +584,17 @@ bool pll_enable(const IgpuCalc::C20Pll& pll, uint32_t rate, int lanes) {
         Ln l; l.t.s("pll: lanes did not leave reset (buf_ctl2 0x"); l.t.x(last, 8); l.t.s(")"); l.go();
         return false;
     }
-    // 3. power state ready on both lanes (satoru)
+    // 3. power state ready on both lanes
     powerdown_change(BOTH_LANES, P2_STATE_READY);
     // 5. intel_c20_pll_program: write the context that is not in use,
-    // vdr params, then toggle the context (satoru)
+    // vdr params, then toggle the context
     int cntx_raw = mb_read(0, C20_VDR_SERDES);
     if (cntx_raw < 0) return false;
     bool cntx = cntx_raw & C20_CONTEXT_TOGGLE;
     if (g_s.legacy) {
         // 2. intel_c20_protocol_switch_valid is true in legacy mode: clear
         // lane 0 rawlaneaonx_dig_tx_mpllb_cal_done_bank(0..3) (0x303d + i),
-        // then 4 ms (satoru)
+        // then 4 ms
         for (int i = 0; i < 4; i++) c20_sram_write((uint16_t)(0x303D + i), 0);
         udelay(4000);
         say("pll: legacy mode, mpllb cal_done banks 0x303d..0x3040 cleared");
@@ -643,7 +604,7 @@ bool pll_enable(const IgpuCalc::C20Pll& pll, uint32_t rate, int lanes) {
         l.go();
     }
     // the linux tables are written to "A" when the toggle bit is set,
-    // otherwise to "B" (intel_c20_pll_program step 3) (satoru)
+    // otherwise to "B" (intel_c20_pll_program step 3)
     for (int i = 0; i < 3; i++) {
         uint16_t a = (uint16_t)((cntx ? 0xCF2E : 0xCF2A) - i);
         c20_sram_write(a, pll.tx[i]);
@@ -659,16 +620,16 @@ bool pll_enable(const IgpuCalc::C20Pll& pll, uint32_t rate, int lanes) {
         c20_sram_write(a, pll.mpllb[i]);
         Ln l; l.t.s("c20 sram mpllb"); l.t.d((uint64_t)i); l.t.s(" 0x"); l.t.x(a, 4); l.t.s(" = 0x"); l.t.x(pll.mpllb[i], 4); l.go();
     }
-    // 4. custom width 0 (8b/10b); serdes rate is_dp | dp_rate (satoru)
+    // 4. custom width 0 (8b/10b); serdes rate is_dp | dp_rate
     cx0_rmw(owned, C20_VDR_WIDTH, 0x3, 0, true, true);
     cx0_rmw(owned, C20_VDR_SERDES, C20_IS_HDMI_FRL | C20_IS_DP | C20_DP_RATE_MASK,
             (uint8_t)(C20_IS_DP | (IgpuCalc::C20DpRate(rate) << 1)), true, true);
-    // 7. toggle the context bit to load the programming (satoru)
+    // 7. toggle the context bit to load the programming
     cx0_rmw(owned, C20_VDR_SERDES, C20_CONTEXT_TOGGLE, cntx ? 0 : C20_CONTEXT_TOGGLE, true, true);
     // 6. intel_cx0_program_phy_lane: disable the tx lanes above lane_count
-    // (phy_cx0_tx_control(tx, 2) = 0x400 + (tx - 1) * 0x200 + 2, bit 6) (satoru)
+    // (phy_cx0_tx_control(tx, 2) = 0x400 + (tx - 1) * 0x200 + 2, bit 6)
     uint8_t disables = (uint8_t)((0xFu << lanes) & 0xF);
-    if (lanes == 1 && !g_s.legacy) disables = (uint8_t)((disables & ~0x3u) | 0x1u);   // dp-alt with one lane (satoru)
+    if (lanes == 1 && !g_s.legacy) disables = (uint8_t)((disables & ~0x3u) | 0x1u);   // dp-alt with one lane
     for (int i = 0; i < 4; i++) {
         int tx = i % 2 + 1;
         uint8_t m = i < 2 ? LANE0 : LANE1;
@@ -676,10 +637,10 @@ bool pll_enable(const IgpuCalc::C20Pll& pll, uint32_t rate, int lanes) {
         cx0_rmw(m, (uint16_t)(0x400 + (tx - 1) * 0x200 + 2), 0x40, (disables & (1u << i)) ? 0x40 : 0, true, true);
     }
     if (g_mb_err) { say("pll: message bus errors, aborting"); return false; }
-    // 8. ddi_clk_valfreq = link symbol clock (satoru)
+    // 8. ddi_clk_valfreq = link symbol clock
     wr(p.valfreq, IgpuCalc::LinkSymbolClock(rate));
     // 9. + 10. pclk pll request on lane 0 (maxpclk lane), wait the ack
-    // (xelpdp_pclk_pll_enable_timeout_us 3200) (satoru)
+    // (xelpdp_pclk_pll_enable_timeout_us 3200)
     rmw(p.clk, pclk_pll_req(0) | pclk_pll_req(1), pclk_pll_req(0));
     if (!wait_reg(p.clk, pclk_pll_ack(0) | pclk_pll_ack(1), pclk_pll_ack(0), 3200, &last)) {
         Ln l; l.t.s("pll: not locked (clock_ctl 0x"); l.t.x(last, 8); l.t.s(")"); l.go();
@@ -690,7 +651,7 @@ bool pll_enable(const IgpuCalc::C20Pll& pll, uint32_t rate, int lanes) {
 }
 
 void pll_disable() {
-    // intel_cx0pll_disable, c20 non-edp: p4pg (satoru)
+    // intel_cx0pll_disable, c20 non-edp: p4pg
     const Port& p = g_s.port;
     msgbus_timer();
     powerdown_change(BOTH_LANES, P4PG_STATE_DISABLE);
@@ -704,7 +665,7 @@ void pll_disable() {
     rmw(p.clk, CLK_FWD_UNGATE, 0);
 }
 
-// aux / dpcd glue (satoru)
+// aux / dpcd glue
 int dpcd_rd(uint32_t a, uint8_t* b, int n) { return IntelDpAux::DpcdRead(g_s.port.tc, a, b, n); }
 int dpcd_wr(uint32_t a, const uint8_t* b, int n) {
     int r = IntelDpAux::DpcdWrite(g_s.port.tc, a, b, n);
@@ -715,11 +676,11 @@ int dpcd_wr(uint32_t a, const uint8_t* b, int n) {
 }
 int dpcd_wr1(uint32_t a, uint8_t v) { return dpcd_wr(a, &v, 1); }
 
-// dp link training callbacks (satoru)
+// dp link training callbacks
 int lt_rd(void*, uint32_t a, uint8_t* b, int n) { return dpcd_rd(a, b, n); }
 int lt_wr(void*, uint32_t a, const uint8_t* b, int n) { return dpcd_wr(a, b, n); }
 void lt_pattern(void*, uint8_t pat) {
-    // intel_ddi_set_link_train: intel_dp_training_pattern_symbol (satoru)
+    // intel_ddi_set_link_train: intel_dp_training_pattern_symbol
     uint32_t v;
     switch (pat & 0xF) {
         case DpLt::TP1: v = TP_PAT1; break;
@@ -735,7 +696,7 @@ void lt_levels(void*, const uint8_t ts[4], int lanes) {
     set_signal_levels(ts, lanes);
 }
 void lt_idle(void*) {
-    // intel_ddi_set_idle_link_train: pattern idle, wait idle_done 2 ms (satoru)
+    // intel_ddi_set_idle_link_train: pattern idle, wait idle_done 2 ms
     rmw(T_DP_TP_CTL, TP_TRAIN_MASK, TP_IDLE);
     uint32_t last = 0;
     if (!wait_reg(T_DP_TP_STATUS, TP_STATUS_IDLE_DONE, TP_STATUS_IDLE_DONE, 2000, &last)) {
@@ -745,7 +706,7 @@ void lt_idle(void*) {
 void lt_delay(void*, uint32_t us) { udelay(us); }
 void lt_log(void*, const char* s) { emit(s); }
 
-// pipe a snapshot (satoru)
+// pipe a snapshot
 void snapshot_pipe_a(uint32_t* v) { for (int i = 0; i < N_PIPE_A_REGS; i++) v[i] = rd(PIPE_A_REGS[i].off); }
 
 void diff_pipe_a(const char* when) {
@@ -763,8 +724,8 @@ void diff_pipe_a(const char* when) {
     l.go();
 }
 
-// framebuffer (satoru)
-// 5x7 glyphs, bit 4 = left column (satoru)
+// framebuffer
+// 5x7 glyphs, bit 4 = left column
 struct Glyph { char c; uint8_t rows[7]; };
 const Glyph FONT[] = {
     { 'K', { 0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11 } }, { 'U', { 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E } },
@@ -813,7 +774,7 @@ void fb_text(uint32_t* fb, uint32_t stride_px, int w, int h, int x0, int y0, int
 
 void fb_pattern() {
     // xrgb8888 (byte order b, g, r, x): gradient, 8 colour bars, a white
-    // border and a "KURONO" label with the mode (satoru)
+    // border and a "KURONO" label with the mode
     uint32_t* fb = (uint32_t*)(uintptr_t)g_s.fb_phys;
     uint32_t sp = g_s.pitch / 4;
     int w = g_s.fb_w, h = g_s.fb_h;
@@ -834,14 +795,14 @@ void fb_pattern() {
     tx.s(" TC"); tx.d((uint64_t)g_s.port.tc); tx.s(" PIPE B");
     fb_text(fb, sp, w, h, 64, h - 7 * 8 - 64, 8, t, 0xFFFFFF);
     // the display reads memory uncached (pat uc), so push the pattern out
-    // of the cpu caches (linux flushes scanout buffers the same way) (satoru)
+    // of the cpu caches (linux flushes scanout buffers the same way)
     for (uint64_t o = 0; o < (uint64_t)g_s.pitch * (uint64_t)h; o += 64)
         __asm__ __volatile__("clflush (%0)" : : "r"((uint8_t*)fb + o) : "memory");
     __asm__ __volatile__("mfence" ::: "memory");
 }
 
-// legacy type-c path: no test pattern on the owner's monitor, the screen is
-// black until the compositor draws the desktop into it. (satoru)
+// on the legacy type-c path there is no test pattern. the screen stays black until the
+// compositor draws the desktop into it.
 void fb_black() {
     uint8_t* fb = (uint8_t*)(uintptr_t)g_s.fb_phys;
     uint64_t n = (uint64_t)g_s.pitch * (uint64_t)g_s.fb_h;
@@ -852,15 +813,15 @@ void fb_black() {
 }
 
 bool fb_alloc(int w, int h) {
-    if (g_s.fb_phys && g_s.fb_w == w && g_s.fb_h == h) return true;   // kept from an earlier light (satoru)
+    if (g_s.fb_phys && g_s.fb_w == w && g_s.fb_h == h) return true;   // kept from an earlier light
     if (g_s.fb_phys) { say("framebuffer exists with another size, refusing (a screen may use it)"); return false; }
     // linear xrgb8888: stride a multiple of 64 bytes (skl_plane_stride_mult
-    // for linear is 64) (satoru)
+    // for linear is 64)
     uint32_t pitch = ((uint32_t)w * 4 + 63) & ~63u;
     uint64_t bytes = (uint64_t)pitch * (uint64_t)h;
-    uint64_t size2m = (bytes + 0x1FFFFF) & ~0x1FFFFFull;    // the wc remap works in 2 mb pages (satoru)
-    uint64_t frames = size2m / 4096 + 512;                  // + 2 mb so we can align (satoru)
-    uint64_t base = PMM::AllocContiguous(frames);
+    uint64_t size2m = (bytes + 0x1FFFFF) & ~0x1FFFFFull;    // the wc remap works in 2 mb pages
+    uint64_t frames = size2m / 4096 + 512;                  // + 2 mb so we can align
+    uint64_t base = PMM::AllocContiguousIdentity(frames);
     if (!base) { say("framebuffer: no contiguous memory"); return false; }
     uint64_t aligned = (base + 0x1FFFFF) & ~0x1FFFFFull;
     uint64_t head = (aligned - base) / 4096, tail = frames - head - size2m / 4096;
@@ -876,12 +837,12 @@ bool fb_alloc(int w, int h) {
     return true;
 }
 
-// ggtt (satoru)
+// ggtt
 volatile uint64_t* gsm_pte(uint32_t idx) { return (volatile uint64_t*)(uintptr_t)(g_s.gsm_phys + (uint64_t)idx * 8); }
 
 bool gsm_map(uint32_t first, uint32_t count) {
     // map the gsm pages holding ptes [first, first + count) uncached, the
-    // way ggtt_probe_common ioremap()s the table (no wc on icl+) (satoru)
+    // way ggtt_probe_common ioremap()s the table (no wc on icl+)
     uint32_t p0 = (first * 8) / 4096, p1 = ((first + count) * 8 + 4095) / 4096;
     for (uint32_t pg = p0; pg < p1 && pg < 2048; pg++) {
         if (g_mapped_gsm_pages[pg]) continue;
@@ -895,7 +856,7 @@ bool gsm_map(uint32_t first, uint32_t count) {
 bool ggtt_setup() {
     // wa_22018444074 (i915_direct_stolen_access): on meteor lake class parts
     // the bar path can hang; when the firmware has opened stolen memory
-    // (0x138914 == 1) use gsmbase directly, else bar0 + 8 mb (satoru)
+    // (0x138914 == 1) use gsmbase directly, else bar0 + 8 mb
     uint32_t acc = rd(R_MTL_PCODE_STOLEN_ACCESS);
     uint64_t gsmbase = ((uint64_t)rd(R_GEN6_GSMBASE + 4) << 32 | rd(R_GEN6_GSMBASE)) & ~0xFFFFFull;
     uint64_t bar0 = (uint64_t)(uintptr_t)g_mmio;
@@ -906,7 +867,7 @@ bool ggtt_setup() {
         l.t.x((uint32_t)gsmbase, 8); l.t.s(" -> ptes via "); l.t.s(g_s.gsm_direct ? "gsm (direct)" : "bar0 + 8 mb");
         l.t.s(" at 0x"); l.t.x((uint32_t)(g_s.gsm_phys >> 32), 8); l.t.x((uint32_t)g_s.gsm_phys, 8); l.go();
     }
-    // the firmware's surface, for the log and the overlap check (satoru)
+    // the firmware's surface, for the log and the overlap check
     uint32_t surf_a = rd(0x7019c) & 0xFFFFF000u;
     uint32_t surf_idx = surf_a >> 12;
     if (!gsm_map(surf_idx, 1)) { say("ggtt: mapping the gsm failed"); return false; }
@@ -919,7 +880,7 @@ bool ggtt_setup() {
     g_s.npte = (uint32_t)(g_s.fb_bytes / 4096);
     // window: 16 mb aligned (>= the 256 kb linear surface alignment of
     // intel_linear_alignment), below the firmware surface, where every pte
-    // holds the same value (unused or scratch) (satoru)
+    // holds the same value (unused or scratch)
     uint32_t win = (uint32_t)((g_s.fb_bytes + 0xFFFFFF) & ~0xFFFFFFull);
     for (int tries = 0; tries < 32; tries++) {
         uint64_t cand = ((uint64_t)surf_a & ~0xFFFFFFull) - (uint64_t)win * (uint64_t)(tries + 1);
@@ -927,10 +888,9 @@ bool ggtt_setup() {
         uint32_t idx = (uint32_t)(cand >> 12);
         if (!gsm_map(idx, g_s.npte)) { say("ggtt: mapping the gsm failed"); return false; }
         uint64_t v0 = *gsm_pte(idx);
-        // a window is free when none of its ptes is a live mapping. the firmware leaves the
-        // unused part of the ggtt as stale ram, so "all ptes equal" never held and the aoc
-        // never lit (found from the laptop log). a live mtl pte is
-        // present | lm | addr 45:12 | pat 52:53 with the address inside ram (satoru)
+        // a window is free when none of its ptes is a live mapping. the firmware leaves stale
+        // data in the unused part of the ggtt, so a check that all ptes are equal never passes.
+        // a live mtl pte is present | lm | addr 45:12 | pat 52:53, with the address inside ram.
         uint32_t live = 0;
         for (uint32_t i = 0; i < g_s.npte; i++) {
             uint64_t pte = *gsm_pte(idx + i);
@@ -945,11 +905,11 @@ bool ggtt_setup() {
         if (live || (v0 & 1 && (v0 & 0x3FFFFFFFF000ull) == (gop_pte & 0x3FFFFFFFF000ull))) continue;
         g_s.ggtt_off = (uint32_t)cand;
         g_s.saved_pte = v0;
-        // mtl_ggtt_pte_encode(addr, pat 2 = i915_cache_none) (satoru)
+        // mtl_ggtt_pte_encode(addr, pat 2 = i915_cache_none)
         for (uint32_t i = 0; i < g_s.npte; i++)
             *gsm_pte(idx + i) = IgpuCalc::MtlGgttPte(g_s.fb_phys + (uint64_t)i * 4096, IgpuCalc::MTL_PAT_UC);
         __asm__ __volatile__("mfence" ::: "memory");
-        uint64_t chk0 = *gsm_pte(idx), chkn = *gsm_pte(idx + g_s.npte - 1);   // posting reads (satoru)
+        uint64_t chk0 = *gsm_pte(idx), chkn = *gsm_pte(idx + g_s.npte - 1);   // posting reads
         uint64_t want0 = IgpuCalc::MtlGgttPte(g_s.fb_phys, IgpuCalc::MTL_PAT_UC);
         uint64_t wantn = IgpuCalc::MtlGgttPte(g_s.fb_phys + (uint64_t)(g_s.npte - 1) * 4096, IgpuCalc::MTL_PAT_UC);
         Ln m; m.t.s("ggtt: wrote "); m.t.d(g_s.npte); m.t.s(" ptes, first 0x"); m.t.x((uint32_t)(chk0 >> 32), 8); m.t.x((uint32_t)chk0, 8);
@@ -972,14 +932,14 @@ void ggtt_restore() {
     l.t.x((uint32_t)g_s.saved_pte, 8); l.go();
 }
 
-// watermarks + ddb for plane 1 of pipe b (satoru)
+// watermarks + ddb for plane 1 of pipe b
 struct PlaneWms {
     IgpuCalc::WmLevel wm[6], trans, sagv, sagv_trans;
     uint16_t ddb_start, ddb_end;
 };
 
 void compute_wms(PlaneWms* w) {
-    // mtl_read_wm_latency + adjust_wm_latency (satoru)
+    // mtl_read_wm_latency + adjust_wm_latency
     uint16_t lat[6];
     for (int i = 0; i < 3; i++) {
         uint32_t v = rd(R_MTL_LATENCY[i]);
@@ -988,7 +948,7 @@ void compute_wms(PlaneWms* w) {
     }
     uint16_t raw[6]; for (int i = 0; i < 6; i++) raw[i] = lat[i];
     IgpuCalc::AdjustLatency(lat);
-    uint32_t sagv_block = rd(R_MTL_LATENCY_SAGV) & 0x1FFF;   // intel_sagv_block_time ver >= 14 (satoru)
+    uint32_t sagv_block = rd(R_MTL_LATENCY_SAGV) & 0x1FFF;   // intel_sagv_block_time ver >= 14
     bool ipc = rd(R_DISP_ARB_CTL2) & (1u << 3);
     IgpuCalc::WmParams wp;
     IgpuCalc::WmParamsLinear(g_s.mode.clock_khz, g_s.mode.htotal, g_s.mode.hdisplay, 4, &wp);
@@ -999,18 +959,18 @@ void compute_wms(PlaneWms* w) {
     }
     IgpuCalc::TransWm(w->wm[0], &w->trans);
     if (!ipc) w->trans = IgpuCalc::WmLevel{ false, 0, 0, IgpuCalc::WM_REJECT };
-    // tgl_compute_sagv_wm: latency = sagv block time + wm0 latency (satoru)
+    // tgl_compute_sagv_wm: latency = sagv block time + wm0 latency
     IgpuCalc::PlaneWm(wp, sagv_block ? sagv_block + lat[0] : 0, w->wm[0], &w->sagv);
     IgpuCalc::TransWm(w->sagv, &w->sagv_trans);
     if (!ipc) w->sagv_trans = IgpuCalc::WmLevel{ false, 0, 0, IgpuCalc::WM_REJECT };
     // ddb: pipe b alone in dbuf bank 1 (s3|s4, 2048 blocks, mbus offset
     // 2048), so its relative range is [0, 2048). keep a 32 block cursor
-    // reserve at the end like skl_cursor_allocation (cursor stays off) (satoru)
+    // reserve at the end like skl_cursor_allocation (cursor stays off)
     w->ddb_start = 0;
     w->ddb_end = 2048 - 32;
     uint16_t size = (uint16_t)(w->ddb_end - w->ddb_start);
     // skl_crtc_allocate_plane_ddb: levels whose min_ddb does not fit are off,
-    // and their regs copy the level below (skl_need_wm_copy_wa) (satoru)
+    // and their regs copy the level below (skl_need_wm_copy_wa)
     for (int lv = 0; lv < 6; lv++) {
         if (w->wm[lv].min_ddb > size) {
             w->wm[lv] = IgpuCalc::WmLevel{ false, 0, 0, 0 };
@@ -1032,10 +992,10 @@ void compute_wms(PlaneWms* w) {
     m.t.s(" | ddb "); m.t.d(w->ddb_start); m.t.c('-'); m.t.d(w->ddb_end); m.go();
 }
 
-// pmdemand + dbuf (satoru)
+// pmdemand + dbuf
 bool pmdemand_raise(uint32_t pipes, uint32_t dbufs, uint32_t ddiclk_mhz) {
     // intel_pmdemand_check_prev_transaction + intel_pmdemand_program_params
-    // (pre plane: max of old, new and current) (satoru)
+    // (pre plane: max of old, new and current)
     if (!wait_reg(R_PMDEMAND1, PMDEMAND_REQ_ENABLE, 0, 10000) || !wait_reg(R_DCPR_STATUS_1, 1u << 26, 0, 10000)) {
         say("pmdemand: a previous request is still in flight, refusing");
         return false;
@@ -1065,7 +1025,7 @@ bool pmdemand_raise(uint32_t pipes, uint32_t dbufs, uint32_t ddiclk_mhz) {
 bool dbuf_bank1_on() {
     // gen9_dbuf_slice_set for s3/s4 (indices 2, 3): power request, posting
     // read, 10 us, check state. the tracker fields (gen12_dbuf_slices_config,
-    // intel_dbuf_mdclk_cdclk_ratio_update) copy slice s1's values (satoru)
+    // intel_dbuf_mdclk_cdclk_ratio_update) copy slice s1's values
     uint32_t s0 = rd(R_DBUF_CTL[0]);
     for (int s = 2; s < 4; s++) {
         uint32_t v = rd(R_DBUF_CTL[s]);
@@ -1084,12 +1044,12 @@ bool dbuf_bank1_on() {
     return true;
 }
 
-// the port off path (intel_ddi_post_disable_dp, ver 14) (satoru)
+// the port off path (intel_ddi_post_disable_dp, ver 14)
 void port_down() {
     const Port& p = g_s.port;
-    if (g_s.steps & S_SINK_D0) { dpcd_wr1(0x600, 0x02); g_s.steps &= ~S_SINK_D0; }   // dp_set_power_d3 (satoru)
+    if (g_s.steps & S_SINK_D0) { dpcd_wr1(0x600, 0x02); g_s.steps &= ~S_SINK_D0; }   // dp_set_power_d3
     if (g_s.steps & (S_DDI_BUF | S_DP_TP)) {
-        // intel_ddi_buf_disable: buf off, wait idle 10 ms, d2d off, dp_tp off (satoru)
+        // intel_ddi_buf_disable: buf off, wait idle 10 ms, d2d off, dp_tp off
         rmw(p.ddi_buf, 1u << 31, 0);
         uint32_t last = 0;
         if (!wait_reg(p.buf1, BUF1_PHY_IDLE, BUF1_PHY_IDLE, 10000, &last)) {
@@ -1101,19 +1061,19 @@ void port_down() {
         g_s.steps &= ~(S_DDI_BUF | S_DP_TP);
     }
     if (g_s.steps & S_FUNC_CFG) {
-        wr(T_DP2_CTL, 0);                                    // intel_ddi_config_transcoder_dp2(false) (satoru)
+        wr(T_DP2_CTL, 0);                                    // intel_ddi_config_transcoder_dp2(false)
         g_s.steps &= ~S_FUNC_CFG;
     }
-    if (g_s.steps & S_TRANS_CLK) { wr(R_TRANS_CLK_SEL_B, 0); g_s.steps &= ~S_TRANS_CLK; }   // tgl_trans_clk_sel_disabled (satoru)
-    if (g_s.steps & S_IOSEL) { rmw(p.buf1, BUF1_IO_TBT, 0); g_s.steps &= ~S_IOSEL; }        // de-select thunderbolt (satoru)
-    // hsw_crtc_disable: intel_dpll_disable after the encoder post disable (satoru)
+    if (g_s.steps & S_TRANS_CLK) { wr(R_TRANS_CLK_SEL_B, 0); g_s.steps &= ~S_TRANS_CLK; }   // tgl_trans_clk_sel_disabled
+    if (g_s.steps & S_IOSEL) { rmw(p.buf1, BUF1_IO_TBT, 0); g_s.steps &= ~S_IOSEL; }        // de-select thunderbolt
+    // hsw_crtc_disable: intel_dpll_disable after the encoder post disable
     if (g_s.steps & S_PLL) { pll_disable(); g_s.steps &= ~S_PLL; }
 }
 
 void plane_down() {
     if (!(g_s.steps & S_PLANE)) return;
     // icl_plane_disable_arm: cus_ctl 0, wms/ddb (now zero), plane_ctl 0,
-    // plane_surf 0 (arms), then wait about a frame (satoru)
+    // plane_surf 0 (arms), then wait about a frame
     wr(PL_CUS_CTL, 0);
     for (int lv = 0; lv < 6; lv++) wr(PL_WM0 + 4u * (uint32_t)lv, 0);
     wr(PL_WM_TRANS, 0); wr(PL_WM_SAGV, 0); wr(PL_WM_SAGV_TRANS, 0); wr(PL_BUF_CFG, 0);
@@ -1126,7 +1086,7 @@ void plane_down() {
 void pipe_down() {
     if (g_s.steps & S_TRANS_EN) {
         // intel_disable_transcoder: clear enable, wait the state off 100 ms,
-        // clear fecstall_dis_dptstream_dpttg (satoru)
+        // clear fecstall_dis_dptstream_dpttg
         rmw(P_TRANSCONF, TRANSCONF_ENABLE, 0);
         uint32_t last = 0;
         if (!wait_reg(P_TRANSCONF, TRANSCONF_STATE, 0, 100000, &last)) say("warn: pipe b did not stop within 100 ms");
@@ -1134,7 +1094,7 @@ void pipe_down() {
         g_s.steps &= ~S_TRANS_EN;
     }
     if (g_s.steps & S_FUNC_EN) {
-        // intel_ddi_disable_transcoder_func (satoru)
+        // intel_ddi_disable_transcoder_func
         wr(T_DDI_FUNC2, 0);
         rmw(T_DDI_FUNC, DDI_FUNC_ENABLE | DDI_FUNC_PORT_MASK | DDI_FUNC_MODE_MASK, 0);
         g_s.steps &= ~S_FUNC_EN;
@@ -1147,7 +1107,7 @@ void rollback(const char* why) {
         Ln l; l.t.s("rollback: "); l.t.s(why); l.t.s(" (steps 0x"); l.t.x(g_s.steps, 4); l.t.s(")"); l.go();
     }
     // a fresh small aux budget so the d3 write still goes out when the
-    // failure was the aux budget itself (satoru)
+    // failure was the aux budget itself
     if (g_s.steps & S_SINK_D0) IntelDpAux::BeginSession(g_s.port.tc, 300000, 100);
     plane_down();
     pipe_down();
@@ -1158,16 +1118,16 @@ void rollback(const char* why) {
         if (!g_s.aux_was_on) IntelDpAux::AuxPower(g_s.port.tc, false, nullptr);
         g_s.steps &= ~S_AUXPWR;
     }
-    // pmdemand, dbuf slices and power wells stay raised (never lowered) (satoru)
+    // pmdemand, dbuf slices and power wells stay raised (never lowered)
     g_s.steps &= ~(S_PMDEMAND | S_DBUF);
     g_s.lit = false;
     diff_pipe_a("after rollback");
 }
 
-// lttpr + dprx caps (intel_dp_init_lttpr_and_dprx_caps) (satoru)
+// lttpr + dprx caps (intel_dp_init_lttpr_and_dprx_caps)
 bool read_dprx_caps(uint8_t* d) {
     // drm_dp_read_dpcd_caps: 0x000.., and 0x2200.. when the extended field
-    // bit (0x00e bit 7) is set and its revision is not older (satoru)
+    // bit (0x00e bit 7) is set and its revision is not older
     if (dpcd_rd(0x000, d, 16) != 16) return false;
     if (d[0x0e] & 0x80) {
         uint8_t e[16];
@@ -1182,7 +1142,7 @@ void init_lttpr() {
     if (dpcd_rd(0xf0000, &probe, 1) != 1) say("lttpr: dpcd 0xf0000 probe failed, no lttpr handling");
     uint8_t d[16];
     if (!read_dprx_caps(d)) { say("lttpr: dprx caps read failed"); return; }
-    // drm_dp_read_lttpr_common_caps (byte-wise below dpcd 1.4) (satoru)
+    // drm_dp_read_lttpr_common_caps (byte-wise below dpcd 1.4)
     uint8_t c[8] = {};
     bool ok = true;
     if (d[0] < 0x14) { for (int i = 0; i < 8 && ok; i++) ok = dpcd_rd(0xf0000 + (uint32_t)i, &c[i], 1) == 1; }
@@ -1196,14 +1156,14 @@ void init_lttpr() {
     int count = IgpuCalc::LttprCount(c[2]);
     if (count == 0) { say("lttpr: count 0, mode left alone (linux: avoids breaking some docks)"); return; }
     // drm_dp_lttpr_init: transparent first, then non-transparent; on
-    // failure back to transparent (satoru)
+    // failure back to transparent
     if (dpcd_wr1(0xf0003, 0x55) != 1) { say("lttpr: set transparent failed"); return; }
     if (count < 0) { say("lttpr: bad repeater count, staying transparent"); return; }
     if (dpcd_wr1(0xf0003, 0xAA) != 1) { dpcd_wr1(0xf0003, 0x55); say("lttpr: non-transparent failed, back to transparent"); return; }
     g_s.lttpr_count = count;
     for (int i = 0; i < count; i++) {
         uint8_t pc[3] = {};
-        // drm_dp_read_lttpr_phy_caps at dp_training_aux_rd_interval_phy_repeater(phy) (satoru)
+        // drm_dp_read_lttpr_phy_caps at dp_training_aux_rd_interval_phy_repeater(phy)
         if (d[0] < 0x14) { for (int k = 0; k < 3; k++) dpcd_rd(0xf0020 + 0x50u * (uint32_t)i + (uint32_t)k, &pc[k], 1); }
         else dpcd_rd(0xf0020 + 0x50u * (uint32_t)i, pc, 3);
         for (int k = 0; k < 3; k++) g_s.lttpr_phy[i][k] = pc[k];
@@ -1213,7 +1173,7 @@ void init_lttpr() {
     l.t.s(" max lanes "); l.t.d(c[4] & 0x1F); l.go();
 }
 
-// the enable path (satoru)
+// the enable path
 bool link_up(const LinkCfg& lc) {
     const Port& p = g_s.port;
     g_s.link = lc;
@@ -1222,34 +1182,34 @@ bool link_up(const LinkCfg& lc) {
     {
         Ln l; l.t.s("---- link attempt: "); l.t.d(lc.rate_khz / 1000); l.t.s(" mhz x"); l.t.d((uint64_t)lc.lanes); l.t.s(" ----"); l.go();
     }
-    // hsw_crtc_enable -> intel_dpll_enable -> intel_mtl_pll_enable (satoru)
+    // hsw_crtc_enable -> intel_dpll_enable -> intel_mtl_pll_enable
     g_s.steps |= S_PLL;
     if (!pll_enable(*pll, lc.rate_khz, lc.lanes)) return false;
     if (over_budget()) { say("run budget exceeded"); return false; }
-    // mtl_ddi_pre_enable_dp (satoru)
-    // 3. mtl_port_buf_ctl_io_selection: tbt io off for dp-alt (satoru)
+    // mtl_ddi_pre_enable_dp
+    // 3. mtl_port_buf_ctl_io_selection: tbt io off for dp-alt
     rmw(p.buf1, BUF1_IO_TBT, 0);
     g_s.steps |= S_IOSEL;
     // 6.a intel_ddi_enable_transcoder_clock: tgl_trans_clk_sel_port(phy),
-    // phy f + (tc - 1) for tc ports on display >= 13 -> (phy + 1) << 28 (satoru)
+    // phy f + (tc - 1) for tc ports on display >= 13 -> (phy + 1) << 28
     wr(R_TRANS_CLK_SEL_B, (uint32_t)(5 + p.tc) << 28);
     g_s.steps |= S_TRANS_CLK;
     // 6.b/c intel_ddi_config_transcoder_func: trans_dp2_ctl 0 (8b/10b),
-    // func ctl without the enable bit (satoru)
+    // func ctl without the enable bit
     wr(T_DP2_CTL, 0);
     uint32_t func = ((uint32_t)(p.port + 1) << 27) | DDI_MODE_DP_SST | DDI_BPC_8 |
                     (g_s.mode.pvsync ? DDI_PVSYNC : 0) | (g_s.mode.phsync ? DDI_PHSYNC : 0) |
                     ((uint32_t)(lc.lanes == 3 ? 4 : lc.lanes - 1) << 1);
     wr(T_DDI_FUNC, func);
     g_s.steps |= S_FUNC_CFG;
-    // 6.e intel_ddi_mso_configure: no splitter (satoru)
+    // 6.e intel_ddi_mso_configure: no splitter
     rmw(R_DSS_CTL1_B, (1u << 31) | (3u << 25) | (0xFu << 16), 0);
-    // intel_dp_set_power(d0): 3 tries, 1 ms apart (satoru)
+    // intel_dp_set_power(d0): 3 tries, 1 ms apart
     int r = -1;
     for (int i = 0; i < 3 && r != 1; i++) { r = dpcd_wr1(0x600, 0x01); if (r != 1) udelay(1000); }
     g_s.steps |= S_SINK_D0;
     if (r != 1) { say("sink did not accept set_power d0"); return false; }
-    // drm_dp_lttpr_wake_timeout_setup (satoru)
+    // drm_dp_lttpr_wake_timeout_setup
     if (g_s.lttpr_count == 0) {
         uint8_t req = 0;
         if (dpcd_rd(0x2211, &req, 1) == 1 && req >= 1 && req <= 5) dpcd_wr1(0x119, 0x01);
@@ -1258,32 +1218,32 @@ bool link_up(const LinkCfg& lc) {
         if (dpcd_rd(0xf0005, &req, 1) == 1 && (req & 0x7F)) dpcd_wr1(0xf0005, 0x80);
     }
     // intel_dp_start_link_train -> intel_dp_prepare_link_train ->
-    // mtl_ddi_prepare_link_retrain (satoru)
-    // 6.d dp_tp_ctl: enable, tps1, sst, enhanced framing (satoru)
+    // mtl_ddi_prepare_link_retrain
+    // 6.d dp_tp_ctl: enable, tps1, sst, enhanced framing
     wr(T_DP_TP_CTL, TP_ENABLE | TP_PAT1 | (g_s.enhanced ? TP_ENHANCED : 0));
     (void)rd(T_DP_TP_CTL);
     g_s.steps |= S_DP_TP;
-    // 6.f mtl_ddi_enable_d2d (satoru)
+    // 6.f mtl_ddi_enable_d2d
     rmw(p.buf1, 0, BUF1_D2D_ENABLE);
     uint32_t last = 0;
     if (!wait_reg(p.buf1, BUF1_D2D_STATE, BUF1_D2D_STATE, 100, &last)) {
         Ln l; l.t.s("warn: d2d link did not come up (buf_ctl1 0x"); l.t.x(last, 8); l.t.s(")"); l.go();
     }
-    // 6.g set_signal_levels with the zeroed train_set (satoru)
+    // 6.g set_signal_levels with the zeroed train_set
     uint8_t ts0[4] = { 0, 0, 0, 0 };
     lt_levels(nullptr, ts0, lc.lanes);
-    // 6.h mtl_port_buf_ctl_program: width, 10 bit data (satoru)
+    // 6.h mtl_port_buf_ctl_program: width, 10 bit data
     rmw(p.buf1, BUF1_WIDTH_MASK | BUF1_DATA_WIDTH_MASK, (uint32_t)(lc.lanes == 3 ? 4 : lc.lanes - 1) << 1);
     // 6.i intel_ddi_buf_enable: ddi_port_width | trans select 0 | data 10 bit
     // (intel_ddi_init_dp_buf_reg) | enable, then wait active (phy idle clear,
-    // 10 ms) (satoru)
+    // 10 ms)
     wr(p.ddi_buf, (1u << 31) | ((uint32_t)(lc.lanes == 3 ? 4 : lc.lanes - 1) << 1));
     (void)rd(p.ddi_buf);
     g_s.steps |= S_DDI_BUF;
     if (!wait_reg(p.buf1, BUF1_PHY_IDLE, 0, 10000, &last)) {
         Ln l; l.t.s("warn: ddi buf did not become active (buf_ctl1 0x"); l.t.x(last, 8); l.t.s(")"); l.go();
     }
-    // dpcd half + training (intel_dp_link_train_all_phys) (satoru)
+    // dpcd half + training (intel_dp_link_train_all_phys)
     DpLt::Params lp = {};
     lp.rate_khz = lc.rate_khz;
     lp.lanes = lc.lanes;
@@ -1291,8 +1251,8 @@ bool link_up(const LinkCfg& lc) {
     for (int i = 0; i < 16; i++) lp.dpcd[i] = g_s.dpcd[i];
     lp.lttpr_count = g_s.lttpr_count;
     for (int i = 0; i < 8; i++) for (int k = 0; k < 3; k++) lp.lttpr_phy_caps[i][k] = g_s.lttpr_phy[i][k];
-    lp.source_vswing_max = 3;          // intel_ddi_dp_voltage_max: 10 c20 entries -> level 3 (satoru)
-    lp.source_preemph_max = 3 << 3;    // intel_ddi_dp_preemph_max: level 3 (satoru)
+    lp.source_vswing_max = 3;          // intel_ddi_dp_voltage_max: 10 c20 entries -> level 3
+    lp.source_preemph_max = 3 << 3;    // intel_ddi_dp_preemph_max: level 3
     DpLt::Ops ops = { nullptr, lt_rd, lt_wr, lt_pattern, lt_levels, lt_idle, lt_delay, lt_log };
     if (!DpLt::PrepareSink(ops, lp)) { say("link: dpcd link config write failed"); return false; }
     DpLt::Result res;
@@ -1302,9 +1262,9 @@ bool link_up(const LinkCfg& lc) {
         t.d(lc.rate_khz / 1000); t.s("x"); t.d((uint64_t)lc.lanes); t.s(ok ? " trained" : " failed: "); if (!ok) t.s(res.reason);
     }
     if (!ok) return false;
-    // 6.n intel_dp_stop_link_train: dp_tp_ctl normal (satoru)
+    // 6.n intel_dp_stop_link_train: dp_tp_ctl normal
     rmw(T_DP_TP_CTL, TP_TRAIN_MASK, TP_NORMAL);
-    // intel_ddi_set_dp_msa: sync clock | 8 bpc (drm_dp.h dp_msa_misc_*) (satoru)
+    // intel_ddi_set_dp_msa: sync clock | 8 bpc (drm_dp.h dp_msa_misc_*)
     wr(T_MSA_MISC, 0x01 | (1u << 5));
     return true;
 }
@@ -1321,11 +1281,11 @@ bool pipe_up(const PlaneWms& w) {
     }
     g_s.steps |= S_PIPE_CFG;
     // intel_set_pipe_src_size, bdw_set_pipe_misc (8 bpc, pixel rounding trunc
-    // on ver >= 12, no dither) (satoru)
+    // on ver >= 12, no dither)
     wr(T_PIPESRC, tr.pipesrc);
     wr(P_MISC, (0u << 5) | (1u << 8));
     // hsw_configure_cpu_transcoder: m1/n1 (link_n last, it arms), timings,
-    // trans_mult, frame start delay, transconf (no enable yet) (satoru)
+    // trans_mult, frame start delay, transconf (no enable yet)
     wr(T_DATA_M1, IgpuCalc::DataMReg(mn));
     wr(T_DATA_N1, mn.data_n);
     wr(T_LINK_M1, mn.link_m);
@@ -1340,23 +1300,23 @@ bool pipe_up(const PlaneWms& w) {
     wr(T_VSYNC, tr.vsync);
     wr(T_MULT, 0);
     rmw(T_CHICKEN, CT_FRAME_START_DELAY_MASK, 0);
-    wr(P_TRANSCONF, 0);   // progressive (transconf_interlace_pf_pd_ilk = 0) (satoru)
+    wr(P_TRANSCONF, 0);   // progressive (transconf_interlace_pf_pd_ilk = 0)
     // intel_color_modeset with no luts: bottom color 0, gamma_mode 8bit
-    // without pre/post csc gamma, csc off (icl_color_commit_arm) (satoru)
+    // without pre/post csc gamma, csc off (icl_color_commit_arm)
     wr(P_BOTTOM, 0);
     wr(R_GAMMA_MODE_B, 0);
     wr(R_CSC_MODE_B, 0);
-    // hsw_set_linetime_wm, icl_set_pipe_chicken (satoru)
+    // hsw_set_linetime_wm, icl_set_pipe_chicken
     wr(R_WM_LINETIME_B, IgpuCalc::LinetimeWm(m.htotal, m.clock_khz));
     rmw(P_CHICKEN, 0, PIPE_CHICKEN_SET);
-    // pipe_mbus_dbox_ctl: mbus not joined, pipe b alone in its bank (satoru)
+    // pipe_mbus_dbox_ctl: mbus not joined, pipe b alone in its bank
     wr(P_DBOX, IgpuCalc::MbusDboxCtl(false, true));
-    // intel_ddi_enable: func ctl2 0, func ctl with enable (satoru)
+    // intel_ddi_enable: func ctl2 0, func ctl with enable
     wr(T_DDI_FUNC2, 0);
     rmw(T_DDI_FUNC, 0, DDI_FUNC_ENABLE);
     g_s.steps |= S_FUNC_EN;
     // intel_enable_transcoder: chicken_trans clear dsc eol wa, set the ver 14
-    // fec bs jitter wa, then transconf enable (satoru)
+    // fec bs jitter wa, then transconf enable
     rmw(T_CHICKEN, CT_DSC_INSERT_SF_EOL_WA, CT_DP_FEC_BS_JITTER_WA);
     rmw(P_TRANSCONF, 0, TRANSCONF_ENABLE);
     (void)rd(P_TRANSCONF);
@@ -1367,28 +1327,28 @@ bool pipe_up(const PlaneWms& w) {
         return false;
     }
     // planes after the pipe runs (skl_commit_modeset_enables order):
-    // icl_plane_update_noarm (satoru)
+    // icl_plane_update_noarm
     g_s.steps |= S_PLANE;
     wr(PL_STRIDE, g_s.pitch / 64);
     wr(PL_POS, 0);
     wr(PL_SIZE, ((uint32_t)(g_s.fb_h - 1) << 16) | (uint32_t)(g_s.fb_w - 1));
     wr(PL_KEYVAL, 0);
     wr(PL_KEYMSK, 0);
-    wr(PL_KEYMAX, 0xFFu << 24);        // plane_keymax_alpha(0xff) (satoru)
+    wr(PL_KEYMAX, 0xFFu << 24);        // plane_keymax_alpha(0xff)
     wr(PL_OFFSET, 0);
-    wr(PL_AUX_DIST, 0);                // has_aux_dist on meteor lake (satoru)
-    wr(PL_CUS_CTL, 0);                 // hdr plane, no chroma upsampler (satoru)
-    wr(PL_COLOR_CTL, PLANE_COLOR_PLANE_GAMMA_DISABLE);   // glk_plane_color_ctl, alpha disable (satoru)
-    // skl_write_plane_wm (satoru)
+    wr(PL_AUX_DIST, 0);                // has_aux_dist on meteor lake
+    wr(PL_CUS_CTL, 0);                 // hdr plane, no chroma upsampler
+    wr(PL_COLOR_CTL, PLANE_COLOR_PLANE_GAMMA_DISABLE);   // glk_plane_color_ctl, alpha disable
+    // skl_write_plane_wm
     for (int lv = 0; lv < 6; lv++) wr(PL_WM0 + 4u * (uint32_t)lv, IgpuCalc::WmRegVal(w.wm[lv]));
     wr(PL_WM_TRANS, IgpuCalc::WmRegVal(w.trans));
     wr(PL_WM_SAGV, IgpuCalc::WmRegVal(w.sagv));
     wr(PL_WM_SAGV_TRANS, IgpuCalc::WmRegVal(w.sagv_trans));
     wr(PL_BUF_CFG, IgpuCalc::DdbRegVal(w.ddb_start, w.ddb_end));
-    // icl_plane_update_arm: plane_ctl then plane_surf (arms) (satoru)
+    // icl_plane_update_arm: plane_ctl then plane_surf (arms)
     wr(PL_CTL, PLANE_CTL_ENABLE | PLANE_FMT_XRGB8888);
     wr(PL_SURF, g_s.ggtt_off);
-    // verify: surflive follows within ~3 frames, scanline moves (satoru)
+    // verify: surflive follows within ~3 frames, scanline moves
     if (!wait_reg(PL_SURFLIVE, 0xFFFFF000u, g_s.ggtt_off, 60000, &last)) {
         Ln l; l.t.s("warn: plane_surflive 0x"); l.t.x(last, 8); l.t.s(" did not latch 0x"); l.t.x(g_s.ggtt_off, 8); l.go();
     }
@@ -1400,7 +1360,7 @@ bool pipe_up(const PlaneWms& w) {
     return dsl0 != dsl1;
 }
 
-// gates (satoru)
+// gates
 bool power_wells() {
     uint32_t pw = rd(R_PWR_WELL_CTL2);
     auto on = [&](int idx) { return (bool)((pw >> (idx * 2)) & 1); };
@@ -1409,7 +1369,7 @@ bool power_wells() {
     if (!on(PW_1) || !on(PW_2)) { say("pw1/pw2 off, refusing (not ours to bring up)"); return false; }
     if (!on(PW_B)) {
         // hsw_power_well_enable for pw_b only: set the request bit, wait the
-        // state bit (1 ms, hsw_wait_for_power_well_enable). never cleared. (satoru)
+        // state bit (1 ms, hsw_wait_for_power_well_enable). never cleared.
         rmw(R_PWR_WELL_CTL2, 0, 1u << (PW_B * 2 + 1));
         uint32_t last = 0;
         if (!wait_reg(R_PWR_WELL_CTL2, 1u << (PW_B * 2), 1u << (PW_B * 2), 1000, &last)) {
@@ -1452,7 +1412,7 @@ void begin_output(char* out, int maxo) {
 namespace {
 
 // PickFittingTiming callback: the mode fits the cdclk (2 px / clk) and at
-// least one 8b/10b link config within the caps carries it (satoru)
+// least one 8b/10b link config within the caps carries it
 struct FitCtx { uint32_t cdclk_khz, max_rate_khz; int max_lanes; };
 bool timing_fits(const DpEdid::Timing& t, void* c) {
     const FitCtx& f = *(const FitCtx*)c;
@@ -1478,7 +1438,7 @@ int light_impl(char* out, int maxo, uint32_t target_hz) {
     say("---- intel display stage 2: modeset of an external dp sink on pipe b ----");
     if (!g_tpu) say("warning: no tsc frequency, waits use the io-delay clock and the run budget is off");
 
-    // which type-c port: the first one stage 1 read a sink on (satoru)
+    // which type-c port: the first one stage 1 read a sink on
     IntelDpAux::SinkInfo si = {};
     int tc = 0;
     for (int pass = 0; pass < 2 && !tc; pass++) {
@@ -1496,13 +1456,13 @@ int light_impl(char* out, int maxo, uint32_t target_hz) {
         l.t.s(" lanes "); l.t.d(si.dpcd[2] & 0x1F); l.t.s(" sink_count "); l.t.d(si.sink_count); l.go();
     }
 
-    // gates (satoru)
+    // gates
     if (!power_wells()) return finish(0);
     uint32_t dc = rd(R_DC_STATE_EN);
     if (dc & 3) { Ln l; l.t.s("dc_state_en 0x"); l.t.x(dc, 8); l.t.s(" allows dc5/dc6, refusing (cx0 needs dc off)"); l.go(); return finish(0); }
     // kurono.igpu.legacytc=1: a sink stage 1 read on a legacy type-c port.
     // a `gpumode off` or rate switch released the port, so connect again
-    // (satoru)
+    //
     bool legacy = si.legacy && IntelDpAux::LegacyTcEnabled();
     if (legacy && !(rd(p.buf1) & BUF1_TC_OWNED) && !IntelDpAux::LegacyTcConnect(tc)) {
         TLn l; l.t.s("TC"); l.t.d((uint64_t)tc); l.t.s(": legacy connect failed, nothing lit"); l.go();
@@ -1520,7 +1480,7 @@ int light_impl(char* out, int maxo, uint32_t target_hz) {
             say("legacy type-c phy is not owned / powered / ready, refusing"); return finish(0);
         }
         // get_max_lane_count: 4 outside dp-alt; intel_cx0_get_owned_lane_mask:
-        // both lanes outside dp-alt. no fia pin assignment in legacy mode (satoru)
+        // both lanes outside dp-alt. no fia pin assignment in legacy mode
         g_s.legacy = true;
         g_s.pin = 'L';
         g_s.max_lanes = 4;
@@ -1530,7 +1490,7 @@ int light_impl(char* out, int maxo, uint32_t target_hz) {
     if (!(b1 & BUF1_TC_OWNED) || !(b1 & BUF1_TCSS_PWR_ST) || !(b1 & BUF1_SOC_PHY_READY) || !dpalt) {
         say("type-c phy is not owned / powered / ready in dp-alt mode, refusing (no tc connect sequence here)"); return finish(0);
     }
-    // intel_tc.c get_pin_assignment / mtl_get_max_lane_count (satoru)
+    // intel_tc.c get_pin_assignment / mtl_get_max_lane_count
     uint32_t pa = rd(p.fia_pa1);
     uint32_t pin = (pa >> (4 * p.fia_idx)) & 0xF;
     g_s.pin = pin ? (char)('A' + pin - 1) : '-';
@@ -1540,9 +1500,9 @@ int light_impl(char* out, int maxo, uint32_t target_hz) {
         l.t.d((uint64_t)g_s.max_lanes); l.go();
     }
     if (g_s.max_lanes == 0) { say("no dp pin assignment, refusing"); return finish(0); }
-    g_s.owned = g_s.max_lanes > 2 ? BOTH_LANES : LANE0;   // intel_cx0_get_owned_lane_mask (satoru)
+    g_s.owned = g_s.max_lanes > 2 ? BOTH_LANES : LANE0;   // intel_cx0_get_owned_lane_mask
     }
-    // pipe b / the port must be idle and no other transcoder on this port (satoru)
+    // pipe b / the port must be idle and no other transcoder on this port
     uint32_t tconf = rd(P_TRANSCONF), tfunc = rd(T_DDI_FUNC), dbuf = rd(p.ddi_buf), pctl = rd(PL_CTL);
     {
         Ln l; l.t.s("pipe b: transconf 0x"); l.t.x(tconf, 8); l.t.s(" ddi_func 0x"); l.t.x(tfunc, 8); l.t.s(" plane_ctl 0x"); l.t.x(pctl, 8);
@@ -1552,7 +1512,7 @@ int light_impl(char* out, int maxo, uint32_t target_hz) {
         say("pipe b or the port is already in use, refusing"); return finish(0);
     }
     // only transcoders whose pipe well is up are read (pw_a idx 5, pw_c 7,
-    // pw_d 8); an unpowered well's registers are not touched (satoru)
+    // pw_d 8); an unpowered well's registers are not touched
     static const uint32_t FUNC[4] = { 0x60400, 0x61400, 0x62400, 0x63400 };
     static const int PIPE_PW[4] = { 5, 6, 7, 8 };
     uint32_t pwctl = rd(R_PWR_WELL_CTL2);
@@ -1565,7 +1525,7 @@ int light_impl(char* out, int maxo, uint32_t target_hz) {
     }
     // dbuf: mbus must not be joined (pipe a would own all four slices) and
     // pipe a's ddb must sit in bank 0 (adlp_allowed_dbufs: a -> s1|s2,
-    // b -> s3|s4) (satoru)
+    // b -> s3|s4)
     uint32_t mbus = rd(R_MBUS_CTL);
     uint32_t pa_ddb_max = 0;
     for (int pl = 0; pl < 5; pl++) {
@@ -1582,7 +1542,7 @@ int light_impl(char* out, int maxo, uint32_t target_hz) {
     if (mbus & (1u << 31)) { say("mbus is joined: pipe a owns all dbuf slices; un-joining rewrites pipe a's ddb, refusing"); return finish(0); }
     if (pa_ddb_max > 2048) { say("pipe a ddb reaches past bank 0, refusing"); return finish(0); }
 
-    // mode + link (satoru)
+    // mode + link
     if (!DpEdid::DecodeEdid(si.edid, si.edid_len, &g_s.edid)) {
         g_s.edid_ok = false;
         say("edid did not decode");
@@ -1599,14 +1559,14 @@ int light_impl(char* out, int maxo, uint32_t target_hz) {
     if (cdclk < (g_s.mode.clock_khz + 1) / 2 && !g_s.legacy) { say("cdclk too low for this mode, refusing (a cdclk change would touch pipe a)"); return finish(0); }
 
     if (!IntelDpAux::BeginSession(tc, 2500000, 4000)) { say("aux session failed"); return finish(0); }
-    // keep the aux power (tc-cold block) for as long as we are lit (satoru)
+    // keep the aux power (tc-cold block) for as long as we are lit
     if (!IntelDpAux::AuxPower(tc, true, &g_s.aux_was_on)) { say("aux power request failed"); return finish(0); }
     g_s.steps |= S_AUXPWR;
     init_lttpr();
     if (!read_dprx_caps(g_s.dpcd)) { rollback("dprx caps read failed"); return finish(0); }
-    g_s.enhanced = g_s.dpcd[0] >= 0x11 && (g_s.dpcd[2] & 0x80);   // drm_dp_enhanced_frame_cap (satoru)
+    g_s.enhanced = g_s.dpcd[0] >= 0x11 && (g_s.dpcd[2] & 0x80);   // drm_dp_enhanced_frame_cap
     uint32_t max_rate = IgpuCalc::BwCodeToRate(g_s.dpcd[1]);
-    if (max_rate > 810000) max_rate = 810000;                     // c20 dp1.4 tables stop at hbr3 (satoru)
+    if (max_rate > 810000) max_rate = 810000;                     // c20 dp1.4 tables stop at hbr3
     int max_lanes = g_s.dpcd[2] & 0x1F;
     if (max_lanes > g_s.max_lanes) max_lanes = g_s.max_lanes;
     if (g_s.lttpr_count > 0) {
@@ -1619,7 +1579,7 @@ int light_impl(char* out, int maxo, uint32_t target_hz) {
     int ncfg = IgpuCalc::LinkConfigs(max_rate, max_lanes, g_s.mode.clock_khz, g_s.mode.hdisplay, 24, cfgs, 12);
     if (g_s.legacy && (!ncfg || cdclk < (g_s.mode.clock_khz + 1) / 2)) {
         // the edid's mode is more than the link or the cdclk carries (a cdclk
-        // change would touch pipe a): take the largest timing that fits (satoru)
+        // change would touch pipe a): take the largest timing that fits
         FitCtx fc = { cdclk, max_rate, max_lanes };
         int alt = DpEdid::PickFittingTiming(g_s.edid, (target_hz ? target_hz : 60) * 1000, timing_fits, &fc);
         const DpEdid::Timing* t = alt >= 0 ? &g_s.edid.t[alt] : nullptr;
@@ -1648,23 +1608,23 @@ int light_impl(char* out, int maxo, uint32_t target_hz) {
     }
     if (!ncfg) { rollback("no link config carries this mode"); return finish(0); }
 
-    // framebuffer + ggtt (satoru)
+    // framebuffer + ggtt
     // a live rate switch keeps the same resolution and therefore the same
     // framebuffer: leave what is on screen instead of flashing the test
-    // pattern while the compositor repaints. (satoru)
+    // pattern while the compositor repaints.
     bool fb_kept = g_s.fb_phys && g_s.fb_w == g_s.mode.hdisplay && g_s.fb_h == g_s.mode.vdisplay;
     if (!fb_alloc(g_s.mode.hdisplay, g_s.mode.vdisplay)) { rollback("framebuffer"); return finish(0); }
     if (!fb_kept) { if (g_s.legacy) fb_black(); else fb_pattern(); }
     if (!ggtt_setup()) { rollback("ggtt"); return finish(0); }
 
     // pre plane: pmdemand, dbuf slices (intel_atomic_commit_tail
-    // order) (satoru)
+    // order)
     uint32_t pipes = 1;
     static const uint32_t TCONF[4] = { 0x70008, 0x71008, 0x72008, 0x73008 };
     pwctl = rd(R_PWR_WELL_CTL2);
     for (int t = 0; t < 4; t++)
         if (t != 1 && ((pwctl >> (PIPE_PW[t] * 2)) & 1) && (rd(TCONF[t]) & TRANSCONF_ENABLE)) pipes++;
-    // ddiclk_max covers the fastest config we may fall back to (satoru)
+    // ddiclk_max covers the fastest config we may fall back to
     uint32_t ddi_mhz = 0;
     for (int i = 0; i < ncfg && i < 3; i++) if ((cfgs[i].rate_khz + 999) / 1000 > ddi_mhz) ddi_mhz = (cfgs[i].rate_khz + 999) / 1000;
     if (!pmdemand_raise(pipes, 4, ddi_mhz)) { rollback("pmdemand"); return finish(0); }
@@ -1674,7 +1634,7 @@ int light_impl(char* out, int maxo, uint32_t target_hz) {
     compute_wms(&wms);
     if (!wms.wm[0].enable) { rollback("plane wm0 does not fit"); return finish(0); }
 
-    // link, with linux style fallback to the next config (satoru)
+    // link, with linux style fallback to the next config
     bool up = false;
     for (int i = 0; i < ncfg && i < 3 && !up; i++) {
         if (over_budget()) { say("run budget exceeded before a link attempt"); break; }
@@ -1692,7 +1652,7 @@ int light_impl(char* out, int maxo, uint32_t target_hz) {
     }
     if (!up) { rollback("link training failed on every attempted config"); return finish(0); }
 
-    // pipe, transcoder, plane (satoru)
+    // pipe, transcoder, plane
     bool pup = pipe_up(wms);
     if (g_s.legacy) {
         TLn l; l.t.s("TC"); l.t.d((uint64_t)tc); l.t.s(": pipe B enable "); l.t.s(pup ? "OK, scanning" : "FAILED, scanline not moving");
@@ -1700,7 +1660,7 @@ int light_impl(char* out, int maxo, uint32_t target_hz) {
     }
     if (!pup) { rollback("pipe b did not come up"); return finish(0); }
 
-    // verify the sink side (satoru)
+    // verify the sink side
     uint8_t st[6] = {};
     if (dpcd_rd(0x202, st, 6) == 6) {
         bool okst = DpLt::ChannelEqOk(st, g_s.link.lanes);
@@ -1735,7 +1695,7 @@ int IntelModeset::Light(char* out, int maxo, uint32_t target_hz) {
     if (!g_s.lit) {
         // any failure: what this run enabled is rolled back already; drop the
         // legacy type-c connection too, so the port is left as the firmware
-        // had it. the internal panel was never written (allowlist). (satoru)
+        // had it. the internal panel was never written (allowlist).
         for (int tc = 1; tc <= 4; tc++) {
             if (!IntelDpAux::LegacyTcHeld(tc)) continue;
             TLn l; l.t.s("TC"); l.t.d((uint64_t)tc); l.t.s(": FAILED, external screen not lit ("); l.t.s(g_s.last_result[0] ? g_s.last_result : "see [igpu-mode] lines");
@@ -1796,7 +1756,7 @@ int IntelModeset::Boot(bool disabled) {
     if (disabled) { say("skipped (kurono.igpu.modeset=0)"); IntelDpAux::LegacyTcReleaseAll("modeset disabled"); return 0; }
     if (!IntelDisplayProbe::Mmio()) { say("no usable intel display ver 14 engine, skipped"); return 0; }
     // file kill switch: KUROMODE.OFF in the KURONO fat root (8.3 name
-    // "KUROMODEOFF"), so a fixed efi command line can still turn this off (satoru)
+    // "KUROMODEOFF"), so a fixed efi command line can still turn this off
     if (DiskLog::Ready()) {
         uint64_t sz = 0;
         if (DiskLog::StatRootFile("KUROMODEOFF", &sz) == 0) {
@@ -1840,7 +1800,7 @@ int IntelModeset::SetRate(char* out, int maxo, uint32_t hz) {
     }
     // the plane surface is about to disappear: restore/release the accelerated
     // present paths first so they re-arm on the new mode instead of scanning a
-    // stale surface (the existing relayout/suspend path). (satoru)
+    // stale surface (the existing relayout/suspend path).
     Graphics::ZcSuspendIfActive();
     Off(nullptr, 0);
     begin_output(out, maxo);
@@ -1907,4 +1867,4 @@ bool IntelModeset::GetOutputGgtt(uint32_t* ggtt) {
     return true;
 }
 
-// end (satoru)
+// end of file.

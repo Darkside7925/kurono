@@ -1,10 +1,10 @@
-//  kurono os - kj (kurono javascript) interpreter implementation. (satoru)
+//  kurono os - kj (kurono javascript) interpreter implementation.
 #include "kj.h"
 #include "../kernel/heap.h"
 #include "../fs/kvfs.h"
 #include "../ui/kss.h"
 #include "../ui/notification.h"
-#include "../shell/shell.h"   // shell command registration (satoru)
+#include "../shell/shell.h"   // shell command registration
 
 namespace {
 
@@ -22,7 +22,7 @@ static bool  is_alnum(char c){ return is_alpha(c)||is_digit(c); }
 
 // number formatting (no libc, js-ish)
 // integers print without a decimal point; non-integers print with up to 6
-// significant fractional digits, trailing zeros trimmed. (satoru)
+// significant fractional digits, trailing zeros trimmed.
 static void fmt_int(char* buf, long long v) {
     char tmp[24]; int n=0; bool neg=false;
     unsigned long long u;
@@ -34,9 +34,9 @@ static void fmt_int(char* buf, long long v) {
     buf[o]=0;
 }
 static void fmt_num(char* buf, double d) {
-    // NaN / inf guards (we don't produce inf normally). (satoru)
+    // NaN / inf guards (we don't produce inf normally).
     if (d!=d){ kjcpy(buf,"NaN",16); return; }
-    // integer-valued doubles print as integers. (satoru)
+    // integer-valued doubles print as integers.
     long long i=(long long)d;
     if ((double)i==d && d<9.0e15 && d>-9.0e15){ fmt_int(buf,i); return; }
     bool neg=false; if (d<0){ neg=true; d=-d; }
@@ -46,11 +46,11 @@ static void fmt_num(char* buf, double d) {
     int o=0; if (neg) buf[o++]='-';
     for (int k=0; ibuf[k]; k++) buf[o++]=ibuf[k];
     buf[o++]='.';
-    // up to 6 fractional digits. (satoru)
+    // up to 6 fractional digits.
     int digits=6;
     char fbuf[8]; int fn=0;
     for (int k=0;k<digits;k++){ frac*=10.0; int dg=(int)frac; if(dg<0)dg=0; if(dg>9)dg=9; fbuf[fn++]=(char)('0'+dg); frac-=dg; }
-    // trim trailing zeros. (satoru)
+    // trim trailing zeros.
     while (fn>1 && fbuf[fn-1]=='0') fn--;
     for (int k=0;k<fn;k++) buf[o++]=fbuf[k];
     buf[o]=0;
@@ -63,21 +63,19 @@ static double kj_floor(double x){ long long i=(long long)x; if((double)i>x) i--;
 static double kj_ceil(double x){ long long i=(long long)x; if((double)i<x) i++; return (double)i; }
 static const double KJ_PI=3.14159265358979323846;
 static double kj_sin(double x){
-    // range-reduce to [-pi,pi] then 7-term taylor. (satoru)
+    // range-reduce to [-pi,pi] then 7-term taylor.
     while (x> KJ_PI) x-=2*KJ_PI; while (x< -KJ_PI) x+=2*KJ_PI;
     double x2=x*x, t=x, s=x; double sign=-1;
     for (int n=3;n<=15;n+=2){ t*=x2/((double)(n-1)*(double)n); s+=sign*t; sign=-sign; }
     return s;
 }
 static double kj_cos(double x){ return kj_sin(x+KJ_PI/2.0); }
-// tiny xorshift prng for Math.random (deterministic per run; fine for ui). (satoru)
+// tiny xorshift prng for Math.random (deterministic per run; fine for ui).
 static unsigned long long g_rng=0x9e3779b97f4a7c15ull;
 static double kj_random(){ g_rng^=g_rng<<13; g_rng^=g_rng>>7; g_rng^=g_rng<<17; return (double)((g_rng>>11)&0xFFFFFFFFFFFFFull)/(double)0xFFFFFFFFFFFFFull; }
 
-// ════════════════════════════════════════════════════════════════════════════
 //  values
-// ════════════════════════════════════════════════════════════════════════════
-struct Obj;          // heap object (array / object / function), refcounted (satoru)
+struct Obj;          // heap object (array / object / function), refcounted
 struct Node;         // ast node
 struct Scope;
 
@@ -91,17 +89,17 @@ struct Value {
     Obj*   o;        // T_OBJ, refcounted
 };
 
-// a key->value entry for objects (and the prng of array indices is implicit). (satoru)
+// a key->value entry for objects (and the prng of array indices is implicit).
 struct Prop { char* key; Value val; };
 
 struct Obj {
     int   kind;      // OT
     int   refs;
-    // array storage (O_ARRAY) (satoru)
+    // array storage (O_ARRAY)
     Value* items; int n; int cap;
-    // object storage (O_OBJECT) (satoru)
+    // object storage (O_OBJECT)
     Prop*  props; int np; int pcap;
-    // function (O_FUNC) (satoru)
+    // function (O_FUNC)
     Node*  fn_body;            // block node
     char** fn_params; int fn_nparams;
     Scope* fn_closure;         // captured defining scope (shared, not owned hard)
@@ -122,7 +120,7 @@ static Value mk_str(const char* src, int len){
     return v;
 }
 
-static void scope_unref(Scope* s);   // fwd: a function Obj holds a closure-scope ref (satoru)
+static void scope_unref(Scope* s);   // fwd: a function Obj holds a closure-scope ref
 static void obj_ref(Obj* o){ if (o) o->refs++; }
 static void obj_unref(Obj* o);
 static void v_free(Value& v){
@@ -154,7 +152,7 @@ static void obj_unref(Obj* o){
     if (o->items){ for (int i=0;i<o->n;i++) v_free(o->items[i]); KernelHeap::Free(o->items); }
     if (o->props){ for (int i=0;i<o->np;i++){ if (o->props[i].key) KernelHeap::Free(o->props[i].key); v_free(o->props[i].val); } KernelHeap::Free(o->props); }
     // fn_params point into ast-owned strings; not freed here. release the captured
-    // closure scope ref this function held (claimed in eval N_FUNC). (satoru)
+    // closure scope ref this function held (claimed in eval N_FUNC).
     if (o->kind==O_FUNC && o->fn_closure) scope_unref(o->fn_closure);
     KernelHeap::Free(o);
 }
@@ -199,9 +197,7 @@ static void obj_set(Obj* o, const char* key, const Value& val){
     o->np++;
 }
 
-// ════════════════════════════════════════════════════════════════════════════
 //  lexer
-// ════════════════════════════════════════════════════════════════════════════
 enum Tk {
     K_EOF=0, K_NUM, K_STR, K_IDENT,
     K_LPAREN,K_RPAREN,K_LBRACE,K_RBRACE,K_LBRACKET,K_RBRACKET,
@@ -251,10 +247,10 @@ static bool lex(const char* src, Lexer& lx){
         char c=src[i];
         if (c=='\n'){ line++; i++; continue; }
         if (c==' '||c=='\t'||c=='\r'){ i++; continue; }
-        // comments (satoru)
+        // comments
         if (c=='/'&&src[i+1]=='/'){ while (src[i]&&src[i]!='\n') i++; continue; }
         if (c=='/'&&src[i+1]=='*'){ i+=2; while (src[i]&&!(src[i]=='*'&&src[i+1]=='/')){ if(src[i]=='\n')line++; i++; } if(src[i]) i+=2; continue; }
-        // numbers (satoru)
+        // numbers
         if (is_digit(c) || (c=='.'&&is_digit(src[i+1]))){
             double val=0; bool isf=false; double fpos=0.1;
             while (is_digit(src[i])){ val=val*10+(src[i]-'0'); i++; }
@@ -262,11 +258,11 @@ static bool lex(const char* src, Lexer& lx){
             (void)isf;
             push_tok(lx,K_NUM,line); lx.toks[lx.count-1].num=val; continue;
         }
-        // strings (satoru)
+        // strings
         if (c=='"'||c=='\''){
             char q=c; i++;
             int start=i; int len=0;
-            // first pass: measure with escapes (satoru)
+            // first pass: measure with escapes
             int j=i; while (src[j]&&src[j]!=q){ if (src[j]=='\\'&&src[j+1]) j++; j++; len++; }
             char* buf=(char*)KernelHeap::Alloc((unsigned)(len+1));
             int o=0; j=start;
@@ -284,7 +280,7 @@ static bool lex(const char* src, Lexer& lx){
             i=j; if (src[i]==q) i++;
             push_tok(lx,K_STR,line); lx.toks[lx.count-1].str=buf; continue;
         }
-        // identifiers / keywords (satoru)
+        // identifiers / keywords
         if (is_alpha(c)){
             char w[40]; int n=0;
             while (is_alnum(src[i]) && n<39){ w[n++]=src[i++]; } w[n]=0;
@@ -293,7 +289,7 @@ static bool lex(const char* src, Lexer& lx){
             kjcpy(lx.toks[lx.count-1].text,w,40);
             continue;
         }
-        // operators / punctuation (satoru)
+        // operators / punctuation
         int t=-1, adv=1;
         char d=src[i+1];
         switch (c){
@@ -319,7 +315,7 @@ static bool lex(const char* src, Lexer& lx){
             case '>' : if (d=='='){t=K_GTE;adv=2;} else t=K_GT; break;
             case '&' : if (d=='&'){t=K_AND;adv=2;} else { i++; continue; } break;
             case '|' : if (d=='|'){t=K_OR;adv=2;} else { i++; continue; } break;
-            default  : i++; continue;   // skip unknown char (satoru)
+            default  : i++; continue;   // skip unknown char
         }
         push_tok(lx,t,line); i+=adv;
     }
@@ -333,9 +329,7 @@ static void lex_free(Lexer& lx){
     KernelHeap::Free(lx.toks); lx.toks=nullptr; lx.count=0;
 }
 
-// ════════════════════════════════════════════════════════════════════════════
 //  ast
-// ════════════════════════════════════════════════════════════════════════════
 enum NT {
     N_NUM=0, N_STR, N_BOOL, N_NULL, N_UNDEF, N_IDENT,
     N_ARRAY, N_OBJECT,
@@ -356,7 +350,7 @@ struct Node {
     bool   prefix;     // for update (++x vs x++)
     bool   computed;   // member: a[b] vs a.b
     int    decl_kind;  // vardecl: K_VAR/K_LET/K_CONST
-    // children (variable count) (satoru)
+    // children (variable count)
     Node** kids; int nkids; int kcap;
     // function params
     char** params; int nparams;
@@ -366,7 +360,7 @@ struct Node {
 static const int NODE_POOL = 8192;
 struct Arena {
     Node*  pool; int used;
-    char** strs; int nstr; int strcap;   // owned strings to free at the end (satoru)
+    char** strs; int nstr; int strcap;   // owned strings to free at the end
 };
 static Node* node_new(Arena& a, int t){
     if (a.used>=NODE_POOL) return nullptr;
@@ -402,9 +396,7 @@ static char* arena_str(Arena& a, const char* s, int len){
     return buf;
 }
 
-// ════════════════════════════════════════════════════════════════════════════
 //  parser (recursive descent -> ast)
-// ════════════════════════════════════════════════════════════════════════════
 struct Parser {
     Token* t; int n; int p;
     Arena* a;
@@ -427,14 +419,8 @@ static Node* parse_assign(Parser& ps);
 static Node* parse_stmt(Parser& ps);
 static Node* parse_block(Parser& ps);
 
-// recursive-descent depth guard: deeply nested input - ((((...)))), 1+1+1+...,
-// !!!!x, nested if/while - recurses several c++ frames per level with no natural
-// bound and would overflow the 64kb kernel stack. an raii guard bumps a file-
-// local counter on entry (safe under the single-threaded cooperative scheduler:
-// one parse runs to completion before the next) and the recursive entry points
-// (parse_primary / parse_unary / parse_bin) fail closed past the cap, so the
-// parse aborts cleanly instead of crashing. kept off the Parser struct so
-// editing this file does not force a `make clean`. (satoru)
+// deeply nested input would overflow the 64 kb kernel stack, so a raii guard
+// counts depth and the recursive entries fail closed.
 static const int KJ_MAX_PARSE_DEPTH = 64;
 static int g_kj_parse_depth = 0;
 struct KjParseGuard {
@@ -473,7 +459,7 @@ static Node* parse_primary(Parser& ps){
     if (t==K_LBRACE){
         ps.p++; Node* n=node_new(a,N_OBJECT);
         while (P_tk(ps)!=K_RBRACE && !ps.failed){
-            // key: ident or string. (satoru)
+            // key: ident or string.
             Node* key=node_new(a,N_STR);
             if (P_tk(ps)==K_STR) key->str=arena_str(a,ps.t[ps.p].str?ps.t[ps.p].str:"",-1);
             else if (P_tk(ps)==K_IDENT) key->str=arena_str(a,ps.t[ps.p].text,-1);
@@ -492,7 +478,7 @@ static Node* parse_primary(Parser& ps){
         Node* n=node_new(a,N_FUNC);
         if (P_tk(ps)==K_IDENT){ n->str=arena_str(a,ps.t[ps.p].text,-1); ps.p++; }   // optional name
         P_expect(ps,K_LPAREN,"expected '(' after function");
-        // params (satoru)
+        // params
         char* tmp[16]; int np=0;
         while (P_tk(ps)!=K_RPAREN && !ps.failed){
             if (P_tk(ps)==K_IDENT && np<16){ tmp[np++]=arena_str(a,ps.t[ps.p].text,-1); ps.p++; }
@@ -506,13 +492,13 @@ static Node* parse_primary(Parser& ps){
         node_add(n,body);
         return n;
     }
-    if (t==K_NEW){ ps.p++; return parse_primary(ps); }   // `new X(...)` ~ treat as call (satoru)
+    if (t==K_NEW){ ps.p++; return parse_primary(ps); }   // `new X(...)` ~ treat as call
     P_err(ps,"unexpected token");
     ps.p++;
     return node_new(a,N_UNDEF);
 }
 
-// member access + calls (left-associative postfix). (satoru)
+// member access + calls (left-associative postfix).
 static Node* parse_postfix(Parser& ps){
     Node* e=parse_primary(ps);
     Arena& a=*ps.a;
@@ -534,7 +520,7 @@ static Node* parse_postfix(Parser& ps){
         } else if (t==K_LPAREN){
             ps.p++;
             Node* c=node_new(a,N_CALL);
-            node_add(c,e);   // callee is kid 0 (satoru)
+            node_add(c,e);   // callee is kid 0
             while (P_tk(ps)!=K_RPAREN && !ps.failed){
                 node_add(c, parse_assign(ps));
                 if (!P_eat(ps,K_COMMA)) break;
@@ -550,7 +536,7 @@ static Node* parse_postfix(Parser& ps){
 }
 
 static Node* parse_unary(Parser& ps){
-    KjParseGuard depth(ps);                       // bounds !!!!x / ---x chains (satoru)
+    KjParseGuard depth(ps);                       // bounds !!!!x / ---x chains
     if (!depth.ok) return node_new(*ps.a, N_UNDEF);
     Arena& a=*ps.a;
     int t=P_tk(ps);
@@ -565,7 +551,7 @@ static Node* parse_unary(Parser& ps){
     return parse_postfix(ps);
 }
 
-// precedence-climbing for binary ops. (satoru)
+// precedence-climbing for binary ops.
 static int binprec(int t){
     switch (t){
         case K_STAR: case K_SLASH: case K_PCT: return 7;
@@ -578,7 +564,7 @@ static int binprec(int t){
     }
 }
 static Node* parse_bin(Parser& ps, int minp){
-    KjParseGuard depth(ps);                       // bounds right-recursion of nested binaries (satoru)
+    KjParseGuard depth(ps);                       // bounds right-recursion of nested binaries
     if (!depth.ok) return node_new(*ps.a, N_UNDEF);
     Node* left=parse_unary(ps);
     Arena& a=*ps.a;
@@ -635,7 +621,7 @@ static Node* parse_block(Parser& ps){
 static Node* parse_vardecl(Parser& ps, int kind){
     Arena& a=*ps.a;
     Node* d=node_new(a,N_VARDECL); d->decl_kind=kind;
-    // one or more name(=init), comma-separated. (satoru)
+    // one or more name(=init), comma-separated.
     while (!ps.failed){
         if (P_tk(ps)!=K_IDENT){ P_err(ps,"expected name in declaration"); break; }
         Node* name=node_new(a,N_IDENT); name->str=arena_str(a,ps.t[ps.p].text,-1); ps.p++;
@@ -655,10 +641,10 @@ static Node* parse_stmt(Parser& ps){
     if (t==K_LBRACE) return parse_block(ps);
     if (t==K_VAR||t==K_LET||t==K_CONST){ ps.p++; return parse_vardecl(ps,t); }
     if (t==K_FUNCTION){
-        // function declaration: parse as func expr, wrap in a vardecl-like binding. (satoru)
+        // function declaration: parse as func expr, wrap in a vardecl-like binding.
         Node* fn=parse_primary(ps);
         Node* d=node_new(a,N_VARDECL); d->decl_kind=K_VAR;
-        Node* name=node_new(a,N_IDENT); name->str=fn->str;   // share the function name (satoru)
+        Node* name=node_new(a,N_IDENT); name->str=fn->str;   // share the function name
         node_add(d,name); node_add(d,fn);
         return d;
     }
@@ -680,7 +666,7 @@ static Node* parse_stmt(Parser& ps){
     }
     if (t==K_FOR){
         ps.p++; P_expect(ps,K_LPAREN,"expected '(' after for");
-        // detect for-of: `for (let x of expr)` (satoru)
+        // detect for-of: `for (let x of expr)`
         int save=ps.p;
         int declkind=0;
         if (P_tk(ps)==K_VAR||P_tk(ps)==K_LET||P_tk(ps)==K_CONST){ declkind=P_tk(ps); ps.p++; }
@@ -693,7 +679,7 @@ static Node* parse_stmt(Parser& ps){
             node_add(fo,var); node_add(fo,iter); node_add(fo, parse_stmt(ps));
             return fo;
         }
-        // classic for(init;cond;step) (satoru)
+        // classic for(init;cond;step)
         ps.p=save;
         Node* n=node_new(a,N_FOR);
         Node* init=nullptr;
@@ -716,21 +702,19 @@ static Node* parse_stmt(Parser& ps){
     }
     if (t==K_BREAK){ ps.p++; P_eat(ps,K_SEMI); return node_new(a,N_BREAK); }
     if (t==K_CONTINUE){ ps.p++; P_eat(ps,K_SEMI); return node_new(a,N_CONTINUE); }
-    // expression statement (satoru)
+    // expression statement
     Node* es=node_new(a,N_EXPRSTMT);
     node_add(es, parse_expr(ps));
     P_eat(ps,K_SEMI);
     return es;
 }
 
-// ════════════════════════════════════════════════════════════════════════════
 //  scopes
-// ════════════════════════════════════════════════════════════════════════════
 struct Binding { char* name; Value val; bool is_const; bool used; };
 struct Scope {
     Binding* slots; int n; int cap;
     Scope* parent;
-    int refs;        // closures share scopes; refcount frees them safely (satoru)
+    int refs;        // closures share scopes; refcount frees them safely
 };
 static Scope* scope_new(Scope* parent){
     Scope* s=(Scope*)KernelHeap::Alloc(sizeof(Scope));
@@ -773,9 +757,7 @@ static void scope_define(Scope* s, const char* name, const Value& v, bool is_con
     s->slots[s->n].is_const=is_const; s->slots[s->n].used=true; s->n++;
 }
 
-// ════════════════════════════════════════════════════════════════════════════
 //  output sink + interpreter context
-// ════════════════════════════════════════════════════════════════════════════
 struct Sink { char* buf; int cap; int len; };
 static void out_str(Sink& s, const char* str){
     if (!str) return;
@@ -789,11 +771,11 @@ struct Interp {
     Scope* globals;
     bool failed;
     char errbuf[96];
-    // control-flow flags (satoru)
+    // control-flow flags
     bool ret_flag; Value ret_val;
     bool break_flag; bool continue_flag;
     int  recursion;
-    int  loop_iters;       // runaway guard across all loops (satoru)
+    int  loop_iters;       // runaway guard across all loops
 };
 static const int KJ_MAX_RECURSION = 64;
 static const int KJ_MAX_ITERS     = 5000000;
@@ -823,7 +805,7 @@ static double to_num(const Value& v){
         case T_NUM: return v.n;
         case T_BOOL: return v.n;
         case T_NULL: return 0;
-        case T_STR: { // parse leading number; non-numeric -> 0 (kj keeps it loose) (satoru)
+        case T_STR: { // parse leading number; non-numeric -> 0 (kj keeps it loose)
             const char* s=v.s; if (!s) return 0; double sign=1; int i=0;
             while (s[i]==' ') i++; if (s[i]=='-'){sign=-1;i++;} else if (s[i]=='+') i++;
             double val=0; bool any=false; while (is_digit(s[i])){ val=val*10+(s[i]-'0'); i++; any=true; }
@@ -835,16 +817,15 @@ static double to_num(const Value& v){
 }
 static void val_to_str(const Value& v, Sink& s);   // fwd
 static char* val_cstr(const Value& v){
-    // render a value to a freshly-heap-allocated c string (caller frees). (satoru)
+    // render a value to a freshly-heap-allocated c string (caller frees).
     char* buf=(char*)KernelHeap::Alloc(256);
     if (!buf) return nullptr;
     Sink tmp; tmp.buf=buf; tmp.cap=256; tmp.len=0; buf[0]=0;
     val_to_str(v,tmp);
     return buf;
 }
-// depth-tracking renderer; a self-referential value (a=[]; a.push(a)) would
-// otherwise recurse forever and exhaust the stack. past the cap emit an
-// ellipsis placeholder instead of descending further. (satoru)
+// the depth-tracking renderer. a self-referencing value (a=[]; a.push(a)) would recurse
+// forever and run out of stack, so past the depth cap it prints an ellipsis instead.
 static void val_to_str_d(const Value& v, Sink& s, int depth){
     const int MAX_DEPTH = 64;
     char nb[40];
@@ -899,21 +880,19 @@ static bool loose_eq(const Value& a, const Value& b){
     return to_num(a)==to_num(b);
 }
 
-// ════════════════════════════════════════════════════════════════════════════
 //  evaluator
-// ════════════════════════════════════════════════════════════════════════════
 static Value eval(Interp& it, Node* n, Scope* sc);
 static void  exec(Interp& it, Node* n, Scope* sc);
 
 // builtin call dispatch (console.log / Math.* / kss.* / ui.*). returns true if a
-// builtin handled the (object,method,args) shape. (satoru)
+// builtin handled the (object,method,args) shape.
 static bool call_builtin_member(Interp& it, const char* objname, const char* method,
                                 Value* args, int argc, Value& out);
 static bool call_builtin_global(Interp& it, const char* name, Value* args, int argc, Value& out, bool& handled);
 
-// resolve a member target into (container, key-string or array index) for r/w. (satoru)
+// resolve a member target into (container, key-string or array index) for r/w.
 static Value eval_member(Interp& it, Node* n, Scope* sc){
-    // namespaced constants: Math.PI / Math.E read directly without a binding. (satoru)
+    // namespaced constants: Math.PI / Math.E read directly without a binding.
     if (!n->computed && n->kids[0]->t==N_IDENT && kjseq(n->kids[0]->str,"Math")){
         const char* key=n->kids[1]->str;
         if (kjseq(key,"PI")) return mk_num(KJ_PI);
@@ -941,7 +920,7 @@ static Value eval_member(Interp& it, Node* n, Scope* sc){
         v_free(idx);
     } else {
         const char* key=n->kids[1]->str;
-        // builtin properties: .length, .push handled at call sites. (satoru)
+        // builtin properties: .length, .push handled at call sites.
         if (base.t==T_OBJ && base.o){
             if (base.o->kind==O_ARRAY && kjseq(key,"length")) result=mk_num((double)base.o->n);
             else if (base.o->kind==O_OBJECT){
@@ -955,12 +934,12 @@ static Value eval_member(Interp& it, Node* n, Scope* sc){
     return result;
 }
 
-// assign to an lvalue node (ident or member). (satoru)
+// assign to an lvalue node (ident or member).
 static void assign_to(Interp& it, Node* lv, const Value& val, Scope* sc){
     if (lv->t==N_IDENT){
         Binding* b=scope_find(sc, lv->str);
         if (b){ if (b->is_const){ rt_err(it,"assignment to const"); return; } v_copy(b->val,val); }
-        else scope_define(it.globals, lv->str, val, false);   // implicit global (satoru)
+        else scope_define(it.globals, lv->str, val, false);   // implicit global
         return;
     }
     if (lv->t==N_MEMBER){
@@ -987,9 +966,9 @@ static void assign_to(Interp& it, Node* lv, const Value& val, Scope* sc){
     rt_err(it,"invalid assignment target");
 }
 
-// numeric/concat binary op. (satoru)
+// numeric/concat binary op.
 static Value eval_binary(Interp& it, int op, const Value& l, const Value& r){
-    (void)it;   // numeric/string ops can't fail here (div-by-zero -> 0) (satoru)
+    (void)it;   // numeric/string ops can't fail here (div-by-zero -> 0)
     if (op==K_PLUS){
         if (l.t==T_STR || r.t==T_STR){
             char* ls=val_cstr(l); char* rs=val_cstr(r);
@@ -1006,7 +985,7 @@ static Value eval_binary(Interp& it, int op, const Value& l, const Value& r){
     switch (op){
         case K_MINUS: return mk_num(a-b);
         case K_STAR:  return mk_num(a*b);
-        case K_SLASH: return mk_num(b!=0? a/b : 0); // div by zero -> 0 (no inf in freestanding) (satoru)
+        case K_SLASH: return mk_num(b!=0? a/b : 0); // div by zero -> 0 (no inf in freestanding)
         case K_PCT:   { long long bb=(long long)b; return mk_num(bb!=0? (double)((long long)a % bb) : 0); }
         case K_LT:  if (l.t==T_STR&&r.t==T_STR){ int c=0; const char*x=l.s,*y=r.s; while(*x&&*y&&*x==*y){x++;y++;} c=(unsigned char)*x-(unsigned char)*y; return mk_bool(c<0); } return mk_bool(a<b);
         case K_GT:  if (l.t==T_STR&&r.t==T_STR){ const char*x=l.s,*y=r.s; while(*x&&*y&&*x==*y){x++;y++;} return mk_bool(((int)(unsigned char)*x-(int)(unsigned char)*y)>0); } return mk_bool(a>b);
@@ -1020,15 +999,9 @@ static Value eval_binary(Interp& it, int op, const Value& l, const Value& r){
     }
 }
 
-// runtime (eval/exec) depth guard: a deeply nested AST - ((((...)))), 1+1+1+...,
-// !!!!x, nested if/while - drives eval()/exec() recursively one frame per level.
-// the parser now caps AST nesting, but this is the matching defense-in-depth for
-// the walk so a hand-built or pathological tree can't overflow the 64kb stack
-// either. one shared counter spans eval+exec (they co-recurse); the recursive
-// entry points fail closed past the cap. call_function saves/restores it so a
-// recursive call chain (already bounded by it.recursion) starts each frame's
-// expression nesting fresh and doesn't false-trip. file-local to avoid touching
-// the Interp struct (which would force a `make clean`). (satoru)
+// a depth guard for eval and exec. nested syntax recurses once per level, and this
+// stops a hand-built or huge tree from overflowing the 64kb stack. one counter is
+// shared, and function calls save and restore it.
 static const int KJ_MAX_EVAL_DEPTH = 64;
 static int g_kj_eval_depth = 0;
 struct KjEvalGuard {
@@ -1041,14 +1014,14 @@ struct KjEvalGuard {
     ~KjEvalGuard(){ if (ok) g_kj_eval_depth--; }
 };
 
-// invoke a function value with already-evaluated args. (satoru)
+// invoke a function value with already-evaluated args.
 static Value call_function(Interp& it, Obj* fn, Value* args, int argc){
     if (!fn || fn->kind!=O_FUNC){ rt_err(it,"value is not a function"); return mk_undef(); }
     if (it.recursion>=KJ_MAX_RECURSION){ rt_err(it,"recursion limit"); return mk_undef(); }
     it.recursion++;
     // a function body is a fresh expression context; reset the eval/exec nesting
     // counter for the call so a recursive chain doesn't accumulate it and trip
-    // the cap. the call chain itself is bounded by it.recursion above. (satoru)
+    // the cap. the call chain itself is bounded by it.recursion above.
     int saved_eval_depth = g_kj_eval_depth; g_kj_eval_depth = 0;
     Scope* call_sc=scope_new(fn->fn_closure? fn->fn_closure : it.globals);
     for (int i=0;i<fn->fn_nparams;i++){
@@ -1067,7 +1040,7 @@ static Value call_function(Interp& it, Obj* fn, Value* args, int argc){
 
 static Value eval(Interp& it, Node* n, Scope* sc){
     if (!n || it.failed) return mk_undef();
-    KjEvalGuard depth(it);                        // bounds nested binary/logical/ternary/member recursion (satoru)
+    KjEvalGuard depth(it);                        // bounds nested binary/logical/ternary/member recursion
     if (!depth.ok) return mk_undef();
     switch (n->t){
         case N_NUM:  return mk_num(n->num);
@@ -1078,7 +1051,7 @@ static Value eval(Interp& it, Node* n, Scope* sc){
         case N_IDENT: {
             Binding* b=scope_find(sc, n->str);
             if (b){ Value v; v_init(v); v_copy(v,b->val); return v; }
-            // unknown identifier -> undefined (loose, like js global lookups). (satoru)
+            // unknown identifier -> undefined (loose, like js global lookups).
             return mk_undef();
         }
         case N_ARRAY: {
@@ -1099,7 +1072,7 @@ static Value eval(Interp& it, Node* n, Scope* sc){
             Obj* f=obj_new(O_FUNC);
             f->fn_body = n->nkids? n->kids[n->nkids-1] : nullptr;
             f->fn_params=n->params; f->fn_nparams=n->nparams;
-            f->fn_closure=sc; if (sc) sc->refs++;   // capture defining scope (closure) (satoru)
+            f->fn_closure=sc; if (sc) sc->refs++;   // capture defining scope (closure)
             Value v; v_init(v); v.t=T_OBJ; v.o=f; return v;
         }
         case N_UNARY: {
@@ -1148,7 +1121,7 @@ static Value eval(Interp& it, Node* n, Scope* sc){
                 v_free(cur); v_free(add);
             }
             assign_to(it,n->kids[0],rhs,sc);
-            return rhs;   // assignment yields the value (satoru)
+            return rhs;   // assignment yields the value
         }
         case N_MEMBER: return eval_member(it,n,sc);
         case N_CALL: {
@@ -1159,11 +1132,11 @@ static Value eval(Interp& it, Node* n, Scope* sc){
                 for (int i=0;i<argc;i++) args[i]=eval(it,n->kids[i+1],sc); }
             Value out=mk_undef();
             bool done=false;
-            // member call: obj.method(...) - route builtins + array .push, else user fn. (satoru)
+            // member call: obj.method(...) - route builtins + array .push, else user fn.
             if (callee->t==N_MEMBER && !callee->computed){
                 Node* objn=callee->kids[0];
                 const char* method=callee->kids[1]->str;
-                // namespaced builtins: console.* / Math.* / kss.* / ui.* (satoru)
+                // namespaced builtins: console.* / Math.* / kss.* / ui.*
                 if (objn->t==N_IDENT){
                     const char* on=objn->str;
                     if (kjseq(on,"console")||kjseq(on,"Math")||kjseq(on,"kss")||kjseq(on,"ui")){
@@ -1171,7 +1144,7 @@ static Value eval(Interp& it, Node* n, Scope* sc){
                     }
                 }
                 if (!done){
-                    // evaluate the receiver; support array.push / .pop, string.* basics. (satoru)
+                    // evaluate the receiver; support array.push / .pop, string.* basics.
                     Value recv=eval(it,objn,sc);
                     if (recv.t==T_OBJ && recv.o && recv.o->kind==O_ARRAY){
                         if (kjseq(method,"push")){ for (int i=0;i<argc;i++) arr_push(recv.o,args[i]); out=mk_num((double)recv.o->n); done=true; }
@@ -1192,7 +1165,7 @@ static Value eval(Interp& it, Node* n, Scope* sc){
                     v_free(recv);
                 }
             } else {
-                // plain call: f(...) - global builtin or user function. (satoru)
+                // plain call: f(...) - global builtin or user function.
                 if (callee->t==N_IDENT){
                     bool handled=false;
                     done=call_builtin_global(it, callee->str, args, argc, out, handled);
@@ -1218,7 +1191,7 @@ static void exec_block(Interp& it, Node* n, Scope* sc){
 
 static void exec(Interp& it, Node* n, Scope* sc){
     if (!n || it.failed) return;
-    KjEvalGuard depth(it);                        // bounds nested if/while/for/block recursion (satoru)
+    KjEvalGuard depth(it);                        // bounds nested if/while/for/block recursion
     if (!depth.ok) return;
     switch (n->t){
         case N_PROGRAM:
@@ -1310,10 +1283,8 @@ static void exec(Interp& it, Node* n, Scope* sc){
     }
 }
 
-// ════════════════════════════════════════════════════════════════════════════
 //  host bindings
-// ════════════════════════════════════════════════════════════════════════════
-// map an ease name/number to KSS::Anim::Ease. (satoru)
+// map an ease name/number to KSS::Anim::Ease.
 static KSS::Anim::Ease ease_of(const Value& v){
     if (v.t==T_STR && v.s){
         if (kjseq(v.s,"linear")) return KSS::Anim::Linear;
@@ -1329,7 +1300,7 @@ static KSS::Anim::Ease ease_of(const Value& v){
 static bool call_builtin_global(Interp& it, const char* name, Value* args, int argc, Value& out, bool& handled){
     (void)it;
     handled=false;
-    // String() / Number() / Boolean() coercion helpers + parseInt/parseFloat. (satoru)
+    // String() / Number() / Boolean() coercion helpers + parseInt/parseFloat.
     if (kjseq(name,"String")){ handled=true; if (argc){ char* c=val_cstr(args[0]); out=mk_str(c?c:"",-1); if (c) KernelHeap::Free(c); } else out=mk_str("",0); return true; }
     if (kjseq(name,"Number")||kjseq(name,"parseFloat")){ handled=true; out=mk_num(argc? to_num(args[0]):0); return true; }
     if (kjseq(name,"parseInt")){ handled=true; out=mk_num(argc? (double)(long long)to_num(args[0]):0); return true; }
@@ -1339,7 +1310,7 @@ static bool call_builtin_global(Interp& it, const char* name, Value* args, int a
 
 static bool call_builtin_member(Interp& it, const char* on, const char* method,
                                  Value* args, int argc, Value& out){
-    // console.log / console.error / console.warn -> program output line. (satoru)
+    // console.log / console.error / console.warn -> program output line.
     if (kjseq(on,"console")){
         if (kjseq(method,"log")||kjseq(method,"error")||kjseq(method,"warn")||kjseq(method,"info")){
             for (int i=0;i<argc;i++){ if (i) out_ch(*it.out,' '); val_to_str(args[i], *it.out); }
@@ -1365,7 +1336,7 @@ static bool call_builtin_member(Interp& it, const char* on, const char* method,
         return false;
     }
     if (kjseq(on,"kss")){
-        // kss.set(selector, prop, value) (satoru)
+        // kss.set(selector, prop, value)
         if (kjseq(method,"set") && argc>=3){
             char* sel=val_cstr(args[0]); const char* pn = args[1].t==T_STR? args[1].s : "";
             int rule=KSS::Sheet::FindRule(sel?sel:"");
@@ -1380,7 +1351,7 @@ static bool call_builtin_member(Interp& it, const char* on, const char* method,
             if (sel) KernelHeap::Free(sel);
             out=mk_undef(); return true;
         }
-        // kss.get(selector, prop) (satoru)
+        // kss.get(selector, prop)
         if (kjseq(method,"get") && argc>=2){
             char* sel=val_cstr(args[0]); const char* pn=args[1].t==T_STR? args[1].s : "";
             int rule=KSS::Sheet::FindRule(sel?sel:""); int p=KSS::Sheet::PropByName(pn);
@@ -1391,7 +1362,7 @@ static bool call_builtin_member(Interp& it, const char* on, const char* method,
             if (sel) KernelHeap::Free(sel);
             return true;
         }
-        // kss.transition(selector, prop, ms, ease) (satoru)
+        // kss.transition(selector, prop, ms, ease)
         if (kjseq(method,"transition") && argc>=3){
             char* sel=val_cstr(args[0]); const char* pn=args[1].t==T_STR? args[1].s : "";
             int rule=KSS::Sheet::FindRule(sel?sel:""); if (rule<0) rule=KSS::Sheet::DefineRule(sel?sel:"");
@@ -1400,7 +1371,7 @@ static bool call_builtin_member(Interp& it, const char* on, const char* method,
             if (sel) KernelHeap::Free(sel);
             out=mk_undef(); return true;
         }
-        // kss.keyframes(name, prop, [offsets], [values]) (satoru)
+        // kss.keyframes(name, prop, [offsets], [values])
         if (kjseq(method,"keyframes") && argc>=4){
             char* nm=val_cstr(args[0]); const char* pn=args[1].t==T_STR? args[1].s : "";
             int p=KSS::Sheet::PropByName(pn);
@@ -1416,7 +1387,7 @@ static bool call_builtin_member(Interp& it, const char* on, const char* method,
             if (nm) KernelHeap::Free(nm);
             return true;
         }
-        // kss.play(selector, name, ms, loop, ease) (satoru)
+        // kss.play(selector, name, ms, loop, ease)
         if (kjseq(method,"play") && argc>=3){
             char* sel=val_cstr(args[0]); char* nm=val_cstr(args[1]);
             int rule=KSS::Sheet::FindRule(sel?sel:""); if (rule<0) rule=KSS::Sheet::DefineRule(sel?sel:"");
@@ -1428,7 +1399,7 @@ static bool call_builtin_member(Interp& it, const char* on, const char* method,
         return false;
     }
     if (kjseq(on,"ui")){
-        // ui.notify(title, body) (satoru)
+        // ui.notify(title, body)
         if (kjseq(method,"notify")){
             char* title = argc>0? val_cstr(args[0]) : nullptr;
             char* body  = argc>1? val_cstr(args[1]) : nullptr;
@@ -1443,11 +1414,9 @@ static bool call_builtin_member(Interp& it, const char* on, const char* method,
 
 } // anonymous namespace
 
-// ════════════════════════════════════════════════════════════════════════════
 //  public api
-// ════════════════════════════════════════════════════════════════════════════
 void KJ::Init() {
-    // nothing persistent yet; the kss sheet layer is initialized at boot. (satoru)
+    // no persistent state here; the kss sheet layer is initialized at boot.
 }
 
 int KJ::Execute(const char* source, char* out, int max_out){
@@ -1482,7 +1451,7 @@ int KJ::Execute(const char* source, char* out, int max_out){
         scope_unref(it.globals);
     }
 
-    // free ast-owned strings + child arrays + function param arrays. (satoru)
+    // free ast-owned strings + child arrays + function param arrays.
     for (int i=0;i<arena.used;i++){ if (arena.pool[i].kids) KernelHeap::Free(arena.pool[i].kids);
                                     if (arena.pool[i].params) KernelHeap::Free(arena.pool[i].params); }
     for (int i=0;i<arena.nstr;i++) if (arena.strs[i]) KernelHeap::Free(arena.strs[i]);
@@ -1495,7 +1464,7 @@ int KJ::Execute(const char* source, char* out, int max_out){
 int KJ::ExecFile(const char* path, char* out, int max_out){
     if (out && max_out>0) out[0]=0;
     if (!path) return 0;
-    // read the file from kvfs into a heap buffer, run it. (satoru)
+    // read the file from kvfs into a heap buffer, run it.
     char* src=(char*)KernelHeap::Alloc(65536);
     if (!src) return 0;
     int n=KVFS::ReadFile(path, (uint8_t*)src, 65535);
@@ -1517,7 +1486,7 @@ int KJ::cmd_kj(void* sh, int argc, const char** argv, char* out, int mx){
         int o=0; while (banner[o] && o<mx-1){ out[o]=banner[o]; o++; } out[o]=0;
         return o;
     }
-    // -c "<code>": join the remaining args with spaces. (satoru)
+    // -c "<code>": join the remaining args with spaces.
     if (argv[1][0]=='-' && argv[1][1]=='c' && argv[1][2]==0 && argc>=3){
         char* src=(char*)KernelHeap::Alloc(8192);
         if (!src){ out[0]=0; return 0; }
@@ -1537,4 +1506,4 @@ void KJ::RegisterShellCommands(void* shell_ptr){
     sh->RegisterCommand("kj",   "Kurono JavaScript interpreter", ENV_KURONO, "lang", reinterpret_cast<ShellCmdHandler>(cmd_kj));
     sh->RegisterCommand("node", "Kurono JavaScript interpreter", ENV_KURONO, "lang", reinterpret_cast<ShellCmdHandler>(cmd_kj));
 }
-// end (satoru)
+// end of file.

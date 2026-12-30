@@ -1,20 +1,7 @@
-// kurono os - h.264 (avc) bitstream metadata parser
-// =================================================================
-// parses just enough of an h.264 elementary stream to expose codec
-// metadata: profile, level, picture width/height, chroma format,
-// frame rate (when an in-band vui block is present), and per-NALU
-// type / boundaries.
-//
-// this is deliberately NOT a decoder.  it lets the os tell the user
-// "this video is h.264 high profile, 1280x720, 24 fps" and lets a
-// future decoder skip the hand-wavy ffmpeg dance to find slices.
-//
-// supports both wire formats:
-//   * "annex b" byte streams - start codes 0x000001 / 0x00000001
-//   * "avcC" length-prefixed format used inside mp4 - 1/2/3/4-byte
-//     length fields followed by the nal payload
-//
-// integer-only, freestanding-clean.
+// kurono os - h.264 (avc) bitstream metadata parser. it reads just enough of an h.264 elementary
+// stream to report the profile, the level, the picture width and height, the chroma format, the frame
+// rate (when a vui block is in the stream), and the type and boundaries of each nal unit. it is not a
+// decoder.
 #pragma once
 #include <stdint.h>
 #include <stddef.h>

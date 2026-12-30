@@ -1,17 +1,6 @@
-//  kurono os - linux boot protocol implementation
-//  loads a linux bzimage/vmlinuz into guest vm memory following the
-//  official x86 linux boot protocol.
-//
-//  boot protocol summary:
-//    1. the first (1 + setup_sects) × 512 bytes = real-mode setup code
-//    2. everything after that = protected-mode kernel (compressed)
-//    3. setup code is loaded to 0x10000 (or wherever the loader wants)
-//    4. protected-mode kernel loaded to 0x100000 (1 mb)
-//    5. boot_params (4 kb) at 0x10000 is filled by the loader
-//    6. command line placed at linux_cmdline_addr
-//    7. entry is to 32-bit protected mode at code32_start
-//
-//  reference: documentation/x86/boot.rst in linux kernel source
+// kurono os - linux boot protocol implementation loads a linux bzimage or vmlinuz into guest vm
+// memory, following the official x86 boot protocol. reference: documentation/x86/boot.rst in the linux
+// kernel source
 #include "linux_boot.h"
 #include "guest_mem.h"
 #include "../kernel/types.h"
@@ -50,8 +39,8 @@ bool LinuxBootLoader::ParseImage(const uint8_t* image_data, uint32_t image_size,
     // check for "hdrs" magic at offset 0x0202
     if (hdr->header != LINUX_HDRS_MAGIC) {
         SerialLogger::Log("LinuxBoot: Missing HdrS magic (old kernel?)\r\n");
-        // could be a very old kernel without the setup header
-        // we require at least protocol 2.00
+        // could be a very old kernel without the setup header.
+        // we require protocol 2.00 or newer.
         return false;
     }
 
@@ -75,7 +64,7 @@ bool LinuxBootLoader::ParseImage(const uint8_t* image_data, uint32_t image_size,
     info.kernel_size = image_size - info.setup_size;
     info.total_image_size = image_size;
 
-    // code32_start: entry point (protocol ≥ 2.00)
+    // code32_start: entry point (protocol 2.00 or newer)
     info.code32_start = hdr->code32_start;
     if (info.code32_start == 0) info.code32_start = LINUX_KERNEL_ADDR;
 
@@ -253,11 +242,9 @@ bool LinuxBootLoader::LoadInitrd(const uint8_t* initrd_data,
         return true; // not an error - initrd is optional
     }
 
-    // place initrd at the top of guest ram, below initrd_addr_max, like
-    // grub/qemu do. the fixed 8 mb slot sat inside the 12 mb protected-mode
-    // image (0x100000..0xd00000) and overwrote its gdt, stack and
-    // verify_cpu, so startup_32 ran into garbage. the kernel also
-    // decompresses to 16 mb + init_size, so keep clear of that too (satoru)
+    // place initrd at the top of guest ram, below initrd_addr_max, like grub and qemu do,
+    // clear of the 16 mb + init_size kernel decompression. a fixed 8 mb slot sat inside the
+    // 12 mb protected-mode image and overwrote its gdt, stack and verify_cpu.
     uint64_t top = GuestMemoryManager::GetTotalRAM();
     if (image_info.initrd_addr_max && top > (uint64_t)image_info.initrd_addr_max + 1)
         top = (uint64_t)image_info.initrd_addr_max + 1;
@@ -388,7 +375,7 @@ void LinuxBootLoader::DumpImageInfo() {
         return;
     }
 
-    SerialLogger::Log("=== Linux Image Info ===\r\n");
+    SerialLogger::Log("Linux Image Info\r\n");
     SerialLogger::Log("  Protocol version: ");
     SerialLogger::LogHex(image_info.protocol_version);
     SerialLogger::Log("\r\n");

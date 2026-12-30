@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
-# d4.2: every register outside the display block that i915 writes before the
-# gt is declared wedged (path a), from one model rig run. usage:
-#   d42_list.py <run dir> <kld-i915.elf> > list.txt          (satoru)
+# lists every register outside the display block that i915 writes before the gt is declared
+# wedged, from one model rig run.
+#
+#   usage:
+#   d42_list.py <run dir> <kld-i915.elf> > list.txt
 import subprocess, sys, collections, re
 
 run, elf = sys.argv[1], sys.argv[2]
@@ -56,4 +58,4 @@ for c, n in bycat.most_common():
 print('# offset    count first      last       category | writers')
 for o, e in sorted(per.items()):
     print('0x%06x %5d 0x%08x 0x%08x %s | %s' % (o, e[0], e[1], e[2], cat(o), ','.join(sorted(e[3]))))
-# end (satoru)
+# end

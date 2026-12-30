@@ -1,5 +1,6 @@
 #include "text_layout.h"
 #include "font.h"
+#include "emoji_seq.h"
 
 void TextLayout::Invalidate() {
     cached_text = nullptr;
@@ -39,8 +40,21 @@ void TextLayout::Layout(const char* text, float font_size, int max_width) {
                 break;
             }
 
+            int step = 1;
             char tmp[2] = {c, 0};
-            int char_w = FontTTF::Measure(font_size, tmp);
+            int char_w;
+            if ((unsigned char)c < 0x80) char_w = FontTTF::Measure(font_size, tmp);
+            else {
+                // a whole utf-8 character (an emoji sequence as one), never a lone byte
+                uint32_t cps[EmojiSeq::MAX_CPS];
+                int ncps = 0;
+                step = EmojiSeq::Cluster(ptr, cps, &ncps);
+                char one[64];
+                int k = 0;
+                for (; k < step && k < 63; k++) one[k] = ptr[k];
+                one[k] = 0;
+                char_w = FontTTF::Measure(font_size, one);
+            }
 
             if (current_width + char_w > max_width && ptr != line_start) {
                 if (last_space) {
@@ -58,7 +72,7 @@ void TextLayout::Layout(const char* text, float font_size, int max_width) {
                 last_space = ptr;
                 width_at_last_space = current_width - char_w;
             }
-            ptr++;
+            ptr += step;
         }
 
         if (!line_done) {
@@ -85,7 +99,10 @@ void TextLayout::Draw(int x, int y, float font_size, uint32_t color, Alignment a
         char buf[256];
         int len = lines[i].length;
         if (len < 0) len = 0;
-        if (len > 255) len = 255;
+        if (len > 255) {                       // not in the middle of a character
+            len = 255;
+            while (len > 0 && lines[i].start && ((unsigned char)lines[i].start[len] & 0xC0) == 0x80) len--;
+        }
         const char* src = lines[i].start;
         if (!src) continue;
         for (int k = 0; k < len; k++) buf[k] = src[k];

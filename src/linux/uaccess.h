@@ -2,64 +2,53 @@
 #include "../kernel/types.h"
 #include "../kernel/vmm.h"
 
-//  uaccess - validated user-pointer access for the syscall layer.
-//
-//  WHY THIS EXISTS (the audit's #1 finding): the syscall layer had NO
-//  copy_from_user / copy_to_user / access_ok anywhere. Every handler
-//  dereferenced user pointers directly, which means any ring-3 process could
-//  pass a KERNEL address into a syscall and have the kernel read or write it on
-//  its behalf. That is a straightforward privilege-escalation and info-leak
-//  surface, and it is also exactly why SMAP is switched off in
-//  kurono_kernel.cpp - SMAP would #PF on the first such access.
-//
-//  The order of operations matters and is deliberate:
-//    1. add these primitives                     <- this file
-//    2. route user-pointer accesses through them (incremental, per syscall)
-//    3. ONLY THEN enable CR4.SMAP
-//  Enabling SMAP before (2) is complete turns every un-migrated access into an
-//  instant fault, so SMAP stays off until the sweep is done. Do not shortcut it.
-//
-//  -- MIGRATION STATE (keep this list honest; it is the phase-0 tracker) ------
-//  MIGRATED (validated):
-//    sys_read           AccessOk gate  (bulk path, range check only by design)
-//    sys_write          AccessOk gate  (info-leak direction)
-//    sys_uname          CopyToUser     (was: memset through a raw user pointer)
-//    sys_getcwd         CopyToUser     (was: unbounded ls_scpy to user pointer)
-//    sys_clock_gettime  RangeOk        (had a MAPPING check but no RANGE check,
-//                                       and kernel addresses ARE mapped - so a
-//                                       kernel pointer passed and got written)
-//    sys_stat/sys_fstat AccessOk gate  (had NO check at all)
-//    sys_nanosleep      AccessOk on req (was only NULL-checked)
-//    sys_readv/writev   AccessOk on the iovec ARRAY + UIO_MAXIOV cap. Each
-//                       iov_base was already covered because every vector
-//                       routes through sys_read/sys_write, but the ARRAY read
-//                       was unchecked - a kernel `iov` made the kernel read its
-//                       own memory as iovecs and use those as ptr/len.
-//    stat64 family      AccessOk gate inside stat_buf_writable - that helper
-//                       checked the region table but FELL BACK to "are the pages
-//                       mapped", which accepts a kernel address. Same flaw class
-//                       as clock_gettime. One fix covers all 4 stat64 syscalls.
-//
-//  NOT YET MIGRATED - known unvalidated user-pointer sites, in rough risk order.
-//  Every one of these is a live instance of the same hole:
-//    sys_getdents64              dirent stream write
-//    sys_ioctl                   per-request argp, many shapes
-//    path arguments generally    (const char*)pathname reads - StrNCopyFromUser
-//                                exists for these and nothing uses it yet
-//
-//  CR4.SMAP STAYS OFF until that list is empty. Turning it on sooner converts
-//  every un-migrated access into an instant fault. The ordering is not optional.
-//
-//  end (satoru)
+// user pointers in the syscall layer go through the helpers here: AccessOk, RangeOk, CopyToUser,
+// CopyFromUser and StrNCopyFromUser. a raw dereference lets a ring-3 process name a kernel address.
+// CR4.SMAP is on by default (kurono.smap=0 turns it off), so an access that skips these helpers
+// faults. a new ioctl request must copy through CopyToUser or CopyFromUser too.
 
 namespace UAccess {
 
-// the cheap mandatory gate
-// Is [ptr, ptr+len) entirely inside the canonical lower-half user range, with no
-// wraparound? This is what stops a user handing the kernel 0xFFFF'FFFF'8000'0000
-// and having it dereferenced. It does NOT prove the range is mapped - see
-// RangeOk for that - but it is the check that closes the privilege boundary, so
-// it is the one that must never be skipped. (satoru)
+// with CR4.SMAP on, a ring-0 access to a user page faults unless RFLAGS.AC is set.
+// kurono.smap=0 turns it off, and the #PF handler uses g_smap_enabled.
+extern bool g_smap_supported;
+extern bool g_smap_enabled;
+inline bool SmapSupported() { return g_smap_supported; }
+inline bool SmapEnabled() { return g_smap_enabled; }
+inline uint64_t ReadRflags() { uint64_t f; __asm__ __volatile__("pushfq; pop %0" : "=r"(f) :: "memory"); return f; }
+inline bool AcOn() { return (ReadRflags() & (1ull << 18)) != 0; }
+inline void Stac() { if (g_smap_supported) __asm__ __volatile__("stac" ::: "memory"); }
+inline void Clac() { if (g_smap_supported) __asm__ __volatile__("clac" ::: "memory"); }
+// RAII AC window for a raw kernel copy that is not already inside an UAccess
+// helper or an MmUserScope (e.g. building a new process's initial user stack).
+// nesting-safe: it only clears AC when it was the one that set it. NOT usable
+// across a __builtin_setjmp recovery frame (a longjmp skips the destructor).
+struct AcScope {
+    bool set;
+    AcScope() : set(false) { if (g_smap_supported && !AcOn()) { __asm__ __volatile__("stac" ::: "memory"); set = true; } }
+    ~AcScope() { if (set) __asm__ __volatile__("clac" ::: "memory"); }
+    AcScope(const AcScope&) = delete;
+    AcScope& operator=(const AcScope&) = delete;
+};
+// preliminary setup from the boot CR4 block.
+void SmapInit(bool supported, bool enabled);
+// `kurono.smapaudit=1`: the #PF handler logs a stray ring-0 user access and
+// continues with AC set instead of faulting, so one boot names every site that
+// has not been migrated yet. never on for a normal boot.
+bool SmapAudit(); void SetSmapAudit(bool on);
+// the uatest proof: arm the user-copy recovery, then touch the caller's buffer
+// through a RAW ring-0 load (no STAC). returns 0 when that access faulted (SMAP
+// is doing its job), 1 when it succeeded (SMAP on but not blocking), 2 when SMAP is not enabled
+// (kurono.smap=0 or a cpu without it) so the test can SKIP instead of fail.
+// only the kernel calls it.
+int SmapProbe(uint64_t user_addr);
+// true when the innermost armed user-copy frame is SmapProbe's deliberate raw access.
+bool UserCopyProbeArmed();
+
+// this checks that the whole range is in the canonical user half with no
+// wraparound. it closes the privilege boundary and must never be skipped, but
+// it does not prove the range is mapped.
+bool KernelPageIn(uint64_t ptr, uint64_t len);   // uaccess.cpp
 static inline bool AccessOk(uint64_t ptr, uint64_t len) {
     if (len == 0) return true;                 // an empty range is vacuously fine
     if (ptr > USER_SPACE_TOP) return false;    // kernel or non-canonical
@@ -67,50 +56,50 @@ static inline bool AccessOk(uint64_t ptr, uint64_t len) {
     uint64_t end = ptr + len;                  // cannot overflow: both bounded above
     if (end < ptr) return false;               // wrap
     if (end > TASK_SIZE) return false;         // straddles into the kernel half
+    // the kernel image and its identity view of ram are in the lower half too: a store
+    // through a pointer checked only here wrote kernel memory
+    if (ptr < (1ULL << 39) && KernelPageIn(ptr, len)) return false;
     return true;
 }
 
-// convenience for a typed user pointer. (satoru)
+// convenience for a typed user pointer.
 template <typename T>
 static inline bool AccessOkT(uint64_t ptr) { return AccessOk(ptr, sizeof(T)); }
 
-// mapping validation
-// AccessOk is necessary but not sufficient: an in-range but UNMAPPED user
-// address dereferenced from kernel context faults in the kernel, which on this
-// kernel means a panic rather than a clean -EFAULT. RangeOk walks the range
-// page-by-page in the CURRENT address space and reports whether every page is
-// present (and writable, if asked). Costs one page-table walk per page, so use
-// it for control-structure reads, not for bulk data paths where the copy helpers
-// below already do it. (satoru)
+// an in-range but unmapped user address faults in the kernel and panics. RangeOk
+// walks the range page by page and checks presence and writability, costing a walk per page.
 bool RangeOk(uint64_t ptr, uint64_t len, bool need_write);
 
-// an OUTPUT buffer the kernel will write for the caller (review g1): the
-// AccessOk gate for everyone, plus, for a kld container only, every page
-// present and writable in its own page tables. a container's read-only broker
-// pages (a bar under kurono.kld.bar=ro|window, the copy-protected pages) can
-// then not be written by the kernel on its behalf. ordinary processes pay one
-// container-table lookup. (satoru)
+// this checks an output buffer the kernel will write: the access gate plus, for a
+// kld container, every page present and writable in its own tables. read-only
+// broker pages such as kurono.kld.bar=ro|window then cannot be written.
 bool OutOk(uint64_t ptr, uint64_t len);
 
 // the copy helpers
 // Linux convention: return the number of bytes NOT copied (0 == full success),
 // so callers can do `if (copy_from_user(...)) return -EFAULT;`. Both validate
 // with AccessOk first and then per-page as they go, so a range that becomes
-// unmapped midway stops cleanly instead of faulting. (satoru)
+// unmapped midway stops cleanly instead of faulting.
 uint64_t CopyFromUser(void* dst, uint64_t user_src, uint64_t len);
 uint64_t CopyToUser(uint64_t user_dst, const void* src, uint64_t len);
 
+// ring-0 user-copy fault recovery (mm-lock race 9): the copy helpers arm a
+// per-cpu recovery frame; the page-fault handler calls this on a ring-0 fault
+// on an unmapped user address. true = longjmp'd back to the copy helper, which
+// returns EFAULT; false = no copy armed, the fault is fatal as before.
+bool FaultRecoverUserCopy();
+
 // bounded string copy from user. returns the length copied (excluding NUL), or
 // negative on fault. Never reads past `max` and always NUL-terminates, so a
-// user string with no terminator cannot walk the kernel off the end. (satoru)
+// user string with no terminator cannot walk the kernel off the end.
 int64_t StrNCopyFromUser(char* dst, uint64_t user_src, uint64_t max);
 
 // diagnostics: how many rejections have happened, and the last bad pointer.
 // A nonzero reject count on a normal boot means something is passing bad
-// pointers and is worth investigating rather than ignoring. (satoru)
+// pointers and is worth investigating rather than ignoring.
 struct Stats {
-    uint64_t range_rejects;    // AccessOk said no (the privilege boundary) (satoru)
-    uint64_t unmapped_rejects; // in range but not mapped (satoru)
+    uint64_t range_rejects;    // AccessOk said no (the privilege boundary)
+    uint64_t unmapped_rejects; // in range but not mapped
     uint64_t last_bad_ptr;
     uint64_t last_bad_len;
 };
@@ -119,4 +108,4 @@ void LogStats();
 
 }  // namespace UAccess
 
-// end (satoru)
+// end of file.

@@ -26,8 +26,7 @@ make iso -j$(nproc) KURONO_KERNEL_BASE=0x14000000
 
 You need `musl-gcc` (Debian: `apt install musl-tools`), NASM, a native g++ (or an
 `x86_64-elf` cross toolchain), `grub-mkrescue`, `xorriso` and `mtools`. The
-`KURONO_KERNEL_BASE` value links the kernel higher in memory so big fixed-address Linux
-binaries don't collide with it. I always set it.
+`KURONO_KERNEL_BASE` value in some scripts does nothing useful, and setting it does no harm.
 
 ## Output
 
@@ -59,7 +58,6 @@ Doesn't mean the kernel is dead. Look here:
 4. `src/drivers/graphics.cpp`
 5. `src/drivers/gpu_probe.cpp`
 6. `src/kernel/panic.cpp`
-7. `docs/HYBRID_GPU_OPTIMUS_GUIDE.md`
 
 ## Keyboard or touchpad dead
 

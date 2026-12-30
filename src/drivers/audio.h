@@ -96,10 +96,10 @@ private:
     static int  dsp_version;
     static AudioState state;
 
-    // dma buffer - must be in low physical memory (<16mb) for isa dma.
-    // pointer to a fixed address (0x10000) in conventional memory below the
-    // kernel load address (1mb).  the bss lives above the 2 gb heap, far
-    // beyond the 16 mb isa dma addressing limit, so a static array won't work.
+    // dma buffer. isa dma can only reach low physical memory (below 16 MB), so the
+    // buffer has to sit there. a static array would land in bss, far above that
+    // limit, which is why this is a pointer to a fixed address. audio.cpp sets the
+    // address.
     static uint8_t* dma_buffer;
 
     // current playback

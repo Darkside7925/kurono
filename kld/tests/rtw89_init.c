@@ -3,9 +3,9 @@
 // cfg80211 and mac80211 first, then the two chip pci drivers (the 8852be and
 // 8852ce modules own the only module_inits in this list). LINK-ONLY family:
 // there is no rtw89 hardware or emulation here, so nothing in this job runs
-// it on a device. (satoru)
+// it on a device.
 //
-// end (satoru)
+// end
 
 #include <linux/kernel.h>
 
@@ -30,4 +30,4 @@ int kld_family_init(void)
     return kld_init_rtw8852ce();
 }
 
-// end (satoru)
+// end of file.

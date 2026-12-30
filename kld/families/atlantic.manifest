@@ -1,0 +1,7 @@
+# atlantic family properties, read by kld/tools/gen_match_table.sh and baked
+# into the generated match table the kernel embeds.
+name atlantic
+# aqtion's msi-x table shares a page with the device registers.
+needs_msix_table_page 1
+line_irq pci
+# end

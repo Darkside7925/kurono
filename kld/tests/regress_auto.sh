@@ -20,13 +20,13 @@
 #      KLD_MEM_MB (default 2048)
 #
 # QEMU slot rule for KLD: guest RAM + 6 GiB available, unique names under the
-# scratch root, kill only the pid started here, one qemu at a time. (satoru)
-# end (satoru)
+# scratch root, kill only the pid started here, one qemu at a time.
+# end
 set -u
 
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 KVER=$(cat "$ROOT/kld/KLD_KERNEL_VERSION")
-SCRATCH_ROOT=${KLD_SCRATCH:-/mnt/windows/Users/ibrah/kw/scratch/kld}
+SCRATCH_ROOT=${KLD_SCRATCH:-$HOME/kw/scratch/kld}
 STAMP=$(date -u +%Y%m%d_%H%M%S)_$$
 SCRATCH="$SCRATCH_ROOT/regress_auto_$STAMP"
 LOG_A="$SCRATCH/serial_take.log"
@@ -71,7 +71,7 @@ trap cleanup EXIT
 if [ -z "${LINUX:-}" ]; then
     for c in "$ROOT/../third_party/linux-$KVER" \
              "$SCRATCH_ROOT/linux-$KVER" \
-             "/mnt/windows/Users/ibrah/Downloads/OS/third_party/linux-$KVER"; do
+             "$HOME/kurono/third_party/linux-$KVER"; do
         if [ -d "$c/include/linux" ]; then LINUX="$c"; break; fi
     done
 fi
@@ -124,7 +124,7 @@ boot_once() {
     iso=$1; log=$2; cmdline=$3
     echo "[regress] building ISO: $cmdline" >&2
     make -C "$ROOT/src" iso -j"$(nproc)" KURONO_KERNEL_BASE=0x14000000 \
-        KURONO_KLD_EMBED=1 KURONO_EXTRA_CMDLINE="$cmdline kurono.kldbench.port=$HTTP_PORT" \
+        KURONO_KLD_EMBED=1 KURONO_EXTRA_CMDLINE="kurono.kld.iommu=0 $cmdline kurono.kldbench.port=$HTTP_PORT" \
         >"$SCRATCH/iso.log" 2>&1 || fail "iso build (see $SCRATCH/iso.log)"
     [ -f "$ROOT/build/kurono.iso" ] || fail "iso missing after build"
     cp "$ROOT/build/kurono.iso" "$iso" || fail "copy iso"
@@ -219,4 +219,4 @@ echo "[regress] serial logs kept at $LOG_A and $LOG_B" >&2
 echo "REGRESS auto: PASS"
 exit 0
 
-# end (satoru)
+# end

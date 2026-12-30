@@ -28,9 +28,8 @@ The `SCR_*` enum in `installer_gui.h`, in order:
 3. Keyboard
 4. Network: the wired link gets probed live (carrier and DHCP address shown), and it offers
    Wi-Fi config
-5. Wi-Fi: records SSID and password into `/etc/network`. Honest caveat: there is no radio
-   driver in this build, only e1000 and virtio-net wired links work. The Wi-Fi screen is a
-   config UI with nothing driving it yet.
+5. Wi-Fi: records SSID and password into `/etc/network`. This build has no radio driver, so only
+   the e1000 and virtio-net wired links work. The Wi-Fi screen only edits the config for now.
 6. Disk: enumerate NVMe disks, pick a target
 7. Partition mode: GPT/ESP layout planning
 8. Filesystem

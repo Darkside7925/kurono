@@ -1,12 +1,9 @@
-//  kurono os - high-resolution timer subsystem
-//
-//  see hrtimer.h for design notes. this implementation is intentionally
-//  linear: 64 entries scanned on every Tick(). that costs ~64 cycles per
-//  tick, far cheaper than the alternative red-black tree maintenance
-//  for our scale, and lock-free because Tick() is the sole writer to
-//  `active`/`fires`/`deadline_ms` for armed entries.
-//
+// kurono os - high-resolution timer subsystem see hrtimer.h for the design notes. The table is a plain
+// linear scan of 64 entries on every Tick(). That costs about 64 cycles per tick, which is cheaper
+// than keeping a red-black tree at this size. Tick() is the only writer of `active`, `fires` and
+// `deadline_ms` for armed entries, so no lock is needed.
 #include "hrtimer.h"
+#include "../system/limits.h"
 #include "../drivers/timer.h"
 #include "../drivers/serial.h"
 
@@ -67,6 +64,7 @@ static int hrt_find_free() {
     for (int i = 0; i < HRTimer::HRTIMER_MAX; i++) {
         if (!HRTimer::table[i].active) return i;
     }
+    Limits::Full(Limits::HRTIMER);
     return -1;
 }
 

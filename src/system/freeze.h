@@ -1,21 +1,17 @@
-// freeze: recovery R3. pause every linux thread group (apps, ring-3 kui apps,
-// services) with SIGSTOP through the linux layer's job control, the same
-// path as ctrl-z, and resume them with SIGCONT. KLD driver containers keep
-// running (one of them is usually what is being restarted). the "paused by
-// the error screen" marks live in a side table here; struct Process and the
-// scheduler are not touched. audio is muted while frozen so no buffer loops.
-// (satoru)
+// freeze pauses every linux thread group with SIGSTOP through the job control path and resumes it
+// with SIGCONT. KLD containers keep running so one can be restarted. paused marks live in a side
+// table, and audio is muted while frozen.
 #pragma once
 #include "../kernel/types.h"
 
 namespace ProcessFreeze {
 
-// returns the number of thread groups paused. calling it twice is harmless. (satoru)
+// returns the number of thread groups paused. calling it twice is harmless.
 int  FreezeAll();
-// resume exactly the groups FreezeAll paused (a recycled pid is skipped). (satoru)
+// resume exactly the groups FreezeAll paused (a recycled pid is skipped).
 int  ThawAll();
 bool Frozen();
 
 }  // namespace ProcessFreeze
 
-// end (satoru)
+// end of file.

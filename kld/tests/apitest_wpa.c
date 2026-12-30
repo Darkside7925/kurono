@@ -4,7 +4,7 @@
 // the authenticator is written separately from the supplicant: it derives the
 // pmk/ptk with its own pbkdf2/prf/kdf code, wraps the gtk with its own rfc 3394
 // code, and checks the mics of the frames the supplicant sends. both sides use
-// the kernel crypto API primitives, but no supplicant code is reused. (satoru)
+// the kernel crypto API primitives, but no supplicant code is reused.
 
 #include <linux/kernel.h>
 #include <linux/string.h>
@@ -262,7 +262,7 @@ struct auth {
     u8 ipn[6];
     u8 rsc[8];
     // hostapd increments the counter for every frame it sends, including a
-    // retransmission. (satoru)
+    // retransmission.
     u8 replay[8];
     unsigned int tx_count;
     u8 last_tx[WP_MAX_FRAME];
@@ -1174,7 +1174,7 @@ static void test_pairwise_rekey(void)
     if (ok) {
         memset(new_anonce, 0x44, 32);
         // mfpc-only case already covered; a fresh 1/4 with a higher counter
-        // starts a new 4-way on the completed link. (satoru)
+        // starts a new 4-way on the completed link.
         if (hs_1of4(&h, new_anonce, NULL) || hs_2of4(&h))
             ok = 0;
         else if (h.a.akm != 2)
@@ -1215,7 +1215,7 @@ static void test_repeated_1of4(void)
                           auth_next_replay(&h.a), h.anonce, NULL, 0, NULL,
                           h.ver);
         if (hs_feed(&h, frame, len) || h.a.tx_count != 2 ||
-            !memcmp(first, h.a.last_tx + 17, 32))
+            memcmp(first, h.a.last_tx + 17, 32))      // this asked for a fresh nonce, see handle_1of4
             ok = 0;
         else {
             memcpy(h.a.snonce, h.a.last_tx + 17, 32);
@@ -1227,7 +1227,7 @@ static void test_repeated_1of4(void)
         }
     }
     wpa_psk_deinit(&h.ctx);
-    wp_result("wpa_repeated_1of4", ok, ok ? "fresh snonce before tk" : "unexpected");
+    wp_result("wpa_repeated_1of4", ok, ok ? "the same snonce again, no key yet" : "unexpected");
 }
 
 static void test_wrong_passphrase(void)
@@ -1265,7 +1265,7 @@ static void test_wrong_passphrase(void)
                       auth_next_replay(&h.a), h.a.anonce, NULL, 0, NULL, 2);
     ok = hs_feed(&h, frame, len) == 0 && h.a.tx_count == 1;
     // authenticator rejects the 2/4 mic, so no 3/4 arrives; the connect
-    // timer surfaces the timeout hint. (satoru)
+    // timer surfaces the timeout hint.
     memcpy(h.a.snonce, h.a.last_tx + 17, 32);
     a_derive_ptk(h.a.pmk, h.a.aa, h.a.spa, h.a.anonce, h.a.snonce, 2, h.a.ptk);
     ok = ok && !frame_mic_ok(h.a.last_tx, h.a.last_tx_len, h.a.ptk, 2);
@@ -1340,4 +1340,4 @@ void apitest_wpa_run(int *pass, int *total)
     *total += wp_total;
 }
 
-// end (satoru)
+// end of file.

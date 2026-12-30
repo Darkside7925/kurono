@@ -1,12 +1,7 @@
-// kaudio - ring-3 control tool for the kurono audio server.
-//
-// writes one command to /dev/kaudio, the audio-named alias of the /dev/kshell
-// rescue channel, and prints the kernel's reply. this is how a linux program
-// (or the claude agent's bash) restarts or stops the audio services without a
-// reboot: the audio server lives in the kernel, so kill/signal cannot reach it.
-//
-// usage: kaudio [status|restart|stop|use usb|use hda]
-// end (satoru)
+// kaudio - ring-3 control tool for the kurono audio server. It writes one command to /dev/kaudio, the
+// audio named alias of the /dev/kshell rescue channel, and prints the kernel's reply. The audio server
+// lives in the kernel, so kill or a signal cannot reach it. usage: kaudio [status|restart|stop|use
+// usb|use hda]
 #include <stdio.h>
 #include <string.h>
 #include <fcntl.h>
@@ -68,4 +63,4 @@ int main(int argc, char** argv) {
     return 0;
 }
 
-// end (satoru)
+// end of file.

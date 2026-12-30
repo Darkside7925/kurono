@@ -1,6 +1,6 @@
 // editor_draw.inc: frame composition, the text viewport with syntax colours, selections,
 // search hits, brackets and caret, the find bar, status line and scroll indicator. included
-// by text_editor.cpp only. (satoru)
+// by text_editor.cpp only.
 
 uint32_t TextEditorApp::TokColor(int kind) {
     switch (kind) {
@@ -17,6 +17,39 @@ uint32_t TextEditorApp::TokColor(int kind) {
     case ed::TK_LINK: return col.link;
     default: return col.text;
     }
+}
+
+// kui measures and draws at most 511 bytes at once
+static int span_piece(const char* s, int a, int b) {
+    int n = b - a;
+    if (n > 480) { n = 480; while (n > 1 && ((unsigned char)s[a + n] & 0xC0) == 0x80) n--; }
+    return n;
+}
+int TextEditorApp::SpanW(const char* s, int a, int b) {
+    int w = 0;
+    while (a < b) { const int n = span_piece(s, a, b); w += kui::MeasureN(mono_face, px_mono, s + a, n); a += n; }
+    return w;
+}
+void TextEditorApp::SpanDraw(kui::Canvas& c, int x, int y, const char* s, int a, int b, uint32_t color) {
+    while (a < b) {
+        const int n = span_piece(s, a, b);
+        c.TextN(x, y, mono_face, px_mono, s + a, n, color);
+        a += n;
+        if (a < b) x += kui::MeasureN(mono_face, px_mono, s + a - n, n);
+    }
+}
+int TextEditorApp::ViewEnd(const char* disp, int len, int segstart) {
+    int e = segstart + (MaxCols() + 2) * 4;   // up to four bytes a character
+    if (e >= len) return len;
+    while (e > segstart && ((unsigned char)disp[e] & 0xC0) == 0x80) e--;
+    return e;
+}
+void TextEditorApp::BarTo(int y) {
+    ed::Doc* d = D();
+    const int h = ch - body_y - status_h - 8, vis = h / line_h;
+    int thumb = clampi(h * vis / (d->nlines > 0 ? d->nlines : 1), 24, h);
+    if (h - thumb < 1 || d->nlines <= vis) return;
+    d->top = clampi((y - body_y - 4 - thumb / 2) * (d->nlines - vis) / (h - thumb), 0, d->nlines - vis);
 }
 
 void TextEditorApp::DrawScrollbar(kui::Canvas& c, int x, int y, int w, int h) {
@@ -69,11 +102,15 @@ void TextEditorApp::DrawEditor(kui::Canvas& c) {
         c.FillRect(area_x, body_y + fb_reserve - 1, area_w, 1, col.line);
     }
 
-    EnsureCaretVisible();
+    // follow the cursor when it, the document or the room changed, not on every frame: the wheel could not leave the
+    // cursor's line, each frame brought the view back
+    if (seen_doc != (const void*)D() || seen_cur != (long long)D()->cur || seen_w != ed_w || seen_h != ed_h || seen_line != line_h) {
+        seen_doc = (const void*)D(); seen_cur = (long long)D()->cur; seen_w = ed_w; seen_h = ed_h; seen_line = line_h;
+        EnsureCaretVisible();
+    }
     FindBrackets();
 
-    int max_cols = (ed_w - 2) / char_w;
-    if (max_cols < 2) max_cols = 2;
+    const int max_cols = MaxCols();
     int cur_row = ed::edx_line_of(d, d->cur);
     int cur_disp = CursorDisplayCol(d);
     bool sel = ed::edx_has_sel(d);
@@ -100,17 +137,18 @@ void TextEditorApp::DrawEditor(kui::Canvas& c) {
         int hlstate = (d->hl && row < d->hl_cap) ? d->hl[row] : 0;
         int ntok = ed::hl_line(d->lang, disp, len, hlstate, toks, HL_MAX_SPANS, nullptr);
         int segstart = wrap ? 0 : (d->xcol < len ? d->xcol : len);
+        while (segstart > 0 && segstart < len && ((unsigned char)disp[segstart] & 0xC0) == 0x80) segstart--;
         bool first = true;
         for (;;) {
-            int segend = wrap ? WrapNext(disp, len, segstart, max_cols)
-                              : (segstart + max_cols < len ? segstart + max_cols : len);
+            int segend = wrap ? WrapNext(disp, len, segstart, max_cols) : ViewEnd(disp, len, segstart);
             if (segend < segstart) segend = segstart;
 
             if (row == cur_row) {
                 c.FillRect(area_x + gutter_w, y, area_w - gutter_w - 1, line_h, col.curline);
             }
+            c.PushClip(area_x + gutter_w, ed_y, area_w - gutter_w - 9, ed_h);
 
-            // selection (satoru)
+            // selection
             if (sel && row >= srow && row <= erow) {
                 int sl = (row == srow) ? scol : 0;
                 int el = (row == erow) ? ecol : ed::edx_line_len(d, row);
@@ -122,11 +160,11 @@ void TextEditorApp::DrawEditor(kui::Canvas& c) {
                     int de = bmap[ebi];
                     int a = ds > segstart ? ds : segstart;
                     int b2 = de < segend ? de : segend;
-                    if (b2 > a) c.FillRect(ed_x + (a - segstart) * char_w, y, (b2 - a) * char_w, line_h, col.sel);
+                    if (b2 > a) c.FillRect(ed_x + SpanW(disp, segstart, a), y, SpanW(disp, segstart, b2) - SpanW(disp, segstart, a), line_h, col.sel);
                 }
             }
 
-            // visible search hits (satoru)
+            // visible search hits
             if (find_open && find_valid && find_q.len > 0 && len > 0) {
                 int rl = ed::edx_line_len(d, row);
                 if (rl > (int)sizeof(rawline) - 1) rl = (int)sizeof(rawline) - 1;
@@ -140,7 +178,7 @@ void TextEditorApp::DrawEditor(kui::Canvas& c) {
                     int b2 = de < segend ? de : segend;
                     if (b2 > a) {
                         uint32_t mcol = (abs == match_a) ? col.match_cur : col.match;
-                        c.FillRect(ed_x + (a - segstart) * char_w, y, (b2 - a) * char_w, line_h, mcol);
+                        c.FillRect(ed_x + SpanW(disp, segstart, a), y, SpanW(disp, segstart, b2) - SpanW(disp, segstart, a), line_h, mcol);
                     }
                     if (mb > ma) from = mb; else from = ma + 1;
                     if (from > rl) break;
@@ -148,7 +186,7 @@ void TextEditorApp::DrawEditor(kui::Canvas& c) {
                 }
             }
 
-            // bracket cells (satoru)
+            // bracket cells
             if (bracket_a >= 0 && bracket_b >= 0) {
                 int ls = ed::edx_line_start(d, row);
                 int le = ls + ed::edx_line_len(d, row);
@@ -158,39 +196,38 @@ void TextEditorApp::DrawEditor(kui::Canvas& c) {
                 if (ba >= 0) {
                     int ds = bmap[ba < 16000 ? ba : 16000];
                     int a = ds > segstart ? ds : segstart;
-                    if (a < segend) c.RoundRect(ed_x + (a - segstart) * char_w - 1, y + 2, char_w + 2, line_h - 4, 2, col.bracket, 200);
+                    if (ds >= segstart && a < segend) c.RoundRect(ed_x + SpanW(disp, segstart, a) - 1, y + 2, char_w + 2, line_h - 4, 2, col.bracket, 200);
                 }
             }
 
-            // syntax coloured text (satoru)
-            int ty = y + (line_h - (int)px_mono) / 2 - 1;
-            if (ty < y) ty = y;
+            // syntax coloured text
+            const int ty = TextTop(mono_face, px_mono, y, line_h);
             int p = segstart;
             for (int ti = 0; ti < ntok; ti++) {
                 ed::Tok* tk = &toks[ti];
                 int ts = tk->start > segstart ? tk->start : segstart;
                 int te = tk->start + tk->len < segend ? tk->start + tk->len : segend;
                 if (te <= ts) continue;
-                if (ts > p) c.TextN(ed_x + (p - segstart) * char_w, ty, mono_face, px_mono, disp + p, ts - p, col.text);
-                c.TextN(ed_x + (ts - segstart) * char_w, ty, mono_face, px_mono, disp + ts, te - ts, TokColor(tk->kind));
+                if (ts > p) SpanDraw(c, ed_x + SpanW(disp, segstart, p), ty, disp, p, ts, col.text);
+                SpanDraw(c, ed_x + SpanW(disp, segstart, ts), ty, disp, ts, te, TokColor(tk->kind));
                 p = te;
             }
-            if (p < segend) c.TextN(ed_x + (p - segstart) * char_w, ty, mono_face, px_mono, disp + p, segend - p, col.text);
+            if (p < segend) SpanDraw(c, ed_x + SpanW(disp, segstart, p), ty, disp, p, segend, col.text);
 
-            // caret (satoru)
-            if (!caret_drawn && row == cur_row && cur_disp >= segstart && cur_disp <= segend) {
-                int cx = ed_x + (cur_disp - segstart) * char_w + 1;
+            // caret
+            if (!caret_drawn && row == cur_row && cur_disp >= segstart && (cur_disp < segend || (cur_disp == segend && segend >= len))) {
+                int cx = ed_x + SpanW(disp, segstart, cur_disp);
                 if (caret_on) c.FillRect(cx, y + 3, 2, line_h - 6, col.accent);
                 caret_drawn = 1;
             }
+            c.PopClip();
 
-            // line number on the first visual row (satoru)
+            // line number on the first visual row
             if (first && show_numbers) {
                 char num[16];
                 int_to_str(row + 1, num, sizeof(num));
                 int nw = UiWidth(num);
-                int ny = y + (line_h - (int)px_ui) / 2 - 2;
-                if (ny < y) ny = y;
+                const int ny = UiTop(y, line_h);
                 UiText(c, area_x + gutter_w - pad - nw, ny, num, row == cur_row ? col.gutter_active : col.gutter_text);
             }
 
@@ -198,7 +235,7 @@ void TextEditorApp::DrawEditor(kui::Canvas& c) {
             rows_drawn++;
             first = false;
             if (y >= ed_y + ed_h || rows_drawn >= 4000) break;
-            if (segend >= len) break;
+            if (!wrap || segend >= len) break;   // a long line is one row without wrap: it went on in extra ones
             segstart = segend;
         }
     }
@@ -225,7 +262,9 @@ void TextEditorApp::DrawFindBar(kui::Canvas& c) {
     fb_prev_x = fb_next_x - nav_w - 2;
     fb_regex_x = fb_prev_x - tog_w - 4;
     fb_case_x = fb_regex_x - tog_w - 2;
-    int fields_right = fb_case_x - 10;
+    fb_all_w = all_w; fb_tog_w = tog_w; fb_nav_w = nav_w; fb_close_w = close_w;
+    fb_all_x = fb_case_x - all_w - 8;
+    int fields_right = find_replace ? fb_all_x - 8 : fb_case_x - 10;   // "All" lay on the replace field and could not be hit
     int x = area_x + pad;
     int avail = fields_right - x;
     if (avail < 80) avail = 80;
@@ -242,24 +281,24 @@ void TextEditorApp::DrawFindBar(kui::Canvas& c) {
     if (find_replace) DrawInput(c, &find_repl, fb_rx, fb_qy, fb_rw, h, find_field == 1);
     if (find_q.len == 0) {
         c.PushClip(fb_qx + 2, fb_qy + 2, fb_qw - 4, h - 4);
-        UiText(c, fb_qx + 10, fb_qy + (h - (int)px_ui) / 2 - 2, "Find", col.text2);
+        UiText(c, fb_qx + 10, UiTop(fb_qy, h), "Find", col.text2);
         c.PopClip();
     }
     if (find_replace && find_repl.len == 0) {
         c.PushClip(fb_rx + 2, fb_qy + 2, fb_rw - 4, h - 4);
-        UiText(c, fb_rx + 10, fb_qy + (h - (int)px_ui) / 2 - 2, "Replace", col.text2);
+        UiText(c, fb_rx + 10, UiTop(fb_qy, h), "Replace", col.text2);
         c.PopClip();
     }
 
-    // toggles and navigation (satoru)
+    // toggles and navigation
     uint32_t tg = find_case ? col.accent : col.panel3;
     c.RoundRect(fb_case_x, y, tog_w, h, 6, tg, 255);
     int tw = UiWidth("Aa");
-    UiText(c, fb_case_x + (tog_w - tw) / 2, y + (h - (int)px_ui) / 2 - 2, "Aa", find_case ? col.button_text : col.text2);
+    UiText(c, fb_case_x + (tog_w - tw) / 2, UiTop(y, h), "Aa", find_case ? col.button_text : col.text2);
     tg = find_regex ? col.accent : col.panel3;
     c.RoundRect(fb_regex_x, y, tog_w, h, 6, tg, 255);
     tw = UiWidth(".*");
-    UiText(c, fb_regex_x + (tog_w - tw) / 2, y + (h - (int)px_ui) / 2 - 2, ".*", find_regex ? col.button_text : col.text2);
+    UiText(c, fb_regex_x + (tog_w - tw) / 2, UiTop(y, h), ".*", find_regex ? col.button_text : col.text2);
     bool hv = In(fb_prev_x, y, nav_w, h, mx, my);
     if (hv) c.RoundRect(fb_prev_x, y, nav_w, h, 6, col.panel3, 255);
     c.DrawLine(fb_prev_x + nav_w / 2 - 4, y + h / 2, fb_prev_x + nav_w / 2, y + h / 2 - 4, col.text2, 1);
@@ -269,22 +308,17 @@ void TextEditorApp::DrawFindBar(kui::Canvas& c) {
     c.DrawLine(fb_next_x + nav_w / 2 - 4, y + h / 2 + 1, fb_next_x + nav_w / 2, y + h / 2 + 5, col.text2, 1);
     c.DrawLine(fb_next_x + nav_w / 2, y + h / 2 + 5, fb_next_x + nav_w / 2 + 4, y + h / 2 + 1, col.text2, 1);
     if (find_replace) {
-        int ax = fb_case_x - all_w - 8;
-        if (ax > fb_qx + fb_qw + 4) {
+        const int ax = fb_all_x;
+        {
             bool ha = In(ax, y, all_w, h, mx, my);
             c.RoundRect(ax, y, all_w, h, 6, ha ? col.panel3 : col.panel2, 255);
-            UiText(c, ax + (all_w - UiWidth("All")) / 2, y + (h - (int)px_ui) / 2 - 2, "All", col.text2);
+            UiText(c, ax + (all_w - UiWidth("All")) / 2, UiTop(y, h), "All", col.text2);
         }
     }
     hv = In(fb_close_x, y, close_w, h, mx, my);
     if (hv) c.RoundRect(fb_close_x, y, close_w, h, 6, col.panel3, 255);
     c.DrawLine(fb_close_x + 8, y + h / 2 - 4, fb_close_x + close_w - 8, y + h / 2 + 4, col.text2, 1);
     c.DrawLine(fb_close_x + close_w - 8, y + h / 2 - 4, fb_close_x + 8, y + h / 2 + 4, col.text2, 1);
-    if (!find_valid && find_q.len > 0 && find_err[0]) {
-        int ex = fb_qx + fb_qw + 10;
-        if (find_replace) ex = fb_rx + fb_rw + 10;
-        UiTextFit(c, ex, y + (h - (int)px_ui) / 2 - 2, find_err, col.err, fb_case_x - ex - 8);
-    }
 }
 
 void TextEditorApp::Status(kui::Canvas& c, int x, int y, int w) {
@@ -309,19 +343,21 @@ void TextEditorApp::DrawStatus(kui::Canvas& c) {
         int_to_str(b - a, n, sizeof(n)); sapp(left, n, sizeof(left));
         sapp(left, " selected)", sizeof(left));
     }
-    int ty = y + (status_h - (int)px_ui) / 2 - 2;
+    int ty = UiTop(y, status_h);
     if (ty < y) ty = y;
     UiText(c, pad + 2, ty, left, col.text2);
 
     char mid[96]; mid[0] = 0;
     sapp(mid, ed::lang_name(d->lang), sizeof(mid));
-    sapp(mid, "   UTF-8   LF   Spaces: 4", sizeof(mid));
+    sapp(mid, d->crlf ? "   UTF-8   CRLF   Spaces: 4" : "   UTF-8   LF   Spaces: 4", sizeof(mid));
     if (wrap) sapp(mid, "   Wrap", sizeof(mid));
     UiText(c, pad + 2 + UiWidth(left) + 24, ty, mid, col.text2);
 
     char right[160]; right[0] = 0;
-    bool fresh = status_msg[0] && (frame_now - status_ms) < 3000;
-    if (fresh) {
+    const bool bad = find_open && !find_valid && find_q.len > 0 && find_err[0];
+    bool fresh = bad || (status_msg[0] && (frame_now - status_ms) < 3000);
+    if (bad) scpy(right, find_err, sizeof(right));
+    else if (fresh) {
         scpy(right, status_msg, sizeof(right));
     } else {
         if (d->modified) { sapp(right, "Modified", sizeof(right)); }
@@ -332,7 +368,7 @@ void TextEditorApp::DrawStatus(kui::Canvas& c) {
     }
     int rw = UiWidth(right);
     int rx = cw - rw - pad - 14;
-    if (fresh) UiText(c, rx, ty, right, col.accent);
+    if (fresh) UiText(c, rx, ty, right, bad ? col.err : col.accent);
     else {
         if (d->modified) c.Circle(rx - 10, y + status_h / 2, 3, col.modified, 255);
         UiText(c, rx, ty, right, col.text2);
@@ -341,8 +377,7 @@ void TextEditorApp::DrawStatus(kui::Canvas& c) {
 
 void TextEditorApp::PositionToXY(int row, int disp_col, int* px, int* py, bool* visible) {
     ed::Doc* d = D();
-    int max_cols = (ed_w - 2) / char_w;
-    if (max_cols < 2) max_cols = 2;
+    const int max_cols = MaxCols();
     static char disp[16384];
     int y = ed_y;
     *px = ed_x; *py = ed_y; *visible = false;
@@ -350,17 +385,17 @@ void TextEditorApp::PositionToXY(int row, int disp_col, int* px, int* py, bool* 
         if (y >= ed_y + ed_h) break;
         int len = BuildDisplay(d, r, disp, sizeof(disp), nullptr);
         int segstart = wrap ? 0 : (d->xcol < len ? d->xcol : len);
+        while (segstart > 0 && segstart < len && ((unsigned char)disp[segstart] & 0xC0) == 0x80) segstart--;
         for (;;) {
-            int segend = wrap ? WrapNext(disp, len, segstart, max_cols)
-                              : (segstart + max_cols < len ? segstart + max_cols : len);
+            int segend = wrap ? WrapNext(disp, len, segstart, max_cols) : ViewEnd(disp, len, segstart);
             if (r == row && disp_col >= segstart && disp_col <= segend) {
-                *px = ed_x + (disp_col - segstart) * char_w;
+                *px = ed_x + SpanW(disp, segstart, disp_col);
                 *py = y;
                 *visible = (y >= ed_y && y + line_h <= ed_y + ed_h);
                 return;
             }
             y += line_h;
-            if (segend >= len) break;
+            if (!wrap || segend >= len) break;   // a long line is one row without wrap: it went on in extra ones
             segstart = segend;
         }
     }
@@ -368,30 +403,34 @@ void TextEditorApp::PositionToXY(int row, int disp_col, int* px, int* py, bool* 
 
 int TextEditorApp::XYToPos(int x, int y) {
     ed::Doc* d = D();
-    int max_cols = (ed_w - 2) / char_w;
-    if (max_cols < 2) max_cols = 2;
+    const int max_cols = MaxCols();
     static char disp[16384];
     static int bmap[16384];
     int cy = ed_y;
     for (int row = d->top; row < d->nlines; row++) {
         int len = BuildDisplay(d, row, disp, sizeof(disp), bmap);
         int segstart = wrap ? 0 : (d->xcol < len ? d->xcol : len);
+        while (segstart > 0 && segstart < len && ((unsigned char)disp[segstart] & 0xC0) == 0x80) segstart--;
         for (;;) {
-            int segend = wrap ? WrapNext(disp, len, segstart, max_cols)
-                              : (segstart + max_cols < len ? segstart + max_cols : len);
+            int segend = wrap ? WrapNext(disp, len, segstart, max_cols) : ViewEnd(disp, len, segstart);
             if (y >= cy && y < cy + line_h) {
-                int ccol = (x - ed_x) / char_w;
-                if (ccol < 0) ccol = 0;
-                int dispcol = segstart + ccol;
-                if (dispcol > len) dispcol = len;
-                int bi = 0;
-                for (int i = 0; i <= len; i++) {
+                // the nearest gap between two characters, measured as they are drawn
+                const int tx = x - ed_x;
+                auto snap = [&](int k) { while (k > segstart && k < len && ((unsigned char)disp[k] & 0xC0) == 0x80) k--; return k; };
+                int lo = segstart, hi = segend;
+                while (hi - lo > 1) { const int m = (lo + hi) / 2; if (SpanW(disp, segstart, snap(m)) <= tx) lo = m; else hi = m; }
+                int dispcol = snap(lo), nx = dispcol + 1;
+                while (nx < segend && ((unsigned char)disp[nx] & 0xC0) == 0x80) nx++;
+                if (nx <= segend && tx * 2 > SpanW(disp, segstart, dispcol) + SpanW(disp, segstart, nx)) dispcol = nx;
+                int bl = ed::edx_line_len(d, row), bi = 0;
+                if (bl > 16383) bl = 16383;
+                for (int i = 0; i <= bl; i++) {
                     if (bmap[i] <= dispcol) bi = i; else break;
                 }
                 return ed::edx_line_start(d, row) + bi;
             }
             cy += line_h;
-            if (segend >= len) break;
+            if (!wrap || segend >= len) break;   // a long line is one row without wrap: it went on in extra ones
             segstart = segend;
         }
         if (cy >= ed_y + ed_h && y >= cy) break;
@@ -423,6 +462,13 @@ void TextEditorApp::OnFrame(kui::Window& w, kui::Canvas& c, uint32_t now_ms) {
     DrawStatus(c);
     if (menu_open >= 0) DrawDropdown(c);
     DialogDraw(c);
+    if (ctx_on) {
+        const bool sel = ed::edx_has_sel(D());
+        const char* items[4] = { sel ? "Cut" : "~Cut", sel ? "Copy" : "~Copy", kui::Clipboard::HasText() ? "Paste" : "~Paste", "Select All" };
+        const bool moving = kui::NowMs() - ctx_t0 < 140;
+        c.Menu(ctx_x, ctx_y, 180, 4, 28, items, 4, ctx_hover, moving ? kui::Ease(ctx_t0, 0, 140) : 1.0f);
+        if (moving) { w.Invalidate(); w.RequestAnimationFrame(); }
+    }
     if (focused) {
         uint32_t since = frame_now - last_key_ms;
         uint32_t next_flip = (since < 500) ? last_key_ms + 500
@@ -431,4 +477,4 @@ void TextEditorApp::OnFrame(kui::Window& w, kui::Canvas& c, uint32_t now_ms) {
     }
 }
 
-// end (satoru)
+// end of file.

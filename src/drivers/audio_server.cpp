@@ -16,10 +16,10 @@ namespace AudioServer {
 // writes arriving from linux syscall contexts on other cpus (the pulse
 // server's on_data runs in the CLIENT's syscall context - unlocked mixer
 // ring updates from two cpus tore rd/wr/count and clicked). all the public
-// stream entry points below take it; the pit backup pump try-locks it. (satoru)
+// stream entry points below take it; the pit backup pump try-locks it.
 static Spinlock g_pump_lock;
 // last successful pump timestamp - the pit backup fires when this goes
-// stale (audio process starved by userland threads). (satoru)
+// stale (audio process starved by userland threads).
 static volatile uint32_t g_last_pump_ms = 0;
 
 // Backend registry.  Backends register a static instance via
@@ -30,15 +30,45 @@ static constexpr int kMaxBackends = 8;
 static AudioBackend* g_backends[kMaxBackends] = {};
 static int           g_backend_count          = 0;
 static AudioBackend* g_active                  = nullptr;
+static bool          g_user_choice              = false;
 static uint64_t      g_periods_submitted       = 0;
-static bool          g_idle_pending            = false;   // backend still blanking its ring (satoru)
+static bool          g_idle_pending            = false;   // backend still blanking its ring
 static bool          g_idle_first              = true;
-static uint32_t      g_stat_prev_ms            = 0;   // last pump time with streams live (satoru)
+static uint32_t      g_stat_prev_ms            = 0;   // last pump time with streams live
 static uint32_t      g_stat_max_gap            = 0;
 static uint32_t      g_stat_calls              = 0;
 
 // pump cadence since the last call: how many pumps ran and the longest gap between two
-// of them while a stream was open. read-and-reset. (satoru)
+// of them while a stream was open. read-and-reset.
+static uint64_t g_frames_submitted = 0;
+uint64_t FramesSubmitted() { return g_frames_submitted; }
+
+// with a conversation playing the card's queue is kept as short as the pump's own
+// punctuality allows: the longest wait between two visits in the last seconds plus a
+// margin. music and films keep the 128 ms. kurono.audio.lowlat=0: always 128 ms in
+// whole periods, and no waiting for a stream whose data is on the way.
+static bool g_audio_lowlat = true;
+void SetLowLatency(bool on) { g_audio_lowlat = on; }
+static uint32_t g_gap_peak = 0, g_gap_peak_ms = 0, g_target_frames = 0;
+uint32_t TargetFrames() { return g_target_frames; }
+static uint32_t target_frames(uint32_t gap, uint32_t now) {
+    if (gap > 100) gap = 100;
+    if (gap >= g_gap_peak) { g_gap_peak = gap; g_gap_peak_ms = now; }
+    else if (now - g_gap_peak_ms > 5000u) { g_gap_peak_ms = now - 4000u; g_gap_peak--; }   // down 1 ms a second
+    const uint32_t full = AudioMixer::PERIOD_FRAMES * g_active->TargetPeriods();
+    if (!g_audio_lowlat || !AudioMixer::WantLowLatency()) return full;
+    // the program itself came late and its stream ran dry: this machine is busy, so it gets
+    // 15 ms more to come late in, given back at 1 ms in 2 s
+    static uint32_t s_dry = 0, s_extra = 0, s_extra_ms = 0;
+    const uint32_t dry = AudioMixer::LowLatencyDry();
+    if (dry != s_dry) {
+        s_dry = dry;
+        if (now - s_extra_ms > 300u || !s_extra) { s_extra = s_extra + 15 > 60 ? 60 : s_extra + 15; s_extra_ms = now; }
+    } else if (s_extra && now - s_extra_ms > 2000u) { s_extra--; s_extra_ms = now; }
+    uint32_t want = (g_gap_peak + 10 + s_extra) * 48;
+    if (want < g_active->MinFrames()) want = g_active->MinFrames();
+    return want < full ? want : full;
+}
 void PumpStats(uint32_t* calls, uint32_t* max_gap_ms) {
     if (calls) *calls = g_stat_calls;
     if (max_gap_ms) *max_gap_ms = g_stat_max_gap;
@@ -48,11 +78,17 @@ void PumpStats(uint32_t* calls, uint32_t* max_gap_ms) {
 // Stable priority by name - earlier in the list wins.
 static int BackendPriority(const char* name) {
     if (!name) return 99;
-    if (name[0] == 'u' && name[1] == 's' && name[2] == 'b') return -1;   // a plugged usb dac wins over hda (satoru)
-    if (name[0] == 'h' && name[1] == 'd' && name[2] == 'a') return 0;
-    if (name[0] == 'a' && name[1] == 'c' && name[2] == '9') return 1;
-    if (name[0] == 's' && name[1] == 'b' && name[2] == '1') return 2;
-    if (name[0] == 'p' && name[1] == 'c' && name[2] == 's') return 3;
+    if (name[0] == 'u' && name[1] == 's' && name[2] == 'b') return -1;   // a plugged usb dac wins over hda
+    // the KLD sound container outranks every built-in codec: the boot only
+    // registers it for kurono.kld.audio=1, so its Init() decides (it refuses
+    // before the flag and before the container's PCM attaches). without this it
+    // ranked below pcspk and a real HDA PCM never became the mixer's backend.
+    //
+    if (name[0] == 'k' && name[1] == 'l' && name[2] == 'd') return 0;
+    if (name[0] == 'h' && name[1] == 'd' && name[2] == 'a') return 1;
+    if (name[0] == 'a' && name[1] == 'c' && name[2] == '9') return 2;
+    if (name[0] == 's' && name[1] == 'b' && name[2] == '1') return 3;
+    if (name[0] == 'p' && name[1] == 'c' && name[2] == 's') return 4;
     if (name[0] == 'n' && name[1] == 'u' && name[2] == 'l') return 9;
     return 5;
 }
@@ -68,7 +104,7 @@ void RegisterBackend(AudioBackend* be) {
 AudioBackend* ActiveBackend() { return g_active; }
 
 // a backend that was just switched away from keeps getting Idle() calls until it has
-// blanked its ring, so it does not replay stale audio when it is selected again (satoru)
+// blanked its ring, so it does not replay stale audio when it is selected again
 static AudioBackend* g_scrub_be    = nullptr;
 static bool          g_scrub_first = false;
 
@@ -81,14 +117,20 @@ AudioBackend* FindBackend(const char* name) {
     return nullptr;
 }
 
-// make `name` the active backend at run time (audio use, usb hotplug). the new
-// backend is brought up first, outside the pump lock (usb needs control transfers);
-// the swap itself is under the lock. the old backend stays initialised. (satoru)
+// make a backend active at run time. bring the new one up outside the pump lock, swap
+// under the lock, and leave the old one initialised.
 bool UseBackend(const char* name) {
     AudioBackend* nb = FindBackend(name);
     if (!nb) return false;
     if (!nb->IsReady()) {
-        if (!nb->Init() || !nb->IsReady()) {
+        bool ok;
+        if (name_eq(nb->Name(), "usbaudio")) {
+            ok = nb->Init() && nb->IsReady();
+        } else {
+            SpinLockCpuGuard guard(g_pump_lock);
+            ok = nb->Init() && nb->IsReady();
+        }
+        if (!ok) {
             SerialLogger::Log("[AudioServer] UseBackend: "); SerialLogger::Log(name); SerialLogger::Log(" not usable\r\n");
             return false;
         }
@@ -103,6 +145,10 @@ bool UseBackend(const char* name) {
     return true;
 }
 const char* ActiveBackendName() { return g_active ? g_active->Name() : "(none)"; }
+// an explicit `audio use` / output picker wins over the automatic follows.
+//
+void NoteUserChoice() { g_user_choice = true; }
+bool HotplugFollowAllowed() { return !g_user_choice; }
 int BackendCount() { return g_backend_count; }
 AudioBackend* BackendAt(int index) {
     if (index < 0 || index >= g_backend_count) return nullptr;
@@ -158,11 +204,11 @@ void Tick() {
     // nothing playing -> touch NO audio hardware. polling the backend's status
     // / DMA-position registers on every 10ms tick while silent was pure VM-exit
     // overhead on VMware (each in/out traps). the DMA engine idles fine and the
-    // next OpenStream re-kicks it. (satoru)
+    // next OpenStream re-kicks it.
     if (AudioMixer::ActiveStreamCount() == 0) {
         g_stat_prev_ms = 0;
         // streams just ended: let a cyclic-dma backend blank its ring (a bounded
-        // number of ticks) instead of replaying the last ~0.7 s forever. (satoru)
+        // number of ticks) instead of replaying the last ~0.7 s forever.
         if (g_idle_pending) {
             g_idle_pending = g_active->Idle(g_idle_first);
             g_idle_first = false;
@@ -171,37 +217,39 @@ void Tick() {
     }
     g_idle_pending = true;
     g_idle_first = true;
-    {   // pump cadence stats (calls + longest gap while streams were live) for the audiotest gate (satoru)
-        uint32_t nowp = Timer::GetRealMs();
+    uint32_t gap = 0;
+    const uint32_t nowp = Timer::GetRealMs();
+    {   // pump cadence stats (calls + longest gap while streams were live) for the audiotest gate
         if (g_stat_prev_ms) {
-            uint32_t gap = nowp - g_stat_prev_ms;
+            gap = nowp - g_stat_prev_ms;
             if (gap > g_stat_max_gap) g_stat_max_gap = gap;
         }
         g_stat_prev_ms = nowp;
         g_stat_calls++;
     }
-    // refresh the backend's hardware queue depth + run codec housekeeping
-    // ONCE here (a single I/O-port read), then mix against a LOCAL estimate so
-    // the loop does zero further port I/O. reading the hardware queue on every
-    // loop iteration / gate check was a VM-exit storm under VMware that stole
-    // cpu from the gui/input tiers and caused microstutter. (satoru)
+    // refresh the backend's hardware queue depth and run codec housekeeping once here (a
+    // single i/o-port read), then mix against a local estimate so the loop does no further
+    // port i/o. reading it on every loop would cause a vm-exit storm under vmware.
     g_active->Tick();
     uint32_t q = g_active->QueuedFrames();
-    // keep ~6 periods (~128ms) buffered. the pit backup pump (TickFromTimer)
-    // makes long pump gaps structurally impossible, so the old 10-period
-    // anti-starvation cushion shrinks to a tighter a/v-sync depth with the
-    // same underrun safety. matches the gate in AudioMixer::Tick(). (satoru)
-    for (int i = 0; i < 20; i++) {
-        if (q >= AudioMixer::PERIOD_FRAMES * 6) break;
-        uint32_t produced = AudioMixer::Tick();
-        if (produced == 0) break;
+    const uint32_t target = g_target_frames = target_frames(gap, nowp);
+    const uint32_t block = g_audio_lowlat ? g_active->BlockFrames() : AudioMixer::PERIOD_FRAMES;
+    for (int i = 0; i < 80 && q < target; i++) {
+        // silence is mixed in only when it is due: a stream whose next piece is still on
+        // its way is waited for as long as the card has half of its queue left
+        if (g_audio_lowlat && q > target / 2 && AudioMixer::Waiting(block)) break;
+        if (AudioMixer::Tick(block) == 0) break;
         g_periods_submitted++;
-        q += AudioMixer::PERIOD_FRAMES;   // Submit() queued ~one more period
+        g_frames_submitted += block;
+        q += block;                       // Submit() queued one more
     }
     g_last_pump_ms = Timer::GetRealMs();
 }
 
+static void meter_tick();   // further down, beside the capture code
+
 void LockedTick() {
+    meter_tick();
     SpinLockCpuGuard guard(g_pump_lock);
     Tick();
 }
@@ -209,18 +257,27 @@ void LockedTick() {
 bool RestartActive() {
     AudioBackend* be = g_active;
     if (!be) {
+        // cold start: Init probes every backend, and the usb probe's Start() takes
+        // the pump lock itself, so Init cannot be wrapped in it. no pump runs
+        // without an active backend anyway.
         Init();
         return g_active != nullptr;
     }
     if (name_eq(be->Name(), "usbaudio")) {
+        // usb Close/Start take the pump lock around their own state; hold
+        // nothing here so they can.
         if (UsbAudio::Restart()) return true;
         // the device may have gone away: probe the rest so a restart still
-        // brings sound back on the built-in codec. (satoru)
+        // brings sound back on the built-in codec.
         static const char* const fb[] = { "hda", "ac97", "sb16", "pcspk" };
         for (unsigned i = 0; i < sizeof(fb) / sizeof(fb[0]); i++)
             if (UseBackend(fb[i])) return true;
         return false;
     }
+    // the pump does not run under kls, so the bring-up of the active backend's controller and codec
+    // excludes it explicitly. A pump Tick or Submit during Stop or Init would touch half-torn-down
+    // state.
+    SpinLockCpuGuard guard(g_pump_lock);
     if (name_eq(be->Name(), "hda")) return HDAudio::Restart();
     be->Stop();
     return be->Init() && be->IsReady();
@@ -233,14 +290,13 @@ int StopAllStreams() {
 
 // expose the pump lock so pulse's pacing pass (bsp audio process) can make
 // its per-stream check + stats read + request accounting atomic vs stream
-// create/close arriving in client syscall context on other cpus. (satoru)
+// create/close arriving in client syscall context on other cpus.
 Spinlock& PumpLock() { return g_pump_lock; }
 
 void TickFromTimer() {
-    // intentionally a no-op: running the mixer pump from the irq0 tick with
-    // interrupts disabled destabilized firefox startup timing. kept as a
-    // symbol so the scheduler call site + header stay stable; the audio
-    // process pump is the sole pump now. (satoru)
+    // a no-op: running the mixer pump from the irq0 tick with interrupts off disturbed
+    // firefox startup timing. the symbol stays so the scheduler call site and header remain
+    // stable; the audio process pump is the only pump.
 }
 
 void PauseStream(AudioMixer::StreamID id, bool paused) {
@@ -287,9 +343,8 @@ static const int16_t kSineTable[256] = {
    -4755,  -4946,  -5137,  -5327,  -5516,  -5704,  -5891,  -6077,
    -6261,  -6444,  -6626,  -6807,  -6987,  -7165,  -7341,  -7517,
 };
-// Note: we intentionally store only one half-period;  PlayTone uses
-// modulo + sign flip to reach the lower half.  Above table is one full
-// period of sin(2pi*i/256) * 14210 (approx).
+// we store only one half-period on purpose. PlayTone uses a modulo and a sign flip to reach the
+// lower half. The table above holds one full period of sin(2pi*i/256) * 14210, roughly.
 
 void PlayTone(int freq_hz, int duration_ms, int vol) {
     if (freq_hz < 30 || freq_hz > 20000) return;
@@ -297,7 +352,8 @@ void PlayTone(int freq_hz, int duration_ms, int vol) {
 
     constexpr uint32_t RATE = AudioMixer::INTERNAL_RATE;
     AudioMixer::StreamID id =
-        AudioServer::OpenStream("beep", AudioFormat::FMT_S16_LE, RATE, 1);
+        AudioServer::OpenStreamEx("System sounds", "beep",
+                                  AudioFormat::FMT_S16_LE, RATE, 1);
     if (id == AudioMixer::INVALID_STREAM) return;
     AudioMixer::SetVolume(id, vol);
 
@@ -369,19 +425,25 @@ bool PlayBuffer(const int16_t* pcm, size_t samples,
                 uint32_t sampleRate, uint8_t channels) {
     if (!pcm || samples == 0) return false;
     // `samples` counts every interleaved int16 across all channels, so the
-    // byte count is just samples * 2.  forward to PlayPCM as s16 le. (satoru)
+    // byte count is just samples * 2.  forward to PlayPCM as s16 le.
     uint32_t bytes = (uint32_t)(samples * sizeof(int16_t));
     return PlayPCM(pcm, bytes, AudioFormat::FMT_S16_LE, sampleRate, (int)channels);
 }
 
 // every stream entry point serializes against the pump: pulse writes arrive
 // in the client's syscall context on ANY cpu, and unlocked ring updates
-// racing the mixer tick tore rd/wr/count (audible clicks + lost audio). (satoru)
+// racing the mixer tick tore rd/wr/count (audible clicks + lost audio).
 AudioMixer::StreamID OpenStream(const char* name,
                                 AudioFormat::SampleFormat fmt,
                                 uint32_t rate, int channels) {
     SpinLockCpuGuard guard(g_pump_lock);
     return AudioMixer::Open(name, fmt, rate, channels);
+}
+AudioMixer::StreamID OpenStreamEx(const char* app, const char* name,
+                                  AudioFormat::SampleFormat fmt,
+                                  uint32_t rate, int channels) {
+    SpinLockCpuGuard guard(g_pump_lock);
+    return AudioMixer::OpenEx(app, name, fmt, rate, channels);
 }
 uint32_t WriteStream(AudioMixer::StreamID id, const void* src, uint32_t frames) {
     SpinLockCpuGuard guard(g_pump_lock);
@@ -398,6 +460,260 @@ void DrainStream(AudioMixer::StreamID id) {
 int ReleaseStreamsOf(uint32_t pid) {
     SpinLockCpuGuard guard(g_pump_lock);
     return AudioMixer::CloseOwnedBy(pid);
+}
+
+// microphone capture. One HDA source fills a shared S16LE 48000 Hz stereo ring, with head and tail
+// positions. Each record stream has its own cursor and converts whole fragments outside the pump lock.
+// Bytes are never shifted per frame.
+namespace {
+constexpr int kMaxCaptures = 8;
+constexpr uint32_t kSrcFrames = 8192;   // 32 KB ring, ~170 ms stereo s16
+struct CaptureStream {
+    bool     used;
+    int      id;
+    uint64_t cursor;
+    uint64_t frames_out;
+};
+CaptureStream g_caps[kMaxCaptures] = {};
+int      g_cap_next_id = 1;
+int      g_cap_refs = 0;
+bool     g_src_hw = false;
+int16_t  g_src_ring[kSrcFrames * 2];    // interleaved L,R source frames
+uint64_t g_src_write = 0;
+uint8_t  g_pump_raw[4096];              // HDA read scratch, not on the stack
+int      g_cap_vol = 100;
+int      g_cap_level = 0;
+uint64_t g_cap_level_ms = 0;
+uint64_t g_meter_until = 0;             // a meter wants the microphone open till then
+CaptureID g_meter_id = INVALID_CAPTURE;
+int      g_meter_busy = 0;
+
+static CaptureStream* find_cap_locked(CaptureID id) {
+    for (int i = 0; i < kMaxCaptures; i++)
+        if (g_caps[i].used && g_caps[i].id == id) return &g_caps[i];
+    return nullptr;
+}
+
+static void capture_pump_locked() {
+    if (!g_src_hw) return;
+    if (!HDAudio::IsCapturing()) {
+        if (!HDAudio::StartCapture()) return;
+    }
+    for (int n = 0; n < 8; n++) {
+        uint32_t got = HDAudio::ReadCapture(g_pump_raw, (uint32_t)sizeof(g_pump_raw));
+        if (got < 4) break;
+        uint32_t frames = got / 4;
+        const int16_t* src = (const int16_t*)g_pump_raw;
+        const int vol = g_cap_vol;
+        int peak = 0;
+        for (uint32_t i = 0; i < frames; i++) {
+            uint32_t idx = (uint32_t)(g_src_write % kSrcFrames);
+            const int l = (int)src[i * 2] * vol / 100, r = (int)src[i * 2 + 1] * vol / 100;
+            g_src_ring[idx * 2]     = (int16_t)l;
+            g_src_ring[idx * 2 + 1] = (int16_t)r;
+            const int al = l < 0 ? -l : l, ar = r < 0 ? -r : r;
+            if (al > peak) peak = al;
+            if (ar > peak) peak = ar;
+            g_src_write++;
+        }
+        // the meter's scale is the square root of the amplitude, so talking shows
+        uint32_t sq = (uint32_t)peak * 10000u / 32767u;
+        int lv = 0; while ((uint32_t)(lv + 1) * (lv + 1) <= sq && lv < 100) lv++;
+        const uint64_t ms = Timer::GetRealMs64();
+        if (lv >= g_cap_level || ms - g_cap_level_ms > 60) { g_cap_level = lv; g_cap_level_ms = ms; }
+        if (got < (uint32_t)sizeof(g_pump_raw)) break;
+    }
+}
+
+static void capture_put_sample(uint8_t*& dst, AudioFormat::SampleFormat fmt, int32_t s16) {
+    int32_t can = (int32_t)s16 << 8;
+    switch (fmt) {
+        case AudioFormat::FMT_U8:
+            *dst++ = AudioFormat::ClampToU8(can);
+            break;
+        case AudioFormat::FMT_S16_LE: {
+            int16_t v = AudioFormat::ClampToS16(can);
+            uint16_t u = (uint16_t)v;
+            *dst++ = (uint8_t)(u & 0xFF);
+            *dst++ = (uint8_t)(u >> 8);
+            break;
+        }
+        case AudioFormat::FMT_S24_LE: {
+            uint8_t tmp[3];
+            AudioFormat::ClampToS24(can, tmp);
+            *dst++ = tmp[0]; *dst++ = tmp[1]; *dst++ = tmp[2];
+            break;
+        }
+        case AudioFormat::FMT_S32_LE: {
+            int32_t v = AudioFormat::ClampToS32(can);
+            uint32_t u = (uint32_t)v;
+            *dst++ = (uint8_t)(u & 0xFF);
+            *dst++ = (uint8_t)((u >> 8) & 0xFF);
+            *dst++ = (uint8_t)((u >> 16) & 0xFF);
+            *dst++ = (uint8_t)(u >> 24);
+            break;
+        }
+        case AudioFormat::FMT_F32_LE: {
+            uint32_t u = AudioFormat::ClampToF32Bits(can);
+            *dst++ = (uint8_t)(u & 0xFF);
+            *dst++ = (uint8_t)((u >> 8) & 0xFF);
+            *dst++ = (uint8_t)((u >> 16) & 0xFF);
+            *dst++ = (uint8_t)(u >> 24);
+            break;
+        }
+        default:
+            *dst++ = 0; *dst++ = 0;
+            break;
+    }
+}
+} // namespace
+
+bool CaptureAvailable() { return HDAudio::CaptureAvailable(); }
+
+int  CaptureVolume() { return g_cap_vol; }
+void SetCaptureVolume(int pct) { g_cap_vol = pct < 0 ? 0 : (pct > 100 ? 100 : pct); }
+void MeterPoke() { __atomic_store_n(&g_meter_until, Timer::GetRealMs64() + 1000, __ATOMIC_RELAXED); }
+int  CaptureLevel() {
+    // signed: the pump may run on a cpu whose clock is a few ms ahead
+    return (int64_t)(Timer::GetRealMs64() - g_cap_level_ms) < 300 ? g_cap_level : 0;
+}
+
+CaptureID CaptureOpen(AudioFormat::SampleFormat fmt, uint32_t rate, int channels) {
+    SpinLockCpuGuard guard(g_pump_lock);
+    (void)fmt; (void)rate; (void)channels;
+    if (!HDAudio::CaptureAvailable()) return INVALID_CAPTURE;
+    int slot = -1;
+    for (int i = 0; i < kMaxCaptures; i++) if (!g_caps[i].used) { slot = i; break; }
+    if (slot < 0) return INVALID_CAPTURE;
+    if (g_cap_refs == 0) {
+        for (uint32_t i = 0; i < kSrcFrames * 2; i++) g_src_ring[i] = 0;
+        g_src_write = 0;
+        if (!HDAudio::StartCapture()) return INVALID_CAPTURE;
+        g_src_hw = true;
+    }
+    CaptureStream& c = g_caps[slot];
+    c.used = true;
+    c.id = g_cap_next_id++;
+    if (c.id <= 0) c.id = g_cap_next_id++;
+    c.cursor = g_src_write;
+    c.frames_out = 0;
+    g_cap_refs++;
+    SerialLogger::Log("[AudioServer] capture open id="); SerialLogger::LogDec(c.id);
+    SerialLogger::Log(" refs="); SerialLogger::LogDec(g_cap_refs);
+    SerialLogger::Log("\r\n");
+    return c.id;
+}
+
+uint32_t CaptureAvailLocked(CaptureID id) {
+    CaptureStream* c = find_cap_locked(id);
+    if (!c) return 0;
+    capture_pump_locked();
+    const uint64_t n = g_src_write > c->cursor ? g_src_write - c->cursor : 0;
+    return (uint32_t)(n > kSrcFrames ? kSrcFrames : n);
+}
+
+uint32_t CaptureReadRawLocked(CaptureID id, int16_t* out, uint32_t max_frames) {
+    if (!out || max_frames == 0) return 0;
+    CaptureStream* c = find_cap_locked(id);
+    if (!c) return 0;
+    capture_pump_locked();
+    if (c->cursor > g_src_write) c->cursor = g_src_write;
+    uint64_t avail = g_src_write - c->cursor;
+    if (avail > kSrcFrames) {
+        c->cursor = g_src_write - kSrcFrames;
+        avail = kSrcFrames;
+    }
+    uint32_t n = (uint32_t)(avail < max_frames ? avail : max_frames);
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t idx = (uint32_t)(c->cursor % kSrcFrames);
+        out[i * 2]     = g_src_ring[idx * 2];
+        out[i * 2 + 1] = g_src_ring[idx * 2 + 1];
+        c->cursor++;
+    }
+    c->frames_out += n;
+    return n;
+}
+
+void CaptureConvert(const int16_t* src, uint32_t src_frames, void* out, uint32_t out_frames,
+                    AudioFormat::SampleFormat fmt, int channels, uint32_t rate,
+                    uint32_t* acc, int16_t* cur_l, int16_t* cur_r) {
+    uint8_t* dst = (uint8_t*)out;
+    uint32_t si = 0;
+    uint32_t a = acc ? *acc : 0;
+    int16_t cl = cur_l ? *cur_l : 0;
+    int16_t cr = cur_r ? *cur_r : 0;
+    if (rate == 0) rate = 48000;
+    for (uint32_t i = 0; i < out_frames; i++) {
+        a += 48000u;
+        while (a >= rate) {
+            a -= rate;
+            if (src && si < src_frames) {
+                cl = src[si * 2];
+                cr = src[si * 2 + 1];
+                si++;
+            } else {
+                cl = 0; cr = 0;
+            }
+        }
+        if (channels == 1) {
+            int32_t m = ((int32_t)cl + (int32_t)cr) / 2;
+            capture_put_sample(dst, fmt, m);
+        } else {
+            for (int ch = 0; ch < channels; ch++) {
+                int32_t v = (ch & 1) ? (int32_t)cr : (int32_t)cl;
+                capture_put_sample(dst, fmt, v);
+            }
+        }
+    }
+    if (acc) *acc = a;
+    if (cur_l) *cur_l = cl;
+    if (cur_r) *cur_r = cr;
+}
+
+void CaptureClose(CaptureID id) {
+    SpinLockCpuGuard guard(g_pump_lock);
+    CaptureStream* c = find_cap_locked(id);
+    if (!c) return;
+    SerialLogger::Log("[AudioServer] capture close id="); SerialLogger::LogDec(c->id);
+    SerialLogger::Log(" frames="); SerialLogger::LogDec((int)(c->frames_out & 0x7FFFFFFF));
+    SerialLogger::Log("\r\n");
+    c->used = false;
+    c->id = 0;
+    if (g_cap_refs > 0) g_cap_refs--;
+    bool any = false;
+    for (int i = 0; i < kMaxCaptures; i++) if (g_caps[i].used) any = true;
+    if (!any) {
+        if (g_src_hw) HDAudio::StopCapture();
+        g_src_hw = false;
+        for (uint32_t i = 0; i < kSrcFrames * 2; i++) g_src_ring[i] = 0;
+        g_src_write = 0;
+    }
+}
+
+bool CaptureActive() {
+    SpinLockCpuGuard guard(g_pump_lock);
+    for (int i = 0; i < kMaxCaptures; i++) if (g_caps[i].used) return true;
+    return false;
+}
+
+// opens the microphone while a meter is watched, reads it, closes it again.
+static void meter_tick() {
+    if (g_meter_id < 0 && !__atomic_load_n(&g_meter_until, __ATOMIC_RELAXED)) return;
+    if (__atomic_exchange_n(&g_meter_busy, 1, __ATOMIC_ACQUIRE)) return;
+    const uint64_t now = Timer::GetRealMs64();
+    const bool want = now < __atomic_load_n(&g_meter_until, __ATOMIC_RELAXED);
+    static uint64_t tried = 0;
+    if (want && g_meter_id < 0 && now - tried > 1000) {
+        tried = now;
+        g_meter_id = CaptureOpen(AudioFormat::FMT_S16_LE, 48000, 2);
+    } else if (!want) {
+        if (g_meter_id >= 0) CaptureClose(g_meter_id);
+        g_meter_id = INVALID_CAPTURE;
+        tried = 0;
+        __atomic_store_n(&g_meter_until, (uint64_t)0, __ATOMIC_RELAXED);
+    }
+    if (g_meter_id >= 0) { SpinLockCpuGuard guard(g_pump_lock); capture_pump_locked(); }
+    __atomic_store_n(&g_meter_busy, 0, __ATOMIC_RELEASE);
 }
 
 ServerStatus GetStatus() {

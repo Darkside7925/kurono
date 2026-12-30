@@ -33,7 +33,7 @@ public:
         uint32_t written = AC97::WriteRingChunk((const void*)pcm, bytes);
         // bump the cached depth by what we just queued (no port I/O). the
         // exact depth (accounting for hardware draining since) is reconciled
-        // once per pump in Tick(). (satoru)
+        // once per pump in Tick().
         queued_frames_ += written / 4;
         return written / 4;
     }
@@ -42,7 +42,7 @@ public:
     // the hardware (CIV/LVI) exactly once per pump (called at the top of
     // AudioServer::Tick before this gate is read), and Submit() bumps it per
     // period, so the value the back-pressure gate sees is fresh without a
-    // per-call VM-exit storm. (satoru)
+    // per-call VM-exit storm.
     uint32_t QueuedFrames() const override { return queued_frames_; }
     uint32_t SampleRate()   const override { return AudioMixer::INTERNAL_RATE; }
 

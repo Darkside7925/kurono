@@ -53,7 +53,7 @@
 #define VMCS_GUEST_CS_BASE          0x6808
 #define VMCS_GUEST_CS_LIMIT         0x4802
 #define VMCS_GUEST_CS_AR            0x4816
-#define VMCS_GUEST_SS_BASE          0x680A  // sdm appendix b: es 6806 cs 6808 ss 680a ds 680c fs 680e (satoru)
+#define VMCS_GUEST_SS_BASE          0x680A  // sdm appendix b: es 6806 cs 6808 ss 680a ds 680c fs 680e
 #define VMCS_GUEST_SS_LIMIT         0x4804
 #define VMCS_GUEST_SS_AR            0x4818
 #define VMCS_GUEST_DS_BASE          0x680C
@@ -85,10 +85,10 @@
 #define VMCS_ENTRY_EXCEPTION_ERROR  0x4018
 #define VMCS_ENTRY_INSTR_LENGTH     0x401A
 #define VMCS_MSR_BITMAP_ADDR        0x2004
-#define VMCS_CR0_GUEST_HOST_MASK    0x6000  // (satoru)
-#define VMCS_CR4_GUEST_HOST_MASK    0x6002  // (satoru)
-#define VMCS_GUEST_IA32_EFER        0x2806  // (satoru)
-#define VMCS_HOST_IA32_EFER         0x2C02  // (satoru)
+#define VMCS_CR0_GUEST_HOST_MASK    0x6000
+#define VMCS_CR4_GUEST_HOST_MASK    0x6002
+#define VMCS_GUEST_IA32_EFER        0x2806
+#define VMCS_HOST_IA32_EFER         0x2C02
 
 // host state
 #define VMCS_HOST_CS_SEL            0x0C02
@@ -154,6 +154,8 @@
 #define PROC_USE_TPR_SHADOW         (1 << 21)
 #define PROC_NMI_WINDOW_EXIT        (1 << 22)
 #define PROC_MOV_DR_EXIT            (1 << 23)
+// #DB, #AC, #MC are intercepted: a guest cannot hide in their delivery loop
+#define EXC_INTERCEPT               ((1u << 1) | (1u << 17) | (1u << 18))
 #define PROC_IO_EXIT                (1 << 24)
 #define PROC_IO_BITMAPS             (1 << 25)
 #define PROC_MSR_BITMAPS            (1 << 28)
@@ -175,9 +177,9 @@
 #define VM_EXIT_ACK_INT_ON_EXIT      (1 << 15)
 
 #define VM_ENTRY_IA32E_MODE          (1 << 9)    // guest enters ia-32e (64-bit)
-#define VM_ENTRY_LOAD_EFER           (1 << 15)   // load guest ia32_efer on entry (satoru)
-#define VM_EXIT_SAVE_EFER            (1 << 20)   // save guest ia32_efer on exit (satoru)
-#define VM_EXIT_LOAD_EFER            (1 << 21)   // load host ia32_efer on exit (satoru)
+#define VM_ENTRY_LOAD_EFER           (1 << 15)   // load guest ia32_efer on entry
+#define VM_EXIT_SAVE_EFER            (1 << 20)   // save guest ia32_efer on exit
+#define VM_EXIT_LOAD_EFER            (1 << 21)   // load host ia32_efer on exit
 #define PROC2_VIRT_INT_DELIVERY     (1 << 9)
 
 #define EXIT_REASON_EXCEPTION_NMI   0
@@ -389,12 +391,32 @@ struct vCPU {
     uint64_t     exit_qualification;
     // general-purpose registers (not auto-saved by hw)
     uint64_t     regs[16];  // rax, rcx, rdx, rbx, rsp, rbp, rsi, rdi, r8-r15
-    // per vcpu state that vmx does not switch (satoru): the x87/sse image (16 byte aligned),
+    // per vcpu state that vmx does not switch: the x87/sse image (16 byte aligned),
     // the guest copies of kernel_gs_base / star / lstar / cstar / sfmask, the debug registers
     uint8_t*     fx;
-    uint64_t     ctx[2];     // {regs, fx}: the entry asm keeps a pointer to this on the host stack (satoru)
-    uint64_t     sw_msr[5];
+    uint64_t     ctx[2];     // {regs, fx}: the entry asm keeps a pointer to this on the host stack
+    uint64_t     sw_msr[6];   // [5] = tsc_aux
     uint64_t     dr[8];
+    // a vcpu that a schedulable thread runs (virt/vcpu_run.cpp): it is loaded on whatever cpu
+    // the thread got and put away again before the thread leaves the kernel.
+    uint64_t     host_sw[6];  // this cpu's own values of the switched msrs while loaded
+    uint64_t     host_rsp;    // what the vmcs holds as host rsp, so it is written once
+    uint64_t     cr2;
+    uint64_t     tsc_aux_host;
+    uint64_t     spec_ctrl;   // the guest's ia32_spec_ctrl
+    uint32_t     last_cpu;    // where it ran last, 0xffffffff = nowhere
+    uint32_t     timer_ticks; // preemption timer value in the vmcs
+    uint16_t     vpid;        // 0 = off
+    bool         loaded;
+    uint8_t*     xs;          // xsave area for what fxsave does not hold (avx), 64 byte aligned, null = no avx
+    uint64_t     xcr0;        // as the guest set it
+    bool         host_osx;    // this cpu had cr4.osxsave before
+    bool         inj_valid;   // an event waits in the vm-entry field
+    uint32_t     late_event;  // an event an exception cut off: goes in after it
+    uint32_t     late_err;
+    uint32_t     late_len;
+    bool         late_valid;
+    bool         win_on;      // interrupt-window exiting is on
 };
 
 //  vmm - virtual machine monitor
@@ -402,6 +424,10 @@ class VMM {
 public:
     static void   Init();
     static bool   IsSupported();
+    // guests run on vt-x. amd-v is gated behind kurono.vm.svm=1, whose entry path stops the
+    // whole machine at the first exit.
+    static bool   GuestsAllowed();
+    static void   AllowSVM(bool on);
     static VirtType GetType();
     static const char* GetVendor();
 
@@ -413,23 +439,36 @@ public:
 
     static bool   VMXOn();             // enter vmx root operation
     static void   VMXOff();            // leave vmx root
+    static uint32_t CpusIn();          // processors that are still in vmx mode: they ignore INIT
     static bool   VMClear(VMCSRegion* region);
     static bool   VMPtrLoad(VMCSRegion* region);
     static bool   VMLaunch();
     static bool   VMResume();
     static void VMWrite(uint32_t field, uint64_t value);
-    static uint64_t VMRead(uint32_t field);
+    static uint64_t VMRead(uint32_t field, bool* ok = nullptr);
 
     static bool   SVMEnable();
     static void   SVMDisable();
     static void   VMRun(VMCB* vmcb);
 
     static vCPU*  CreateVCPU();
-    static void   DestroyVCPU(vCPU* cpu);
+    static bool   DestroyVCPU(vCPU* cpu);   // false: the hypervisor still has it, its memory is kept
     static bool   SetupVCPU(vCPU* cpu);
-    // power-on x87/sse image for the guest, swapped in around every entry (satoru)
+    // power-on x87/sse image for the guest, swapped in around every entry
     static void   ResetGuestFPU();
     static int    RunVCPU(vCPU* cpu); // returns exit reason
+    // the same in three steps, for a vcpu thread: load it on this cpu (vmxon if needed, host state,
+    // guest msrs), enter it any number of times with interrupts off, put it away (guest msrs back,
+    // vmclear) so that another cpu can load it.
+    static bool   LoadHere(vCPU* cpu);
+    static int    EnterLoaded(vCPU* cpu);              // if=0 on entry and on return
+    static void   PutHere(vCPU* cpu);
+    static void   FlushVpid(vCPU* cpu);                // the guest's linear translations on this cpu
+    static bool   HasVpid();
+    static bool   AvxOk();                             // the guest may have xsave and avx
+    static void   GiveAvx(vCPU* cpu);                  // before its first entry
+    static void   ResetXs(vCPU* cpu);                  // power-on vector state
+    static bool   GuestXsetbv(vCPU* cpu, uint64_t v);  // false = a value it may not set
 
     static void   SetupVMCSGuestState(vCPU* cpu);
     static void   SetupVMCSHostState(vCPU* cpu);
@@ -446,9 +485,9 @@ public:
     static uint64_t GetLastVMEntryGuestCr0();
     static uint64_t GetLastVMEntryGuestCr4();
     // guest copies of msrs that vmx does not switch (kernel_gs_base, star,
-    // lstar, cstar, sfmask). returns nullptr for any other msr (satoru)
+    // lstar, cstar, sfmask). returns nullptr for any other msr
     static uint64_t* GuestSwitchedMSR(uint32_t msr);   // of the vcpu last entered on this cpu
-    static vCPU* Current();                            // the vcpu last entered on this cpu (satoru)
+    static vCPU* Current();                            // the vcpu last entered on this cpu
     static void  SetCurrent(vCPU* c);
     static void   DumpVMXControlDiag();
 

@@ -2,12 +2,13 @@
 //  extended page tables (intel) & nested page tables (amd)
 #include "ept.h"
 #include "vmm.h"
+#include "hvcalls.h"     // under kurono.hyper=1 these tables are only a note, the hypervisor has the real ones
 #include "../drivers/serial.h"
 #include "../kernel/heap.h"
 #include "../kernel/kmemx.h"
-#include "../kernel/kimage.h"   // heap direct-map pointers -> phys (satoru)   // guest-page decompression on ept violation (satoru)
+#include "../kernel/pmm.h"     // table entries hold phys: reach them through the direct map
+#include "../kernel/kimage.h"   // heap direct-map pointers -> phys   // guest-page decompression on ept violation
 
-// helper: allocate page-aligned memory
 static void* HeapAllocAligned(size_t size, size_t align) {
     void* raw = KernelHeap::Alloc(size + align + sizeof(void*));
     if (!raw) return nullptr;
@@ -50,6 +51,7 @@ void EPTManager::Init() {
 //  ept creation / destruction (intel)
 
 EPT_PML4* EPTManager::CreateEPT() {
+    if (HvCalls::On() && !HvCalls::VmOpen()) return nullptr;
     EPT_PML4* pml4 = (EPT_PML4*)AllocPage();
     if (!pml4) {
         SerialLogger::Log("EPT: Failed to allocate PML4\r\n");
@@ -61,23 +63,24 @@ EPT_PML4* EPTManager::CreateEPT() {
     return pml4;
 }
 
-void EPTManager::DestroyEPT(EPT_PML4* pml4) {
-    if (!pml4) return;
+bool EPTManager::DestroyEPT(EPT_PML4* pml4) {
+    if (!pml4) return true;
+    if (HvCalls::On() && !HvCalls::VmClose()) return false;
 
     // walk and free all sub-tables
     for (int i = 0; i < 512; i++) {
         if (!(pml4->entries[i] & (EPT_READ | EPT_WRITE | EPT_EXECUTE))) continue;
-        EPT_PDPT* pdpt = (EPT_PDPT*)(uintptr_t)(pml4->entries[i] & EPT_ADDR_MASK);
+        EPT_PDPT* pdpt = (EPT_PDPT*)PMM::PhysToVirt(pml4->entries[i] & EPT_ADDR_MASK);
 
         for (int j = 0; j < 512; j++) {
             if (!(pdpt->entries[j] & (EPT_READ | EPT_WRITE | EPT_EXECUTE))) continue;
             if (pdpt->entries[j] & EPT_LARGE_PAGE) continue; // 1gb page
-            EPT_PD* pd = (EPT_PD*)(uintptr_t)(pdpt->entries[j] & EPT_ADDR_MASK);
+            EPT_PD* pd = (EPT_PD*)PMM::PhysToVirt(pdpt->entries[j] & EPT_ADDR_MASK);
 
             for (int k = 0; k < 512; k++) {
                 if (!(pd->entries[k] & (EPT_READ | EPT_WRITE | EPT_EXECUTE))) continue;
                 if (pd->entries[k] & EPT_LARGE_PAGE) continue; // 2mb page
-                EPT_PT* pt = (EPT_PT*)(uintptr_t)(pd->entries[k] & EPT_ADDR_MASK);
+                EPT_PT* pt = (EPT_PT*)PMM::PhysToVirt(pd->entries[k] & EPT_ADDR_MASK);
                 HeapFreeAligned(pt);
             }
             HeapFreeAligned(pd);
@@ -85,6 +88,7 @@ void EPTManager::DestroyEPT(EPT_PML4* pml4) {
         HeapFreeAligned(pdpt);
     }
     HeapFreeAligned(pml4);
+    return true;
 }
 
 uint64_t EPTManager::BuildEPTP(EPT_PML4* pml4) {
@@ -109,9 +113,9 @@ NPT_PML4* EPTManager::CreateNPT() {
     return pml4;
 }
 
-void EPTManager::DestroyNPT(NPT_PML4* pml4) {
+bool EPTManager::DestroyNPT(NPT_PML4* pml4) {
     // same structure as ept
-    DestroyEPT(pml4);
+    return DestroyEPT(pml4);
 }
 
 uint64_t EPTManager::BuildNCR3(NPT_PML4* pml4) {
@@ -123,7 +127,28 @@ uint64_t EPTManager::BuildNCR3(NPT_PML4* pml4) {
 
 // kmemx hook: a no-create leaf walk. returns the existing 4kb leaf entry pointer
 // or nullptr (absent uppers or a large-page mapping). thin wrapper over WalkEPT.
-// (satoru)
+//
+uint64_t* EPTManager::PdEntry(EPT_PML4* pml4, uint64_t gpa, bool create) {
+    if (!pml4) return nullptr;
+    const uint64_t rwx = EPT_READ | EPT_WRITE | EPT_EXECUTE;
+    uint64_t* tbl = pml4->entries;
+    for (int sh = 39; sh >= 30; sh -= 9) {
+        uint64_t* e = &tbl[(gpa >> sh) & 0x1FF];
+        if (!(*e & rwx)) {
+            if (!create) return nullptr;
+            void* p = AllocPage();
+            if (!p) return nullptr;
+            *e = KernelPhysOf(p) | rwx;
+        }
+        if (*e & EPT_LARGE_PAGE) return nullptr;
+        tbl = (uint64_t*)PMM::PhysToVirt(*e & EPT_ADDR_MASK);
+    }
+    return &tbl[(gpa >> 21) & 0x1FF];
+}
+void EPTManager::FreeTableOf(uint64_t e) {
+    if ((e & (EPT_READ | EPT_WRITE | EPT_EXECUTE)) && !(e & EPT_LARGE_PAGE)) HeapFreeAligned(PMM::PhysToVirt(e & EPT_ADDR_MASK));
+}
+
 void EPTManager::UnmapRange(EPT_PML4* pml4, uint64_t guest_phys, uint64_t size) {
     if (!pml4) return;
     for (uint64_t o = 0; o < size; o += 4096) {
@@ -144,11 +169,11 @@ uint64_t* EPTManager::WalkEPT(EPT_PML4* pml4, uint64_t guest_phys, bool create) 
     int pd_idx   = (int)((guest_phys >> 21) & 0x1FF);
     int pt_idx   = (int)((guest_phys >> 12) & 0x1FF);
 
-    // pml4 → pdpt
+    // the pml4 entry leads to the pdpt table.
     uint64_t* pml4e = &pml4->entries[pml4_idx];
     EPT_PDPT* pdpt;
     if (*pml4e & (EPT_READ | EPT_WRITE | EPT_EXECUTE)) {
-        pdpt = (EPT_PDPT*)(uintptr_t)(*pml4e & EPT_ADDR_MASK);
+        pdpt = (EPT_PDPT*)PMM::PhysToVirt(*pml4e & EPT_ADDR_MASK);
     } else {
         if (!create) return nullptr;
         pdpt = (EPT_PDPT*)AllocPage();
@@ -156,12 +181,12 @@ uint64_t* EPTManager::WalkEPT(EPT_PML4* pml4, uint64_t guest_phys, bool create) 
         *pml4e = KernelPhysOf(pdpt) | EPT_READ | EPT_WRITE | EPT_EXECUTE;
     }
 
-    // pdpt → pd
+    // the pdpt entry leads to the page directory.
     uint64_t* pdpte = &pdpt->entries[pdpt_idx];
     EPT_PD* pd;
     if (*pdpte & (EPT_READ | EPT_WRITE | EPT_EXECUTE)) {
         if (*pdpte & EPT_LARGE_PAGE) return nullptr; // 1gb mapping, can't split
-        pd = (EPT_PD*)(uintptr_t)(*pdpte & EPT_ADDR_MASK);
+        pd = (EPT_PD*)PMM::PhysToVirt(*pdpte & EPT_ADDR_MASK);
     } else {
         if (!create) return nullptr;
         pd = (EPT_PD*)AllocPage();
@@ -169,12 +194,12 @@ uint64_t* EPTManager::WalkEPT(EPT_PML4* pml4, uint64_t guest_phys, bool create) 
         *pdpte = KernelPhysOf(pd) | EPT_READ | EPT_WRITE | EPT_EXECUTE;
     }
 
-    // pd → pt
+    // the pd entry leads to the page table.
     uint64_t* pde = &pd->entries[pd_idx];
     EPT_PT* pt;
     if (*pde & (EPT_READ | EPT_WRITE | EPT_EXECUTE)) {
         if (*pde & EPT_LARGE_PAGE) return nullptr; // 2mb mapping
-        pt = (EPT_PT*)(uintptr_t)(*pde & EPT_ADDR_MASK);
+        pt = (EPT_PT*)PMM::PhysToVirt(*pde & EPT_ADDR_MASK);
     } else {
         if (!create) return nullptr;
         pt = (EPT_PT*)AllocPage();
@@ -195,7 +220,7 @@ uint64_t* EPTManager::WalkNPT(NPT_PML4* pml4, uint64_t guest_phys, bool create) 
     uint64_t* pml4e = &pml4->entries[pml4_idx];
     NPT_PDPT* pdpt;
     if (*pml4e & NPT_PRESENT) {
-        pdpt = (NPT_PDPT*)(uintptr_t)(*pml4e & NPT_ADDR_MASK);
+        pdpt = (NPT_PDPT*)PMM::PhysToVirt(*pml4e & NPT_ADDR_MASK);
     } else {
         if (!create) return nullptr;
         pdpt = (NPT_PDPT*)AllocPage();
@@ -207,7 +232,7 @@ uint64_t* EPTManager::WalkNPT(NPT_PML4* pml4, uint64_t guest_phys, bool create) 
     NPT_PD* pd;
     if (*pdpte & NPT_PRESENT) {
         if (*pdpte & NPT_LARGE_PAGE) return nullptr;
-        pd = (NPT_PD*)(uintptr_t)(*pdpte & NPT_ADDR_MASK);
+        pd = (NPT_PD*)PMM::PhysToVirt(*pdpte & NPT_ADDR_MASK);
     } else {
         if (!create) return nullptr;
         pd = (NPT_PD*)AllocPage();
@@ -219,7 +244,7 @@ uint64_t* EPTManager::WalkNPT(NPT_PML4* pml4, uint64_t guest_phys, bool create) 
     NPT_PT* pt;
     if (*pde & NPT_PRESENT) {
         if (*pde & NPT_LARGE_PAGE) return nullptr;
-        pt = (NPT_PT*)(uintptr_t)(*pde & NPT_ADDR_MASK);
+        pt = (NPT_PT*)PMM::PhysToVirt(*pde & NPT_ADDR_MASK);
     } else {
         if (!create) return nullptr;
         pt = (NPT_PT*)AllocPage();
@@ -254,6 +279,7 @@ bool EPTManager::MapGuestPhysical(EPT_PML4* pml4, uint64_t guest_phys,
         *pte = (host_phys + mapped) | flags;
         mapped += 4096;
     }
+    if (HvCalls::On()) return HvCalls::Map(guest_phys, host_phys, mapped, flags & 7, false);
     return true;
 }
 
@@ -322,7 +348,7 @@ bool EPTManager::MapLargePages(EPT_PML4* pml4, uint64_t guest_phys,
             pml4->entries[pml4_idx] = (KernelPhysOf(page)) | EPT_READ | EPT_WRITE | EPT_EXECUTE;
         }
         
-        EPT_PDPT* pdpt = (EPT_PDPT*)((pml4->entries[pml4_idx]) & ~0xFFFULL);
+        EPT_PDPT* pdpt = (EPT_PDPT*)PMM::PhysToVirt((pml4->entries[pml4_idx]) & ~0xFFFULL);
         
         // ensure pdpt entry points to pd
         if (!(pdpt->entries[pdpt_idx] & (EPT_READ | EPT_WRITE))) {
@@ -336,7 +362,7 @@ bool EPTManager::MapLargePages(EPT_PML4* pml4, uint64_t guest_phys,
             continue; // already a 1gb mapping, skip
         }
         
-        EPT_PD* pd = (EPT_PD*)((pdpt->entries[pdpt_idx]) & ~0xFFFULL);
+        EPT_PD* pd = (EPT_PD*)PMM::PhysToVirt((pdpt->entries[pdpt_idx]) & ~0xFFFULL);
         
         // set 2mb large page entry directly in pd
         pd->entries[pd_idx] = hpa | flags | EPT_LARGE_PAGE;
@@ -370,7 +396,7 @@ bool EPTManager::MapLargePagesNPT(NPT_PML4* pml4, uint64_t guest_phys,
             pml4->entries[pml4_idx] = (KernelPhysOf(page)) | NPT_PRESENT | NPT_WRITE;
         }
         
-        NPT_PDPT* pdpt = (NPT_PDPT*)((pml4->entries[pml4_idx]) & ~0xFFFULL);
+        NPT_PDPT* pdpt = (NPT_PDPT*)PMM::PhysToVirt((pml4->entries[pml4_idx]) & ~0xFFFULL);
         
         if (!(pdpt->entries[pdpt_idx] & NPT_PRESENT)) {
             void* page = AllocPage();
@@ -383,7 +409,7 @@ bool EPTManager::MapLargePagesNPT(NPT_PML4* pml4, uint64_t guest_phys,
             continue;
         }
         
-        NPT_PD* pd = (NPT_PD*)((pdpt->entries[pdpt_idx]) & ~0xFFFULL);
+        NPT_PD* pd = (NPT_PD*)PMM::PhysToVirt((pdpt->entries[pdpt_idx]) & ~0xFFFULL);
         pd->entries[pd_idx] = hpa | flags | NPT_LARGE_PAGE;
         
         mapped += PAGE_2MB;
@@ -429,6 +455,7 @@ const GuestMemRegion* EPTManager::GetRegion(int idx) {
 //  tlb invalidation
 
 void EPTManager::InvalidateEPT() {
+    if (HvCalls::On()) return;          // done further down, where it cannot be forgotten.
     if (VMM::GetType() != VIRT_INTEL_VTX) return;
 
     // invept - type 2 = global invalidation (all ept translations)
@@ -452,6 +479,7 @@ void EPTManager::InvalidateEPT() {
 }
 
 void EPTManager::InvalidateVPID() {
+    if (HvCalls::On()) return;
     if (VMM::GetType() != VIRT_INTEL_VTX) return;
 
     struct {
@@ -479,7 +507,7 @@ bool EPTManager::HandleEPTViolation(uint64_t guest_phys, uint64_t qualification)
     // kmemx: if kmemx compressed this guest page out at the ept level, decompress
     // it back + restore the leaf and resume the guest. checked first + silently
     // (no serial spam) since it is the common case once guest compression is
-    // active; only non-kmemx violations fall through to the diagnostic path. (satoru)
+    // active; only non-kmemx violations fall through to the diagnostic path.
     if (KMemX::HandleGuestFaultAny(guest_phys)) return true;
 
     SerialLogger::Log("EPT: Violation at GPA ");
@@ -547,7 +575,7 @@ bool EPTManager::HandleNPF(uint64_t guest_phys, uint64_t error_code) {
 void EPTManager::DumpEPT(EPT_PML4* pml4, int max_entries) {
     if (!pml4) return;
     int count = 0;
-    SerialLogger::Log("=== EPT Dump ===\r\n");
+    SerialLogger::Log("EPT Dump\r\n");
     for (int i = 0; i < 512 && count < max_entries; i++) {
         if (!(pml4->entries[i] & (EPT_READ | EPT_WRITE | EPT_EXECUTE))) continue;
         SerialLogger::Log("PML4[");
@@ -561,7 +589,7 @@ void EPTManager::DumpEPT(EPT_PML4* pml4, int max_entries) {
 }
 
 void EPTManager::DumpRegions() {
-    SerialLogger::Log("=== Guest Memory Regions ===\r\n");
+    SerialLogger::Log("Guest Memory Regions\r\n");
     for (int i = 0; i < region_count; i++) {
         SerialLogger::Log("  #");
         SerialLogger::LogDec(i);

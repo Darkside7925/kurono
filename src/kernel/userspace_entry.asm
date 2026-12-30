@@ -22,19 +22,39 @@ UserspaceEnter:
     ; capture THIS cpu's per-cpu gs base before the selector load below zeroes
     ; it, and stash it in the context so .resume_from_user can put it back.
     ; rdmsr returns in edx:eax, so ctx (rdx) and fs_base (rcx) move out of the
-    ; way first. (satoru)
+    ; way first.
     mov r10, rdx                  ; ctx
     mov r11, rcx                  ; fs_base
     mov ecx, 0xC0000102           ; MSR_KERNEL_GS_BASE - THIS is where the
                                   ; per-cpu pointer lives while the kernel
                                   ; runs here (active gsbase is 0). measured,
                                   ; not assumed: [uentry] showed gsbase=0
-                                  ; kgsbase=0x04AC8F00. (satoru)
+                                  ; kgsbase=0x04AC8F00.
     rdmsr
     mov [r10 + 24], eax
     mov [r10 + 28], edx
     mov rdx, r10
     mov rcx, r11
+
+    ; the first entry loads the task's seeded fpu_state too (fcw 0x37f, mxcsr
+    ; 0x1f80), like every other return to ring 3 (proc/scheduler.cpp, eager
+    ; scheme); it used to start on whatever the kernel left in the registers.
+    ; before the selector loads, interrupts off from here (iretq sets IF). the
+    ; four argument registers are live, and 6+4 pushes + 8 keep the call
+    ; aligned.
+    cli
+    push rdi
+    push rsi
+    push rdx
+    push rcx
+    sub  rsp, 8
+    extern sched_user_fx_exit
+    call sched_user_fx_exit
+    add  rsp, 8
+    pop  rcx
+    pop  rdx
+    pop  rsi
+    pop  rdi
 
     mov ax, 0x1B
     mov ds, ax
@@ -46,7 +66,7 @@ UserspaceEnter:
     ; dynamic pie needs its tls thread pointer live before _start runs, so
     ; program MSR_FS_BASE (0xC0000100) from rcx now, after the selector load and
     ; before iretq. rcx==0 (static binaries) -> leave it; they set their own fs
-    ; via arch_prctl. clobbers rax/rcx/rdx, all dead here (ctx already saved). (satoru)
+    ; via arch_prctl. clobbers rax/rcx/rdx, all dead here (ctx already saved).
     test rcx, rcx
     jz .no_user_fsbase
     mov rax, rcx
@@ -60,7 +80,7 @@ UserspaceEnter:
     ; 3 with no swapgs, so ring 3 runs on the (zeroed) active gsbase while the
     ; per-cpu pointer waits in KERNEL_GS_BASE for syscall_entry_x64's swapgs to
     ; pick it up. without this the first syscall of the process reads its kernel
-    ; stack pointer from address 0. (satoru)
+    ; stack pointer from address 0.
     mov eax, [r10 + 24]
     mov edx, [r10 + 28]
     mov ecx, 0xC0000102           ; MSR_KERNEL_GS_BASE
@@ -92,7 +112,7 @@ UserspaceEnter:
     ; 2. anything left here is a kernel pointer handed to userspace for free.
     ;
     ; the iret frame is already pushed, so rsp/rip/flags are safe; every other
-    ; register is dead. 32-bit xor clears the full 64-bit register. (satoru)
+    ; register is dead. 32-bit xor clears the full 64-bit register.
     xor eax,  eax
     xor ebx,  ebx
     xor ecx,  ecx
@@ -121,7 +141,7 @@ UserspaceEnter:
     ; syscall/fault handler that already swapgs'd, so nothing else will restore
     ; it - leaving it zero means the kernel runs with no per-cpu base and the
     ; NEXT process launched on this cpu dies in syscall entry. rdx is the ctx
-    ; and wrmsr clobbers edx, so move it aside first. (satoru)
+    ; and wrmsr clobbers edx, so move it aside first.
     mov r10, rdx
     mov eax, [r10 + 24]
     mov edx, [r10 + 28]

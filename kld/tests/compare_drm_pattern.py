@@ -5,9 +5,9 @@
 # pattern: 8 vertical bars, a 16x16 one-pixel checkerboard at (64,64), and the
 # frame-0 counter block (32x32, black) at (96,64). the cirrus driver's shadow
 # plane keeps RGB888 for a 1024-wide xr24 framebuffer (width*3 = 3072 <=
-# CIRRUS_MAX_PITCH 4088), so the colours reach the scanout exactly. (satoru)
+# CIRRUS_MAX_PITCH 4088), so the colours reach the scanout exactly.
 #
-# end (satoru)
+# end
 import sys
 
 def expected(w, h):
@@ -65,4 +65,4 @@ def main():
 if __name__ == '__main__':
     sys.exit(main())
 
-# end (satoru)
+# end

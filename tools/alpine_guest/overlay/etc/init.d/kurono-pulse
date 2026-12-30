@@ -1,0 +1,26 @@
+#!/sbin/openrc-run
+# kurono guest pulseaudio: every app plays into the kurono pipe sink
+description="Kurono guest PulseAudio"
+command=/usr/bin/pulseaudio
+command_args="--system -n --file=/etc/pulse/kurono.pa --daemonize=no --disallow-exit=yes --exit-idle-time=-1 --log-target=stderr --log-level=notice"
+supervisor=supervise-daemon
+respawn_delay=2
+respawn_max=0
+output_log=/var/log/kurono-pulse.log
+error_log=/var/log/kurono-pulse.log
+start_pre() {
+    # pulseaudio --system runs as the pulse user, so it cannot create these
+    # under /run itself. the pipe sink only needs the fifo to exist.
+    mkdir -p /run/pulse
+    chown pulse:pulse /run/pulse 2>/dev/null || true
+    chmod 0755 /run/pulse
+    if [ ! -p /run/kurono-audio ]; then
+        mkfifo /run/kurono-audio 2>/dev/null || true
+        chown pulse:pulse /run/kurono-audio 2>/dev/null || true
+        chmod 0666 /run/kurono-audio 2>/dev/null || true
+    fi
+}
+depend() {
+    after localmount sysctl
+    before kurono-audio
+}

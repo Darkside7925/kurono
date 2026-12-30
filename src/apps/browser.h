@@ -1,8 +1,8 @@
 #pragma once
-//  kurono os - browser stub
-//  no compatible bare-metal c++ browser exists on github.
-//  netsurf/dillo/ladybird all require libc/posix/x11.
-//  this stub replaces the old browser with a removed notice.
+// kurono os, browser stub.
+//
+// No bare-metal c++ browser on github fits, since netsurf, dillo and ladybird all need libc, posix
+// or x11. This file only shows a notice that the browser was removed.
 #include "../ui/window_manager.h"
 #include "../kernel/types.h"
 

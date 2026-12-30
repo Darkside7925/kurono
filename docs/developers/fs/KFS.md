@@ -8,10 +8,8 @@ real files and directories, not an opaque blob, so a volume is browsable and a f
 
 ## Why bother with a new filesystem
 
-Persistence used to serialize the KVFS tree into a single CRC-checked raw-sector blob
-(`PersistStore::Save`/`Load`). That worked, but the data disk was opaque: nothing but Kurono could
-read it, and there were no real files. KFS replaces the blob with a genuine filesystem while keeping
-the same selective-snapshot policy.
+Persistence stores the KVFS tree in KFS, a genuine filesystem with real files. KFS keeps the
+same selective-snapshot policy.
 
 ## On-disk layout
 
@@ -29,13 +27,13 @@ block size, total/free block counts, and the start block + length of the bitmap
 and inode regions, plus a CRC32 over those fields. `Mount` validates the magic
 and CRC before trusting anything.
 
-> **KFS v2 (extent-based), current on-disk format.** As of the performance +
-> capability overhaul the magic is `"KFS2"` (`0x4B465332`), the inode is **256
-> bytes**, and files/dirs are described by **extents**, not per-block pointers.
-> The v1 (`"KFS1"`, 128-byte inode, 13-direct + 1-indirect) layout below is kept
-> for historical reference; the FUSE byte-offset tables still describe v1 and
-> need a v2 refresh. See **Limits removed** and **Optimization layers +
-> benchmarks** for the v2 format and numbers.
+> **KFS v2 (extent-based), current on-disk format.** The magic is `"KFS2"` (`0x4B465332`),
+> the inode is **256 bytes**, and files and directories are described by **extents**, not
+> per-block pointers.
+>
+> The v1 (`"KFS1"`, 128-byte inode, 13-direct + 1-indirect) layout below is kept for reference.
+> The FUSE byte-offset tables still describe v1 and need a v2 update. See **Limits removed**
+> and **Optimization layers + benchmarks** for the v2 format and numbers.
 
 **Inode** (`KFSInode`, exactly 128 bytes in v1 / **256 bytes in v2**): type
 (`FREE`/`FILE`/`DIR`/`SYMLINK`), unix `mode`/`uid`/`gid`, `size`, c/m/a-times,
@@ -63,9 +61,9 @@ bool read (uint64_t block, uint32_t count, void*       buf, void* ctx);
 bool write(uint64_t block, uint32_t count, const void* buf, void* ctx);
 ```
 
-The kernel wires these to the NVMe driver (block × 4 KB → LBA; see
-[NVME.md](../drivers/NVME.md)). A host `kfs-fuse` driver would wire them to a
-file. This is the seam that makes the on-disk format portable.
+The kernel wires these to the NVMe driver (each block is 4 KB and maps to an LBA; see
+[NVME.md](../drivers/NVME.md)). A host `kfs-fuse` driver would wire them to a file. This is
+the seam that makes the on-disk format portable.
 
 ## Allocation & the snapshot model
 
@@ -90,11 +88,11 @@ no free-list reuse or fragmentation handling, because each save starts clean.
 
 ## API
 
-`SetBackend` → `Format(total_blocks)` (lay down an empty volume, create root) or
-`Mount()` (validate + load an existing one), then path ops on absolute
-`/`-separated paths: `Mkdirs`, `WriteFile`, `ReadFile`, `Exists`, `IsDir`,
-`FileSize`, and `List` (per-child callback, used by the restore walk).
-`Sync()` flushes dirty metadata. `IsMounted()` reports state.
+Call `SetBackend`, then either `Format(total_blocks)` (lays down an empty volume and creates
+the root) or `Mount()` (validates and loads an existing one). After that come path operations
+on absolute `/`-separated paths: `Mkdirs`, `WriteFile`, `ReadFile`, `Exists`, `IsDir`,
+`FileSize`, and `List` (per-child callback, used by the restore walk). `Sync()` flushes dirty
+metadata. `IsMounted()` reports state.
 
 ## Use in the OS
 
@@ -169,7 +167,7 @@ bytes** (`KFS_INODE_SIZE`). Inode number `n` lives at byte offset `n * 128` from
 | 28 | u32 | `nlink` |  |
 | 32 | u32×13 | `direct[13]` | data block numbers; `0` = unused |
 | 84 | u32 | `indirect` | block of up to 1024 u32 block numbers |
-| 88 | u32×8 | `_pad1[8]` | reserved → 128 bytes |
+| 88 | u32×8 | `_pad1[8]` | reserved -> 128 bytes |
 
 A file's data blocks are `direct[0..12]` then, if `size` needs more than 13
 blocks, the `indirect` block holds the remaining block numbers (1024 u32 entries,
@@ -248,9 +246,9 @@ Every hard cap that existed in v1 was removed:
 | Max path length | `256` (KFS internal `parent_path`) | **4096** (Linux `PATH_MAX`), heap-backed |
 | Hardcoded buffers | 512-child save / 256-entry restore | **dynamic** (sized to the actual directory) |
 
-The persistence layer no longer skips "oversized" files, it mirrors whatever
-KVFS holds. Symlinks are now a first-class KFS node type (`KFS::Symlink` /
-`ReadLink`) so the Linux-compat overlay round-trips through persistence.
+The persistence layer does not skip oversized files. It mirrors whatever KVFS holds. Symlinks
+are a first-class KFS node type (`KFS::Symlink` / `ReadLink`), so the Linux-compat overlay
+round-trips through persistence.
 
 ## Optimization layers + benchmarks
 
@@ -268,11 +266,10 @@ qemu-system-x86_64 -machine pc,vmport=off -cpu host -smp 4 -m 4G \
   -device nvme,serial=kuronodata,drive=kdata -display none -serial stdio
 ```
 
-**Honest caveat on the QEMU/KVM numbers.** The emulated NVMe is host-RAM-backed,
-so sequential throughput is bounded by the bounce-buffer **memcpy + QEMU
-emulation overhead**, not by disk or NVMe queue latency. Per-run variance is
-**±15 to 20%**, which is large. Numbers below are the median of 5 runs; treat
-single-digit-percent diffs as noise.
+**Caveat on the QEMU/KVM numbers.** The emulated NVMe is host-RAM-backed, so sequential
+throughput is bounded by the bounce-buffer **memcpy + QEMU emulation overhead**, not by disk
+or NVMe queue latency. Per-run variance is **±15 to 20%**, which is large. Numbers below are
+the median of 5 runs. Treat single-digit-percent diffs as noise.
 
 | Metric | v1 (pre-overhaul, single-page DMA*) | v2 all layers (median of 5) |
 | --- | --- | --- |
@@ -285,9 +282,8 @@ single-digit-percent diffs as noise.
 | 32 MB file extent count | 8192 block pointers | **1 extent** |
 | 512 tiny files (≤184 B) | 512 data blocks | **0 data blocks** (all inline) |
 
-\* The multi-page-DMA `prp` work that predates this overhaul already lifted the
-old 4 KB-per-command path; e.g. the two-boot test moves 1.45 MB in **35
-multi-page commands** vs **354** on the old single-page path.
+\* Multi-page DMA (`prp`) already moves more than one page per command. For example, the
+two-boot test moves 1.45 MB in **35 multi-page commands** vs **354** on the single-page path.
 
 ### Layers implemented
 
@@ -296,16 +292,13 @@ multi-page commands** vs **354** on the old single-page path.
   mechanism that removes the file-size + dir-entry caps. Verified: a 32 MB file
   = 1 file extent; reads coalesce adjacent extents into one ≤2 MB NVMe command.
 
-- **Layer 1, NVMe queue-depth (done, honest).** `NVMe::Read`/`Write` now batch
-  up to 32 ≤2 MB chunks per submission-queue doorbell ring and reap all
-  completions together (vs the old submit-one/poll-one QD=1), and one I/O queue
-  pair is created **per CPU core** (QID 1..4), routed by `SMP::CpuIndex()`.
-  Architecturally correct and verified at boot (`4 i/o queue pair(s) created`),
-  **but** on the RAM-backed QEMU NVMe the win is within the ±15 to 20% run-to-run
-  noise, the bottleneck there is memcpy/emulation, not doorbell round-trips.
-  This is the right primitive for real hardware (deep queues, true per-core
-  concurrency); multi-queue's per-core benefit is also latent until the
-  cooperative scheduler permits concurrent submitters.
+- **Layer 1, NVMe queue depth.** `NVMe::Read` and `NVMe::Write` batch up to 32 chunks of at most
+  2 MB per submission queue doorbell ring and reap all completions together. One I/O queue pair
+  is created per CPU core (QID 1..4), routed by `SMP::CpuIndex()`. The boot log shows
+  `4 i/o queue pair(s) created`. On the RAM-backed QEMU NVMe the gain is inside the ±15 to 20%
+  run-to-run noise, since the time goes to memcpy and emulation rather than doorbell round trips.
+  The primitive suits real hardware with deep queues. The per-core benefit only shows once the
+  cooperative scheduler lets several submitters run at the same time.
 
 - **Layer 6, incremental snapshot (done).** `SaveTree` fingerprints the
   user-data set (64-bit FNV over path/type/size/content), persists it in the
@@ -315,7 +308,7 @@ multi-page commands** vs **354** on the old single-page path.
   (Layer 6 "inline-compress small files"), 512/512 tiny files used 0 data
   blocks.
 
-### Layers NOT implemented (honest scope)
+### Layers not implemented
 
 Layers 2 (write-back page cache), 3 (log-structured write path + NAT + cleaner),
 5 (read-ahead/prefetch), and 7 (NVMe FDP placement groups) were **not** built.
@@ -328,11 +321,10 @@ periodic-snapshot persistence layer.
 
 ### Comparison to ext4 / NTFS
 
-An honest comparison is **structural, not a head-to-head throughput shoot-out**, 
-the only block device available here is QEMU's RAM-backed NVMe, on which any
-filesystem is memcpy-bound, so a MB/s race against ext4 would measure QEMU, not
-the filesystems. On capabilities and the workload that matters for Kurono
-(snapshotting the user-data tree across reboots):
+A comparison here is **structural, not a throughput race**. The only block device available is
+QEMU's RAM-backed NVMe, where any filesystem is bound by memcpy. A MB/s race against ext4 would
+measure QEMU and not the filesystems. The comparison that matters for Kurono is on capabilities and
+on its workload, which is snapshotting the user data tree across reboots:
 
 - **Extents.** KFS v2 uses extents like ext4 and NTFS (vs ext2/FAT block
   pointers). A 174 MB file is 1 extent in all three; KFS reaches it through ≤23

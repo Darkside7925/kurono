@@ -1,10 +1,5 @@
-// host unit test for the gt data layouts and the software model of the
-// blitter command streamer. not part of the kernel build. run from src/drivers:
-//   g++ -std=c++17 -O1 -Wall -o /tmp/igt_test intel_gt_hosttest.cpp intel_gt_calc.cpp && /tmp/igt_test
-// expected values are worked from the linux definitions in the comments or
-// taken from a context image i915 dumped on the owner's laptop
-// (debugfs i915_engine_info, 2026-11-09), not copied from the code under
-// test. (satoru)
+// a host unit test for the blitter layouts and software model. it is not part of the
+// kernel build, and expected values come from linux and a real dump, not the code tested.
 #include <cstdio>
 #include <cstring>
 #include <cstdint>
@@ -17,9 +12,9 @@ static int g_fail = 0, g_pass = 0;
 
 using namespace IgpuGt;
 
-// a small machine: ram at a fake physical base, a ggtt of 64 entries (satoru)
+// a small machine: ram at a fake physical base, a ggtt of 64 entries
 struct Machine {
-    static constexpr uint64_t RAM_BASE = 0x40000000ull;      // 1 gb, like the laptop's pmm pages (satoru)
+    static constexpr uint64_t RAM_BASE = 0x40000000ull;      // 1 gb, like the laptop's pmm pages
     static constexpr uint64_t RAM_BYTES = 24ull << 20;
     static constexpr uint32_t GGTT_BASE = 0x00800000u;
     std::vector<uint8_t> ram;
@@ -54,30 +49,30 @@ static uint64_t m_alloc_table(void* ctx) { return ((Machine*)ctx)->alloc(1); }
 static uint64_t* m_table(void* ctx, uint64_t phys) { return (uint64_t*)((Machine*)ctx)->at(phys); }
 
 static void test_constants() {
-    // xe_mi_commands.h: __MI_INSTR(op) = op << 23; XE_INSTR_NUM_DW(n) = n - 2 (satoru)
+    // xe_mi_commands.h: __MI_INSTR(op) = op << 23; XE_INSTR_NUM_DW(n) = n - 2
     CHECK(MI_BATCH_BUFFER_END == 0x05000000u, "bb end");
     CHECK(MI_LOAD_REGISTER_IMM == 0x11000000u, "lri");
     CHECK(MI_FLUSH_DW == 0x13000000u, "flush dw");
     CHECK(MI_BATCH_BUFFER_START == 0x18800000u, "bb start");
     CHECK(MI_STORE_DATA_IMM == 0x10000000u, "sdi");
     // i915's own ring on the laptop shows "18800101 fb3c0000 0000fffe": a 3 dword
-    // batch start with the ppgtt bit (satoru)
+    // batch start with the ppgtt bit
     CHECK((MI_BATCH_BUFFER_START | MI_BB_PPGTT | 1u) == 0x18800101u, "bb start ppgtt form 0x%08x", MI_BATCH_BUFFER_START | MI_BB_PPGTT | 1u);
-    // xe_gpu_commands.h: (2 << 29 | 0x44 << 22) and (2 << 29 | 0x42 << 22) (satoru)
+    // xe_gpu_commands.h: (2 << 29 | 0x44 << 22) and (2 << 29 | 0x42 << 22)
     CHECK(XY_FAST_COLOR_BLT == 0x51000000u, "fast color blt 0x%08x", XY_FAST_COLOR_BLT);
     CHECK(XY_FAST_COPY_BLT == 0x50800000u, "fast copy blt 0x%08x", XY_FAST_COPY_BLT);
-    // masked registers: value in the low half, write mask in the high half (satoru)
+    // masked registers: value in the low half, write mask in the high half
     CHECK(MaskedEnable(GFX_DISABLE_LEGACY_MODE) == 0x00080008u, "masked enable");
     CHECK(MaskedDisable(STOP_RING) == 0x01000000u, "masked disable");
     // xe_pat.c xelpg_pat_table: [2] uc = l4 policy 3 << 2, [3] wb | coh 2, [4] wb | coh 3.
-    // i915 on the laptop has 0x4800.. = 0, 4, c, 2, 3. (satoru)
+    // i915 on the laptop has 0x4800.. = 0, 4, c, 2, 3.
     CHECK(PAT_VALUES[0] == 0 && PAT_VALUES[1] == 4 && PAT_VALUES[2] == 0xC && PAT_VALUES[3] == 2 && PAT_VALUES[4] == 3, "pat table");
     // xe_mocs.c mtl_mocs_desc; i915 on the laptop has 0x4000.. = 0, 100, 100, 10c,
-    // 100, 10c, 100, 10c, 100, 10c, 100 (10), .., 104 (14), 100 (15) (satoru)
+    // 100, 10c, 100, 10c, 100, 10c, 100 (10), .., 104 (14), 100 (15)
     const uint32_t want[16] = { 0, 0x100, 0x100, 0x10c, 0x100, 0x10c, 0x100, 0x10c, 0x100, 0x10c,
                                 0x100, 0x100, 0x100, 0x100, 0x104, 0x100 };
     for (int i = 0; i < 16; i++) CHECK(MocsControl(i) == want[i], "mocs[%d] 0x%x != 0x%x", i, MocsControl(i), want[i]);
-    // BLIT_CCTL: dst mocs 14:9, src mocs 6:1, both the uncached index 9 (satoru)
+    // BLIT_CCTL: dst mocs 14:9, src mocs 6:1, both the uncached index 9
     CHECK(BLIT_CCTL_VALUE == ((9u << 9) | (9u << 1)), "blit cctl");
 }
 
@@ -88,14 +83,14 @@ static void test_lrc() {
     LrcBuild(st, p);
     // i915's rcs0 image on the laptop starts "00000000 1108101d 00002244 ... 00002034 ..
     // 00002030 .. 00002038 .. 0000203c 00003001": same header and order with the
-    // render base. the blitter base is 0x22000. (satoru)
+    // render base. the blitter base is 0x22000.
     CHECK(st[0] == 0, "nop");
     CHECK(st[1] == 0x1108101du, "first lri header 0x%08x", st[1]);
     CHECK(st[2] == 0x22244 && st[4] == 0x22034 && st[6] == 0x22030 && st[8] == 0x22038 && st[10] == 0x2203c, "ring registers");
     CHECK(st[0x12] == 0x221c0 && st[0x14] == 0x221c4 && st[0x16] == 0x221c8, "bb per ctx / indirect ctx registers");
     CHECK(st[0x1c] == 0x22120 && st[0x1e] == 0x22124, "dg2 extra registers");
     // the same dump: dword 0x20 is a nop, 0x21 = 11081011, 0x22 = base + 0x3a8,
-    // 0x30 = base + 0x274 (pdp0 udw), 0x32 = base + 0x270 (pdp0 ldw) (satoru)
+    // 0x30 = base + 0x274 (pdp0 udw), 0x32 = base + 0x270 (pdp0 ldw)
     CHECK(st[0x20] == 0 && st[0x21] == 0x11081011u, "second lri header 0x%08x", st[0x21]);
     CHECK(st[0x22] == 0x223a8 && st[0x30] == 0x22274 && st[0x32] == 0x22270, "timestamp and pdp0 registers");
     CHECK(st[0x34] == (MI_BATCH_BUFFER_END | 1u), "terminator");
@@ -106,7 +101,7 @@ static void test_lrc() {
     CHECK(st[CTX_BB_PER_CTX_PTR] == 0 && st[CTX_CS_INDIRECT_CTX] == 0, "no wa batches");
     CHECK(st[0x71] == 0x01000000u, "mi_mode slot");
     for (int i = 0x35; i < 0x70; i++) CHECK(st[i] == 0, "zero tail of the image at %d", i);
-    // descriptor: valid | 64 bit legacy << 3 | ppgtt bit 8 | id << 39 | lrca (satoru)
+    // descriptor: valid | 64 bit legacy << 3 | ppgtt bit 8 | id << 39 | lrca
     CHECK(CtxDescriptor(0x00801000u, 1) == (0x119ull | (1ull << 39) | 0x00801000ull), "descriptor");
     CHECK((CtxDescriptor(0xfec8e000u, 0) & 0xFFF) == 0x119, "descriptor low bits");
 }
@@ -116,13 +111,13 @@ static void test_ppgtt() {
     Ppgtt g = {};
     g.pml4 = m.alloc(1);
     g.ctx = &m; g.alloc_table = m_alloc_table; g.table = m_table;
-    // xe_gtt_defs.h: present 1, rw 2, pat0 bit 3, pat1 bit 4, pat2 bit 7 (satoru)
+    // xe_gtt_defs.h: present 1, rw 2, pat0 bit 3, pat1 bit 4, pat2 bit 7
     CHECK(PpgttPte(0x12345000, PAT_UC) == (0x12345000ull | 3 | 0x10), "uc pte");
     CHECK(PpgttPte(0x12345000, PAT_WB_1WAY) == (0x12345000ull | 3 | 0x18), "wb 1 way pte");
     CHECK(PpgttPte(0x12345000, PAT_WB_2WAY) == (0x12345000ull | 3 | 0x80), "wb 2 way pte");
     CHECK(PpgttPde(0x00077000) == (0x77000ull | 3 | 0x18), "pde");
     uint64_t a = m.alloc(600), phys = 0, pte = 0;
-    // identity map 600 pages that straddle a 2 mb boundary: 2 page tables (satoru)
+    // identity map 600 pages that straddle a 2 mb boundary: 2 page tables
     CHECK(PpgttMap(g, a, a, 600, PAT_UC), "map");
     CHECK(PpgttWalk(g, a, &phys, &pte) && phys == a && (pte & 0x10), "first page");
     CHECK(PpgttWalk(g, a + 599 * 4096 + 0x123, &phys, nullptr) && phys == a + 599 * 4096 + 0x123, "last page with offset");
@@ -131,12 +126,12 @@ static void test_ppgtt() {
     uint64_t span = ((a + 600 * 4096 - 1) >> 21) - (a >> 21) + 1;
     CHECK(g.tables == 2 + span, "tables %u for %llu pd entries", g.tables, (unsigned long long)span);
     CHECK(!PpgttMap(g, a + 1, a, 1, 0) && !PpgttMap(g, 1ull << 48, a, 1, 0), "unaligned or non canonical refused");
-    // a far address needs its own pdp/pd/pt chain (satoru)
+    // a far address needs its own pdp/pd/pt chain
     uint32_t before = g.tables;
     CHECK(PpgttMap(g, 0x0000008000000000ull, a, 1, PAT_WB_1WAY) && g.tables == before + 3, "far mapping adds three tables");
     CHECK(PpgttWalk(g, 0x0000008000000000ull, &phys, nullptr) && phys == a, "far mapping resolves");
     // an address with a different index above 255 at every level, followed by
-    // hand through the tables: pml4[300] -> pdp[301] -> pd[302] -> pt[303] (satoru)
+    // hand through the tables: pml4[300] -> pdp[301] -> pd[302] -> pt[303]
     uint64_t hv = (300ull << 39) | (301ull << 30) | (302ull << 21) | (303ull << 12);
     CHECK(PpgttMap(g, hv, a + 4096, 1, PAT_UC), "high index mapping");
     uint64_t* t = (uint64_t*)m.at(g.pml4);
@@ -195,9 +190,9 @@ static void test_job_words() {
     uint32_t dw[JOB_DWORDS];
     int n = EmitJob(dw, BLT_RING_BASE, 0x00807000, 0x00807008, 0x1234, 0x0000000140002000ull);
     CHECK(n == JOB_DWORDS && (n & 1) == 0, "job length %d", n);
-    // xe_ring_ops.c: preparser_disable(true) = MI_ARB_CHECK | BIT(8) | 1 (satoru)
+    // xe_ring_ops.c: preparser_disable(true) = MI_ARB_CHECK | BIT(8) | 1
     CHECK(dw[0] == 0x02800101u && dw[5] == 0x02800100u, "preparser 0x%08x 0x%08x (i915's ring on the laptop has the same two words)", dw[0], dw[5]);
-    // MI_FLUSH_DW | MI_FLUSH_DW_OP_STOREDW | MI_FLUSH_IMM_DW | MI_INVALIDATE_TLB (satoru)
+    // MI_FLUSH_DW | MI_FLUSH_DW_OP_STOREDW | MI_FLUSH_IMM_DW | MI_INVALIDATE_TLB
     CHECK(dw[1] == (0x13000000u | (1u << 14) | (1u << 18) | 2u), "tlb flush header 0x%08x", dw[1]);
     CHECK(dw[2] == (0x00807000u | 4u) && dw[3] == 0 && dw[4] == 0x1234, "start seqno store");
     CHECK(dw[6] == (0x11000000u | 1u) && dw[7] == 0x22204 && dw[8] == 0x1212, "blit cctl load");
@@ -209,7 +204,7 @@ static void test_job_words() {
 static void test_blit_words() {
     uint32_t b[32];
     // i915 intel_migrate.c emit_copy, ver >= 9 branch: cmd | (10 - 2); BLT_DEPTH_32 |
-    // pitch; x1y1; y2 << 16 | x2; dst lo; dst hi; src x1y1; src pitch; src lo; src hi (satoru)
+    // pitch; x1y1; y2 << 16 | x2; dst lo; dst hi; src x1y1; src pitch; src lo; src hi
     int n = EmitCopy(b, 0, 0x0000000142000000ull, 10240, 100, 200, 0x0000000050000000ull, 20480, 2660, 200, 300, 50);
     CHECK(n == 10, "copy length");
     CHECK(b[0] == (0x50800000u | 8u), "copy header 0x%08x", b[0]);
@@ -218,7 +213,7 @@ static void test_blit_words() {
     CHECK(b[4] == 0x42000000u && b[5] == 1 && b[8] == 0x50000000u && b[9] == 0, "copy addresses");
     CHECK(b[6] == ((200u << 16) | 2660u) && b[7] == 20480u, "copy source corner and pitch");
     // i915 emit_clear, ver >= 12.50: cmd | depth | (16 - 2); mocs | (pitch - 1); x1y1;
-    // x2y2; lo; hi; !lmem << 31; value; then zeros (satoru)
+    // x2y2; lo; hi; !lmem << 31; value; then zeros
     n = EmitFill(b, 0, 0x0000000142000000ull, 10240, 8, 9, 10, 11, 0xFF112233u);
     CHECK(n == 16, "fill length");
     CHECK(b[0] == (0x51000000u | (2u << 19) | 14u), "fill header 0x%08x", b[0]);
@@ -238,7 +233,7 @@ static void test_model_end_to_end() {
     Ctx c;
     c.init(8);
     const int W = 640, H = 96;
-    const uint32_t SP = 5120 * 4;            // a slice of a wider "compositor" surface (satoru)
+    const uint32_t SP = 5120 * 4;            // a slice of a wider "compositor" surface
     const uint32_t DP = W * 4;
     uint64_t src_pages = ((uint64_t)SP * H + 4095) / 4096, dst_pages = ((uint64_t)DP * H + 4095) / 4096;
     c.sa = c.m.alloc(src_pages);
@@ -248,7 +243,7 @@ static void test_model_end_to_end() {
     uint32_t* d = (uint32_t*)c.m.at(c.sb);
     for (int y = 0; y < H; y++) for (int x = 0; x < 5120; x++) s[y * 5120 + x] = px(x, y, 1);
     for (int i = 0; i < W * H; i++) d[i] = 0xDEADBEEF;
-    // reference built with plain loops (satoru)
+    // reference built with plain loops
     std::vector<uint32_t> ref(W * H, 0xDEADBEEF);
     int i = 0;
     // 1: copy the slice at x offset 2560, three rectangles, like two damage lists
@@ -273,7 +268,7 @@ static void test_model_end_to_end() {
 
 static void test_model_wrap_and_resubmit() {
     Ctx c;
-    c.init(16384 - 40);                      // the first job straddles the end of the ring (satoru)
+    c.init(16384 - 40);                      // the first job straddles the end of the ring
     c.sa = c.m.alloc(4);
     PpgttMap(c.g, c.sa, c.sa, 4, PAT_UC);
     uint32_t* d = (uint32_t*)c.m.at(c.sa);
@@ -292,23 +287,23 @@ static void test_model_wrap_and_resubmit() {
 
 static void test_model_rejects() {
     SimResult r;
-    {   // destination not mapped (satoru)
+    {   // destination not mapped
         Ctx c; c.init(0);
         int i = EmitFill(c.bb(), 0, 0x0000000060000000ull, 256, 0, 0, 8, 8, 1);
         CHECK(!c.submit(i, &r) && r.err && strstr(r.err, "destination not mapped"), "unmapped destination: %s", r.err ? r.err : "(accepted)");
     }
-    {   // source not mapped (satoru)
+    {   // source not mapped
         Ctx c; c.init(0);
         c.sa = c.m.alloc(1); PpgttMap(c.g, c.sa, c.sa, 1, PAT_UC);
         int i = EmitCopy(c.bb(), 0, c.sa, 256, 0, 0, 0x0000000060000000ull, 256, 0, 0, 8, 8);
         CHECK(!c.submit(i, &r) && r.err && strstr(r.err, "source not mapped"), "unmapped source: %s", r.err ? r.err : "(accepted)");
     }
-    {   // unknown command in the batch (satoru)
+    {   // unknown command in the batch
         Ctx c; c.init(0);
-        c.bb()[0] = 0x7A000004u;                 // a pipe control, not a blitter command (satoru)
+        c.bb()[0] = 0x7A000004u;                 // a pipe control, not a blitter command
         CHECK(!c.submit(1, &r) && r.err && strstr(r.err, "unknown command"), "unknown command: %s", r.err ? r.err : "(accepted)");
     }
-    {   // batch without an end (satoru)
+    {   // batch without an end
         Ctx c; c.init(0);
         memset(c.bb(), 0, 8192);
         uint32_t dw[JOB_DWORDS];
@@ -317,12 +312,12 @@ static void test_model_rejects() {
         c.state()[CTX_RING_TAIL] = (uint32_t)n * 4;
         CHECK(!SimSubmit(c.env, BLT_RING_BASE, CtxDescriptor(c.ggtt + 4096, 1), &r) && r.err, "runaway batch: %s", r.err ? r.err : "(accepted)");
     }
-    {   // descriptor without the ppgtt bit, and a context that is not in the ggtt (satoru)
+    {   // descriptor without the ppgtt bit, and a context that is not in the ggtt
         Ctx c; c.init(0);
         CHECK(!SimSubmit(c.env, BLT_RING_BASE, CtxDescriptor(c.ggtt + 4096, 1) & ~(1ull << 8), &r), "descriptor without ppgtt");
         CHECK(!SimSubmit(c.env, BLT_RING_BASE, CtxDescriptor(0x00F00000u, 1), &r), "context outside the ggtt");
     }
-    {   // an image whose ring is not valid (satoru)
+    {   // an image whose ring is not valid
         Ctx c; c.init(0);
         c.state()[CTX_RING_CTL] &= ~1u;
         CHECK(!SimSubmit(c.env, BLT_RING_BASE, CtxDescriptor(c.ggtt + 4096, 1), &r) && strstr(r.err, "ring not valid"), "invalid ring");
@@ -341,4 +336,4 @@ int main() {
     printf("%d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }
-// end (satoru)
+// end of file.

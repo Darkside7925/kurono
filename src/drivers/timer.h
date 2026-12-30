@@ -12,9 +12,15 @@ public:
     static void     PollUpdate();     // call frequently to track elapsed ticks
     static uint32_t GetRealMs();      // total real milliseconds since init
     static uint64_t GetRealMs64();    // 64-bit TSC ms (no wrap; scheduler timebase)
-    static void     HoldUiMs(bool on, uint32_t ms);   // gfx oracle: GetRealMs returns ms on the calling cpu while held (satoru)
+    static void     StartAt(uint64_t ms);   // tests: the clock says it runs that long already
+    static void     HoldUiMs(bool on, uint32_t ms);   // gfx oracle: GetRealMs returns ms on the calling cpu while held
+    // true while the gfx oracle renders its reference frame: a per-frame status
+    // refresh must not fire between the checked frame and the reference.
+    static bool     UiHeld();
     static uint32_t ElapsedSinceLast(); // ms elapsed since last call to this fn
     static uint32_t GetHz()   { return pit_freq; }
+    static uint64_t TscPerMs();       // measured at boot
+    static bool     TscClock();       // GetRealMs64 reads the tsc: a clock no lost interrupt slows
 
 private:
     static volatile uint32_t ticks;

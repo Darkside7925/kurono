@@ -10,17 +10,11 @@ the drivers.
 - `boot-flags.md` the `kurono.*` boot options and their defaults
 - `kui.md` the app toolkit and ring-3 apps
 
-## This is not the final version
-
-This is part 3 of the major update: the infrastructure and support work that comes before
-Kurono Kintsugi. Kintsugi is still upcoming. Some parts are held back because of bugs and
-issues, so treat the defaults here as the current state, not the finished one.
-
 ## Short version
 
 Bare metal x86_64. Starts from Multiboot2 or my EFI loader, brings up a framebuffer
 desktop, exposes a mixed shell, then layers a Linux ABI layer, a Wayland server, a
-security model (amdo, KSA), a hypervisor and sandboxed Linux drivers (KLD) on top. Apps
+security model (ken, KSA), a hypervisor and sandboxed Linux drivers (KLD) on top. Apps
 are moving out of the kernel into ring 3 through the kui toolkit.
 
 Broad project, but the top-level shape fits in your head once the routes are clear:
@@ -49,6 +43,8 @@ Broad project, but the top-level shape fits in your head once the routes are cle
 ### Reference
 
 - `reference/FILE_MAP.md` every source file with its role
+- `laptop-power.md` screen off, lock, lid, power button, and what sleep still needs
+- `hwreport.md` `kos hwreport` and `tools/hwreport/linux-hwreport.sh`: the hardware report testers send
 
 ---
 
@@ -147,8 +143,8 @@ Broad project, but the top-level shape fits in your head once the routes are cle
 
 ### Security (`security/`)
 
-- `security/KEN.md` privilege system (Guest/User/Admin/Root/Sovereign roles), the `amdo` command
-- `security/KSA.md` Kurono Secure Authorization (hypervisor-backed privilege prompts), including the switch in Settings
+- `security/KEN.md` privilege system (Guest/User/Admin/Root/Sovereign roles)
+- `security/KSA.md` Kurono Secure Authorization (hypervisor-backed privilege prompts)
 
 ### Packages (`packages/`)
 
@@ -165,7 +161,6 @@ Broad project, but the top-level shape fits in your head once the routes are cle
 - `linux/KLS.md` Kurono Linux Shell (Trixie personality)
 - `linux/DUAL_BOOT.md` integrated Debian Linux boot
 - `linux/LINUX_NETBRIDGE.md` guest network bridge
-- `linux/OPENCODE.md` running OpenCode on the KURONO partition
 
 ### Virtualization (`virt/`)
 
@@ -190,11 +185,10 @@ Broad project, but the top-level shape fits in your head once the routes are cle
 3. Read `routing/UI_INPUT_ROUTING.md`
 4. Keep `reference/FILE_MAP.md` open while reading code
 5. For UI customization work: `customization/UI_CUSTOMIZATION.md`
-6. Use `HYBRID_GPU_OPTIMUS_GUIDE.md` when working on graphics or laptop display paths
 
 ## How to think about it
 
-Everything here is a route.
+Each entry below is one route into the code.
 
 Boot route turns firmware state into a usable kernel runtime.
 

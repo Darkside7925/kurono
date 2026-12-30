@@ -1,11 +1,10 @@
-; ═══════════════════════════════════════════════════════════════════════════
 ;  Kurono OS - 64-bit Bootloader (x86_64 Long Mode)
-;  Multiboot2 + Multiboot1 → Protected Mode → Long Mode trampoline
+; Multiboot2 + Multiboot1 -> Protected Mode -> Long Mode trampoline
 ;
 ;  Flow:
 ;    1. GRUB loads us in 32-bit protected mode (Multiboot spec)
 ;    2. We build identity-mapped page tables (2MB pages, high EFI FB coverage)
-;    3. Enable PAE → Long Mode (IA32_EFER.LME) → Paging
+; 3. Enable PAE -> Long Mode (IA32_EFER.LME) -> Paging
 ;    4. Far-jump to 64-bit code segment
 ;    5. Clear BSS, call kernel_main(magic, mb_info_addr)
 ;
@@ -20,7 +19,6 @@
 ;    K3 = about to activate long mode (CR3/EFER/CR0)
 ;    K4 = 64-bit long mode entered, SSE + PAT + stack ready
 ;    K5 = BSS zeroed, calling kernel_main
-; ═══════════════════════════════════════════════════════════════════════════
 
 ; Multiboot1 Constants
 MB1_ALIGN    equ  1 << 0          ; align loaded modules on page boundaries
@@ -50,10 +48,8 @@ COM1         equ  0x3F8
 ; which is why the old 16 GB map only failed on bare metal.
 NUM_PDS      equ  512             ; 512 GB identity map
 
-; ═══════════════════════════════════════════════════════════════════════════
 ;  Serial output helper - works in both [BITS 32] and [BITS 64] modes
 ;  Clobbers: AL, DX
-; ═══════════════════════════════════════════════════════════════════════════
 %macro SERIAL_CHAR 1
 %%wait:
     mov dx, COM1 + 5            ; Line Status Register
@@ -65,10 +61,8 @@ NUM_PDS      equ  512             ; 512 GB identity map
     out dx, al
 %endmacro
 
-; ═══════════════════════════════════════════════════════════════════════════
 ;  Multiboot2 Header - preferred for UEFI GRUB
 ;  Must be 8-byte aligned and within first 32 KiB of the image.
-; ═══════════════════════════════════════════════════════════════════════════
 section .mboot
 
 align 8
@@ -98,7 +92,7 @@ mb2_hdr_start:
     dd  8                               ; request: framebuffer  (type 8)
     dd  1                               ; request: cmdline      (type 1)
 
-    ; Entry address tag (type 3) ── explicit entry for buggy GRUB EFI
+    ; Entry address tag (type 3) explicit entry for buggy GRUB EFI
     align 8
     dw  3                               ; type  = entry address
     dw  0                               ; flags = required
@@ -107,7 +101,7 @@ mb2_hdr_start:
 
     ; EFI Boot Services tag (type 7)
     ;    Tells GRUB to NOT exit EFI boot services and NOT use the
-    ;    relocator (64→32 mode switch).  Combined with type 9 below,
+    ; relocator (64->32 mode switch). Combined with type 9 below,
     ;    GRUB stays in 64-bit long mode and jumps to _start_efi64.
     ;    On BIOS GRUB this tag is harmlessly ignored.
     align 8
@@ -117,7 +111,7 @@ mb2_hdr_start:
 
     ; EFI amd64 entry address tag (type 9)
     ;    64-bit entry point used ONLY on UEFI x86_64 when tag 7 is present.
-    ;    Completely bypasses GRUB's fragile 64→32 relocator.
+    ; Completely bypasses GRUB's fragile 64->32 relocator.
     align 8
     dw  9                               ; type  = EFI amd64 entry address
     dw  1                               ; flags = optional (bit 0)
@@ -131,10 +125,8 @@ mb2_hdr_start:
     dd  8                               ; size
 mb2_hdr_end:
 
-; ═══════════════════════════════════════════════════════════════════════════
 ;  Multiboot1 Header - fallback for BIOS GRUB and QEMU "-kernel"
 ;  Must be within first 8 KiB of the image.
-; ═══════════════════════════════════════════════════════════════════════════
 align 4
 mb1_header:
     dd  MB1_MAGIC
@@ -148,9 +140,7 @@ mb1_header:
     dd  768                             ; height
     dd  32                              ; depth (bpp)
 
-; ═══════════════════════════════════════════════════════════════════════════
 ;  64-bit GDT (placed in .rodata so it's always accessible)
-; ═══════════════════════════════════════════════════════════════════════════
 section .rodata.boot
 align 16
 gdt64:
@@ -173,10 +163,8 @@ gdt64_ptr64:
     dw  gdt64_end - gdt64 - 1          ; limit
     dq  gdt64                           ; full 64-bit base address
 
-; ═══════════════════════════════════════════════════════════════════════════
 ;  Page Tables - in .boot_tables (lives INSIDE .bss LOAD segment via linker
 ;  script, but AFTER kernel_bss_end so BSS zeroing won't clobber them)
-; ═══════════════════════════════════════════════════════════════════════════
 section .boot_tables nobits alloc write
 align 4096
 pml4:           resb 4096               ; Page Map Level 4
@@ -186,14 +174,14 @@ global pd_tables                        ; exported so C code can remap FB pages
 pd_tables:      resb 4096 * NUM_PDS     ; NUM_PDS Page Directories → NUM_PDS GB (512)
 ; EFI path only: 3 extra PDPTs of 1 GiB pages for PML4[1..3], extending the
 ; identity map to 2 TiB so high GOP framebuffers (e.g. ~1 TiB at 0xFA10000000
-; on some laptops) are mapped - the 512 GB PD map above does not reach them. (satoru)
+; on some laptops) are mapped - the 512 GB PD map above does not reach them.
 alignb 4096
 global efi_hi_pdpts                      ; exported so graphics.cpp can set WC on the 1 GiB FB page
 efi_hi_pdpts:   resb 4096 * 3
 
 ; high-half mapping of the kernel image: one pml4 entry -> one pdpt -> up to
 ; four page directories (4 gb of image). the stub fills these in right before
-; it jumps to the high-linked kernel. (satoru)
+; it jumps to the high-linked kernel.
 align 4096
 global kern_pdpt
 kern_pdpt:      resb 4096
@@ -201,20 +189,16 @@ align 4096
 global kern_pd
 kern_pd:        resb 4096 * 4
 
-; ═══════════════════════════════════════════════════════════════════════════
 ;  Stack - in .stk (zeroed with BSS, that's fine)
-; ═══════════════════════════════════════════════════════════════════════════
 section .stk nobits alloc write
 align 16
 stack_bottom:
     resb 65536                          ; 64 KiB kernel stack
 stack_top:
 
-; ═══════════════════════════════════════════════════════════════════════════
 ;  32-bit Entry Point - Multiboot hands control here
 ;  State: 32-bit PM, flat 4 GB segments, paging OFF, A20 enabled,
 ;         EAX = magic, EBX = info pointer, IF=0 (interrupts disabled)
-; ═══════════════════════════════════════════════════════════════════════════
 section .text.boot
 global _start
 extern kernel_main
@@ -249,10 +233,8 @@ _start:
     out 0x70, al
     in al, 0x71                         ; Dummy read completes CMOS cycle
 
-    ; ══════════════════════════════════════════════════════════════════════
     ;  Initialise COM1 serial port - earliest possible debug channel.
     ;  115200 baud 8N1.  Works even when display shows nothing.
-    ; ══════════════════════════════════════════════════════════════════════
     mov dx, COM1 + 1                    ; Interrupt Enable Register
     xor al, al
     out dx, al                          ; Disable all UART interrupts
@@ -281,11 +263,9 @@ _start:
     SERIAL_CHAR 0x0D
     SERIAL_CHAR 0x0A
 
-    ; ══════════════════════════════════════════════════════════════════════
     ;  PC SPEAKER BEEP - audible proof-of-life, works on all PCs.
     ;  No serial cable, no monitor, no framebuffer needed.
     ;  ~1000 Hz for ~200ms.
-    ; ══════════════════════════════════════════════════════════════════════
     mov al, 0xB6                        ; PIT channel 2, LSB+MSB, mode 3
     out 0x43, al
     mov ax, 1193                        ; Divisor for ~1000 Hz
@@ -309,9 +289,7 @@ _start:
     mov dword [0xB8000], 0x0F4B0F31    ; '1''K' white-on-black
     mov dword [0xB8004], 0x0F200F20    ; two spaces
 
-    ; ══════════════════════════════════════════════════════════════════════
     ;  Ensure A20 gate is enabled.
-    ; ══════════════════════════════════════════════════════════════════════
     in al, 0x92                         ; System Control Port A
     test al, 0x02                       ; A20 already enabled?
     jnz .a20_done
@@ -320,12 +298,10 @@ _start:
     out 0x92, al
 .a20_done:
 
-    ; ══════════════════════════════════════════════════════════════════════
     ;  EARLY FRAMEBUFFER TEST (32-bit, pre-paging)
     ;  Works for BOTH Multiboot1 AND Multiboot2.
     ;  On UEFI, VGA 0xB8000 is invisible - the framebuffer is the ONLY
     ;  way to get visible output.  This is critical for debugging.
-    ; ══════════════════════════════════════════════════════════════════════
 
     ; Multiboot1 path: fixed-layout struct
     cmp esi, 0x2BADB002
@@ -391,9 +367,7 @@ _start:
     wbinvd                              ; flush CPU caches → GPU VRAM
 .no_early_fb:
 
-    ; ══════════════════════════════════════════════════════════════════════
     ;  Verify CPU supports Long Mode via CPUID
-    ; ══════════════════════════════════════════════════════════════════════
     pushfd
     pop eax
     mov ecx, eax
@@ -436,13 +410,11 @@ _start:
     SERIAL_CHAR 0x0D
     SERIAL_CHAR 0x0A
 
-    ; ══════════════════════════════════════════════════════════════════════
-    ;  Build identity-mapped page tables:  0 → 16 GB  (2 MB pages)
+    ; Build identity-mapped page tables: 0 -> 16 GB (2 MB pages)
     ;
-    ;  PML4[0]        → PDPT
-    ;  PDPT[0..15]    → PD[0..15]
-    ;  PD[i][0..511]  → 2 MB page at (i × 1 GB + j × 2 MB)
-    ; ══════════════════════════════════════════════════════════════════════
+    ; PML4[0] -> PDPT
+    ; PDPT[0..15] -> PD[0..15]
+    ; PD[i][0..511] -> 2 MB page at (i × 1 GB + j × 2 MB)
 
     ; Zero PML4
     mov ecx, 4096 / 4
@@ -463,13 +435,13 @@ _start:
     dec ecx
     jnz .zero_pdpt
 
-    ; PML4[0] → PDPT  (Present + Writable)
+    ; PML4[0] -> PDPT (Present + Writable)
     mov eax, pdpt
     or  eax, 0x03
     mov [pml4], eax
     mov dword [pml4 + 4], 0
 
-    ; PDPT[0..NUM_PDS-1] → PD tables
+    ; PDPT[0..NUM_PDS-1] -> PD tables
     lea ebx, [pd_tables]
     xor ecx, ecx
 .setup_pdpt:
@@ -505,9 +477,7 @@ _start:
 
     mov dword [0xB8000], 0x0F4B0F32    ; VGA "K2"
 
-    ; ══════════════════════════════════════════════════════════════════════
     ;  Activate Long Mode
-    ; ══════════════════════════════════════════════════════════════════════
 
     SERIAL_CHAR 'K'
     SERIAL_CHAR '3'
@@ -540,9 +510,7 @@ _start:
     ; Far jump to 64-bit code segment (selector 0x08)
     jmp 0x08:long_mode_entry
 
-; ═══════════════════════════════════════════════════════════════════════════
 ;  64-bit Entry Point - CPU is now in Long Mode
-; ═══════════════════════════════════════════════════════════════════════════
 [BITS 64]
 long_mode_entry:
     ; Set up data segments
@@ -593,7 +561,7 @@ long_mode_entry:
     ;    still reached at their physical addresses. only the kernel image gets
     ;    a second, high-half mapping. kernel_start may be anywhere in the
     ;    canonical high half; the pml4/pdpt indices are computed, and up to
-    ;    4 gb of image fits in the four page directories below. (satoru)
+    ;    4 gb of image fits in the four page directories below.
     lea rdi, [kern_pdpt]
     xor eax, eax
     mov ecx, 4096 / 8
@@ -640,7 +608,7 @@ long_mode_entry:
     mov rax, cr3                        ; drop stale identity translations of
     mov cr3, rax                        ; the kernel va range
 
-    ; Zero BSS (kernel_bss_start → kernel_bss_end only, NOT boot_tables)
+    ; Zero BSS (kernel_bss_start -> kernel_bss_end only, NOT boot_tables)
     mov rdi, kernel_bss_start
     mov rcx, kernel_bss_end
     sub rcx, rdi
@@ -669,11 +637,10 @@ long_mode_entry:
     hlt
     jmp .hang
 
-; ═══════════════════════════════════════════════════════════════════════════
 ;  64-bit EFI Entry Point - used on UEFI x86_64 when MB2 tags 7+9 present
 ;
 ;  GRUB stays in 64-bit long mode and jumps here directly, completely
-;  bypassing the fragile relocator (64→32 mode switch) that crashes on
+; bypassing the fragile relocator (64->32 mode switch) that crashes on
 ;  some real hardware.
 ;
 ;  Machine state at entry:
@@ -685,7 +652,6 @@ long_mode_entry:
 ;
 ;  We build our own identity-mapped page tables (0 - 16 GB), load our GDT,
 ;  switch CR3, then join the normal long_mode_entry path.
-; ═══════════════════════════════════════════════════════════════════════════
 global _start_efi64
 _start_efi64:
     cli
@@ -693,6 +659,7 @@ _start_efi64:
 
     ; Save multiboot registers (32-bit values, zero-extended)
     mov esi, eax                        ; ESI = magic 0x36d76289
+    mov r10d, edx                       ; a mark when a kernel before this one started us (hotswap/hot.h)
     mov edi, ebx                        ; EDI = MB2 info pointer
 
     ; Set up our own stack (GRUB's EFI stack may vanish later)
@@ -741,6 +708,8 @@ _start_efi64:
     SERIAL_CHAR 0x0A
 
     ; PC SPEAKER BEEP (~1 kHz, ~200 ms)
+    cmp r10d, 0x544F484B                ; HOT_EDX: no beep and no colours on the picture that stays
+    je  .efi64_no_fb
     mov al, 0xB6
     out 0x43, al
     mov ax, 1193
@@ -797,12 +766,10 @@ _start_efi64:
     wbinvd
 .efi64_no_fb:
 
-    ; ══════════════════════════════════════════════════════════════════
-    ;  Build our own identity-mapped page tables (0 → 16 GB)
+    ; Build our own identity-mapped page tables (0 -> 16 GB)
     ;  Same structure as the 32-bit path.  We MUST replace EFI's page
     ;  tables because EFI's mappings are unknown and may not cover all
     ;  of our kernel's physical address space.
-    ; ══════════════════════════════════════════════════════════════════
 
     ; Zero PML4
     mov ecx, 4096 / 4
@@ -823,13 +790,13 @@ _start_efi64:
     dec ecx
     jnz .efi64_zero_pdpt
 
-    ; PML4[0] → PDPT
+    ; PML4[0] -> PDPT
     mov eax, pdpt
     or  eax, 0x03
     mov [pml4], eax
     mov dword [pml4 + 4], 0
 
-    ; PDPT[0..NUM_PDS-1] → PD tables
+    ; PDPT[0..NUM_PDS-1] -> PD tables
     lea rbx, [pd_tables]
     xor ecx, ecx
 .efi64_setup_pdpt:
@@ -862,7 +829,7 @@ _start_efi64:
     ;    the framebuffer to render. Map PML4[1..3] -> 3 PDPTs of 1 GiB pages
     ;    (no PDs needed), covering 512 GiB..2 TiB. PML4[0] is untouched so the
     ;    low map and the BIOS path are unchanged. 1 GiB pages need Page1GB
-    ;    (standard on modern CPUs). (satoru)
+    ;    (standard on modern CPUs).
     lea rbx, [efi_hi_pdpts]            ; base of the 3 hi PDPTs
     mov rax, pml4
     mov rcx, 1                          ; PML4 index 1..3

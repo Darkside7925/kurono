@@ -1,9 +1,17 @@
 #include "ac97.h"
+#include "../kernel/pci.h"   // locked pci config access
 #include "../drivers/serial.h"
 #include "audio_dma.h"
+#include "timer.h"
 
 //  kurono os - ac'97 audio codec driver implementation
 //  real pci scan, mixer programming, bdl dma playback
+
+// wall-clock budgets for codec and bus-master waits: an iteration count depends
+// on cpu speed and is too short on a slow machine under load.
+static constexpr uint64_t AC97_CODEC_READY_MS   = 100;   // powerdown reg -> codec ready
+static constexpr uint64_t AC97_CHANNEL_RESET_MS = 100;   // BM_CR.RESET self-clears
+static constexpr uint64_t AC97_DMA_HALT_MS      = 100;   // RUN=0 -> BM_STATUS.DCH
 
 AC97Info AC97::info;
 bool     AC97::muted = false;
@@ -17,10 +25,10 @@ int   AC97::pcm_length = 0;
 int   AC97::pcm_offset = 0;
 bool  AC97::looping = false;
 
-// Per-entry PCM ring chunk size.  Sized to match the mixer's period
-// (1024 frames × 4 bytes/frame stereo s16 = 4 KB) so each Submit() fills
-// exactly one BDL entry and the controller never plays half-empty
-// chunks.  32 entries × 4 KB = 128 KB, fits in REGION_AC97_PCM (288 KB).
+// the size of one pcm ring chunk. it matches the mixer period, 1024 frames of 4
+// bytes each (stereo s16), so each Submit() fills exactly one bdl entry and the
+// controller never plays a half empty chunk. 32 entries of 4 KB make 128 KB,
+// which fits in REGION_AC97_PCM (288 KB).
 static constexpr int kAC97RingChunkBytes = 4096;
 static constexpr int kAC97RingChunkSamples = kAC97RingChunkBytes / 2;
 
@@ -30,10 +38,10 @@ static constexpr int kAC97RingChunkSamples = kAC97RingChunkBytes / 2;
 static bool     g_stream_live = false;
 static int      g_stream_next_fill = 0;   // BDL index we'll write next
 static uint32_t g_stream_queued_bytes = 0;
-// last civ we observed in WriteRingChunk.  used to detect that the dma engine
-// advanced past one or more entries since the last refill so we can zero the
-// stale period(s) it left behind - an underrun must produce clean silence, not
-// a replay of old bdl data (which is an audible pop/click). (satoru)
+// the last civ seen in WriteRingChunk. it shows whether the dma engine moved
+// past one or more entries since the last refill, so the periods it skipped can
+// be zeroed. an underrun must give silence, not a replay of old bdl data, which
+// sounds like a pop or click.
 static int      g_stream_last_civ = 0;
 
 static inline void _out8(uint16_t port, uint8_t val) {
@@ -56,16 +64,12 @@ static inline uint32_t _in32(uint16_t port) {
 }
 
 static uint32_t pci_rd(uint8_t bus, uint8_t dev, uint8_t func, uint8_t off) {
-    uint32_t addr = (1u<<31) | ((uint32_t)bus<<16) | ((uint32_t)dev<<11) |
-                    ((uint32_t)func<<8) | (off & 0xFC);
-    _out32(0xCF8, addr);
-    return _in32(0xCFC);
+    return PCI::Read32Raw((1u<<31) | ((uint32_t)bus<<16) | ((uint32_t)dev<<11) |
+                          ((uint32_t)func<<8) | (off & 0xFC));
 }
 static void pci_wr(uint8_t bus, uint8_t dev, uint8_t func, uint8_t off, uint32_t v) {
-    uint32_t addr = (1u<<31) | ((uint32_t)bus<<16) | ((uint32_t)dev<<11) |
-                    ((uint32_t)func<<8) | (off & 0xFC);
-    _out32(0xCF8, addr);
-    _out32(0xCFC, v);
+    PCI::Write32Raw((1u<<31) | ((uint32_t)bus<<16) | ((uint32_t)dev<<11) |
+                    ((uint32_t)func<<8) | (off & 0xFC), v);
 }
 
 //  pci scan - find ac'97 controller
@@ -75,7 +79,7 @@ bool AC97::ScanPCI() {
             for (int func = 0; func < 8; func++) {
                 uint32_t id = pci_rd(bus, dev, func, 0x00);
                 // function 0 absent => the whole slot is absent: skip the other 7 functions
-                // (65536 -> ~10k config reads, each a port-io vm exit under qemu) (satoru)
+                // (65536 -> ~10k config reads, each a port-io vm exit under qemu)
                 if (id == 0xFFFFFFFF) { if (func == 0) break; continue; }
 
                 uint16_t vid = id & 0xFFFF;
@@ -151,10 +155,14 @@ void AC97::ResetCodec() {
     // write any value to reset register
     MixerWrite(AC97_RESET, 0x42);
 
-    // wait for codec ready (poll powerdown register)
+    // wait for codec ready (poll powerdown register). the codec answers within
+    // ~1 ms of a cold reset but a codec behind a slow link / still settling its
+    // analog supplies can take longer; budget real ms, not a fixed count.
+    uint64_t t0 = Timer::GetRealMs64();
     for (int i = 0; i < 100000; i++) {
         uint16_t pd = MixerRead(AC97_POWERDOWN);
         if (pd & 0x0F) break;  // codec sections ready
+        if (Timer::GetRealMs64() - t0 >= AC97_CODEC_READY_MS) break;
         for (volatile int j = 0; j < 100; j++) {}
     }
 
@@ -173,9 +181,8 @@ void AC97::ResetCodec() {
         MixerWrite(AC97_EXT_AUDIO_CTRL, ext_ctrl);
     }
 
-    // set default volumes to MAX gain (0 attenuation). 0x0808 was ~-12db on
-    // each channel which, combined with later attenuation math, left output
-    // near-inaudible. SetMasterVolume() attenuates from this full-gain base. (satoru)
+    // default volumes are MAX gain (0 attenuation); SetMasterVolume() attenuates
+    // from this full-gain base. a lower base leaves output near-inaudible.
     MixerWrite(AC97_MASTER_VOL, 0x0000);     // max gain, no attenuation
     MixerWrite(AC97_PCM_OUT_VOL, 0x0000);    // max gain, no attenuation
     MixerWrite(AC97_HEADPHONE_VOL, 0x0000);
@@ -202,9 +209,9 @@ void AC97::SetupBDL() {
         dma_buffer = (uint8_t*)pcm_region;
     }
 
-    // initialize bdl entries - each points to an 8 KB chunk.  Total ring
-    // is 32 * 8 KB = 256 KB which fits inside the dedicated AC97 PCM
-    // region (288 KB) without overrunning into adjacent allocator areas.
+    // initialize the bdl entries, each one pointing at a chunk of the ring. the
+    // whole ring must fit inside the dedicated AC97 PCM region (288 KB), so it never
+    // runs into the neighbouring allocator areas.
     for (int i = 0; i < AC97_MAX_BDL_ENTRIES; i++) {
         bdl[i].buffer_addr = (uint32_t)(uintptr_t)(dma_buffer + i * kAC97RingChunkBytes);
         bdl[i].length = kAC97RingChunkSamples;  // sample (s16) count per entry
@@ -217,7 +224,10 @@ void AC97::SetupBDL() {
         dma_buffer[i] = 0;
     }
 
-    // set pcm out bdl base address
+    // set pcm out bdl base address. publish the bdl entries + zeroed ring
+    // written above first: the stores are plain and _out32 has no memory
+    // clobber, so a compiler barrier keeps them ahead of BDBAR (F6 class).
+    __asm__ __volatile__("" ::: "memory");
     BMWrite32(AC97_BM_PCM_OUT + BM_BDBAR, (uint32_t)(uintptr_t)bdl);
 }
 
@@ -241,9 +251,19 @@ bool AC97::Init() {
     SerialLogger::LogHex(info.bus_master_base);
     SerialLogger::Log("\r\n");
 
-    // reset bus master
+    // reset the bus master. BM_CR.RESET clears itself, so assert it and wait for
+    // the channel to drop it. a fixed spin count is not enough on a slow part: a
+    // write of 0 that lands while the channel is still resetting leaves it wedged.
+    // poll the bit against a budget in real milliseconds.
     BMWrite8(AC97_BM_PCM_OUT + BM_CR, BM_CR_RESET);
-    for (volatile int i = 0; i < 10000; i++) {}
+    {
+        uint64_t tr = Timer::GetRealMs64();
+        for (int i = 0; i < 10000; i++) {
+            if ((BMRead8(AC97_BM_PCM_OUT + BM_CR) & BM_CR_RESET) == 0) break;
+            if (Timer::GetRealMs64() - tr >= AC97_CHANNEL_RESET_MS) break;
+            for (volatile int j = 0; j < 100; j++) {}
+        }
+    }
     BMWrite8(AC97_BM_PCM_OUT + BM_CR, 0);
 
     ResetCodec();
@@ -359,6 +379,12 @@ void AC97::FillBuffer(int idx) {
 
 //  dma control
 void AC97::StartDMA() {
+    // the bdl entries / chunk data are written by the caller (SetupBDL or a
+    // refill) with plain stores; publish them before pointing the engine at the
+    // list. _out32 has no memory clobber, so an explicit compiler barrier is
+    // required or a descriptor store can sink past BDBAR (see WriteRingChunk;
+    // F6 class).
+    __asm__ __volatile__("" ::: "memory");
     // set bdl base
     BMWrite32(AC97_BM_PCM_OUT + BM_BDBAR, (uint32_t)(uintptr_t)bdl);
 
@@ -377,9 +403,13 @@ void AC97::StopDMA() {
     // clear run bit
     BMWrite8(AC97_BM_PCM_OUT + BM_CR, 0);
 
-    // wait for dma to halt
+    // wait for dma to halt. DCH sets once the channel has actually stopped
+    // fetching; the current buffer must finish first, so this is real time, not a
+    // fixed count. budget it in ms like the rest of the driver.
+    uint64_t t0 = Timer::GetRealMs64();
     for (int i = 0; i < 10000; i++) {
         if (BMRead16(AC97_BM_PCM_OUT + BM_STATUS) & BM_STATUS_DCH) break;
+        if (Timer::GetRealMs64() - t0 >= AC97_DMA_HALT_MS) break;
         for (volatile int j = 0; j < 100; j++) {}
     }
 }
@@ -461,7 +491,7 @@ bool AC97::EnsureStreaming(int sample_rate, int bits, int channels) {
     // data before advancing past the silence ring.
     BMWrite8(AC97_BM_PCM_OUT + BM_LVI, (uint8_t)0);
     g_stream_next_fill = 1;     // first chunk we fill goes to entry 1
-    g_stream_last_civ  = 0;     // dma starts at entry 0. (satoru)
+    g_stream_last_civ  = 0;     // dma starts at entry 0.
     return true;
 }
 
@@ -472,13 +502,8 @@ uint32_t AC97::WriteRingChunk(const void* data, uint32_t bytes) {
 
     int civ = BMRead8(AC97_BM_PCM_OUT + BM_CIV);
 
-    // zero every entry the dma engine has *already played* since our last
-    // refill (g_stream_last_civ .. civ-1).  the controller cycles the ring, so
-    // any consumed-but-unrefilled entry would be replayed verbatim on the next
-    // wrap - an audible pop/click of stale period data on every underrun. blank
-    // them to silence so an underrun is clean, not a crackle.  walk forward mod
-    // N from last_civ up to (not including) civ; bounded to N iterations so a
-    // bogus civ can never spin. N = AC97_MAX_BDL_ENTRIES = 32. (satoru)
+    // zeroes every ring entry the dma engine has already played since the last refill. an
+    // unfilled entry would replay stale data on the next wrap and pop.
     for (int idx = g_stream_last_civ, guard = 0;
          idx != civ && guard < AC97_MAX_BDL_ENTRIES;
          idx = (idx + 1) % AC97_MAX_BDL_ENTRIES, guard++) {
@@ -487,13 +512,9 @@ uint32_t AC97::WriteRingChunk(const void* data, uint32_t bytes) {
     }
     g_stream_last_civ = civ;
 
-    // recovery after an underrun: if our write cursor sits on civ the ring
-    // *looks* full, but if the engine has halted (DCH) it actually drained dry
-    // and the indices merely collided because we stopped feeding it.  bailing
-    // here forever is the old "plays but stays silent" lock-up.  re-sync the
-    // fill cursor one slot ahead of civ so we resume writing fresh data instead
-    // of giving up.  (when DCH is clear, next_fill==civ is a genuinely full
-    // ring and the per-iteration guard below still backs off correctly.) (satoru)
+    // recovery after an underrun. if the fill cursor equals the current index, the ring
+    // looks full, but a halted engine means it drained dry. move the fill cursor one slot
+    // ahead to resume.
     if (g_stream_next_fill == civ) {
         uint16_t st = BMRead16(AC97_BM_PCM_OUT + BM_STATUS);
         if (st & BM_STATUS_DCH) {
@@ -520,10 +541,9 @@ uint32_t AC97::WriteRingChunk(const void* data, uint32_t bytes) {
         g_stream_next_fill = (g_stream_next_fill + 1) % AC97_MAX_BDL_ENTRIES;
         g_stream_queued_bytes += to_copy;
 
-        // Advance LVI to the entry we just filled so the controller will
-        // play it.  LVI is the *last valid index* the controller may
-        // dispatch - the entry one before next_fill works for a 32-entry
-        // ring where civ != next_fill.
+        // advance the last valid index to the entry just filled. a compiler barrier keeps the
+        // descriptor stores before the index write, or the codec may play a half-written entry.
+        __asm__ __volatile__("" ::: "memory");
         BMWrite8(AC97_BM_PCM_OUT + BM_LVI, (uint8_t)filled_idx);
 
         src += to_copy;
@@ -536,15 +556,8 @@ uint32_t AC97::WriteRingChunk(const void* data, uint32_t bytes) {
     BMWrite16(AC97_BM_PCM_OUT + BM_STATUS,
               status & (BM_STATUS_LVBCI | BM_STATUS_BCIS | BM_STATUS_FIFOE));
 
-    // If the engine stalled (DCH) but we just gave it data, resume it WITHOUT
-    // calling StartDMA(). StartDMA() re-arms LVI to the last bdl entry
-    // (AC97_MAX_BDL_ENTRIES-1); in streaming mode that makes RingQueuedBytes
-    // report an almost-full ring forever, which wedges the mixer's
-    // back-pressure gate (QueuedFrames > 3*PERIOD) permanently shut - so after
-    // the very first underrun no further audio is ever mixed. that is the
-    // "video/music plays but stays silent" bug. the bdl base is unchanged and
-    // we already advanced LVI to the entry we just filled, so just re-arm the
-    // run bit to resume from the current index. (satoru)
+    // if the engine stalled but we just gave it data, resume it without StartDMA. re-arming
+    // would make the ring look almost full forever and shut the mixer's back-pressure gate.
     if (status & BM_STATUS_DCH) {
         BMWrite8(AC97_BM_PCM_OUT + BM_CR,
                  BM_CR_RUN | BM_CR_IOCE | BM_CR_LVBIE);
@@ -557,16 +570,9 @@ uint32_t AC97::RingQueuedBytes() {
     if (!g_stream_live) return 0;
     int civ = BMRead8(AC97_BM_PCM_OUT + BM_CIV);
     int lvi = BMRead8(AC97_BM_PCM_OUT + BM_LVI);
-    // in-flight entries = the entries the controller still has to play, i.e.
-    // civ up to and including lvi.  that count is (lvi+1-civ) mod N, NOT
-    // (lvi-civ) mod N.  the old (lvi-civ+N)%N was off by one and, worse, it
-    // BLEW UP after an underrun: once civ wrapped one slot past a stale lvi
-    // (e.g. lvi=8, civ=9) the old math returned (8-9+32)%32 = 31 - a nearly
-    // full ring (31*4096 = 124 kb) - so the mixer's back-pressure gate
-    // (QueuedFrames > PERIOD*8) latched shut forever and never refilled again,
-    // i.e. audio went silent/crackly and never recovered. with (lvi+1-civ+N)%N
-    // the same case returns (8+1-9+32)%32 = 0 (empty) so the mixer resumes
-    // refilling. N = AC97_MAX_BDL_ENTRIES = 32, chunk = 4096 bytes. (satoru)
+    // in-flight entries are the current index up to and including the last valid index, so
+    // the count is (lvi+1-civ) mod N. the old formula was off by one and reported a nearly
+    // full ring after an underrun.
     int dist = (lvi + 1 - civ + AC97_MAX_BDL_ENTRIES) % AC97_MAX_BDL_ENTRIES;
     return (uint32_t)dist * (uint32_t)kAC97RingChunkBytes;
 }

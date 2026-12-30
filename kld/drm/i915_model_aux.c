@@ -1,12 +1,5 @@
-// i915 register model group 4 (d4.1): DP AUX channels with a sink model.
-// a write to XELPDP_DP_AUX_CH_CTL with SEND_BUSY runs the request packed in
-// the data registers against the sink on that channel and leaves the reply
-// in the data registers, DONE and the reply size in the control register.
-// sinks: an eDP panel on AUX A (variant edp) and a DP monitor on AUX USBC1
-// (variants edp, tc); every other channel times out like an empty port.
-// each sink has a DPCD (receiver caps, link status that reports a trained
-// link, eDP backlight caps) and an EDID behind i2c address 0x50.
-// what this does NOT prove: link training against a real receiver. (satoru)
+// models the dp aux channels and their sinks. a SEND_BUSY write runs the request and
+// leaves the reply; link training is not tested.
 
 #include <linux/kernel.h>
 #include <linux/types.h>
@@ -45,9 +38,9 @@ static void edid_build(u8 *e, const struct dtd *t, const char *name, u16 product
     int i, sum = 0;
     memset(e, 0, 128);
     memcpy(e, hdr, 8);
-    e[8] = 0x2e; e[9] = 0xb2;              // manufacturer "KUR" (satoru)
+    e[8] = 0x2e; e[9] = 0xb2;              // manufacturer "KUR"
     e[10] = (u8)product; e[11] = (u8)(product >> 8);
-    e[16] = 1; e[17] = 34;                 // week 1, 2024 (satoru)
+    e[16] = 1; e[17] = 34;                 // week 1, 2024
     e[18] = 1; e[19] = 4;                  // edid 1.4
     e[20] = 0xa5;                          // digital, 8 bpc, displayport
     e[21] = (u8)(t->wmm / 10); e[22] = (u8)(t->hmm / 10);
@@ -73,7 +66,7 @@ static void edid_build(u8 *e, const struct dtd *t, const char *name, u16 product
 static void dpcd_common(struct sink *s)
 {
     memset(s->dpcd, 0, sizeof(s->dpcd));
-    s->dpcd[0x000] = 0x14;   // dpcd 1.4 (satoru)
+    s->dpcd[0x000] = 0x14;   // dpcd 1.4
     s->dpcd[0x001] = 0x14;   // hbr2
     s->dpcd[0x002] = 0x84;   // 4 lanes, enhanced framing
     s->dpcd[0x003] = 0x01;   // downspread
@@ -87,20 +80,24 @@ void i915_model_aux_init(const char *variant)
 {
     static const struct dtd panel = { 268500, 2560, 160, 48, 32, 1600, 46, 3, 6, 344, 215 };
     static const struct dtd mon = { 148500, 1920, 280, 88, 44, 1080, 45, 4, 5, 527, 296 };
+    // edp4k: a 3840x2400 panel, over the display bridge cap, at 30 Hz so the
+    // model's hbr2 x4 link carries it at 8 bpc; no tc monitor.
+    static const struct dtd panel4k = { 296280, 3840, 160, 48, 32, 2400, 69, 3, 6, 344, 215 };
     int edp = variant && variant[0] == 'e';
-    int tc = variant && (variant[0] == 'e' || (variant[0] == 't' && variant[1] == 'c' && !variant[2]));
+    int big = edp && variant[1] == 'd' && variant[2] == 'p' && variant[3] == '4';
+    int tc = variant && ((variant[0] == 'e' && !big) || (variant[0] == 't' && variant[1] == 'c' && !variant[2]));
     memset(&g_edp, 0, sizeof(g_edp));
     memset(&g_dp, 0, sizeof(g_dp));
     if (edp) {
         dpcd_common(&g_edp);
-        g_edp.dpcd[0x00d] = 0x01;   // edp: alternate scrambler reset (satoru)
+        g_edp.dpcd[0x00d] = 0x01;   // edp: alternate scrambler reset
         g_edp.dpcd[0x700] = 0x03;   // edp 1.4
         g_edp.dpcd[0x701] = 0x01;   // tcon backlight adjustment
         g_edp.dpcd[0x702] = 0x02;   // brightness set over aux
-        g_edp.dpcd[0x724] = 0x08;   // pwmgen bit count 8 (max 255) and its caps (satoru)
+        g_edp.dpcd[0x724] = 0x08;   // pwmgen bit count 8 (max 255) and its caps
         g_edp.dpcd[0x725] = 0x08;
         g_edp.dpcd[0x726] = 0x08;
-        edid_build(g_edp.edid, &panel, "KURONO PANEL", 0x0001);
+        edid_build(g_edp.edid, big ? &panel4k : &panel, "KURONO PANEL", 0x0001);
     }
     if (tc) {
         dpcd_common(&g_dp);
@@ -108,7 +105,7 @@ void i915_model_aux_init(const char *variant)
     }
 }
 
-// which sink answers on an aux control register. (satoru)
+// which sink answers on an aux control register.
 static struct sink *sink_of(unsigned long ctl, const char **name)
 {
     if (ctl == 0x64010) { *name = "A"; return g_edp.present ? &g_edp : NULL; }
@@ -134,7 +131,7 @@ static void aux_log(const char *ch, u8 cmd, u32 a, int len, const char *res)
     lx_log(b);
 }
 
-// returns the control value to store. (satoru)
+// returns the control value to store.
 u32 i915_model_aux_xfer(unsigned long ctl, u32 v)
 {
     u8 tx[20], rx[20];
@@ -156,7 +153,7 @@ u32 i915_model_aux_xfer(unsigned long ctl, u32 v)
         aux_log(ch, cmd, a, len, "timeout (no sink)");
         return keep | AUX_DONE | AUX_TIMEOUT;
     }
-    rx[0] = 0x00;   // ack (satoru)
+    rx[0] = 0x00;   // ack
     rx_n = 1;
     if (cmd == 0x8) {                         // native write
         for (i = 0; i < len && 4 + i < tx_n; i++)
@@ -167,7 +164,7 @@ u32 i915_model_aux_xfer(unsigned long ctl, u32 v)
     } else if ((cmd & 0x8) == 0) {            // i2c over aux (mot = bit 2)
         int rd = cmd & 1, status = (cmd & 3) == 2;
         if (a != 0x50 && a != 0x30) {
-            rx[0] = 0x40;                     // i2c nack (satoru)
+            rx[0] = 0x40;                     // i2c nack
         } else if (status || len == 0) {
             ;                                 // address only / status: ack
         } else if (rd && a == 0x50) {
@@ -188,4 +185,4 @@ u32 i915_model_aux_xfer(unsigned long ctl, u32 v)
     return keep | AUX_DONE | ((u32)rx_n << AUX_SIZE_SH);
 }
 
-// end (satoru)
+// end of file.

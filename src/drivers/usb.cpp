@@ -1,26 +1,107 @@
 //  kurono os - usb (xhci) host controller driver implementation
 //  pci class 0c:03:30 (xhci usb 3.0)
+#include "../hotswap/hotswap.h"
+#include "../hotswap/hold.h"
+#include "../hyper/load.h"
+#include "../system/limits.h"
 #include "usb.h"
-#include "../kernel/kimage.h"   // control buffers may live in the high-linked image (satoru)
+#include "../proc/scheduler.h"
+#include "usb_bridge.h"         // a bluetooth dongle handed to the btusb container
+#include "../kernel/kimage.h"   // control buffers may live in the high-linked image
 #include "../kernel/pci.h"
 #include "../kernel/heap.h"
-#include "../kernel/pmm.h"          // isoch rings are whole pmm pages (satoru)
+#include "../kernel/pmm.h"          // isoch rings are whole pmm pages
 #include "../kernel/io.h"
 #include "../drivers/serial.h"
-#include "../drivers/nvme.h"       // shared bare-metal write guard switch (satoru)
-#include "../drivers/keyboard.h"   // ProcessUSBReport for keyboard hid (satoru)
-#include "../drivers/mouse.h"      // ProcessUSBReport for mouse hid (satoru)
-#include "../kernel/vmm.h"         // map a high 64-bit xhci bar before touching it (satoru)
-#include "../proc/scheduler.h"     // NowMs for the bios handoff wait (satoru)
-#include "blockdev.h"              // usb mass storage shows up as sda (satoru)
+#include "../drivers/nvme.h"       // shared bare-metal write guard switch
+#include "foreign_parts.h"            // the other systems' partitions, never written
+#include "../drivers/keyboard.h"   // ProcessUSBReport for keyboard hid
+#include "../drivers/mouse.h"      // ProcessUSBReport for mouse hid
+#include "../kernel/vmm.h"         // map a high 64-bit xhci bar before touching it
+#include "../kernel/kld_auto.h"    // UsbKldOwned: a kld usb family drives this controller
+#include "../drivers/timer.h"      // GetRealMs64: tsc ms clock for wall-clock waits
+#include "../proc/smp.h"         // CpuIndex: one SubmitCommand owner per cpu
+#include "../proc/kernel_locks.h"   // g_input_lock in the usbtest2 delay check
+#include "blockdev.h"              // usb mass storage shows up as sda
 #include <stdarg.h>
 
 // per-controller state (see XhciState in usb.h). S is the controller the
 // functions below act on; the old static members are macros onto it, so every
-// existing function body works unchanged on whichever controller S names. (satoru)
+// existing function body works unchanged on whichever controller S names.
 XhciState USB::g_xs[USB_MAX_CTL];
 XhciState* USB::S = &USB::g_xs[0];
 int USB::g_nctl = 0;
+
+// serialises synchronous controller work (S, event ring, bulk/control waits)
+// against PollHID, hotplug and other tasks; recursive for the owning task.
+static volatile uint32_t g_usb_io_busy = 0;
+static volatile uintptr_t g_usb_io_owner = 0;
+static uint32_t g_usb_io_depth = 0;
+static uintptr_t usb_io_key() {
+    Process* p = Scheduler::GetCurrentProcess();
+    if (p) return (uintptr_t)p;
+    return ((uintptr_t)0x80000000u) | (uintptr_t)(SMP::CpuIndex() + 1);
+}
+static void usb_io_acquire() {
+    uintptr_t key = usb_io_key();
+    if (__atomic_load_n(&g_usb_io_busy, __ATOMIC_ACQUIRE) &&
+        __atomic_load_n(&g_usb_io_owner, __ATOMIC_ACQUIRE) == key) {
+        g_usb_io_depth++;
+        return;
+    }
+    for (;;) {
+        uint32_t exp = 0;
+        if (__atomic_compare_exchange_n(&g_usb_io_busy, &exp, 1u, false,
+                                        __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) break;
+        __asm__ __volatile__("pause" ::: "memory");
+    }
+    __atomic_store_n(&g_usb_io_owner, key, __ATOMIC_RELEASE);
+    g_usb_io_depth = 1;
+}
+void USB::IoLock() { usb_io_acquire(); }
+
+// when a transfer last said that it is still waiting for a stick
+static uint64_t g_stick_wait_ms = 0;
+bool USB::WaitingForStick() {
+    uint64_t t = __atomic_load_n(&g_stick_wait_ms, __ATOMIC_ACQUIRE);
+    return t && Timer::GetRealMs64() - t < 4000;   // and a moment to catch up afterwards
+}
+void USB::IoUnlock() {
+    uintptr_t key = usb_io_key();
+    if (__atomic_load_n(&g_usb_io_owner, __ATOMIC_ACQUIRE) != key) return;
+    if (g_usb_io_depth > 1) { g_usb_io_depth--; return; }
+    g_usb_io_depth = 0;
+    __atomic_store_n(&g_usb_io_owner, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_usb_io_busy, 0, __ATOMIC_RELEASE);
+}
+bool USB::IoTryLock() {
+    uint32_t exp = 0;
+    if (!__atomic_compare_exchange_n(&g_usb_io_busy, &exp, 1u, false,
+                                     __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return false;
+    __atomic_store_n(&g_usb_io_owner, usb_io_key(), __ATOMIC_RELEASE);
+    g_usb_io_depth = 1;
+    return true;
+}
+uint32_t USB::IoReleaseAll() {
+    uintptr_t key = usb_io_key();
+    if (__atomic_load_n(&g_usb_io_owner, __ATOMIC_ACQUIRE) != key) return 0;
+    uint32_t d = g_usb_io_depth;
+    g_usb_io_depth = 0;
+    __atomic_store_n(&g_usb_io_owner, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_usb_io_busy, 0, __ATOMIC_RELEASE);
+    return d;
+}
+void USB::IoRestore(uint32_t depth) {
+    if (!depth) return;
+    for (;;) {
+        uint32_t exp = 0;
+        if (__atomic_compare_exchange_n(&g_usb_io_busy, &exp, 1u, false,
+                                        __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) break;
+        __asm__ __volatile__("pause" ::: "memory");
+    }
+    __atomic_store_n(&g_usb_io_owner, usb_io_key(), __ATOMIC_RELEASE);
+    g_usb_io_depth = depth;
+}
 
 #define detected       (S->x_detected)
 #define bar0           (S->x_bar0)
@@ -40,7 +121,7 @@ int USB::g_nctl = 0;
 #define event_ring_idx (S->x_event_ring_idx)
 #define event_ccs      (S->x_event_ccs)
 
-// callbacks registered by the usb audio driver (satoru)
+// callbacks registered by the usb audio driver
 static USB::IsoEventFn    g_iso_event_fn = nullptr;
 static USB::AudioAttachFn g_audio_attach_fn = nullptr;
 static USB::AudioServiceFn g_audio_service_fn = nullptr;
@@ -48,12 +129,11 @@ void USB::SetAudioHooks(IsoEventFn ev, AudioAttachFn att, AudioServiceFn svc) { 
 // set only while the audio driver drives a control transfer or command: any
 // transfer event for someone else's endpoint that arrives meanwhile is handled
 // (hid report dispatched + re-armed) instead of dropped. boot enumeration leaves
-// it off so the hid bring-up behaves exactly as before. (satoru)
+// it off so the hid bring-up behaves exactly as before.
 static bool g_dispatch_foreign = false;
 
 // route usb driver diagnostics to the serial console. supports %d/%x/%s; plain
-// runs are emitted in one go. previously a no-op, which left the whole xhci
-// enumeration path invisible during bring-up. (satoru)
+// runs are emitted in one go.
 static void usb_log(const char* fmt, ...) {
     va_list ap; va_start(ap, fmt);
     char run[128]; int ri = 0;
@@ -76,36 +156,106 @@ static void usb_log(const char* fmt, ...) {
     va_end(ap);
 }
 
+// xhci HCCPARAMS1.AC64 (bit 0): when clear the controller only does 32-bit dma, so structures
+// at or above 4 GiB would dma wrong. this logs a dmacheck for such an address instead of hanging
+// silently; a full fix needs a low-memory allocator.
+static bool g_usb_32bit = false;
+bool UsbDma32Only() { return g_usb_32bit; }   // PMM::PreferHigh stays off then
+
+static void usb_dma_check(const char* what, const void* p) {
+    if (!g_usb_32bit || !p) return;
+    uint64_t phys = KernelPhysOf(p);
+    if (phys < 0x100000000ull) return;
+    static volatile int logged = 0;
+    if (__atomic_add_fetch(&logged, 1, __ATOMIC_RELAXED) <= 4) {
+        usb_log("USB: [dmacheck] %s dma above 4 GiB on a 32-bit controller: "
+                "phys=%x%x\n", what, (uint32_t)(phys >> 32), (uint32_t)phys);
+    }
+}
+
 // xHCI DMA structures (dcbaa, command/event rings, erst) require >=64-byte
 // alignment and must not straddle a 64KB boundary; KernelHeap::Alloc only
 // guarantees 16-byte alignment, so an unaligned ring made the controller raise
 // HCE (host controller error) and reject every command. over-allocate and round
-// up to a page so all alignment + no-cross constraints hold. (satoru)
+// up to a page so all alignment + no-cross constraints hold.
 static void* usb_alloc_aligned(size_t size, size_t align) {
-    uintptr_t raw = (uintptr_t)KernelHeap::Alloc(size + align);
+    if (align < sizeof(void*)) align = sizeof(void*);
+    uintptr_t raw = (uintptr_t)KernelHeap::Alloc(size + align + sizeof(void*));
     if (!raw) return nullptr;
-    return (void*)((raw + (align - 1)) & ~(uintptr_t)(align - 1));
+    void* p = (void*)((raw + sizeof(void*) + (align - 1)) & ~(uintptr_t)(align - 1));
+    ((void**)p)[-1] = (void*)raw;   // the heap block starts here, not at p
+    usb_dma_check("ring/ctx", p);
+    return p;
+}
+static void usb_free_aligned(void* p) {
+    if (!p) return;
+    void* raw = ((void**)p)[-1];
+    KernelHeap::Free(raw ? raw : p);
 }
 
 // small helpers kept local so we do not pull in <cstring> on a freestanding
-// target (satoru).
+// target.
 static void usb_memset(void* dst, int v, uint32_t n) {
     uint8_t* d = (uint8_t*)dst;
     for (uint32_t i = 0; i < n; i++) d[i] = (uint8_t)v;
 }
-// crude spin used while waiting on controller state changes (satoru).
+// crude spin used while waiting on controller state changes.
 static inline void usb_spin(int loops) {
     for (volatile int d = 0; d < loops; d++);
 }
 
-// millisecond delay that also works before the scheduler has processes: spin
-// on the wall clock the timer irq keeps advancing, and cap the spin so a dead
-// clock cannot hang enumeration. (satoru)
+static uint32_t g_hot_pid = 0;
+static void (*g_hot_yield)() = nullptr;
+static volatile bool g_hot_running = false;
+bool USB::HotplugOn() { return g_hot_yield != nullptr; }
+// the hotplug process handles port changes; the input path leaves them to it
+// from the start. ports that connect after USB::Init has looked are found later,
+// and enumerating them on the first poll held the desktop cpu for 2.1 s.
+static bool g_hot_expected = false;
+static volatile bool g_hot_served = false;   // the hotplug process has made a pass
+void USB::ExpectHotplug() { g_hot_expected = true; }
+bool USB::InHotplug() {
+    if (!g_hot_running) return false;
+    Process* p = Scheduler::GetCurrentProcess();
+    return p && (uint32_t)p->pid == g_hot_pid;
+}
+
+// a millisecond delay that works before the scheduler has processes: spin on the wall clock and
+// cap the spin. use the TSC through Timer::GetRealMs64, not the PIT-IRQ clock, which may not tick
+// yet and crawls when the hypervisor coalesces interrupts.
 static void usb_delay_ms(uint32_t ms) {
     if (!ms) return;
-    uint64_t t0 = Scheduler::NowMs();
+    uint64_t t0 = Timer::GetRealMs64();
+    // on the hotplug process: hand the input lock back and keep reports flowing
+    if (USB::InHotplug()) {
+        while (Timer::GetRealMs64() - t0 < ms) { USB::DrainForeign(); g_hot_yield(); }
+        return;
+    }
     uint64_t guard = (uint64_t)ms * 2000000ull;
-    while (Scheduler::NowMs() - t0 < ms && guard--) __asm__ __volatile__("pause");
+    while (Timer::GetRealMs64() - t0 < ms && guard--) __asm__ __volatile__("pause");
+}
+
+// wait until pred is true or ms of wall-clock time passes, with a cap so a dead clock cannot hang
+// boot. HCRST and CNR settle in real time on silicon, often tens to hundreds of ms, while qemu
+// clears them instantly. the old loop counted iterations and gave up far too early.
+template <typename Pred>
+static bool usb_wait_ms(Pred pred, uint64_t ms, uint64_t cap) {
+    uint64_t t0 = Timer::GetRealMs64();
+    // on the hotplug process a port reset takes its ~50 ms: give the cpu and the
+    // input lock back while it does
+    if (g_hot_expected && USB::InHotplug()) {
+        while (Timer::GetRealMs64() - t0 < ms) {
+            if (pred()) return true;
+            usb_delay_ms(1);
+        }
+        return pred();
+    }
+    for (uint64_t i = 0; i < cap; i++) {
+        if (pred()) return true;
+        if (Timer::GetRealMs64() - t0 >= ms) break;   // budget spent
+        __asm__ __volatile__("pause");
+    }
+    return pred();   // one last look (cond may have just landed), then give up
 }
 
 static inline uint16_t usb_le16(const uint8_t* p) { return (uint16_t)(p[0] | (p[1] << 8)); }
@@ -144,13 +294,17 @@ void USB::WriteRuntime(uint32_t offset, uint32_t val) {
 }
 
 // 64-bit runtime write, low dword first then high - required for ERDP so the
-// controller latches a coherent dequeue pointer (satoru).
+// controller latches a coherent dequeue pointer.
 void USB::WriteRuntime64(uint32_t offset, uint64_t val) {
     WriteRuntime(offset, (uint32_t)(val & 0xFFFFFFFF));
     WriteRuntime(offset + 4, (uint32_t)(val >> 32));
 }
 
 void USB::WriteDoorbell(int slot, uint32_t val) {
+    // a compiler barrier before ringing the doorbell. callers fill a trb slot with plain stores, so
+    // the compiler could sink one past the volatile doorbell and the controller would fetch a
+    // half-written trb. x86 keeps store order to uc dma, so this emits no code.
+    __asm__ __volatile__("" ::: "memory");
     uint32_t db_off = ReadCap(XHCI_CAP_DBOFF) & ~0x3;
     *(volatile uint32_t*)(bar0 + db_off + slot * 4) = val;
 }
@@ -166,12 +320,12 @@ const char* USB::SpeedName(uint8_t speed) {
 }
 
 bool USB::WaitReady(int timeout_ms) {
-    for (int i = 0; i < timeout_ms * 100; i++) {
-        if (!(ReadOp(XHCI_OP_USBSTS) & XHCI_STS_CNR))
-            return true;
-        for (volatile int d = 0; d < 1000; d++);
-    }
-    return false;
+    // CNR must be clear before touching the operational registers (xhci 4.2). wait
+    // the full timeout in real milliseconds: an iteration count is too short on
+    // real silicon, and WaitReady returns early.
+    uint64_t ms = (timeout_ms > 0) ? (uint64_t)timeout_ms : 0;
+    return usb_wait_ms([&]{ return (ReadOp(XHCI_OP_USBSTS) & XHCI_STS_CNR) == 0; },
+                       ms, (uint64_t)timeout_ms * 400000ull + 1000000ull);
 }
 
 bool USB::Reset() {
@@ -180,41 +334,66 @@ bool USB::Reset() {
     cmd &= ~XHCI_CMD_RUN;
     WriteOp(XHCI_OP_USBCMD, cmd);
 
-    // wait for halt
-    for (int i = 0; i < 100000; i++) {
-        if (ReadOp(XHCI_OP_USBSTS) & XHCI_STS_HCH)
-            break;
-        for (volatile int d = 0; d < 1000; d++);
-    }
+    // wait for halt (HCH). the controller stops fetching within a microsecond or two
+    // of RUN=0 (linux's XHCI_MAX_HALT_USEC is 16 ms); a 1 s ceiling is 60x that as
+    // a safety margin and still fails fast if the controller is wedged.
+    usb_wait_ms([&]{ return (ReadOp(XHCI_OP_USBSTS) & XHCI_STS_HCH) != 0; },
+                1000, 400000000ull);
 
     // issue reset
     WriteOp(XHCI_OP_USBCMD, XHCI_CMD_HCRESET);
     // intel hosts need ~1 ms after setting HCRST before any register is
-    // polled (linux xhci_reset, XHCI_INTEL_HOST quirk: udelay(1000)). (satoru)
+    // polled (linux xhci_reset, XHCI_INTEL_HOST quirk: udelay(1000)).
     {
-        uint64_t t0 = Scheduler::NowMs();
-        for (uint64_t i = 0; i < 50000000ull && Scheduler::NowMs() - t0 < 2; i++)
+        uint64_t t0 = Timer::GetRealMs64();
+        for (uint64_t i = 0; i < 50000000ull && Timer::GetRealMs64() - t0 < 2; i++)
             __asm__ __volatile__("pause");
     }
 
-    // wait for reset to complete
-    for (int i = 0; i < 500000; i++) {
-        if (!(ReadOp(XHCI_OP_USBCMD) & XHCI_CMD_HCRESET))
-            break;
-        for (volatile int d = 0; d < 1000; d++);
-    }
+    // wait for reset to complete (HCRST self-clears). the spec allows up to 1 s;
+    // on real silicon it is phy/pll settling after the reset, so give the full
+    // second. qemu clears it on the first read.
+    usb_wait_ms([&]{ return (ReadOp(XHCI_OP_USBCMD) & XHCI_CMD_HCRESET) == 0; },
+                1000, 800000000ull);
 
-    return WaitReady(500);
+    // CNR only clears once the controller is fully ready after the reset, which the
+    // spec allows to take up to a second. give it 2 s, still bounded, so a dead
+    // controller fails fast instead of hanging the boot.
+    return WaitReady(2000);
 }
 
+static volatile int g_usb_cmd_busy;
+static volatile uint32_t g_usb_cmd_owner;
+
 bool USB::SubmitCommand(xHCI_TRB* cmd_trb, xHCI_TRB* result) {
-    if (!cmd_ring || !event_ring) return false;
+    return SubmitCommandTimeout(cmd_trb, result, 5000);
+}
+
+// another cpu waits for the running command instead of getting a false failure;
+// a nested call on the owning cpu is still refused (it could never progress).
+bool USB::SubmitCommandTimeout(xHCI_TRB* cmd_trb, xHCI_TRB* result, uint32_t timeout_ms) {
+    uint32_t me = SMP::CpuIndex() + 1;
+    for (;;) {
+        if (!__atomic_exchange_n(&g_usb_cmd_busy, 1, __ATOMIC_ACQ_REL)) break;
+        if (__atomic_load_n(&g_usb_cmd_owner, __ATOMIC_ACQUIRE) == me) {
+            usb_log("USB: nested SubmitCommand refused\n");
+            return false;
+        }
+        while (__atomic_load_n(&g_usb_cmd_busy, __ATOMIC_ACQUIRE))
+            __asm__ __volatile__("pause" ::: "memory");
+    }
+    __atomic_store_n(&g_usb_cmd_owner, me, __ATOMIC_RELEASE);
+    if (!cmd_ring || !event_ring) {
+        __atomic_store_n(&g_usb_cmd_owner, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_usb_cmd_busy, 0, __ATOMIC_RELEASE);
+        return false;
+    }
 
     // write the command into the ring honouring the producer cycle state, then
     // publish the cycle bit last so the controller never sees a half-written
-    // trb with the owning cycle already flipped (satoru).
+    // trb with the owning cycle already flipped.
     xHCI_TRB* slot = &cmd_ring[cmd_ring_idx];
-    const uint64_t my_trb = KernelPhysOf(slot);   // matched against the completion (satoru)
+    const uint64_t my_trb = KernelPhysOf(slot);   // matched against the completion
     slot->parameter = cmd_trb->parameter;
     slot->status = cmd_trb->status;
     uint32_t ctrl = cmd_trb->control & ~TRB_CYCLE;
@@ -223,7 +402,7 @@ bool USB::SubmitCommand(xHCI_TRB* cmd_trb, xHCI_TRB* result) {
     cmd_ring_idx++;
     if (cmd_ring_idx >= USB_RING_TRBS - 1) {
         // link trb back to the head; toggle-cycle so we flip producer parity on
-        // every wrap (satoru).
+        // every wrap.
         cmd_ring[USB_RING_TRBS - 1].parameter = KernelPhysOf(cmd_ring);
         cmd_ring[USB_RING_TRBS - 1].status = 0;
         cmd_ring[USB_RING_TRBS - 1].control =
@@ -235,26 +414,22 @@ bool USB::SubmitCommand(xHCI_TRB* cmd_trb, xHCI_TRB* result) {
     // ring the command doorbell (slot 0, target 0)
     WriteDoorbell(0, 0);
 
-    // a command completion event lands on the (shared) event ring; spin for it,
-    // SKIPPING port-status-change events that a port reset interleaves onto the
-    // same ring (grabbing one made ENABLE_SLOT read a bogus slot id 0). ports are
-    // polled directly, so dropping those events is safe. (satoru)
-    // as linux: wait up to XHCI_CMD_DEFAULT_TIMEOUT (5000 ms) of wall time,
-    // and accept only the completion whose command-trb pointer is the trb we
-    // just queued (handle_cmd_completion: "mismatched command completion").
-    // the old ~0.1 s limit gave up on a slow address-device on real hardware;
-    // its late completion was then taken as the answer to the NEXT command,
-    // and every later command saw the wrong slot (code 11). (satoru)
-    // the iteration cap is the backstop: if the clock is not ticking yet this
-    // loop must still end (a wall-clock-only wait hung the boot). (satoru)
-    uint64_t t0 = Scheduler::NowMs();
-    for (int it = 0; it < 2000 && Scheduler::NowMs() - t0 < 5000; it++) {
+    // wait for the completion that matches the trb we just queued, skipping port-status-change
+    // events a reset can interleave. wait up to 5000 ms and keep an iteration cap in case
+    // the clock is not ticking yet.
+    if (!timeout_ms) timeout_ms = 1;
+    uint64_t t0 = Timer::GetRealMs64();
+    for (int it = 0; it < 2000 && Timer::GetRealMs64() - t0 < timeout_ms; it++) {
+        uint64_t el = Timer::GetRealMs64() - t0;
+        if (el >= timeout_ms) break;
+        uint32_t left = timeout_ms - (uint32_t)el;
+        uint32_t slice = left > 50 ? 50 : left;
         xHCI_TRB ev = {};
-        if (!PollEventRing(&ev, 50)) continue;
+        if (!PollEventRing(&ev, (int)slice)) continue;
         uint8_t type = (ev.control >> 10) & 0x3F;
-        if (type != TRB_CMD_COMPLETE) {           // port status / stray transfer (satoru)
+        if (type != TRB_CMD_COMPLETE) {           // port status / stray transfer
             // never drop these: each hid endpoint has one trb queued, so a report eaten here
-            // left that device silent for the whole boot (the laptop's mouse). (satoru)
+            // leaves that device silent for the whole boot.
             if (type == TRB_TRANSFER_EVT) ForeignEvent(ev);
             else if (type == TRB_PORT_STATUS) NotePortStatus(ev);
             continue;
@@ -266,34 +441,49 @@ bool USB::SubmitCommand(xHCI_TRB* cmd_trb, xHCI_TRB* result) {
         uint32_t cc = (ev.status >> 24) & 0xFF;
         if (cc != 1) usb_log("USB: command completed with code %d (1 = success)\n", (int)cc);
         if (result) *result = ev;
+        __atomic_store_n(&g_usb_cmd_owner, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_usb_cmd_busy, 0, __ATOMIC_RELEASE);
         return true;
     }
     // say WHY: no completion arrived. usbsts shows a halted or errored
-    // controller, crcr bit 3 shows whether the ring is running. (satoru)
-    usb_log("USB: command timeout (5 s), usbsts=%x crcr=%x\n",
+    // controller, crcr bit 3 shows whether the ring is running.
+    usb_log("USB: command timeout (");
+    usb_log("%d ms", (int)timeout_ms);
+    usb_log("), usbsts=%x crcr=%x\n",
             ReadOp(XHCI_OP_USBSTS), ReadOp(XHCI_OP_CRCR));
+    __atomic_store_n(&g_usb_cmd_owner, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_usb_cmd_busy, 0, __ATOMIC_RELEASE);
     return false;
 }
 
 // write the event-ring dequeue pointer back to the controller with the
 // event-handler-busy bit set, so the controller knows we have consumed up to
 // (but not including) the current event_ring_idx slot. without this the event
-// ring fills and the controller stops posting new events (satoru).
+// ring fills and the controller stops posting new events.
 void USB::UpdateERDP() {
     uint64_t deq = KernelPhysOf(&event_ring[event_ring_idx]);
-    // interrupter 0 erdp lives at runtime offset 0x38 (satoru).
+    // interrupter 0 erdp lives at runtime offset 0x38.
     WriteRuntime64(0x38, deq | XHCI_ERDP_EHB);
 }
 
+static int g_evt_trbs = USB_EVENT_TRBS;
+void USB::SetEventRingTrbs(int n) { g_evt_trbs = (n >= 16 && n <= USB_EVENT_TRBS) ? n : USB_EVENT_TRBS; }
+
 bool USB::PollEventRing(xHCI_TRB* result, int timeout) {
-    for (int i = 0; i < timeout * 100; i++) {
+    // the timeout is in real milliseconds. the old loop used timeout*100 iterations, whose duration
+    // varied by cpu and could be shorter than a slow completion needs. budget the wait in TSC
+    // milliseconds with an iteration cap as a backstop.
+    const uint64_t ms = (timeout > 0) ? (uint64_t)timeout : 0;
+    const uint64_t t0 = Timer::GetRealMs64();
+    const uint64_t cap = ms * 400ull + 100000ull;
+    for (uint64_t i = 0; i < cap; i++) {
         // touch the controller every so often. an event ring is written by the
         // host controller (or, under qemu, by the device model's event loop), so
         // a pure memory spin can wait forever for a completion that is only
-        // delivered on the next mmio exit. usbsts is read only. (satoru)
+        // delivered on the next mmio exit. usbsts is read only.
         if ((i & 0x7F) == 0) (void)ReadOp(XHCI_OP_USBSTS);
         // the ring is written by the host controller, not this thread: a
-        // compiler barrier keeps the cycle test inside the spin. (satoru)
+        // compiler barrier keeps the cycle test inside the spin.
         __asm__ __volatile__("" ::: "memory");
         xHCI_TRB* evt = &event_ring[event_ring_idx];
         bool cycle = (evt->control & TRB_CYCLE) != 0;
@@ -302,32 +492,47 @@ bool USB::PollEventRing(xHCI_TRB* result, int timeout) {
             if (result) *result = *evt;
 
             event_ring_idx++;
-            if (event_ring_idx >= USB_RING_TRBS) {
+            if (event_ring_idx >= g_evt_trbs) {
                 event_ring_idx = 0;
                 event_ccs = !event_ccs;
             }
 
-            // acknowledge: advance erdp so the ring does not stall (satoru).
+            // acknowledge: advance erdp so the ring does not stall.
             UpdateERDP();
             return true;
         }
+        if (Timer::GetRealMs64() - t0 >= ms) break;   // real-ms budget spent
         usb_spin(1000);
     }
     return false;
 }
 
 // every xhci controller the pci scan saw, kept so the ones other than the
-// primary can be brought up afterwards (satoru)
+// primary can be brought up afterwards
 struct XhciCand { uint8_t bus, dev, func; uint32_t bar_lo, bar_hi, ports; bool driven; };
 static XhciCand g_cands[USB_MAX_CTL * 2];
 static int g_ncands = 0;
 
+static bool g_usb_boot_inited = false;
 bool USB::Init() {
+    // an early live-stick boot brings usb up before DiskLog; the later init
+    // must not reset the controllers out from under the open stick.
+    if (g_usb_boot_inited) { S = &g_xs[0]; ReRegisterBlockDevs(); return detected; }
+    g_usb_boot_inited = true;
     S = &g_xs[0];
     g_nctl = 0;
     g_ncands = 0;
     detected = false;
     device_count = 0;
+
+    // kurono.kldtest=usbxhci (or an explicit take of an xhci controller): the
+    // KLD container runs the upstream xhci driver on that controller, so the
+    // native driver must not reset or own it. nothing changes without the flag.
+    //
+    if (KldAuto::UsbKldOwned() || KldAuto::TestUsbOwned()) {
+        SerialLogger::Log("[USB] native xhci deferred: a kld usb family owns the controller\r\n");
+        return false;
+    }
 
     for (int i = 0; i < USB_MAX_DEVICES; i++) {
         devices[i].connected = false;
@@ -339,10 +544,9 @@ bool USB::Init() {
     uint32_t found_bar_hi = 0;
     uint8_t found_bus = 0, found_dev = 0, found_func = 0;
     bool found = false;
-    // scan ALL xhci controllers and keep the one with the most root ports.
-    // taking the first one found picked the cpu's 3-port type-c controller
-    // (00:0d.0) on the owner's laptop, while the built-in keyboard and every
-    // usb-a port hang off the 26-port pch controller on bus 0x80. (satoru)
+    // scan all xhci controllers and keep the one with the most root ports. taking the first
+    // one found can pick the 3-port type-c controller of the cpu (00:0d.0). the built-in
+    // keyboard and the usb-a ports hang off the 26-port pch controller on bus 0x80.
     uint32_t best_ports = 0;
 
     for (int bus = 0; bus < 256; bus++) {
@@ -350,38 +554,32 @@ bool USB::Init() {
             for (int func = 0; func < 8; func++) {
                 uint32_t addr = (1 << 31) | (bus << 16) | (dev << 11) | (func << 8);
 
-                outl(0xCF8, addr | 0x00);
-                uint32_t vendor_device = inl(0xCFC);
-                if ((vendor_device & 0xFFFF) == 0xFFFF) { if (func == 0) break; continue; }   // empty slot: skip 7 functions (satoru)
+                uint32_t vendor_device = PCI::Read32Raw(addr);
+                if ((vendor_device & 0xFFFF) == 0xFFFF) { if (func == 0) break; continue; }   // empty slot: skip 7 functions
 
-                outl(0xCF8, addr | 0x08);
-                uint32_t class_reg = inl(0xCFC);
+                uint32_t class_reg = PCI::Read32Raw(addr | 0x08);
                 uint8_t base_class = (class_reg >> 24) & 0xFF;
                 uint8_t sub_class = (class_reg >> 16) & 0xFF;
                 uint8_t prog_if = (class_reg >> 8) & 0xFF;
 
                 // xhci: class=0c, subclass=03, progif=30
                 if (base_class == 0x0C && sub_class == 0x03 && prog_if == 0x30) {
-                    outl(0xCF8, addr | 0x10);
-                    uint32_t bar_lo = inl(0xCFC) & ~0xFu;
+                    uint32_t bar_lo_val = PCI::Read32Raw(addr | 0x10);
+                    uint32_t bar_lo = bar_lo_val & ~0xFu;
                     // bare-metal diagnostics: the full 64-bit bar. the driver
                     // below only uses the low 32 bits, so a controller mapped
-                    // above 4 gb would silently look dead. (satoru)
-                    outl(0xCF8, addr | 0x14);
-                    uint32_t bar_hi = inl(0xCFC);
-                    // only a 64-bit memory bar (type bits 10b) has a high half (satoru)
-                    outl(0xCF8, addr | 0x10);
-                    if (((inl(0xCFC) >> 1) & 3) != 2) bar_hi = 0;
+                    // above 4 gb would silently look dead.
+                    uint32_t bar_hi = PCI::Read32Raw(addr | 0x14);
+                    // only a 64-bit memory bar (type bits 10b) has a high half
+                    if (((bar_lo_val >> 1) & 3) != 2) bar_hi = 0;
                     // read its root port count (HCSPARAMS1 bits 31:24). the bar
                     // may be above 4 gb, so map the first page uncached first;
-                    // memory decode must be on for the read to land. (satoru)
+                    // memory decode must be on for the read to land.
                     uint64_t phys = ((uint64_t)bar_hi << 32) | bar_lo;
                     uint32_t ports = 0;
                     if (phys) {
-                        outl(0xCF8, addr | 0x04);
-                        uint32_t c = inl(0xCFC);
-                        outl(0xCF8, addr | 0x04);
-                        outl(0xCFC, c | (1u << 1));
+                        uint32_t c = PCI::Read32Raw(addr | 0x04);
+                        PCI::Write32Raw(addr | 0x04, c | (1u << 1));
                         KernelVMM::MapPage(phys & ~0xFFFULL, phys & ~0xFFFULL, PTE_PRESENT | PTE_WRITABLE | PTE_PCD);
                         uint32_t hcs1 = *(volatile uint32_t*)(uintptr_t)(phys + 0x04);
                         if (hcs1 != 0xFFFFFFFFu) ports = (hcs1 >> 24) & 0xFF;
@@ -411,7 +609,7 @@ bool USB::Init() {
         usb_log("USB: No xHCI controller found\n");
         return false;
     }
-    // primary first, exactly as before; the other controllers follow it (satoru)
+    // primary first, exactly as before; the other controllers follow it
     bool primary_ok = BringUp(found_bus, found_dev, found_func, found_bar0, found_bar_hi, best_ports, false);
     for (int i = 0; i < g_ncands; i++) {
         if (g_cands[i].bus == found_bus && g_cands[i].dev == found_dev && g_cands[i].func == found_func)
@@ -424,7 +622,7 @@ bool USB::Init() {
 
 // bring one xhci controller up into g_xs[g_nctl]: bios handoff, reset, rings,
 // run, then enumerate its ports. this is the body Init always had for the one
-// controller; `secondary` only changes the log prefix. (satoru)
+// controller; `secondary` only changes the log prefix.
 bool USB::BringUp(uint8_t found_bus, uint8_t found_dev, uint8_t found_func,
                   uint32_t found_bar0, uint32_t found_bar_hi, uint32_t best_ports, bool secondary) {
     S = &g_xs[g_nctl];
@@ -441,7 +639,7 @@ bool USB::BringUp(uint8_t found_bus, uint8_t found_dev, uint8_t found_func,
     // xhci registers above 4 gb; using only the low 32 bits read garbage, the
     // controller reported 0 ports, and every usb keyboard/mouse was dead.
     // the high range is not in the boot identity map, so map a 64 kb uncached
-    // window first (caps + operational + runtime + doorbells). (satoru)
+    // window first (caps + operational + runtime + doorbells).
     {
         uint64_t phys = ((uint64_t)found_bar_hi << 32) | found_bar0;
         for (uint64_t pg = phys & ~0xFFFULL; pg < phys + 0x10000ULL; pg += 0x1000ULL)
@@ -451,11 +649,9 @@ bool USB::BringUp(uint8_t found_bus, uint8_t found_dev, uint8_t found_func,
 
     // enable bus mastering and memory space
     uint32_t cmd_addr = (1 << 31) | (found_bus << 16) | (found_dev << 11) | (found_func << 8) | 0x04;
-    outl(0xCF8, cmd_addr);
-    uint32_t pci_cmd = inl(0xCFC);
-    pci_cmd |= (1 << 1) | (1 << 2); // memory space + bus master
-    outl(0xCF8, cmd_addr);
-    outl(0xCFC, pci_cmd);
+    uint32_t pci_cmd = PCI::Read32Raw(cmd_addr);
+    pci_cmd |= (1 << 1) | ((Hyper::Active() || HotSwap::Warm()) ? 0 : 1 << 2);   // memory space. under the hypervisor: the bus after the reset below, old rings must not run on
+    PCI::Write32Raw(cmd_addr, pci_cmd);
 
     // read capability registers
     cap_length = ReadCap(XHCI_CAP_CAPLENGTH) & 0xFF;
@@ -465,18 +661,21 @@ bool USB::BringUp(uint8_t found_bus, uint8_t found_dev, uint8_t found_func,
 
     // HCCPARAMS1.CSZ (bit 2): 0 => 32-byte contexts, 1 => 64-byte contexts.
     // every device/endpoint context and the input control context use this
-    // stride; getting it wrong scribbles the wrong context fields (satoru).
+    // stride; getting it wrong scribbles the wrong context fields.
     uint32_t hccparams1 = ReadCap(XHCI_CAP_HCCPARAMS1);
     ctx_stride = (hccparams1 & (1u << 2)) ? 64 : 32;
+    // AC64 (bit 0): sticky across controllers - if any controller cannot
+    // address above 4 GiB, keep every usb dma address low (see usb_dma_check).
+    if (!(hccparams1 & (1u << 0))) g_usb_32bit = true;
 
     // bare-metal diagnostics: who owns the controller. the usb legacy support
     // extended capability (id 1) has a bios-owned (bit 16) and an os-owned
     // (bit 24) semaphore; on real firmware the bios usually still owns it and
     // expects the os to ask for it. this driver never does, so log the state.
-    // read-only. (satoru)
+    // read-only.
     {
         uint32_t xecp = (hccparams1 >> 16) & 0xFFFF;
-        usb_log("USB: ports=%d slots=%d caplen=%d xECP=%x\n", (int)max_ports, (int)max_slots, (int)cap_length, xecp);
+        usb_log("USB: ports=%d slots=%d caplen=%d xECP=%x ac64=%d\n", (int)max_ports, (int)max_slots, (int)cap_length, xecp, (int)((hccparams1 & (1u << 0)) != 0));
         for (int guard = 0; xecp && guard < 32; guard++) {
             uint32_t v = ReadCap(xecp * 4);
             if ((v & 0xFF) == 1) {
@@ -484,14 +683,14 @@ bool USB::BringUp(uint8_t found_bus, uint8_t found_dev, uint8_t found_func,
                         v, (int)((v >> 16) & 1), (int)((v >> 24) & 1));
                 // bios -> os handoff, as linux quirk_usb_handoff_xhci: claim os
                 // ownership, give the bios up to 1 s to let go, then mask the
-                // legacy smis so firmware stops driving the controller. (satoru)
+                // legacy smis so firmware stops driving the controller.
                 volatile uint32_t* leg = (volatile uint32_t*)(bar0 + xecp * 4);
                 if (v & (1u << 16)) {
                     *leg = v | (1u << 24);
-                    uint64_t t0 = Scheduler::NowMs();
+                    uint64_t t0 = Timer::GetRealMs64();
                     for (uint64_t i = 0; i < 20000000ull; i++) {
                         if (!(*leg & (1u << 16))) break;
-                        if (Scheduler::NowMs() - t0 >= 1000) break;
+                        if (Timer::GetRealMs64() - t0 >= 1000) break;
                     }
                     if (*leg & (1u << 16)) {
                         usb_log("USB: bios did not release the controller in 1 s, taking it\n");
@@ -516,9 +715,13 @@ bool USB::BringUp(uint8_t found_bus, uint8_t found_dev, uint8_t found_func,
         usb_log("USB: Controller reset failed\n");
         return false;
     }
+    if ((Hyper::Active() || HotSwap::Warm())) {
+        pci_cmd = PCI::Read32Raw(cmd_addr) | (1 << 2);        // bus master
+        PCI::Write32Raw(cmd_addr, pci_cmd);
+    }
 
     // set max device slots, keeping the other CONFIG bits (linux xhci_init:
-    // config_reg &= ~HCS_SLOTS_MASK; config_reg |= max_slots). (satoru)
+    // config_reg &= ~HCS_SLOTS_MASK; config_reg |= max_slots).
     WriteOp(XHCI_OP_CONFIG, (ReadOp(XHCI_OP_CONFIG) & ~0xFFu) | (max_slots & 0xFF));
 
     // allocate device context base address array (dcbaa)
@@ -526,24 +729,41 @@ bool USB::BringUp(uint8_t found_bus, uint8_t found_dev, uint8_t found_func,
     if (!dcbaa) return false;
     for (int i = 0; i < 256; i++) dcbaa[i] = 0;
 
-    // scratchpad buffers (xhci 4.20). real intel controllers declare in
-    // HCSPARAMS2 how many 4 kb pages of private memory they need, linked from
-    // dcbaa[0]; until they get them, commands fail - the first one, enable
-    // slot, failed on the owner's laptop. qemu's xhci asks for 0, which is why
-    // this never showed up there. same as linux xhci_alloc_scratchpad. (satoru)
+    // scratchpad buffers (xhci 4.20): intel controllers ask for private pages in HCSPARAMS2 and
+    // commands fail until they get them. PAGESIZE gives the page size (bit n means 2^(n+12)) and
+    // the array needs nsp entries. allocate both with PMM::AllocBytes, contiguous and zeroed.
     {
         uint32_t hcs2 = ReadCap(XHCI_CAP_HCSPARAMS2);
         uint32_t nsp = ((hcs2 >> 27) & 0x1F) | (((hcs2 >> 21) & 0x1F) << 5);
-        uint32_t pagesize = ReadOp(0x08) & 0xFFFF;   // PAGESIZE, bit n = 2^(n+12) (satoru)
-        usb_log("USB: HCSPARAMS2=%x scratchpads=%d pagesize-bits=%x\n", hcs2, (int)nsp, pagesize);
+        uint32_t ps_reg = ReadOp(0x08) & 0xFFFF;   // PAGESIZE, one bit per size
+        // linux: a power-of-two register value is the page size in 4 KiB units;
+        // anything else (multiple bits, zero) falls back to 4 KiB with a warning.
+        uint32_t page_size = 4096;
+        if (ps_reg == 0) {
+            usb_log("USB: [dmacheck] PAGESIZE=0, using 4 KiB\n");
+        } else if ((ps_reg & (ps_reg - 1)) != 0) {
+            usb_log("USB: [dmacheck] PAGESIZE=%x is not a single page-size bit, using 4 KiB\n", ps_reg);
+        } else if (ps_reg > 0x10) {
+            usb_log("USB: [dmacheck] PAGESIZE=%x exceeds 64 KiB, using 64 KiB\n", ps_reg);
+            page_size = 65536;
+        } else {
+            page_size = ps_reg << 12;              // linux: page_size = reg << 12
+        }
+        usb_log("USB: HCSPARAMS2=%x scratchpads=%d pagesize=%d\n", hcs2, (int)nsp, (int)page_size);
         if (nsp) {
-            uint64_t* spa = (uint64_t*)usb_alloc_aligned(4096, 4096);
+            if (nsp > 1023) nsp = 1023;            // 10-bit field, defensive
+            uint32_t spa_bytes = (nsp * 8u + 4095u) & ~4095u;
+            uint64_t* spa = (uint64_t*)PMM::AllocBytes(spa_bytes);
             if (!spa) return false;
-            for (uint32_t i = 0; i < 512; i++) spa[i] = 0;
-            for (uint32_t i = 0; i < nsp && i < 512; i++) {
-                uint8_t* pg = (uint8_t*)usb_alloc_aligned(4096, 4096);
-                if (!pg) return false;
-                usb_memset(pg, 0, 4096);
+            usb_dma_check("scratchpad-array", spa);
+            for (uint32_t i = 0; i < nsp; i++) {
+                // each scratchpad buffer must be aligned to page_size and be
+                // page_size bytes. PMM::AllocBytes is only 4 KiB aligned, so
+                // for a larger page over-allocate and round up.
+                uint8_t* raw = (uint8_t*)PMM::AllocBytes((page_size > 4096) ? (size_t)page_size * 2 : (size_t)page_size);
+                if (!raw) return false;
+                uint8_t* pg = (uint8_t*)(((uintptr_t)raw + (page_size - 1)) & ~(uintptr_t)(page_size - 1));
+                usb_dma_check("scratchpad-page", pg);
                 spa[i] = KernelPhysOf(pg);
             }
             dcbaa[0] = KernelPhysOf(spa);
@@ -551,7 +771,7 @@ bool USB::BringUp(uint8_t found_bus, uint8_t found_dev, uint8_t found_func,
     }
 
     // full 64-bit address: the high dword was hardcoded 0, which breaks the
-    // moment the heap hands out memory above 4 gb (32 gb laptop). (satoru)
+    // moment the heap hands out memory above 4 gb (32 gb laptop).
     uint64_t dcbaa_phys = KernelPhysOf(dcbaa);
     WriteOp(XHCI_OP_DCBAAP, (uint32_t)dcbaa_phys);
     WriteOp(XHCI_OP_DCBAAP + 4, (uint32_t)(dcbaa_phys >> 32));
@@ -564,7 +784,7 @@ bool USB::BringUp(uint8_t found_bus, uint8_t found_dev, uint8_t found_func,
     cmd_cycle = true;
 
     // set crcr (command ring control register), rcs=1 matches our initial
-    // producer cycle (satoru).
+    // producer cycle.
     uint64_t crcr_val = KernelPhysOf(cmd_ring) | 1; // rcs=1
     WriteOp(XHCI_OP_CRCR, (uint32_t)crcr_val);
     WriteOp(XHCI_OP_CRCR + 4, (uint32_t)(crcr_val >> 32));
@@ -572,7 +792,7 @@ bool USB::BringUp(uint8_t found_bus, uint8_t found_dev, uint8_t found_func,
     // allocate event ring (64 trbs)
     event_ring = (xHCI_TRB*)usb_alloc_aligned(4096, 4096);
     if (!event_ring) return false;
-    usb_memset(event_ring, 0, USB_RING_TRBS * sizeof(xHCI_TRB));
+    usb_memset(event_ring, 0, USB_EVENT_TRBS * sizeof(xHCI_TRB));
     event_ring_idx = 0;
     event_ccs = true;
     erst_erdp_seg = (volatile uint8_t*)event_ring;
@@ -582,7 +802,7 @@ bool USB::BringUp(uint8_t found_bus, uint8_t found_dev, uint8_t found_func,
     uint64_t* erst = (uint64_t*)usb_alloc_aligned(4096, 4096);
     if (!erst) return false;
     erst[0] = KernelPhysOf(event_ring);
-    ((uint32_t*)erst)[2] = USB_RING_TRBS; // segment size
+    ((uint32_t*)erst)[2] = (uint32_t)g_evt_trbs; // segment size
     ((uint32_t*)erst)[3] = 0;             // reserved
 
     // write erstsz and erstba to interrupter 0
@@ -597,19 +817,18 @@ bool USB::BringUp(uint8_t found_bus, uint8_t found_dev, uint8_t found_func,
     usbcmd |= XHCI_CMD_RUN | XHCI_CMD_INTE;
     WriteOp(XHCI_OP_USBCMD, usbcmd);
 
-    // wait for controller to start
-    for (int i = 0; i < 100000; i++) {
-        if (!(ReadOp(XHCI_OP_USBSTS) & XHCI_STS_HCH))
-            break;
-        for (volatile int d = 0; d < 1000; d++);
-    }
+    // wait for controller to start: RUN->HCH-clear is real time on silicon
+    // (the controller brings up its internal clocks), not an iteration budget.
+    // qemu clears HCH on the first read so the old count never showed.
+    usb_wait_ms([&]{ return (ReadOp(XHCI_OP_USBSTS) & XHCI_STS_HCH) == 0; },
+                1000, 400000000ull);
 
     detected = true;
-    g_nctl = (int)(S - g_xs) + 1;   // visible to the audio hooks during the enumeration below (satoru)
+    g_nctl = (int)(S - g_xs) + 1;   // visible to the audio hooks during the enumeration below
     usb_log("USB: xHCI initialized, %d ports, %d max slots\n", max_ports, max_slots);
     // where the dma structures landed and whether the controller is happy
     // (USBSTS: bit 0 halted, bit 2 host system error, bit 12 host controller
-    // error). (satoru)
+    // error).
     usb_log("USB: dcbaa hi=%x lo=%x cmdring lo=%x usbsts=%x\n",
             (uint32_t)(dcbaa_phys >> 32), (uint32_t)dcbaa_phys,
             (uint32_t)(uintptr_t)cmd_ring, ReadOp(XHCI_OP_USBSTS));
@@ -642,20 +861,18 @@ bool USB::ResetPort(int port) {
     portsc = (portsc & 0x0E00C3E0) | XHCI_PORTSC_PR;
     WritePort(port, portsc);
 
-    // wait for reset to complete
-    for (int i = 0; i < 100000; i++) {
-        portsc = ReadPort(port);
-        if (!(portsc & XHCI_PORTSC_PR))
-            return true;
-        for (volatile int d = 0; d < 1000; d++);
-    }
-    return false;
+    // wait for reset to complete: xHCI 4.19.5 lets PORTSC.PR stay set for up
+    // to 250 ms while reset signalling runs; the count below was cpu-speed
+    // dependent real time, so a throttled laptop could give up mid-reset and
+    // leave the port unusable. budget it on the tsc clock.
+    return usb_wait_ms([&]{ return (ReadPort(port) & XHCI_PORTSC_PR) == 0; },
+                       500, 200000000ull);
 }
 
 // context accessors
 // the input context is laid out as: input-control-context (1 entry), then the
 // slot context (dci 0), then endpoint contexts (dci 1.. for ep0, ep1-out,
-// ep1-in, ...). every entry is ctx_stride bytes apart (satoru).
+// ep1-in, ...). every entry is ctx_stride bytes apart.
 uint32_t* USB::InputControlCtx(int idx) {
     return (uint32_t*)(runtime[idx].input_ctx + 0 * ctx_stride);
 }
@@ -663,11 +880,11 @@ uint32_t* USB::SlotCtx(int idx) {
     return (uint32_t*)(runtime[idx].input_ctx + 1 * ctx_stride);
 }
 uint32_t* USB::EndpointCtx(int idx, int dci) {
-    // dci 1 is ep0; it sits one stride past the slot context (satoru).
+    // dci 1 is ep0; it sits one stride past the slot context.
     return (uint32_t*)(runtime[idx].input_ctx + (uint32_t)(1 + dci) * ctx_stride);
 }
 
-// map xhci port speed id -> default control-endpoint max packet size (satoru).
+// map xhci port speed id -> default control-endpoint max packet size.
 static uint16_t default_max_packet(uint8_t speed) {
     switch (speed) {
         case USB_SPEED_LOW:   return 8;
@@ -675,7 +892,7 @@ static uint16_t default_max_packet(uint8_t speed) {
         // ep0 size is 64 sends 64-byte packets, and an 8-byte guess made the
         // controller flag babble (code 3) on the very first descriptor read.
         // a smaller device just short-packets; the 8-byte read below learns
-        // the real size and Evaluate Context fixes it up. (satoru)
+        // the real size and Evaluate Context fixes it up.
         case USB_SPEED_FULL:  return 64;
         case USB_SPEED_HIGH:  return 64;
         case USB_SPEED_SUPER: return 512;
@@ -691,7 +908,7 @@ int USB::FindDeviceBySlot(uint8_t slot) {
 
 // allocate device + input contexts and the ep0 transfer ring, then issue
 // Address Device so the slot leaves the "default" state and ep0 can carry
-// real control transfers (satoru).
+// real control transfers.
 bool USB::AddressDevice(int idx) {
     USBDeviceRuntime& rt = runtime[idx];
 
@@ -705,22 +922,22 @@ bool USB::AddressDevice(int idx) {
     rt.ep0_idx = 0;
     rt.ep0_cycle = true;
 
-    // link trb at the end of the ep0 ring so it wraps (satoru).
+    // link trb at the end of the ep0 ring so it wraps.
     rt.ep0_ring[USB_RING_TRBS - 1].parameter = KernelPhysOf(rt.ep0_ring);
     rt.ep0_ring[USB_RING_TRBS - 1].control = TRB_TYPE(TRB_LINK) | TRB_ENT;
 
-    // dcbaa[slot] points at the output device context (satoru).
+    // dcbaa[slot] points at the output device context.
     dcbaa[rt.slot] = KernelPhysOf(rt.device_ctx);
 
     // input control context: add slot context (A0) + ep0 context (A1).
     uint32_t* icc = InputControlCtx(idx);
     icc[0] = 0;                 // drop flags
-    icc[1] = (1u << 0) | (1u << 1); // add slot + ep0 (satoru)
+    icc[1] = (1u << 0) | (1u << 1); // add slot + ep0
 
     // slot context: route string (hub path), speed, one context entry (ep0),
     // root hub port = the root port the chain starts at (1-based). a ls/fs
     // device behind a high-speed hub also carries the transaction translator
-    // hub slot id + port and, for multi-tt hubs, the mtt bit. (satoru)
+    // hub slot id + port and, for multi-tt hubs, the mtt bit.
     uint32_t* slot_ctx = SlotCtx(idx);
     slot_ctx[0] = ((uint32_t)1 << 27) | ((uint32_t)rt.speed << 20)   // ctx entries=1, speed
                 | (rt.route & 0xFFFFFu);
@@ -731,18 +948,18 @@ bool USB::AddressDevice(int idx) {
     }
 
     // ep0 context (dci 1): control endpoint (type 4), max packet by speed,
-    // CErr=3, TR dequeue = ep0 ring base with DCS=1 (satoru).
+    // CErr=3, TR dequeue = ep0 ring base with DCS=1.
     uint16_t mps = default_max_packet(rt.speed);
     uint32_t* ep0 = EndpointCtx(idx, 1);
     ep0[0] = 0;
     ep0[1] = (3u << 1) | (4u << 3) | ((uint32_t)mps << 16); // CErr=3, EPType=Control, MaxPacketSize
-    uint64_t ep0_deq = KernelPhysOf(rt.ep0_ring) | 1; // DCS=1 (satoru)
+    uint64_t ep0_deq = KernelPhysOf(rt.ep0_ring) | 1; // DCS=1
     ep0[2] = (uint32_t)(ep0_deq & 0xFFFFFFFF);
     ep0[3] = (uint32_t)(ep0_deq >> 32);
-    ep0[4] = 8;  // average trb length hint (satoru)
+    ep0[4] = 8;  // average trb length hint
 
     // Address Device command - input context pointer in parameter, slot in
-    // control[31:24] (satoru).
+    // control[31:24].
     xHCI_TRB cmd = {};
     cmd.parameter = KernelPhysOf(rt.input_ctx);
     cmd.control = TRB_TYPE(TRB_ADDRESS_DEV) | ((uint32_t)rt.slot << 24);
@@ -754,22 +971,92 @@ bool USB::AddressDevice(int idx) {
 
 // scratch for one configuration parse. enumeration is serialized (boot, or
 // PollHID under the input lock) and a hub only enumerates its children after
-// its own ConfigureDevice returned, so these cannot be re-entered. (satoru)
+// its own ConfigureDevice returned, so these cannot be re-entered.
 struct UsbHidCand {
     uint8_t  iface, subclass, proto;
     uint8_t  ep_addr, ep_interval;
     uint16_t ep_mps, report_len;
-    uint8_t  kind;          // 1 keyboard, 2 mouse, 0 not a usable hid input (satoru)
+    uint8_t  kind;          // 1 keyboard, 2 mouse, 0 not a usable hid input
     int      lay_n;
     UsbHidLayout lay[4];
 };
 static uint8_t    s_cfg[1024];
-static uint8_t    s_rpt[512];
+static uint8_t    s_rpt[1024];
 static UsbHidCand s_cands[8];
+
+// the volume and play buttons in a report descriptor (consumer page), for headphones. apart from
+// ParseHidLayout on purpose: keyboards and mice are read exactly as before.
+static uint8_t usb_button_key(uint32_t usage) {
+    switch (usage) {
+        case 0x000C00E9u: return 0x80;                      // volume up
+        case 0x000C00EAu: return 0x81;                      // volume down
+        case 0x000C00E2u: return 0x7F;                      // mute
+        case 0x000C00CDu: case 0x000C00B0u: case 0x000C00B1u: return 0xE8;   // play/pause, play, pause
+        default: return 0;
+    }
+}
+static int usb_parse_buttons(const uint8_t* d, int len, UsbHidButton* out, int cap, bool* ids) {
+    struct { uint32_t page, rsize, rcount; int32_t lmin; uint8_t id; } g = {}, st[4];
+    struct { uint8_t id; uint32_t bits; } pos[8];
+    int npos = 0, sp = 0, n = 0, nloc = 0;
+    uint32_t loc[32], umin = 0, umax = 0;
+    bool range = false;
+    *ids = false;
+    for (int i = 0; i < len; ) {
+        const uint8_t item = d[i++];
+        if (item == 0xFE) { if (i >= len) break; i += 2 + d[i]; continue; }
+        const int bytes = (item & 3) == 3 ? 4 : (item & 3);
+        if (i + bytes > len) break;
+        uint32_t v = 0;
+        for (int b = 0; b < bytes; b++) v |= (uint32_t)d[i++] << (8 * b);
+        const int32_t sv = bytes == 1 ? (int8_t)v : bytes == 2 ? (int16_t)v : (int32_t)v;
+        const uint32_t full = bytes == 4 ? v : ((g.page << 16) | v);
+        switch (item & 0xFC) {
+            case 0x04: g.page = v & 0xFFFFu; break;
+            case 0x14: g.lmin = sv; break;
+            case 0x74: g.rsize = v; break;
+            case 0x84: g.id = (uint8_t)v; *ids = true; break;
+            case 0x94: g.rcount = v; break;
+            case 0xA4: if (sp < 4) st[sp++] = g; break;
+            case 0xB4: if (sp > 0) g = st[--sp]; break;
+            case 0x08: if (nloc < 32) loc[nloc++] = full; break;
+            case 0x18: umin = full; range = true; break;
+            case 0x28: umax = full; break;
+            case 0x80: {                                    // input
+                int p = 0;
+                while (p < npos && pos[p].id != g.id) p++;
+                if (p == npos) { if (npos == 8) return n; pos[npos++] = { g.id, 0 }; }
+                const uint32_t cnt = g.rcount > 64 ? 64 : g.rcount;
+                const uint32_t span = range && umax >= umin ? umax - umin + 1 : 0;
+                if (!(v & 1u) && g.rsize && g.rsize <= 32)
+                    for (uint32_t k = 0; k < cnt; k++) {
+                        const uint32_t off = pos[p].bits + k * g.rsize;
+                        if (off > 0xFFFFu) break;
+                        const bool var = (v & 2u) != 0;
+                        if (var && g.rsize != 1) continue;  // a dial or a level, not a button
+                        // a variable field is one usage; an array slot can name any of them
+                        const uint32_t total = nloc ? (uint32_t)nloc : (span > 0x400u ? 0x400u : span);
+                        for (uint32_t u = var ? k : 0; u < (var ? k + 1 : total) && u < total; u++) {
+                            const uint8_t key = usb_button_key(nloc ? loc[u] : umin + u);
+                            if (!key || n >= cap) continue;
+                            out[n++] = { g.id, (uint8_t)g.rsize, key, (uint16_t)off, var ? 1u : (uint32_t)(g.lmin + (int32_t)u) };
+                        }
+                    }
+                pos[p].bits += (g.rcount > 4096 ? 4096 : g.rcount) * g.rsize;
+                if (pos[p].bits > 0xFFFFu) pos[p].bits = 0xFFFFu;
+                break;
+            }
+            default: break;
+        }
+        if (((item >> 2) & 3) == 0) { nloc = 0; range = false; umin = umax = 0; }   // a main item ends the locals
+    }
+    return n;
+}
+static UsbHidButton s_btn[USB_HID_BUTTONS];
 
 // xhci interval field from a usb bInterval, as linux xhci_get_endpoint_interval:
 // full/low speed interrupt bInterval is in frames (ms), high/super in microframes
-// already encoded as an exponent. (satoru)
+// already encoded as an exponent.
 static uint32_t usb_xhci_interval(uint8_t speed, uint8_t interval) {
     if (speed == USB_SPEED_FULL || speed == USB_SPEED_LOW) {
         uint32_t frames = interval ? interval : 1;
@@ -786,7 +1073,7 @@ static uint32_t usb_xhci_interval(uint8_t speed, uint8_t interval) {
 }
 
 // allocate the transfer ring + completion buffer of one interrupt endpoint and
-// fill its endpoint context. returns the dci. (satoru)
+// fill its endpoint context. returns the dci.
 bool USB::ConfigureDevice(int idx, const uint8_t* dev_desc) {
     USBDeviceRuntime& rt = runtime[idx];
     const USBDeviceDescriptor* dd = (const USBDeviceDescriptor*)dev_desc;
@@ -811,7 +1098,7 @@ bool USB::ConfigureDevice(int idx, const uint8_t* dev_desc) {
 
     // walk the concatenated descriptors. collect every hid interface with an
     // interrupt-in endpoint as a candidate, plus the hub class endpoint, the
-    // first bulk-only mass storage pair and the audio flag. (satoru)
+    // first bulk-only mass storage pair and the audio flag.
     int     ncand = 0;
     int     cur_hid = -1;
     bool    in_msd_iface = false;
@@ -823,7 +1110,7 @@ bool USB::ConfigureDevice(int idx, const uint8_t* dev_desc) {
     uint16_t bin_mps = 0, bout_mps = 0;
     uint8_t bin_burst = 0, bout_burst = 0;
     uint8_t msd_iface_num = 0;
-    int carried_bulk = 0;   // bulk ep whose ss companion may be the next descriptor (satoru)
+    int carried_bulk = 0;   // bulk ep whose ss companion may be the next descriptor
 
     int p = 0;
     while (p + 2 <= (int)total_len) {
@@ -831,14 +1118,15 @@ bool USB::ConfigureDevice(int idx, const uint8_t* dev_desc) {
         uint8_t type = cfg[p + 1];
         int prev_bulk = carried_bulk;
         carried_bulk = 0;
-        if (len == 0) break; // malformed; bail rather than spin (satoru)
+        if (len == 0) break; // malformed; bail rather than spin
 
         if (type == 0x04 && p + 9 <= (int)total_len) {            // interface
             uint8_t iclass = cfg[p + 5];
             uint8_t isub   = cfg[p + 6];
             uint8_t iproto = cfg[p + 7];
             uint8_t ialt   = cfg[p + 3];
-            if (iclass == 0x01) rt.has_audio = true;               // audio class: the audio driver takes it from here (satoru)
+            if (iclass == 0x01) rt.has_audio = true;               // audio class: the audio driver takes it from here
+            if (iclass == 0x0e) rt.has_video = true;               // usb video class: the camera container can take it
             cur_hid = -1;
             if (iclass == 0x03 && ncand < (int)(sizeof(s_cands)/sizeof(s_cands[0]))) {
                 UsbHidCand& c = s_cands[ncand];
@@ -852,13 +1140,13 @@ bool USB::ConfigureDevice(int idx, const uint8_t* dev_desc) {
             if (in_hub_iface) found_hub_iface = true;
             // only the default alternate setting is ever selected (we never
             // send SET_INTERFACE), so the uas alt 1 must never contribute
-            // endpoints to the bot pair. (satoru)
+            // endpoints to the bot pair.
             in_msd_iface = (ialt == 0 && iclass == USB_MSC_CLASS &&
                             iproto == USB_MSC_PROTO_BOT && !(bin_addr && bout_addr));
             if (in_msd_iface) msd_iface_num = cfg[p + 2];
         } else if (type == USB_DESC_HID && cur_hid >= 0 && p + 9 <= (int)total_len) {
             // hid descriptor: bNumDescriptors at +5, then [type,len16] pairs.
-            // the first class descriptor is the report descriptor. (satoru)
+            // the first class descriptor is the report descriptor.
             if (cfg[p + 6] == USB_DESC_REPORT)
                 s_cands[cur_hid].report_len = usb_le16(cfg + p + 7);
         } else if (type == 0x05 && cur_hid >= 0 && p + 7 <= (int)total_len) {
@@ -880,7 +1168,7 @@ bool USB::ConfigureDevice(int idx, const uint8_t* dev_desc) {
         } else if (type == 0x05 && in_msd_iface && p + 7 <= (int)total_len) {
             uint8_t addr = cfg[p + 2];
             uint8_t attr = cfg[p + 3];
-            if ((attr & 0x03) == 0x02) {                           // bulk (satoru)
+            if ((attr & 0x03) == 0x02) {                           // bulk
                 uint16_t mps = (uint16_t)(usb_le16(cfg + p + 4) & 0x07FF);
                 if ((addr & 0x80) && !bin_addr)   { bin_addr = addr;  bin_mps = mps;  carried_bulk = 1; }
                 if (!(addr & 0x80) && !bout_addr) { bout_addr = addr; bout_mps = mps; carried_bulk = 2; }
@@ -888,7 +1176,7 @@ bool USB::ConfigureDevice(int idx, const uint8_t* dev_desc) {
         } else if (type == USB_DESC_SS_EP_COMP && prev_bulk && p + 6 <= (int)total_len) {
             // superspeed endpoint companion: bMaxBurst is what the xhci endpoint
             // context's max burst size field must carry. the streaming bits are
-            // left alone (maxpstreams stays 0, so no streams are opened). (satoru)
+            // left alone (maxpstreams stays 0, so no streams are opened).
             uint8_t burst = cfg[p + 2];
             if (prev_bulk == 1) bin_burst = burst;
             else                bout_burst = burst;
@@ -903,7 +1191,7 @@ bool USB::ConfigureDevice(int idx, const uint8_t* dev_desc) {
 
     // read and parse each hid report descriptor, then classify the interface
     // as keyboard / mouse. boot subclasses are trusted even when the report
-    // descriptor is unusual (the fixed boot layout still decodes). (satoru)
+    // descriptor is unusual (the fixed boot layout still decodes).
     int selected[USB_MAX_INTR_EPS];
     int nsel = 0;
     if (!is_hub) {
@@ -933,7 +1221,7 @@ bool USB::ConfigureDevice(int idx, const uint8_t* dev_desc) {
         // bind one keyboard interface (the one with the most key fields) and
         // every mouse interface. the keyboard driver keeps one previous-report
         // history per device, so two keyboard interfaces on the same device
-        // would overwrite each other's state. (satoru)
+        // would overwrite each other's state.
         int bestk = -1, bestks = -1;
         for (int c = 0; c < ncand; c++) {
             if (s_cands[c].kind != 1 || !s_cands[c].ep_addr) continue;
@@ -954,14 +1242,39 @@ bool USB::ConfigureDevice(int idx, const uint8_t* dev_desc) {
         rt.hid_type = any_kbd ? USB_HID_KEYBOARD : (any_mouse ? USB_HID_MOUSE : USB_HID_NONE);
     }
 
-    // SET_CONFIGURATION(config_value) - no data stage (satoru).
+    // SET_CONFIGURATION(config_value) - no data stage.
     if (!ControlTransferEP(idx, 0x00, USB_REQ_SET_CONFIG, config_value, 0, 0, nullptr))
         return false;
     rt.cfg_value = config_value;
 
+    // headphones: their buttons sit on a hid interface beside the sound, and they say what is on it
+    // only once configured (asked before, as above, the airpods max stall).
+    int btn_cand = -1, btn_n = 0;
+    bool btn_ids = false;
+    if (rt.has_audio && !is_hub)
+        for (int c = 0; c < ncand && btn_cand < 0 && nsel < USB_MAX_INTR_EPS; c++) {
+            UsbHidCand& cd = s_cands[c];
+            if (cd.kind != 0 || !cd.ep_addr) continue;
+            uint16_t rlen = cd.report_len ? cd.report_len : 256;
+            if (rlen > sizeof(s_rpt)) rlen = sizeof(s_rpt);
+            usb_memset(s_rpt, 0, sizeof(s_rpt));
+            const bool got = ControlTransferEP(idx, 0x81, USB_REQ_GET_DESCRIPTOR,
+                                               (uint16_t)(USB_DESC_REPORT << 8), cd.iface, rlen, s_rpt);
+            btn_n = got ? usb_parse_buttons(s_rpt, rlen, s_btn, USB_HID_BUTTONS, &btn_ids) : 0;
+            usb_log("USB: slot %d hid iface %d beside sound: descriptor %s, %d bytes, %d volume/play buttons\n",
+                    (int)rt.slot, (int)cd.iface, got ? "read" : "refused", (int)rlen, btn_n);
+            for (int o = 0; got && o < (int)rlen && o < 192; o += 16)
+                usb_log("USB:   %x %x %x %x\n",
+                        (uint32_t)s_rpt[o] << 24 | (uint32_t)s_rpt[o + 1] << 16 | (uint32_t)s_rpt[o + 2] << 8 | s_rpt[o + 3],
+                        (uint32_t)s_rpt[o + 4] << 24 | (uint32_t)s_rpt[o + 5] << 16 | (uint32_t)s_rpt[o + 6] << 8 | s_rpt[o + 7],
+                        (uint32_t)s_rpt[o + 8] << 24 | (uint32_t)s_rpt[o + 9] << 16 | (uint32_t)s_rpt[o + 10] << 8 | s_rpt[o + 11],
+                        (uint32_t)s_rpt[o + 12] << 24 | (uint32_t)s_rpt[o + 13] << 16 | (uint32_t)s_rpt[o + 14] << 8 | s_rpt[o + 15]);
+            if (btn_n > 0) { cd.kind = 3; btn_cand = c; selected[nsel++] = c; }
+        }
+
     // hub class descriptor (usb 2.0 11.23 / usb 3.0 10.15). read after set
     // configuration, as linux hub_configure does. it tells us the port count,
-    // power-on delay, tt think time and multi-tt capability. (satoru)
+    // power-on delay, tt think time and multi-tt capability.
     if (is_hub) {
         if (!HubReadDescriptor(idx, dd)) {
             usb_log("USB: slot %d hub descriptor read FAILED, not walking it\n", (int)rt.slot);
@@ -971,7 +1284,7 @@ bool USB::ConfigureDevice(int idx, const uint8_t* dev_desc) {
 
     // build ONE input control context adding every endpoint this device gets
     // (interrupt endpoints for hid/hub, bulk in+out for mass storage), then
-    // issue a single Configure Endpoint. (satoru)
+    // issue a single Configure Endpoint.
     uint32_t* icc = InputControlCtx(idx);
     icc[0] = 0;
     icc[1] = (1u << 0);
@@ -982,18 +1295,28 @@ bool USB::ConfigureDevice(int idx, const uint8_t* dev_desc) {
         UsbIntrEp& ep = rt.intr[rt.n_intr];
         usb_memset(&ep, 0, sizeof(ep));
         ep.used     = true;
-        ep.role     = (cd.kind == 1) ? USB_HID_KEYBOARD : USB_HID_MOUSE;
+        ep.role     = (cd.kind == 1) ? USB_HID_KEYBOARD : (cd.kind == 3) ? USB_HID_CONTROLS : USB_HID_MOUSE;
+        if (cd.kind == 3) {
+            for (int b = 0; b < btn_n; b++) ep.btn[b] = s_btn[b];
+            ep.btn_n = btn_n;
+            ep.btn_ids = btn_ids;
+        }
         ep.iface    = cd.iface;
         ep.ep_addr  = cd.ep_addr;
         ep.interval = cd.ep_interval;
         ep.boot     = (cd.subclass == 0x01 &&
                        ((cd.kind == 1 && cd.proto == 1) || (cd.kind == 2 && cd.proto == 2)));
         // a report-protocol mouse is decoded from its parsed fields; a boot
-        // mouse without usable fields falls back to the fixed boot report. (satoru)
+        // mouse without usable fields falls back to the fixed boot report.
         bool has_fields = false;
         for (int i = 0; i < cd.lay_n; i++)
             if (cd.lay[i].has_mouse || cd.lay[i].has_kbd) has_fields = true;
         if (cd.kind == 2 && has_fields) ep.boot = false;
+        // keys under a report id: the keyboard is made for report protocol (windows and linux
+        // use only that one), some send nothing at all in boot protocol.
+        if (cd.kind == 1)
+            for (int i = 0; i < cd.lay_n; i++)
+                if (cd.lay[i].id && (cd.lay[i].key_count || cd.lay[i].bmp_count)) ep.boot = false;
         ep.ep_id = (uint8_t)(((cd.ep_addr & 0x0F) * 2) + 1);
         for (int i = 0; i < cd.lay_n && i < 4; i++) ep.hid[i] = cd.lay[i];
         ep.hid_n = cd.lay_n > 4 ? 4 : cd.lay_n;
@@ -1001,8 +1324,8 @@ bool USB::ConfigureDevice(int idx, const uint8_t* dev_desc) {
         ep.ring = (xHCI_TRB*)usb_alloc_aligned(4096, 4096);
         ep.buf  = (uint8_t*)usb_alloc_aligned(4096, 4096);
         if (!ep.ring || !ep.buf) {
-            if (ep.ring) KernelHeap::Free(ep.ring);
-            if (ep.buf)  KernelHeap::Free(ep.buf);
+            if (ep.ring) usb_free_aligned(ep.ring);
+            if (ep.buf)  usb_free_aligned(ep.buf);
             usb_memset(&ep, 0, sizeof(ep));
             return false;
         }
@@ -1044,8 +1367,8 @@ bool USB::ConfigureDevice(int idx, const uint8_t* dev_desc) {
         ep.ring = (xHCI_TRB*)usb_alloc_aligned(4096, 4096);
         ep.buf  = (uint8_t*)usb_alloc_aligned(4096, 4096);
         if (!ep.ring || !ep.buf) {
-            if (ep.ring) KernelHeap::Free(ep.ring);
-            if (ep.buf)  KernelHeap::Free(ep.buf);
+            if (ep.ring) usb_free_aligned(ep.ring);
+            if (ep.buf)  usb_free_aligned(ep.buf);
             usb_memset(&ep, 0, sizeof(ep));
             return false;
         }
@@ -1053,7 +1376,7 @@ bool USB::ConfigureDevice(int idx, const uint8_t* dev_desc) {
         usb_memset(ep.buf, 0, 4096);
         ep.idx = 0;
         ep.cycle = true;
-        // the bitmap carries one hub status bit plus one bit per port. (satoru)
+        // the bitmap carries one hub status bit plus one bit per port.
         int need = 1 + (rt.hub_ports + 7) / 8;
         ep.buf_len = hub_ep_mps > (uint16_t)need ? (int)hub_ep_mps : need;
         if (ep.buf_len > USB_HID_REPORT_MAX) ep.buf_len = USB_HID_REPORT_MAX;
@@ -1085,7 +1408,7 @@ bool USB::ConfigureDevice(int idx, const uint8_t* dev_desc) {
         rt.bulk_in_burst  = bin_burst;
         rt.bulk_out_burst = bout_burst;
         rt.msd_iface    = msd_iface_num;
-        // dci: OUT ep N -> 2N, IN ep N -> 2N+1 (satoru)
+        // dci: OUT ep N -> 2N, IN ep N -> 2N+1
         rt.bulk_in_dci  = (uint8_t)(((bin_addr & 0x0F) * 2) + 1);
         rt.bulk_out_dci = (uint8_t)((bout_addr & 0x0F) * 2);
         usb_log("USB: slot %d msd iface %d bulk in %x mps %d burst %d, out %x mps %d burst %d\n",
@@ -1097,7 +1420,7 @@ bool USB::ConfigureDevice(int idx, const uint8_t* dev_desc) {
         rt.bulk_out_ring = (xHCI_TRB*)usb_alloc_aligned(4096, 4096);
         // 32kb bounce aligned to 32kb: a single normal trb's data buffer must
         // not cross a 64kb boundary, and a 32kb-aligned 32kb block never does.
-        // (satoru)
+        //
         rt.bulk_bounce   = (uint8_t*)usb_alloc_aligned(USB_BULK_BOUNCE, USB_BULK_BOUNCE);
         if (!rt.bulk_in_ring || !rt.bulk_out_ring || !rt.bulk_bounce) return false;
         usb_memset(rt.bulk_in_ring, 0, USB_RING_TRBS * sizeof(xHCI_TRB));
@@ -1116,7 +1439,7 @@ bool USB::ConfigureDevice(int idx, const uint8_t* dev_desc) {
         // bulk endpoint contexts: EPType 2 = bulk-out, 6 = bulk-in, CErr=3,
         // max burst from the ss companion (0 is legal and means one packet per
         // burst), TR dequeue = ring base with DCS=1. max esit payload and
-        // average trb length are reserved for bulk, so dword 4 stays 0. (satoru)
+        // average trb length are reserved for bulk, so dword 4 stays 0.
         uint32_t* epo = EndpointCtx(idx, rt.bulk_out_dci);
         usb_memset(epo, 0, ctx_stride);
         epo[1] = (3u << 1) | (2u << 3) | ((uint32_t)rt.bulk_out_burst << 8) |
@@ -1137,10 +1460,10 @@ bool USB::ConfigureDevice(int idx, const uint8_t* dev_desc) {
     }
 
     uint32_t* slot_ctx = SlotCtx(idx);
-    // context entries must be the highest valid dci (satoru).
+    // context entries must be the highest valid dci.
     slot_ctx[0] = (slot_ctx[0] & ~((uint32_t)0x1F << 27)) | ((uint32_t)max_dci << 27);
     // a hub advertises hub=1, its port count and the tt think time. a full
-    // speed hub must clear mtt; a multi-tt high speed hub sets it. (satoru)
+    // speed hub must clear mtt; a multi-tt high speed hub sets it.
     if (is_hub) {
         slot_ctx[0] |= (1u << 26);
         if (rt.hub_multi_tt) slot_ctx[0] |= (1u << 25);
@@ -1159,9 +1482,14 @@ bool USB::ConfigureDevice(int idx, const uint8_t* dev_desc) {
 
     // a boot keyboard / boot fallback mouse is switched to the fixed boot
     // layout. report protocol is the hid power-on default, so non-boot
-    // interfaces need no class request (and some devices stall on it). (satoru)
+    // interfaces need no class request (and some devices stall on it).
     for (int e = 0; e < rt.n_intr; e++) {
         UsbIntrEp& ep = rt.intr[e];
+        if (ep.role == USB_HID_KEYBOARD && !ep.boot) {
+            ControlTransferEP(idx, 0x21, HID_REQ_SET_PROTOCOL, 1, ep.iface, 0, nullptr);   // report protocol
+            usb_log("USB: slot %d keyboard in report protocol\n", (int)rt.slot);
+            continue;
+        }
         if ((ep.role != USB_HID_KEYBOARD && ep.role != USB_HID_MOUSE) || !ep.boot) continue;
         ControlTransferEP(idx, 0x21, HID_REQ_SET_PROTOCOL, HID_PROTO_BOOT,
                           ep.iface, 0, nullptr);
@@ -1174,7 +1502,7 @@ bool USB::ConfigureDevice(int idx, const uint8_t* dev_desc) {
                 (int)rt.hub_ports,
                 rt.speed == USB_SPEED_HIGH ? (rt.hub_multi_tt ? "multi" : "single") : "none",
                 rt.hub_ttt ? " (ttt)" : "", (int)rt.hub_pwr_good * 2);
-        // usb 3 hubs need the tier depth before they forward packets. (satoru)
+        // usb 3 hubs need the tier depth before they forward packets.
         if (rt.hub_ss) {
             uint8_t depth = rt.depth ? (uint8_t)(rt.depth - 1) : 0;
             if (!ControlTransferEP(idx, 0x20, USB_HUB_REQ_SET_DEPTH, depth, 0, 0, nullptr))
@@ -1182,13 +1510,13 @@ bool USB::ConfigureDevice(int idx, const uint8_t* dev_desc) {
         }
     }
 
-    // bring the mass-storage side up: inquiry + capacity. a failure leaves
-    // msd_ready false (device still enumerated for lsusb) - honest. (satoru)
+    // bring the mass-storage side up with inquiry and capacity. if that fails, msd_ready
+    // stays false, and the device is still enumerated for lsusb.
     if (found_bulk) {
         rt.is_msd = true;
         rt.msd_lun = 0;   // get-max-lun skipped: a stall on ep0 has no recovery
                           // path here, and single-lun sticks are the case that
-                          // matters (qemu usb-storage is lun 0). (satoru)
+                          // matters (qemu usb-storage is lun 0).
         rt.msd_tag = 1;
         if (MsdInit(idx)) {
             usb_log("USB: mass storage ready, blocks=%d bs=%d\n",
@@ -1200,25 +1528,120 @@ bool USB::ConfigureDevice(int idx, const uint8_t* dev_desc) {
 
     return (rt.n_intr > 0 || found_bulk);
 }
-// run one complete control transfer on a slot's ep0 ring: setup stage, optional
-// data stage, status stage; ring the slot's ep0 doorbell (dci 1) and wait for
-// the transfer-event completion (satoru).
-// the data stage never points into the caller's buffer: callers pass stack
-// variables (a 4 byte port status), and a transfer that timed out stays queued
-// on ep0. the controller completed it later into a stack frame that was being
-// reused - the laptop panic 1112b: GET_PORT_STATUS (0x0100, port power) landed
-// in the high half of a saved array offset and ControlTransferEP faulted on a
-// garbage runtime pointer. one 4 kb dma buffer per device, never freed; the
-// result is copied out only on success, and a timeout stops ep0 and moves its
-// dequeue pointer past the abandoned td. (satoru)
+// run one full control transfer on a slot's ep0 ring. the data stage always goes through a
+// per-device bounce buffer, never the caller's stack: a timed-out transfer stays queued and could
+// complete into reused stack. copy out only on success.
 static uint8_t* g_ctl_bounce[USB_MAX_CTL][USB_MAX_DEVICES];
 static const uint32_t CTL_BOUNCE_SZ = 4096;
-// kurono: the halt-recovery path in the input poll waits far less than 5 s. (satoru)
-static uint32_t g_ctl_timeout_ms = 5000;
+// kurono: the halt-recovery path in the input poll waits far less than 5 s.
+static uint32_t g_ctl_timeout_ms = 1500;   // a silent device holds the desktop cpu for the whole timeout.
+
+void USB::TestSetControlData(int ctl, int idx, const uint8_t* data, int len) {
+    if (ctl < 0 || ctl >= USB_MAX_CTL || idx < 0 || idx >= USB_MAX_DEVICES) return;
+    if (!g_ctl_bounce[ctl][idx]) g_ctl_bounce[ctl][idx] = (uint8_t*)PMM::AllocBytes(CTL_BOUNCE_SZ);
+    if (!g_ctl_bounce[ctl][idx]) return;
+    usb_memset(g_ctl_bounce[ctl][idx], 0, CTL_BOUNCE_SZ);
+    if (len > (int)CTL_BOUNCE_SZ) len = (int)CTL_BOUNCE_SZ;
+    for (int i = 0; i < len; i++) g_ctl_bounce[ctl][idx][i] = data[i];
+}
+void USB::TestClearControlData(int ctl, int idx) {
+    if (ctl < 0 || ctl >= USB_MAX_CTL || idx < 0 || idx >= USB_MAX_DEVICES) return;
+    if (g_ctl_bounce[ctl][idx]) {
+        PMM::FreeBytes(g_ctl_bounce[ctl][idx], CTL_BOUNCE_SZ);
+        g_ctl_bounce[ctl][idx] = nullptr;
+    }
+}
 
 bool USB::ControlTransferEP(int idx, uint8_t bmRequestType, uint8_t bRequest,
                             uint16_t wValue, uint16_t wIndex, uint16_t wLength,
                             void* data) {
+    return ControlTransferEPTimeout(idx, bmRequestType, bRequest, wValue, wIndex,
+                                    wLength, data, g_ctl_timeout_ms, nullptr);
+}
+
+bool USB::ControlEnqueue(int idx, uint8_t bmRequestType, uint8_t bRequest,
+                         uint16_t wValue, uint16_t wIndex, uint16_t wLength,
+                         void* data, uint64_t* trbs, int* ntrbs) {
+    USBDeviceRuntime& rt = runtime[idx];
+    if (!rt.ep0_ring) return false;
+    xHCI_TRB* made[3];
+    int nmade = 0;
+    auto push = [&](uint64_t param, uint32_t status, uint32_t control) {
+        xHCI_TRB* t = &rt.ep0_ring[rt.ep0_idx];
+        t->parameter = param;
+        t->status = status;
+        t->control = (control & ~TRB_CYCLE) | (rt.ep0_cycle ? TRB_CYCLE : 0);
+        rt.ep0_idx++;
+        if (rt.ep0_idx >= USB_RING_TRBS - 1) {
+            rt.ep0_ring[USB_RING_TRBS - 1].parameter = KernelPhysOf(rt.ep0_ring);
+            rt.ep0_ring[USB_RING_TRBS - 1].control =
+                TRB_TYPE(TRB_LINK) | TRB_ENT | (rt.ep0_cycle ? TRB_CYCLE : 0);
+            rt.ep0_idx = 0;
+            rt.ep0_cycle = !rt.ep0_cycle;
+        }
+        return t;
+    };
+    bool in = (bmRequestType & 0x80) != 0;
+    bool has_data = (wLength > 0 && data);
+    uint64_t setup = (uint64_t)bmRequestType | ((uint64_t)bRequest << 8) |
+                     ((uint64_t)wValue << 16) | ((uint64_t)wIndex << 32) |
+                     ((uint64_t)wLength << 48);
+    uint32_t trt = !has_data ? TRB_TRT_NO_DATA : (in ? TRB_TRT_IN_DATA : TRB_TRT_OUT_DATA);
+    made[nmade++] = push(setup, 8, TRB_TYPE(TRB_SETUP_STAGE) | TRB_IDT | trt);
+    if (has_data)
+        made[nmade++] = push(KernelPhysOf(data), (uint32_t)wLength,
+             TRB_TYPE(TRB_DATA_STAGE) | (in ? TRB_DIR_IN : 0));
+    bool status_in = has_data ? !in : true;
+    made[nmade++] = push(0, 0, TRB_TYPE(TRB_STATUS_STAGE) | (status_in ? TRB_DIR_IN : 0) | TRB_IOC);
+    if (trbs && ntrbs) {
+        for (int i = 0; i < nmade; i++) trbs[i] = KernelPhysOf(made[i]);
+        *ntrbs = nmade;
+    }
+    WriteDoorbell(rt.slot, 1);
+    return true;
+}
+
+void USB::RecoverControl(int gid) {
+    if (!GidValid(gid)) return;
+    UsbIoGuard io;
+    XhciState* sv = S; bool svf = g_dispatch_foreign;
+    S = &g_xs[GidCtl(gid)]; g_dispatch_foreign = true;
+    int idx = GidIdx(gid);
+    USBDeviceRuntime& rt = runtime[idx];
+    if (rt.ep0_ring)
+        RecoverEp(idx, 1, rt.ep0_ring, rt.ep0_idx, rt.ep0_cycle);
+    g_dispatch_foreign = svf; S = sv;
+}
+
+void USB::StopControl(int gid) {
+    if (!GidValid(gid)) return;
+    UsbIoGuard io;
+    XhciState* sv = S; bool svf = g_dispatch_foreign;
+    S = &g_xs[GidCtl(gid)]; g_dispatch_foreign = true;
+    int idx = GidIdx(gid);
+    USBDeviceRuntime& rt = runtime[idx];
+    if (!rt.ep0_ring) { g_dispatch_foreign = svf; S = sv; return; }
+    xHCI_TRB c = {};
+    c.control = TRB_TYPE(15) | ((uint32_t)rt.slot << 24) | (1u << 16);
+    xHCI_TRB r = {};
+    bool ok = SubmitCommand(&c, &r) && ((r.status >> 24) & 0xFF) == TRB_CC_SUCCESS;
+    if (!ok) {
+        c.control = TRB_TYPE(14) | ((uint32_t)rt.slot << 24) | (1u << 16);
+        SubmitCommand(&c, &r);
+    }
+    xHCI_TRB d = {};
+    d.parameter = KernelPhysOf(&rt.ep0_ring[rt.ep0_idx]) | (rt.ep0_cycle ? 1u : 0u);
+    d.control = TRB_TYPE(16) | ((uint32_t)rt.slot << 24) | (1u << 16);
+    xHCI_TRB r2 = {};
+    SubmitCommand(&d, &r2);
+    g_dispatch_foreign = svf; S = sv;
+}
+
+bool USB::ControlTransferEPTimeout(int idx, uint8_t bmRequestType, uint8_t bRequest,
+                                   uint16_t wValue, uint16_t wIndex, uint16_t wLength,
+                                   void* data, uint32_t timeout_ms, bool* timed_out) {
+    UsbIoGuard io;
+    if (timed_out) *timed_out = false;
     USBDeviceRuntime& rt = runtime[idx];
     if (!rt.ep0_ring) return false;
     void* caller_data = data;
@@ -1226,6 +1649,7 @@ bool USB::ControlTransferEP(int idx, uint8_t bmRequestType, uint8_t bRequest,
         int ci = (int)(S - g_xs);
         if (ci >= 0 && ci < USB_MAX_CTL && idx >= 0 && idx < USB_MAX_DEVICES && wLength <= CTL_BOUNCE_SZ) {
             if (!g_ctl_bounce[ci][idx]) g_ctl_bounce[ci][idx] = (uint8_t*)PMM::AllocBytes(CTL_BOUNCE_SZ);
+            usb_dma_check("ctl-bounce", g_ctl_bounce[ci][idx]);
             if (g_ctl_bounce[ci][idx]) {
                 uint8_t* bb = g_ctl_bounce[ci][idx];
                 if (!(bmRequestType & 0x80)) memcpy(bb, caller_data, wLength);
@@ -1236,6 +1660,20 @@ bool USB::ControlTransferEP(int idx, uint8_t bmRequestType, uint8_t bRequest,
 
     bool in = (bmRequestType & 0x80) != 0;
     bool has_data = (wLength > 0);
+
+    // xhci 4.10: a data-stage TRB must not cross a 64 KiB boundary, but this driver describes the
+    // whole stage with one TRB. a transfer larger than the bounce buffer would break that rule, so
+    // warn. today all callers ask <= 1024 bytes.
+    if (wLength > CTL_BOUNCE_SZ) {
+        static volatile int s_ctl_logged = 0;
+        if (__atomic_add_fetch(&s_ctl_logged, 1, __ATOMIC_RELAXED) <= 4) {
+            uint64_t ap = KernelPhysOf(data);
+            usb_log("USB: [dmacheck] control data stage %d B > %d B bounce: "
+                    "buffer at %x%x may cross 64 KiB\n",
+                    (int)wLength, (int)CTL_BOUNCE_SZ,
+                    (uint32_t)(ap >> 32), (uint32_t)ap);
+        }
+    }
 
     auto push = [&](uint64_t param, uint32_t status, uint32_t control) {
         xHCI_TRB* t = &rt.ep0_ring[rt.ep0_idx];
@@ -1253,7 +1691,7 @@ bool USB::ControlTransferEP(int idx, uint8_t bmRequestType, uint8_t bRequest,
     };
 
     // setup stage: 8 bytes of the request packed into parameter (immediate
-    // data), TRT selects the data-stage direction (satoru).
+    // data), TRT selects the data-stage direction.
     uint64_t setup = (uint64_t)bmRequestType
                    | ((uint64_t)bRequest << 8)
                    | ((uint64_t)wValue   << 16)
@@ -1263,60 +1701,63 @@ bool USB::ControlTransferEP(int idx, uint8_t bmRequestType, uint8_t bRequest,
     push(setup, 8 /* always 8 */, TRB_TYPE(TRB_SETUP_STAGE) | TRB_IDT | trt);
 
     // data stage (optional): buffer pointer + length, direction bit, IOC so we
-    // also get a completion if no status stage is reached (satoru).
+    // also get a completion if no status stage is reached.
     if (has_data) {
         uint32_t dctrl = TRB_TYPE(TRB_DATA_STAGE) | (in ? TRB_DIR_IN : 0);
         push(KernelPhysOf(data), (uint32_t)wLength, dctrl);
     }
 
     // status stage: opposite direction of the data stage (or IN for no-data),
-    // IOC so we get the final transfer event (satoru).
+    // IOC so we get the final transfer event.
     bool status_in = has_data ? !in : true;
     push(0, 0, TRB_TYPE(TRB_STATUS_STAGE) | (status_in ? TRB_DIR_IN : 0) | TRB_IOC);
 
-    // ring the doorbell for this slot, target = ep0 dci (1) (satoru).
+    // ring the doorbell for this slot, target = ep0 dci (1).
     WriteDoorbell(rt.slot, 1);
 
-    // wait for the transfer event that targets this slot; tolerate a couple of
-    // unrelated events sneaking in (port-change etc.) by re-polling (satoru).
-    // as linux usb_control_msg: up to 5000 ms of wall time
-    // (USB_CTRL_GET_TIMEOUT), and only a transfer event for THIS slot's ep0
-    // (dci 1) counts - the old loop took any transfer event and gave up after
-    // ~0.1 s, which real devices can exceed. (satoru)
-    // iteration cap as the backstop when the clock is not ticking. (satoru)
-    uint64_t t0 = Scheduler::NowMs();
-    uint32_t limit_ms = g_ctl_timeout_ms;
-    for (int it = 0; it < 2000 && Scheduler::NowMs() - t0 < limit_ms; it++) {
+    // wait for a transfer event that targets this slot, re-polling past unrelated events, for up to
+    // 5000 ms of wall time. only this slot's ep0 counts. the old loop took any transfer event and
+    // gave up after ~0.1 s, which real devices can exceed.
+    uint64_t t0 = Timer::GetRealMs64();
+    uint32_t limit_ms = timeout_ms;
+    for (int it = 0; it < 2000 && Timer::GetRealMs64() - t0 < limit_ms; it++) {
+        uint64_t el = Timer::GetRealMs64() - t0;
+        uint32_t slice = limit_ms - (uint32_t)el;
+        if (slice > 50) slice = 50;
+        if (!slice) break;
+        const bool hot = InHotplug();
+        if (hot) { slice = 1; it = 0; }
         xHCI_TRB ev = {};
-        if (!PollEventRing(&ev, 50)) continue;
+        if (!PollEventRing(&ev, (int)slice)) { if (hot) g_hot_yield(); continue; }
         uint8_t type = (ev.control >> 10) & 0x3F;
-        if (type != TRB_TRANSFER_EVT) {           // port status / command noise (satoru)
+        if (type != TRB_TRANSFER_EVT) {           // port status / command noise
             if (type == TRB_PORT_STATUS) NotePortStatus(ev);
             continue;
         }
         uint8_t ev_slot = (ev.control >> 24) & 0xFF;
         uint8_t ev_ep   = (ev.control >> 16) & 0x1F;
         if (ev_slot != rt.slot || ev_ep != 1) {
-            ForeignEvent(ev);   // a wait must not eat hid reports, or that device goes silent (satoru)
+            ForeignEvent(ev);   // a wait must not eat hid reports, or that device goes silent
             continue;
         }
         uint8_t cc = (ev.status >> 24) & 0xFF;
         if (cc != TRB_CC_SUCCESS && cc != TRB_CC_SHORT_PKT) {
             usb_log("USB: control transfer slot %d failed, code %d\n", (int)rt.slot, (int)cc);
             // a stall halts ep0 (xhci 4.10.2.1). recover here, or each later request on this
-            // device waits out its full 5 s: that was the boot freeze on the laptop. (satoru)
+            // device waits out its full 5 s.
             RecoverEp(idx, 1, rt.ep0_ring, rt.ep0_idx, rt.ep0_cycle);
-            HubClearTt(idx, 0, 0);   // control split state on the parent tt (satoru)
+            HubClearTt(idx, 0, 0);   // control split state on the parent tt
             return false;
         }
         if (data != caller_data && (bmRequestType & 0x80) && caller_data)
-            memcpy(caller_data, data, wLength);   // (satoru)
+            memcpy(caller_data, data, wLength);
         return true;
     }
+    if (timed_out) *timed_out = true;
     usb_log("USB: control transfer slot %d timeout (%d ms)\n", (int)rt.slot, (int)limit_ms);
     // abandon the td: stop ep0, then point its dequeue at our enqueue slot, so a
     // late completion cannot land anywhere and the next request does not queue
-    // behind it. (satoru)
+    // behind it.
     {
         xHCI_TRB c = {};
         c.control = TRB_TYPE(15) | ((uint32_t)rt.slot << 24) | (1u << 16);   // stop endpoint, dci 1
@@ -1332,18 +1773,25 @@ bool USB::ControlTransferEP(int idx, uint8_t bmRequestType, uint8_t bRequest,
 }
 
 // endpoints that errored while something else was waiting on the event ring:
-// one bit per interrupt endpoint. the next poll recovers them. (satoru)
+// one bit per interrupt endpoint. the next poll recovers them.
 static uint8_t g_halt_mask[USB_MAX_CTL][USB_MAX_DEVICES];
 static uint8_t g_intr_errlog[USB_MAX_CTL][USB_MAX_DEVICES][USB_MAX_INTR_EPS];
 static uint8_t g_intr_resets[USB_MAX_CTL][USB_MAX_DEVICES][USB_MAX_INTR_EPS];
 
 // queue one Normal trb on an interrupt endpoint ring pointing at its report
-// buffer and ring the doorbell so the controller delivers the next report. (satoru)
+// buffer and ring the doorbell so the controller delivers the next report.
 void USB::ArmIntrEp(int idx, int epi) {
     USBDeviceRuntime& rt = runtime[idx];
     if (epi < 0 || epi >= rt.n_intr) return;
     UsbIntrEp& ep = rt.intr[epi];
-    if (!ep.used || !ep.ring || !ep.buf) return;
+    if (!ep.used || !ep.ring || !ep.buf) {
+        // log armed=0 a few times instead of leaving it silent.
+        static uint8_t s_skip_log = 0;
+        if (s_skip_log++ < 4)
+            usb_log("USB: slot %d ep %d arm skipped (used %d ring %d buf %d)\n", (int)rt.slot, (int)ep.ep_id,
+                    ep.used ? 1 : 0, ep.ring ? 1 : 0, ep.buf ? 1 : 0);
+        return;
+    }
 
     xHCI_TRB* t = &ep.ring[ep.idx];
     t->parameter = KernelPhysOf(ep.buf);
@@ -1364,6 +1812,46 @@ void USB::ArmIntrEp(int idx, int epi) {
     WriteDoorbell(rt.slot, ep.ep_id);
 }
 
+// interrupt-endpoint watchdog. an endpoint at armed=0, not in halt recovery,
+// has no transfer queued and stays silent. after ~200 ms unarmed, PollOne queues one
+// outside the drain. kurono.usbwd=0 turns it off; kurono.usbwdtest=1 forces armed=0 once.
+static bool g_wd_on = true;
+static bool g_wd_test = false;
+static bool g_wd_test_done = false;
+static uint64_t g_unarmed_since[USB_MAX_CTL][USB_MAX_DEVICES][USB_MAX_INTR_EPS];
+static uint8_t  g_wd_fired[USB_MAX_CTL][USB_MAX_DEVICES][USB_MAX_INTR_EPS];
+void USB::SetIntrWatchdog(bool on, bool test) { g_wd_on = on; g_wd_test = test; }
+
+void USB::IntrWatchdog(int ctl) {
+    if (!g_wd_on || ctl < 0 || ctl >= USB_MAX_CTL) return;
+    uint64_t now = Timer::GetRealMs64();
+    for (int idx = 0; idx < USB_MAX_DEVICES; idx++) {
+        USBDeviceRuntime& rt = runtime[idx];
+        if (!rt.in_use) continue;
+        for (int e = 0; e < rt.n_intr && e < USB_MAX_INTR_EPS; e++) {
+            UsbIntrEp& ep = rt.intr[e];
+            uint64_t& since = g_unarmed_since[ctl][idx][e];
+            if (!ep.used || (ep.role != USB_HID_KEYBOARD && ep.role != USB_HID_MOUSE && ep.role != USB_HID_CONTROLS)) { since = 0; continue; }
+            if (g_wd_test && !g_wd_test_done && ep.armed && ep.ring && ep.buf && now > 4000) {
+                g_wd_test_done = true;
+                ep.armed = false;   // the simulated lost re-arm
+                usb_log("USB: [usbwd] test: forced slot %d ep %d to armed=0\n", (int)rt.slot, (int)ep.ep_id);
+            }
+            if (ep.armed || (g_halt_mask[ctl][idx] & (1u << e))) { since = 0; continue; }
+            if (since == 0) { since = now ? now : 1; continue; }
+            if (now - since < 200) continue;
+            since = 0;
+            if (g_wd_fired[ctl][idx][e] < 8) {
+                g_wd_fired[ctl][idx][e]++;
+                usb_log("USB: [usbwd] slot %d ep %d (%s) unarmed for 200 ms, re-armed (done %d err %d)\n",
+                        (int)rt.slot, (int)ep.ep_id, ep.role == USB_HID_KEYBOARD ? "keyboard" : "mouse",
+                        (int)S->intr_done[idx], (int)S->intr_err[idx]);
+            }
+            ArmIntrEp(idx, e);
+        }
+    }
+}
+
 void USB::ArmAllInterrupts(int idx) {
     USBDeviceRuntime& rt = runtime[idx];
     for (int e = 0; e < rt.n_intr; e++) ArmIntrEp(idx, e);
@@ -1378,7 +1866,7 @@ int USB::FindIntrEp(int idx, uint8_t ep_id) {
 
 // finish one interrupt completion: dispatch the report (hid) or latch the port
 // change bitmap (hub), then re-arm the endpoint. errors halt the endpoint, so
-// they are recorded for the next poll to reset it. (satoru)
+// they are recorded for the next poll to reset it.
 void USB::HandleIntrCompletion(int idx, int epi, uint8_t cc, uint32_t residual) {
     USBDeviceRuntime& rt = runtime[idx];
     if (epi < 0 || epi >= rt.n_intr) return;
@@ -1405,39 +1893,43 @@ void USB::HandleIntrCompletion(int idx, int epi, uint8_t cc, uint32_t residual) 
     g_halt_mask[ctl][idx] |= (uint8_t)(1u << epi);
 }
 
-// bulk transport + mass-storage bot (satoru)
+// bulk transport + mass-storage bot
 
 // synchronous-transfer claim on the SHARED event ring: while a bulk/bot wait
 // is consuming events (shell / block-layer context), the ~1khz PollHID drain
 // (input kernel-process) must stay out or it would swallow the completion
 // event this wait is spinning for. cooperative kernel processes + a volatile
-// flag suffice; worst case PollHID skips a couple of passes. (satoru)
+// flag suffice; worst case PollHID skips a couple of passes.
 static volatile bool g_usb_sync_claim = false;
+// test hook: a foreign event completion feeds the next fake event into the ring
+static uint32_t g_bf_left;
+static uint64_t g_bf_trb;
 
-// scsi cbw/csw wire structs (bulk-only transport 1.0) (satoru)
+// scsi cbw/csw wire structs (bulk-only transport 1.0)
 struct __attribute__((packed)) UsbCbw {
-    uint32_t sig;        // "USBC" (satoru)
+    uint32_t sig;        // "USBC"
     uint32_t tag;
     uint32_t data_len;
-    uint8_t  flags;      // 0x80 = data-in (satoru)
+    uint8_t  flags;      // 0x80 = data-in
     uint8_t  lun;
     uint8_t  cb_len;
     uint8_t  cb[16];
 };
 struct __attribute__((packed)) UsbCsw {
-    uint32_t sig;        // "USBS" (satoru)
+    uint32_t sig;        // "USBS"
     uint32_t tag;
     uint32_t residue;
-    uint8_t  status;     // 0 pass, 1 fail, 2 phase error (satoru)
+    uint8_t  status;     // 0 pass, 1 fail, 2 phase error
 };
 
 // run ONE bulk transfer (a single normal trb through the bounce buffer) on
 // the device's bulk in or out ring, ring the doorbell, and wait for the
 // transfer event. len is capped to the bounce size; the bot layer chunks.
 // short packets are success on bulk-in (out_transferred reports the actual
-// count). mirrors the wait discipline of ControlTransferEP. (satoru)
+// count). mirrors the wait discipline of ControlTransferEP.
 bool USB::BulkTransferEP(int idx, bool dir_in, void* data, int len,
                          int* out_transferred) {
+    UsbIoGuard io;
     USBDeviceRuntime& rt = runtime[idx];
     if (out_transferred) *out_transferred = 0;
     if (!rt.bulk_bounce || len < 0 || len > USB_BULK_BOUNCE) return false;
@@ -1456,7 +1948,7 @@ bool USB::BulkTransferEP(int idx, bool dir_in, void* data, int len,
     xHCI_TRB* t = &ring[*pidx];
     const uint64_t my_trb = KernelPhysOf(t);
     t->parameter = KernelPhysOf(rt.bulk_bounce);
-    t->status = (uint32_t)len;                    // trb transfer length (satoru)
+    t->status = (uint32_t)len;                    // trb transfer length
     t->control = (TRB_TYPE(TRB_NORMAL) | TRB_IOC | TRB_ISP)
                | (*pcycle ? TRB_CYCLE : 0);
     (*pidx)++;
@@ -1468,17 +1960,47 @@ bool USB::BulkTransferEP(int idx, bool dir_in, void* data, int len,
         *pcycle = !*pcycle;
     }
 
-    bool was_claimed = g_usb_sync_claim;   // nested claims (cbw/data/csw) (satoru)
+    bool was_claimed = g_usb_sync_claim;   // nested claims (cbw/data/csw)
     g_usb_sync_claim = true;
     WriteDoorbell(rt.slot, dci);
 
     bool ok = false;
+    // a cheap stick stops answering for many seconds while it tidies its flash, most of all in
+    // a write: 30 s as linux gives a scsi command. a device being set up keeps the short one.
+    // after one full wait for nothing the next ones are short: the stick is gone, not slow.
+    static uint8_t s_silent[USB_MAX_CTL][USB_MAX_DEVICES];
+    uint8_t& silent = s_silent[(int)(S - g_xs)][idx];
+    const uint64_t limit_ms = rt.msd_ready && !silent ? 30000 : 5000;
+    uint64_t told = 0;
     uint8_t last_cc = 0xFF;
-    for (int tries = 0; tries < 16; tries++) {
+    // other devices' reports and unrelated events are dispatched and do not
+    // use up this transfer's wait: the total wait is bounded in wall time.
+    uint64_t wait_t0 = Timer::GetRealMs64();
+    uint64_t last_waited = 0;
+    uint32_t stalled = 0;
+    for (;;) {
+        uint64_t waited = Timer::GetRealMs64() - wait_t0;
+        if (waited >= limit_ms) break;
+        if (waited == last_waited) {
+            if (++stalled >= 6000000u) break;   // dead clock backstop
+        } else {
+            last_waited = waited;
+            stalled = 0;
+        }
         xHCI_TRB ev = {};
-        if (!PollEventRing(&ev, 5000)) break;
+        // PollEventRing also ends after a number of turns, 0.8 s for "5 s" on a fast cpu: a stick
+        // that paused for a second was given up. asked again until the real limit is over.
+        uint64_t left = limit_ms - waited;
+        // the cpu stands here until the stick answers. say so once a second, or the hypervisor and
+        // the freeze recorder take a slow stick for a dead kurono and stop the machine.
+        if (waited >= told + 1000) {
+            told = waited;
+            __atomic_store_n(&g_stick_wait_ms, Timer::GetRealMs64(), __ATOMIC_RELEASE);
+            Hyper::Busy(5);
+        }
+        if (!PollEventRing(&ev, (int)(left > 200 ? 200 : left))) continue;
         uint8_t type = (ev.control >> 10) & 0x3F;
-        if (type != TRB_TRANSFER_EVT) {           // port/cmd noise: keep waiting (satoru)
+        if (type != TRB_TRANSFER_EVT) {           // port/cmd noise: keep waiting
             if (type == TRB_PORT_STATUS) NotePortStatus(ev);
             continue;
         }
@@ -1487,14 +2009,25 @@ bool USB::BulkTransferEP(int idx, bool dir_in, void* data, int len,
         if (ev_slot != rt.slot) {
             // another device's report: dispatch + re-arm it. dropping it here
             // left that endpoint armed with nothing queued, so a mouse moved
-            // during a slow disk init stayed silent for the whole boot. (satoru)
+            // during a slow disk init stayed silent for the whole boot.
             ForeignEvent(ev);
+            if (g_bf_left > 0) {
+                g_bf_left--;
+                xHCI_TRB* slot = &S->x_event_ring[S->x_event_ring_idx];
+                bool done_ev = (g_bf_left == 0);
+                slot->parameter = done_ev ? g_bf_trb : 0;
+                slot->status = (uint32_t)(TRB_CC_SUCCESS << 24);
+                __asm__ __volatile__("" ::: "memory");
+                uint32_t ctl = TRB_TYPE(TRB_TRANSFER_EVT) |
+                               (done_ev ? ((1u << 24) | (3u << 16)) : ((2u << 24) | (1u << 16)));
+                slot->control = ctl | (S->x_event_ccs ? TRB_CYCLE : 0);
+            }
             continue;
         }
         int iep = FindIntrEp(idx, ev_ep);
         if (iep >= 0) {
             // a hid/hub report completed while we owned the ring: dispatch +
-            // re-arm so input is not lost during long disk i/o. (satoru)
+            // re-arm so input is not lost during long disk i/o.
             HandleIntrCompletion(idx, iep, (uint8_t)((ev.status >> 24) & 0xFF),
                                  ev.status & 0x00FFFFFF);
             continue;
@@ -1502,7 +2035,7 @@ bool USB::BulkTransferEP(int idx, bool dir_in, void* data, int len,
         if (ev_ep != dci) continue;
         if ((ev.parameter & ~0xFULL) != (my_trb & ~0xFULL)) {
             // a completion from a transfer that a recovery just cancelled;
-            // taking it as ours would pair the wrong data with this trb. (satoru)
+            // taking it as ours would pair the wrong data with this trb.
             continue;
         }
         uint8_t cc = (ev.status >> 24) & 0xFF;
@@ -1517,6 +2050,12 @@ bool USB::BulkTransferEP(int idx, bool dir_in, void* data, int len,
         break;
     }
     g_usb_sync_claim = was_claimed;
+    silent = !ok && last_cc == 0xFF;
+    if (told) {
+        __atomic_store_n(&g_stick_wait_ms, Timer::GetRealMs64(), __ATOMIC_RELEASE);
+        usb_log("USB: slot %d was silent for %d ms%s\n", (int)rt.slot, (int)(Timer::GetRealMs64() - wait_t0),
+                ok ? ", goes on" : "");
+    }
 
     if (!ok) {
         usb_log("USB: slot %d bulk %s len %d failed (cc %d)\n", (int)rt.slot,
@@ -1526,7 +2065,7 @@ bool USB::BulkTransferEP(int idx, bool dir_in, void* data, int len,
     if (ok && dir_in && data) {
         uint8_t* d = (uint8_t*)data;
         int got = out_transferred ? *out_transferred : len;
-        if (got > len) got = len;   // never write past the caller's buffer (satoru)
+        if (got > len) got = len;   // never write past the caller's buffer
         for (int i = 0; i < got; i++) d[i] = rt.bulk_bounce[i];
     }
     return ok;
@@ -1534,19 +2073,19 @@ bool USB::BulkTransferEP(int idx, bool dir_in, void* data, int len,
 
 // bulk-only mass storage reset (class request 0xff) plus the clear-halt and
 // endpoint reset that linux does after it, so one stalled command cannot
-// wedge the pipe for the rest of the boot. (satoru)
+// wedge the pipe for the rest of the boot.
 bool USB::MsdRecover(int idx) {
     USBDeviceRuntime& rt = runtime[idx];
     if (!rt.is_msd || !rt.bulk_in_ring || !rt.bulk_out_ring) return false;
 
     // the class reset readies the device for the next cbw; its status stage
-    // is nacked until the reset is complete, so no extra wait is needed. (satoru)
+    // is nacked until the reset is complete, so no extra wait is needed.
     bool reset_ok = ControlTransferEP(idx, 0x21, USB_MSC_REQ_RESET, 0,
                                       rt.msd_iface, 0, nullptr);
     usb_delay_ms(50);
 
     // clear the device side halt on both pipes (harmless when not halted),
-    // then reset the controller endpoint state and its dequeue pointer. (satoru)
+    // then reset the controller endpoint state and its dequeue pointer.
     ControlTransferEP(idx, 0x02, USB_REQ_CLEAR_FEATURE, 0, rt.bulk_in_ep, 0, nullptr);
     ControlTransferEP(idx, 0x02, USB_REQ_CLEAR_FEATURE, 0, rt.bulk_out_ep, 0, nullptr);
     RecoverEp(idx, rt.bulk_in_dci, rt.bulk_in_ring, rt.bulk_in_idx, rt.bulk_in_cycle);
@@ -1559,9 +2098,10 @@ bool USB::MsdRecover(int idx) {
 
 // one full bot round: cbw out, optional data stage, csw in + validation.
 // a transport or phase error resets the pipe and retries the command; linux
-// does the same from its scsi error handler. (satoru)
+// does the same from its scsi error handler.
 bool USB::MsdCommand(int idx, const uint8_t* cb, int cb_len, bool dir_in,
                      void* data, uint32_t data_len, uint32_t* out_residue) {
+    UsbIoGuard io;
     USBDeviceRuntime& rt = runtime[idx];
     if (!rt.is_msd || !cb || cb_len < 1 || cb_len > 16) return false;
     if (data_len > USB_BULK_BOUNCE) return false;
@@ -1591,14 +2131,14 @@ bool USB::MsdCommand(int idx, const uint8_t* cb, int cb_len, bool dir_in,
 
         if (phase_ok && data_len > 0) {
             // data stage is at most one bounce chunk; callers chunk above. a
-            // short bulk-in is fine (csw reports the residue). (satoru)
+            // short bulk-in is fine (csw reports the residue).
             if (!BulkTransferEP(idx, dir_in, data, (int)data_len, &got)) {
                 phase_ok = false;
             } else if (dir_in && data_len > (uint32_t)sizeof(UsbCsw) &&
                        got == (int)sizeof(UsbCsw) && data &&
                        ((const UsbCsw*)data)->sig == USB_CSW_SIG) {
                 // some devices skip a data phase and put the csw where the
-                // data belonged; linux checks for this exact case. (satoru)
+                // data belonged; linux checks for this exact case.
                 csw = *(const UsbCsw*)data;
                 have_csw = true;
             }
@@ -1606,7 +2146,7 @@ bool USB::MsdCommand(int idx, const uint8_t* cb, int cb_len, bool dir_in,
 
         if (phase_ok && !have_csw) {
             // a device that appends a zero length packet shows up as a zero
-            // byte csw read; retry the read like linux does. (satoru)
+            // byte csw read; retry the read like linux does.
             for (int t = 0; t < 3 && !have_csw; t++) {
                 if (!BulkTransferEP(idx, true, &csw, (int)sizeof(csw), &got)) {
                     phase_ok = false;
@@ -1619,7 +2159,7 @@ bool USB::MsdCommand(int idx, const uint8_t* cb, int cb_len, bool dir_in,
 
         if (phase_ok && have_csw) {
             // some bridges report a csw signature that is not the spec one;
-            // linux learns the first signature and checks consistency after. (satoru)
+            // linux learns the first signature and checks consistency after.
             if (!rt.msd_csw_sig_ok) {
                 rt.msd_csw_sig = csw.sig;
                 rt.msd_csw_sig_ok = true;
@@ -1638,7 +2178,7 @@ bool USB::MsdCommand(int idx, const uint8_t* cb, int cb_len, bool dir_in,
             } else {
                 if (out_residue) *out_residue = csw.residue;
                 if (csw.status == 0) return true;
-                if (csw.status != 2) return false;   // command failed, pipe is fine (satoru)
+                if (csw.status != 2) return false;   // command failed, pipe is fine
             }
         }
 
@@ -1647,7 +2187,7 @@ bool USB::MsdCommand(int idx, const uint8_t* cb, int cb_len, bool dir_in,
     return false;
 }
 
-// request sense (0x03): key/asc/ascq from the fixed format response. (satoru)
+// request sense (0x03): key/asc/ascq from the fixed format response.
 bool USB::MsdRequestSense(int idx, uint8_t* key, uint8_t* asc, uint8_t* ascq) {
     uint8_t sense[18];
     usb_memset(sense, 0, sizeof(sense));
@@ -1662,7 +2202,7 @@ bool USB::MsdRequestSense(int idx, uint8_t* key, uint8_t* asc, uint8_t* ascq) {
 }
 
 // read capacity(10); when it fails or reports the 10-byte "too big" sentinel,
-// ask with read capacity(16) so a > 2 tib disk still gets the right size. (satoru)
+// ask with read capacity(16) so a > 2 tib disk still gets the right size.
 bool USB::MsdReadCapacity(int idx) {
     USBDeviceRuntime& rt = runtime[idx];
     uint64_t last_lba = 0;
@@ -1706,7 +2246,7 @@ bool USB::MsdReadCapacity(int idx) {
     return true;
 }
 
-// byte-granular read through the bot block layer, one block bounce at a time. (satoru)
+// byte-granular read through the bot block layer, one block bounce at a time.
 bool USB::MsdReadBytes(int idx, uint64_t off, uint32_t len, void* buf) {
     USBDeviceRuntime& rt = runtime[idx];
     if (!MsdIsReady(idx) || !buf || len == 0 || rt.msd_block_size == 0) return false;
@@ -1727,7 +2267,7 @@ bool USB::MsdReadBytes(int idx, uint64_t off, uint32_t len, void* buf) {
 }
 
 // read the gpt entry table into ascii names/ranges. returns the count, or -1
-// when there is no readable gpt. (satoru)
+// when there is no readable gpt.
 int USB::MsdGptScan(int idx, UsbMsdPart* out, int max) {
     USBDeviceRuntime& rt = runtime[idx];
     uint32_t bs = rt.msd_block_size ? rt.msd_block_size : 512;
@@ -1790,10 +2330,32 @@ int USB::MsdGptScan(int idx, UsbMsdPart* out, int max) {
 }
 
 // the usb write guard window, in the owning disk's own lba space. only one
-// usb disk can be the kurono disk, exactly like the nvme window. (satoru)
+// usb disk can be the kurono disk, exactly like the nvme window.
+// the other systems' partitions per usb disk (MsdWrite, foreign_parts.h)
+static ForeignParts::Table g_usb_ft[USB_MAX_CTL * USB_MAX_DEVICES];
+// ctx is the gid: the read runs on that device's own controller, whatever S
+// another path left behind
+bool USB::MsdFtRead(void* ctx, uint64_t lba, uint32_t count, void* buf) {
+    int g = (int)(intptr_t)ctx;
+    int ctl = g / USB_MAX_DEVICES, i = g % USB_MAX_DEVICES;
+    if (ctl < 0 || ctl >= g_nctl) return false;
+    XhciState* sv = S;
+    S = &g_xs[ctl];
+    bool ok = MsdRead(i, lba, count, buf);
+    S = sv;
+    return ok;
+}
 static int      g_usb_win_gid = -1;
 static uint64_t g_usb_win_lo  = 0;
 static uint64_t g_usb_win_end = 0;
+// live usb stick: only this partition of this disk is ever written
+static int      g_usb_live_gid = -1;
+static uint64_t g_usb_live_lo  = 0;
+static uint64_t g_usb_live_end = 0;
+void USB::SetLiveWindow(int gid, uint64_t lo, uint64_t end) {
+    g_usb_live_gid = gid; g_usb_live_lo = lo; g_usb_live_end = end;
+}
+void USB::ClearLiveWindow() { g_usb_live_gid = -1; g_usb_live_lo = g_usb_live_end = 0; }
 
 static inline uint16_t msd_rd16(const uint8_t* p) { return (uint16_t)(p[0] | (p[1] << 8)); }
 static inline uint32_t msd_rd32(const uint8_t* p) {
@@ -1803,7 +2365,7 @@ static inline uint32_t msd_rd32(const uint8_t* p) {
 
 // find the single partition named KURONO (or a fat32 volume labelled KURONO)
 // on this usb disk and allow writes only inside it. no match, or more than
-// one, leaves the whole disk read-only. mirrors DiskLog::FindKuronoWindow. (satoru)
+// one, leaves the whole disk read-only. mirrors DiskLog::FindKuronoWindow.
 bool USB::MsdFindKuronoWindow(int idx) {
     USBDeviceRuntime& rt = runtime[idx];
     int gid = (int)(S - g_xs) * USB_MAX_DEVICES + idx;
@@ -1830,7 +2392,7 @@ bool USB::MsdFindKuronoWindow(int idx) {
         if (!match) {
             // a fat32 volume labelled KURONO counts too, like the nvme path.
             // windows only stores the real label in the root dir, so check
-            // both the boot sector and the first root cluster. (satoru)
+            // both the boot sector and the first root cluster.
             uint8_t bs[90];
             usb_memset(bs, 0, sizeof(bs));
             if (!MsdReadBytes(idx, parts[i].start_lba * (uint64_t)rt.msd_block_size,
@@ -1891,6 +2453,13 @@ bool USB::MsdFindKuronoWindow(int idx) {
     return true;
 }
 
+bool USB::MsdKuronoWindow(int gid, uint64_t* lo, uint64_t* end) {
+    if (gid < 0 || gid != g_usb_win_gid || g_usb_win_end <= g_usb_win_lo) return false;
+    *lo = g_usb_win_lo;
+    *end = g_usb_win_end;
+    return true;
+}
+
 void USB::MsdRegisterBlockDev(int idx) {
     USBDeviceRuntime& rt = runtime[idx];
     if (!rt.msd_ready || rt.bd_name[0]) return;
@@ -1930,24 +2499,51 @@ void USB::MsdRegisterBlockDev(int idx) {
     bd.read = [](void* ctx, uint64_t lba, uint32_t count, void* buf) -> bool {
         int g = (int)(intptr_t)ctx;
         int ctl = g / USB_MAX_DEVICES, i = g % USB_MAX_DEVICES;
-        if (ctl < 0 || ctl >= g_nctl) return false;
-        XhciState* sv = S;
-        S = &g_xs[ctl];
-        bool ok = MsdRead(i, lba, count, buf);
-        S = sv;
-        return ok;
+        if (ctl < 0 || ctl >= g_nctl) { usb_log("USB: bd read bad ctl g=%d nctl=%d\n", g, g_nctl); return false; }
+        uint8_t* dst = (uint8_t*)buf;
+        while (count > 0) {
+            UsbIoGuard io;
+            XhciState* sv = S;
+            S = &g_xs[ctl];
+            if (!MsdIsReady(i)) { usb_log("USB: bd read not ready g=%d i=%d inuse=%d ismsd=%d ready=%d\n", g, i, runtime[i].in_use, runtime[i].is_msd, runtime[i].msd_ready); S = sv; return false; }
+            uint32_t bs = runtime[i].msd_block_size;
+            uint32_t max_blocks = bs ? USB_BULK_BOUNCE / bs : 0;
+            if (!max_blocks) { S = sv; return false; }
+            uint32_t n = count > max_blocks ? max_blocks : count;
+            bool ok = MsdRead(i, lba, n, dst);
+            S = sv;
+            if (!ok) return false;
+            dst += (size_t)n * bs;
+            lba += n;
+            count -= n;
+        }
+        return true;
     };
     bd.write = [](void* ctx, uint64_t lba, uint32_t count, const void* buf) -> bool {
         int g = (int)(intptr_t)ctx;
         int ctl = g / USB_MAX_DEVICES, i = g % USB_MAX_DEVICES;
         if (ctl < 0 || ctl >= g_nctl) return false;
-        XhciState* sv = S;
-        S = &g_xs[ctl];
-        bool ok = MsdWrite(i, lba, count, buf);
-        S = sv;
-        return ok;
+        const uint8_t* src = (const uint8_t*)buf;
+        while (count > 0) {
+            UsbIoGuard io;
+            XhciState* sv = S;
+            S = &g_xs[ctl];
+            if (!MsdIsReady(i)) { S = sv; return false; }
+            uint32_t bs = runtime[i].msd_block_size;
+            uint32_t max_blocks = bs ? USB_BULK_BOUNCE / bs : 0;
+            if (!max_blocks) { S = sv; return false; }
+            uint32_t n = count > max_blocks ? max_blocks : count;
+            bool ok = MsdWrite(i, lba, n, src);
+            S = sv;
+            if (!ok) return false;
+            src += (size_t)n * bs;
+            lba += n;
+            count -= n;
+        }
+        return true;
     };
     bd.flush = [](void* ctx) -> bool {
+        UsbIoGuard io;
         int g = (int)(intptr_t)ctx;
         int ctl = g / USB_MAX_DEVICES, i = g % USB_MAX_DEVICES;
         if (ctl < 0 || ctl >= g_nctl) return false;
@@ -1955,7 +2551,7 @@ void USB::MsdRegisterBlockDev(int idx) {
         S = &g_xs[ctl];
         bool ok = false;
         if (MsdIsReady(i)) {
-            uint8_t cb[10] = { 0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0 };   // synchronize cache(10) (satoru)
+            uint8_t cb[10] = { 0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0 };   // synchronize cache(10)
             ok = MsdCommand(i, cb, 10, false, nullptr, 0, nullptr);
         }
         S = sv;
@@ -1965,6 +2561,20 @@ void USB::MsdRegisterBlockDev(int idx) {
         for (int i = 0; i < (int)sizeof(rt.bd_name) - 1 && name[i]; i++) rt.bd_name[i] = name[i];
         rt.bd_name[sizeof(rt.bd_name) - 1] = 0;
     }
+}
+
+void USB::ReRegisterBlockDevs() {
+    XhciState* sv = S;
+    int n = g_nctl;
+    for (int c = 0; c < n; c++) {
+        S = &g_xs[c];
+        for (int i = 0; i < USB_MAX_DEVICES; i++) {
+            if (!runtime[i].in_use || !runtime[i].is_msd || !runtime[i].msd_ready) continue;
+            runtime[i].bd_name[0] = 0;
+            MsdRegisterBlockDev(i);
+        }
+    }
+    S = sv;
 }
 
 void USB::MsdUnregisterBlockDev(int idx) {
@@ -1984,7 +2594,7 @@ void USB::MsdUnregisterBlockDev(int idx) {
 // usb-storage + sd: get max lun, bulk-only reset, inquiry, then ready polling
 // with request-sense and start-unit, then read capacity. the jms583 and other
 // bridges report unit attention / not-ready for a while after power-on, so a
-// fixed handful of retries without a real delay loses the disk. (satoru)
+// fixed handful of retries without a real delay loses the disk.
 bool USB::MsdInit(int idx) {
     USBDeviceRuntime& rt = runtime[idx];
     USBDeviceInfo&    dev = devices[idx];
@@ -1992,7 +2602,7 @@ bool USB::MsdInit(int idx) {
     rt.msd_csw_sig_ok = false;
 
     // get max lun (class interface request, one byte). a stall only means the
-    // device wants lun 0, which is also the bot default. (satoru)
+    // device wants lun 0, which is also the bot default.
     uint8_t lun = 0;
     if (ControlTransferEP(idx, 0xA1, USB_MSC_REQ_GETLUN, 0, rt.msd_iface, 1, &lun) &&
         lun < 16) {
@@ -2004,14 +2614,14 @@ bool USB::MsdInit(int idx) {
     }
 
     // put the bridge in a known state; a warm reboot from another os can
-    // leave it on the uas alt or mid-command. (satoru)
+    // leave it on the uas alt or mid-command.
     if (ControlTransferEP(idx, 0x21, USB_MSC_REQ_RESET, 0, rt.msd_iface, 0, nullptr))
         usb_log("USB: slot %d msd bulk-only reset ok\n", (int)rt.slot);
     else
         usb_log("USB: slot %d msd bulk-only reset stalled\n", (int)rt.slot);
     usb_delay_ms(50);
 
-    // inquiry: 36 bytes of standard data, retried on a transient sense (satoru)
+    // inquiry: 36 bytes of standard data, retried on a transient sense
     uint8_t inq[36];
     bool inq_ok = false;
     for (int attempt = 0; attempt < 4 && !inq_ok; attempt++) {
@@ -2028,7 +2638,7 @@ bool USB::MsdInit(int idx) {
         usb_log("USB: slot %d msd inquiry failed\n", (int)rt.slot);
         return false;
     }
-    // vendor(8)+product(16) ascii at offsets 8 and 16 (satoru)
+    // vendor(8)+product(16) ascii at offsets 8 and 16
     int j = 0;
     for (int i = 8; i < 16 && inq[i] >= 0x20 && inq[i] < 0x7F; i++)
         dev.manufacturer[j++] = (char)inq[i];
@@ -2042,12 +2652,12 @@ bool USB::MsdInit(int idx) {
 
     // test unit ready: unit attention (after reset/power-on) and not-ready
     // (the bridge still bringing the nvme namespace up) are transient, so
-    // retry with a real delay and send start unit once, as sd.c does. (satoru)
+    // retry with a real delay and send start unit once, as sd.c does.
     bool ready = false;
     bool start_sent = false;
     int attempts = 0;
     uint8_t last_key = 0xFF, last_asc = 0, last_ascq = 0;
-    uint64_t t0 = Scheduler::NowMs();
+    uint64_t t0 = Timer::GetRealMs64();
     while (attempts < 40) {
         attempts++;
         uint8_t cb_tur[6] = { 0x00, 0, 0, 0, 0, 0 };
@@ -2055,7 +2665,7 @@ bool USB::MsdInit(int idx) {
 
         uint8_t key = 0, asc = 0, ascq = 0;
         if (!MsdRequestSense(idx, &key, &asc, &ascq)) {
-            if (Scheduler::NowMs() - t0 > 15000) break;
+            if (Timer::GetRealMs64() - t0 > 15000) break;
             usb_delay_ms(250);
             continue;
         }
@@ -2064,15 +2674,15 @@ bool USB::MsdInit(int idx) {
                     (int)rt.slot, (int)key, (int)asc, (int)ascq, attempts);
             last_key = key; last_asc = asc; last_ascq = ascq;
         }
-        // anything other than unit attention / not ready is fatal (satoru)
+        // anything other than unit attention / not ready is fatal
         if (key != 2 && key != 6) break;
         if (key == 2 && !start_sent) {
-            uint8_t cb_ss[6] = { 0x1B, 0, 0, 0, 1, 0 };   // start stop unit, start=1 (satoru)
+            uint8_t cb_ss[6] = { 0x1B, 0, 0, 0, 1, 0 };   // start stop unit, start=1
             MsdCommand(idx, cb_ss, 6, false, nullptr, 0, nullptr);
             start_sent = true;
             usb_log("USB: slot %d msd start unit sent\n", (int)rt.slot);
         }
-        if (Scheduler::NowMs() - t0 > 15000) break;
+        if (Timer::GetRealMs64() - t0 > 15000) break;
         usb_delay_ms(attempts < 2 ? 250 : 1000);
     }
     if (!ready) {
@@ -2081,7 +2691,12 @@ bool USB::MsdInit(int idx) {
     }
 
     if (!MsdReadCapacity(idx)) return false;
+    int ft_gid = (int)(S - g_xs) * USB_MAX_DEVICES + idx;
+    if (ft_gid >= 0 && ft_gid < USB_MAX_CTL * USB_MAX_DEVICES) ForeignParts::Reset(&g_usb_ft[ft_gid]);   // a new medium
     rt.msd_ready = true;
+    // the other systems' partitions on this medium, before anything can write it
+    if (ft_gid >= 0 && ft_gid < USB_MAX_CTL * USB_MAX_DEVICES)
+        ForeignParts::Scan(&g_usb_ft[ft_gid], MsdFtRead, (void*)(intptr_t)ft_gid, rt.msd_block_size, rt.msd_blocks, 0, 0, "usb");
     usb_log("USB: slot %d msd capacity blocks=%d bs=%d\n", (int)rt.slot,
             (int)rt.msd_blocks, (int)rt.msd_block_size);
 
@@ -2116,7 +2731,7 @@ bool USB::MsdRead(int device, uint64_t lba, uint32_t count, void* buf) {
     if (!MsdIsReady(device) || !buf || count == 0) return false;
     USBDeviceRuntime& rt = runtime[device];
     if (lba + count > rt.msd_blocks) return false;
-    if (lba + count > 0xFFFFFFFFull) return false;   // read(10) is 32-bit (satoru)
+    if (lba + count > 0xFFFFFFFFull) return false;   // read(10) is 32-bit
     uint32_t max_blocks = USB_BULK_BOUNCE / rt.msd_block_size;
     if (max_blocks == 0) return false;
     uint8_t* dst = (uint8_t*)buf;
@@ -2136,16 +2751,73 @@ bool USB::MsdRead(int device, uint64_t lba, uint32_t count, void* buf) {
     return true;
 }
 
+// the other systems' partitions on each usb disk, scanned at its first write and
+// never written, guard on or off (drivers/foreign_parts.h). indexed by gid;
+// MsdInit resets the slot's table for a new medium.
+
+// the shared ESP an install wrote on this disk (installer_disk.cpp): that one range
+// and nothing else, the same narrow lift nvme and sata have. end <= lo clears.
+static int      g_usb_esp_gid = -1;
+static uint64_t g_usb_esp_lo = 0, g_usb_esp_end = 0;
+void USB::SetEspWindow(int gid, uint64_t lo, uint64_t end) {
+    g_usb_esp_end = 0;
+    if (end <= lo || gid < 0) { g_usb_esp_gid = -1; return; }
+    g_usb_esp_gid = gid;
+    g_usb_esp_lo = lo;
+    g_usb_esp_end = end;
+}
+static bool usb_esp_allows(int gid, uint64_t lba, uint64_t count) {
+    uint64_t e = lba + count;
+    return g_usb_esp_end && g_usb_esp_gid == gid && e >= lba && lba >= g_usb_esp_lo && e <= g_usb_esp_end;
+}
+
+void USB::RescanForeign(int gid) {
+    if (gid < 0 || gid >= USB_MAX_CTL * USB_MAX_DEVICES) return;
+    XhciState* sv = S;
+    S = &g_xs[gid / USB_MAX_DEVICES];
+    int idx = gid % USB_MAX_DEVICES;
+    USBDeviceRuntime& rt = runtime[idx];
+    if (!rt.msd_ready) { S = sv; return; }
+    ForeignParts::Reset(&g_usb_ft[gid]);
+    ForeignParts::Scan(&g_usb_ft[gid], MsdFtRead, (void*)(intptr_t)gid, rt.msd_block_size, rt.msd_blocks, 0, 0, "usb");
+    S = sv;
+}
+
 bool USB::MsdWrite(int device, uint64_t lba, uint32_t count, const void* buf) {
+    if (HotHold::RefuseOther("usb")) return false;
     if (!MsdIsReady(device) || !buf || count == 0) return false;
-    // the bare-metal write guard allows exactly one usb partition: the one
-    // named (or labelled) KURONO on the disk that carries it. on the owner's
-    // laptop every other usb partition holds macOS and their data. (satoru)
-    if (NVMe::WriteGuardOn()) {
+    if (g_usb_live_gid >= 0) {
+        int lg = (int)(S - g_xs) * USB_MAX_DEVICES + device;
+        if (lg != g_usb_live_gid || lba < g_usb_live_lo || lba + count < lba || lba + count > g_usb_live_end) {
+            static int s_live_logged = 0;
+            if (s_live_logged++ < 8) {
+                SerialLogger::Log("[diskguard] REFUSED usb write outside the live stick lba=");
+                SerialLogger::LogHex64(lba); SerialLogger::Log(" count="); SerialLogger::LogDec((int)count);
+                SerialLogger::Log("\r\n");
+            }
+            return false;
+        }
+    }
+    const bool esp = usb_esp_allows((int)(S - g_xs) * USB_MAX_DEVICES + device, lba, count);
+    {
+        int gid = (int)(S - g_xs) * USB_MAX_DEVICES + device;
+        if (gid < 0 || gid >= USB_MAX_CTL * USB_MAX_DEVICES) return false;
+        USBDeviceRuntime& frt = runtime[device];
+        // the backup target is not another system's partition for the length of the job
+        if (!esp && !ForeignParts::GptLiftAllows(2, gid, lba, count) &&
+            !NVMe::BackupWindowAllows(2, gid, lba, count) &&
+            ForeignParts::Refuse(&g_usb_ft[gid], lba, count, MsdFtRead, (void*)(intptr_t)gid,
+                                 frt.msd_block_size, frt.msd_blocks, "usb")) return false;
+    }
+    // with the write guard on, exactly one usb partition may be written: the one named (or
+    // labelled) KURONO, on the disk that carries it. other usb partitions can hold other
+    // systems and their data.
+    if (NVMe::WriteGuardOn() && !esp) {
         int gid = (int)(S - g_xs) * USB_MAX_DEVICES + device;
         bool inside = g_usb_win_end != 0 && g_usb_win_gid == gid &&
                       lba >= g_usb_win_lo && lba + count <= g_usb_win_end &&
                       lba + count > lba;
+        if (!inside && NVMe::BackupWindowAllows(2, gid, lba, count)) inside = true;   // the backup target
         if (!inside) {
             static int s_logged = 0;
             if (s_logged < 8) {
@@ -2161,7 +2833,7 @@ bool USB::MsdWrite(int device, uint64_t lba, uint32_t count, const void* buf) {
     }
     USBDeviceRuntime& rt = runtime[device];
     if (lba + count > rt.msd_blocks) return false;
-    if (lba + count > 0xFFFFFFFFull) return false;   // write(10) is 32-bit (satoru)
+    if (lba + count > 0xFFFFFFFFull) return false;   // write(10) is 32-bit
     uint32_t max_blocks = USB_BULK_BOUNCE / rt.msd_block_size;
     if (max_blocks == 0) return false;
     const uint8_t* src = (const uint8_t*)buf;
@@ -2184,7 +2856,7 @@ bool USB::MsdWrite(int device, uint64_t lba, uint32_t count, const void* buf) {
 
 // mass-storage end to end self test (kurono.usbmsdtest=1): gpt scan, a read
 // from both partitions, and the write guard inside/outside the KURONO window.
-// the writes put the sector back exactly as it was read. (satoru)
+// the writes put the sector back exactly as it was read.
 bool USB::MsdSelfTest() {
     int fails = 0;
     auto check = [&](const char* what, bool ok) {
@@ -2253,10 +2925,10 @@ bool USB::MsdSelfTest() {
     usb_log("[usbmsdtest] %s (%d failures)\n", fails ? "FAILED" : "PASSED", fails);
     return fails == 0;
 }
-// end bulk transport + bot (satoru)
+// end of bulk transport and bot.
 
 // extract up to 32 bits from a hid report at a bit offset (hid packs fields
-// lsb first). bytes past the received report read as zero. (satoru)
+// lsb first). bytes past the received report read as zero.
 static uint32_t hid_bits(const uint8_t* d, int dlen, uint32_t off, uint32_t n) {
     uint64_t v = 0;
     for (uint32_t i = 0; i < n && i < 32; i++) {
@@ -2276,7 +2948,7 @@ static int32_t hid_svalue(const uint8_t* d, int dlen, const UsbHidField& f) {
 // parse a hid report descriptor into the report layouts we can decode. this is
 // a focused parser, not a full hid stack: it records x/y/wheel, buttons,
 // keyboard modifiers and the key array, per report id. it is what makes
-// report-protocol keyboards and high-dpi gaming mice work. (satoru)
+// report-protocol keyboards and high-dpi gaming mice work.
 bool USB::ParseHidLayout(const uint8_t* rpt, int len, UsbHidLayout* out, int* out_n) {
     if (out_n) *out_n = 0;
     if (!rpt || len <= 0 || !out || !out_n) return false;
@@ -2297,16 +2969,20 @@ bool USB::ParseHidLayout(const uint8_t* rpt, int len, UsbHidLayout* out, int* ou
     usb_memset(&g, 0, sizeof(g));
     Glob gstack[4];
     int sp = 0;
-    Acc acc[4];
+    // a laptop keyboard describes its lighting under four report ids before the keys: only a
+    // report that has input fields or lights takes a place now.
+    constexpr int ACCS = 8;
+    static Acc acc[ACCS];
     usb_memset(acc, 0, sizeof(acc));
+    uint8_t coll_kind = 0;
     uint32_t local[32];
     int nlocal = 0;
     bool have_umin = false;
     uint32_t umin = 0, umax = 0;
 
     auto acc_for = [&](uint8_t id) -> Acc* {
-        for (int a = 0; a < 4; a++) if (acc[a].used && acc[a].id == id) return &acc[a];
-        for (int a = 0; a < 4; a++) if (!acc[a].used) {
+        for (int a = 0; a < ACCS; a++) if (acc[a].used && acc[a].id == id) return &acc[a];
+        for (int a = 0; a < ACCS; a++) if (!acc[a].used) {
             acc[a].used = true; acc[a].id = id;
             acc[a].lay.used = true; acc[a].lay.id = id;
             return &acc[a];
@@ -2329,7 +3005,7 @@ bool USB::ParseHidLayout(const uint8_t* rpt, int len, UsbHidLayout* out, int* ou
     int i = 0;
     while (i < len) {
         uint8_t item = rpt[i++];
-        if (item == 0xFE) {                 // long item: skip per its size byte (satoru)
+        if (item == 0xFE) {                 // long item: skip per its size byte
             if (i >= len) break;
             uint8_t sz = rpt[i];
             i += 2 + sz;
@@ -2342,18 +3018,18 @@ bool USB::ParseHidLayout(const uint8_t* rpt, int len, UsbHidLayout* out, int* ou
         uint32_t data = 0;
         for (uint8_t b = 0; b < bytes && i < len; b++) data |= ((uint32_t)rpt[i++]) << (8 * b);
 
-        if (type == 1) {                                   // global (satoru)
+        if (type == 1) {                                   // global
             if (tag == 0x0) g.page = data & 0xFFFFu;       // Global: Usage Page
             else if (tag == 0x1) g.lmin = (bytes == 4) ? (int32_t)data :
                                   (bytes == 2) ? (int16_t)(data & 0xFFFF) : (int8_t)(data & 0xFF);
             else if (tag == 0x2) g.lmax = (bytes == 4) ? (int32_t)data :
                                   (bytes == 2) ? (int16_t)(data & 0xFFFF) : (int8_t)(data & 0xFF);
             else if (tag == 0x7) g.rsize = data;
-            else if (tag == 0x8) g.rid = (uint8_t)data;    // report id (satoru)
+            else if (tag == 0x8) g.rid = (uint8_t)data;    // report id
             else if (tag == 0x9) g.rcount = data;
-            else if (tag == 0xA && sp < 4) gstack[sp++] = g;   // push (satoru)
-            else if (tag == 0xB && sp > 0) g = gstack[--sp];   // pop (satoru)
-        } else if (type == 2) {                            // local (satoru)
+            else if (tag == 0xA && sp < 4) gstack[sp++] = g;   // push
+            else if (tag == 0xB && sp > 0) g = gstack[--sp];   // pop
+        } else if (type == 2) {                            // local
             if (tag == 0x0) {                              // Local: Usage
                 uint32_t u = (bytes == 4) ? data : ((g.page << 16) | (data & 0xFFFFu));
                 add_usage(u);
@@ -2363,14 +3039,19 @@ bool USB::ParseHidLayout(const uint8_t* rpt, int len, UsbHidLayout* out, int* ou
             } else if (tag == 0x2) {
                 umax = (bytes == 4) ? data : ((g.page << 16) | (data & 0xFFFFu));
             }
-        } else if (type == 0) {                            // main (satoru)
-            Acc* a = acc_for(g.rid);
+        } else if (type == 0) {                            // main
+            const bool lights = tag == 0x9 && !(data & 1u) && ((nlocal ? local[0] : umin) >> 16) == 0x08;
+            if (tag == 0xC) coll_kind = 0;   // end of a collection
+            Acc* a = (tag == 0x8 || lights) ? acc_for(g.rid) : nullptr;
+            if (a && a->lay.kind == 0) a->lay.kind = coll_kind;
+            if (lights && a) a->lay.has_led = true;
+            if (!a && tag != 0xA) { nlocal = 0; have_umin = false; continue; }
             if (tag == 0xA) {                              // Main: Collection
                 uint32_t u = nlocal ? local[0] : 0;
-                if ((u >> 16) == 0x01 && (u & 0xFFFF) == 0x06) a->lay.kind = 1;
-                else if ((u >> 16) == 0x01 && (u & 0xFFFF) == 0x02 && a->lay.kind == 0) a->lay.kind = 2;
+                if (u == 0x00010006u) coll_kind = 1;
+                else if (u == 0x00010002u) coll_kind = 2;
                 nlocal = 0; have_umin = false;
-            } else if (tag == 0x8) {                       // input (satoru)
+            } else if (tag == 0x8) {                       // input
                 uint32_t n = g.rcount > 64 ? 64 : g.rcount;
                 if (!(data & 1u)) {
                     for (uint32_t k = 0; k < n; k++) {
@@ -2400,6 +3081,10 @@ bool USB::ParseHidLayout(const uint8_t* rpt, int len, UsbHidLayout* out, int* ou
                                 uint32_t base = off - (use - 0xE0) * g.rsize;
                                 L.mod_off = (uint16_t)base;
                                 L.mod_count = 8;
+                            } else if (k == 0 && (data & 0x02u) && g.rsize == 1 && g.rcount >= 32 && use < 0xE0 && L.bmp_count == 0) {
+                                L.bmp_off = (uint16_t)off;
+                                L.bmp_base = (uint8_t)use;
+                                L.bmp_count = (uint16_t)(g.rcount > 0xE0u - use ? 0xE0u - use : g.rcount);
                             } else if (use == 0 && (data & 0x02u) == 0 && L.key_count == 0) {
                                 L.key_off = (uint16_t)off;
                                 L.key_count = (uint16_t)(n > 64 ? 64 : n);
@@ -2408,11 +3093,11 @@ bool USB::ParseHidLayout(const uint8_t* rpt, int len, UsbHidLayout* out, int* ou
                         }
                     }
                 }
-                a->bits += n * g.rsize;
+                a->bits += (g.rcount > 4096 ? 4096 : g.rcount) * g.rsize;   // all of them, not the 64 looked at
                 if (a->bits > 0xFFFFu) a->bits = 0xFFFFu;
                 nlocal = 0; have_umin = false;
             } else {
-                // output/feature items do not consume bits of an input report. (satoru)
+                // output/feature items do not consume bits of an input report.
                 nlocal = 0; have_umin = false;
             }
         }
@@ -2421,11 +3106,11 @@ bool USB::ParseHidLayout(const uint8_t* rpt, int len, UsbHidLayout* out, int* ou
     int n = 0, nkind = 0;
     UsbHidLayout kind_only[4];
     usb_memset(kind_only, 0, sizeof(kind_only));
-    for (int a = 0; a < 4; a++) {
+    for (int a = 0; a < ACCS; a++) {
         if (!acc[a].used) continue;
         UsbHidLayout& L = acc[a].lay;
         L.has_mouse = L.x.valid || L.y.valid;
-        L.has_kbd = L.key_count > 0 || L.mod_count > 0;
+        L.has_kbd = L.key_count > 0 || L.mod_count > 0 || L.bmp_count > 0;
         if (L.has_kbd && L.kind == 0) L.kind = 1;
         if (L.has_mouse && L.kind == 0) L.kind = 2;
         if (L.has_mouse || L.has_kbd) {
@@ -2437,21 +3122,34 @@ bool USB::ParseHidLayout(const uint8_t* rpt, int len, UsbHidLayout* out, int* ou
     // a descriptor whose collection starts before its report id leaves a
     // field-less layout at id 0. only fall back to kind-only layouts when no
     // report has usable fields, otherwise the id 0 entry would shadow the
-    // real one. (satoru)
+    // real one.
     if (n == 0)
         for (int k = 0; k < nkind && n < 4; k++) out[n++] = kind_only[k];
     *out_n = n;
     return n > 0;
 }
 
-// native usb hid input enable (settings -> devices). default on. (satoru)
+// native usb hid input enable (settings -> devices). default on.
 static bool g_usb_hid_input = true;
 void USB::SetHIDInputEnabled(bool on) { g_usb_hid_input = on; }
+// the lock lights: asked for from the key decoder, sent by the input poll.
+static volatile uint32_t g_led_want = 0, g_led_seq = 0;
+void USB::SetKeyboardLeds(bool num, bool caps, bool scroll) {
+    __atomic_store_n(&g_led_want, (num ? 1u : 0u) | (caps ? 2u : 0u) | (scroll ? 4u : 0u), __ATOMIC_RELAXED);
+    __atomic_add_fetch(&g_led_seq, 1u, __ATOMIC_RELEASE);
+}
+static bool leds_due(uint32_t* seen, uint8_t* leds) {
+    const uint32_t q = __atomic_load_n(&g_led_seq, __ATOMIC_ACQUIRE);
+    if (q == *seen) return false;
+    *seen = q;
+    *leds = (uint8_t)__atomic_load_n(&g_led_want, __ATOMIC_RELAXED);
+    return true;
+}
 bool USB::IsHIDInputEnabled() { return g_usb_hid_input; }
 
 // decode one completed interrupt report with the layout parsed for its
 // interface. boot keyboards keep their fixed layout; everything else uses the
-// report-protocol fields, falling back to the old raw boot decode. (satoru)
+// report-protocol fields, falling back to the old raw boot decode.
 void USB::DispatchHidReport(int idx, int epi, const uint8_t* report, int len) {
     USBDeviceRuntime& rt = runtime[idx];
     if (epi < 0 || epi >= rt.n_intr || !report || len <= 0) return;
@@ -2463,14 +3161,35 @@ void USB::DispatchHidReport(int idx, int epi, const uint8_t* report, int len) {
         if (si >= 0 && si < (int)sizeof(seen) && seen[si] < 3) {
             seen[si]++;
             usb_log("USB: slot %d ep %d (%s) report len %d: %x %x\n", (int)rt.slot,
-                    (int)ep.ep_id, ep.role == USB_HID_KEYBOARD ? "kbd" : "mouse", len,
+                    (int)ep.ep_id, ep.role == USB_HID_KEYBOARD ? "kbd" : (ep.role == USB_HID_CONTROLS ? "buttons" : "mouse"), len,
                     (uint32_t)(report[0] | (len > 1 ? report[1] << 8 : 0) | (len > 2 ? report[2] << 16 : 0) | (len > 3 ? (uint32_t)report[3] << 24 : 0)),
                     (uint32_t)(len > 4 ? (report[4] | (len > 5 ? report[5] << 8 : 0) | (len > 6 ? report[6] << 16 : 0) | (len > 7 ? (uint32_t)report[7] << 24 : 0)) : 0));
         }
     }
-    if (!g_usb_hid_input) return;   // usb input disabled -> ps/2 takes over (satoru)
+    if (!g_usb_hid_input) return;   // usb input disabled -> ps/2 takes over
 
-    // boot protocol devices speak the fixed layout we always decoded. (satoru)
+    // headphone buttons go the way of the keyboard's volume keys.
+    if (ep.role == USB_HID_CONTROLS) {
+        const uint8_t* d = report;
+        int dl = len;
+        uint8_t id = 0, r[8] = {0};
+        if (ep.btn_ids) { id = *d++; dl--; }
+        bool mine = false;
+        int k = 2;
+        for (int b = 0; b < ep.btn_n; b++) {
+            const UsbHidButton& B = ep.btn[b];
+            if (B.id != id) continue;
+            mine = true;
+            if (k >= 8 || (int)(B.off + B.size) > dl * 8 || hid_bits(d, dl, B.off, B.size) != B.match) continue;
+            bool known = false;
+            for (int q = 2; q < k; q++) known = known || r[q] == B.key;
+            if (!known) r[k++] = B.key;
+        }
+        if (mine) Keyboard::ProcessUSBReport((uint8_t)kid, r, 8);
+        return;
+    }
+
+    // boot protocol devices speak the fixed layout we always decoded.
     if (ep.boot) {
         if (ep.role == USB_HID_KEYBOARD) {
             Keyboard::ProcessUSBReport((uint8_t)kid, report, (size_t)len);
@@ -2482,7 +3201,7 @@ void USB::DispatchHidReport(int idx, int epi, const uint8_t* report, int len) {
     }
 
     // pick the layout for this report id (a report with ids prefixes the id
-    // byte, which is not part of the field offsets). (satoru)
+    // byte, which is not part of the field offsets).
     const uint8_t* data = report;
     int dlen = len;
     UsbHidLayout* lay = nullptr;
@@ -2494,7 +3213,7 @@ void USB::DispatchHidReport(int idx, int epi, const uint8_t* report, int len) {
             uint8_t rid = data[0];
             data++; dlen--;
             for (int h = 0; h < ep.hid_n; h++) if (ep.hid[h].id == rid) lay = &ep.hid[h];
-            if (!lay) return;             // an output/vendor report id (satoru)
+            if (!lay) return;             // an output/vendor report id
         } else {
             for (int h = 0; h < ep.hid_n; h++) if (ep.hid[h].id == 0) { lay = &ep.hid[h]; break; }
         }
@@ -2536,7 +3255,7 @@ void USB::DispatchHidReport(int idx, int epi, const uint8_t* report, int len) {
 
     if (lay && lay->has_kbd) {
         // synthesize the 8 byte boot report the keyboard decoder expects:
-        // modifiers in byte 0, up to six key usages in bytes 2..7. (satoru)
+        // modifiers in byte 0, up to six key usages in bytes 2..7.
         uint8_t r[8] = {0};
         r[0] = (uint8_t)hid_bits(data, dlen, lay->mod_off, lay->mod_count ? lay->mod_count : 8);
         int k = 2;
@@ -2545,11 +3264,18 @@ void USB::DispatchHidReport(int idx, int epi, const uint8_t* report, int len) {
                                       lay->key_size ? lay->key_size : 8);
             if (usage != 0 && usage != 1) r[k++] = (uint8_t)usage;
         }
+        for (uint32_t u = 0; u < lay->bmp_count && k < 8; u++) {
+            if (!hid_bits(data, dlen, lay->bmp_off + u, 1)) continue;
+            const uint8_t usage = (uint8_t)(lay->bmp_base + u);
+            bool known = usage < 4;
+            for (int q = 2; q < k; q++) known = known || r[q] == usage;
+            if (!known) r[k++] = usage;
+        }
         Keyboard::ProcessUSBReport((uint8_t)kid, r, 8);
         return;
     }
 
-    // no usable parsed layout: old raw behaviour (satoru)
+    // no usable parsed layout: old raw behaviour
     if (ep.role == USB_HID_KEYBOARD) {
         Keyboard::ProcessUSBReport((uint8_t)kid, report, (size_t)len);
     } else if (ep.role == USB_HID_MOUSE) {
@@ -2561,46 +3287,62 @@ void USB::DispatchHidReport(int idx, int epi, const uint8_t* report, int len) {
 // tear down a slot's resources on disconnect. children of a hub go first so
 // their slots are released while the hub is still addressable. heap has no
 // Free-by-region quirk here; KernelHeap::Free coalesces, so returning the
-// pages is safe. (satoru)
+// pages is safe.
 void USB::TeardownDevice(int idx) {
     USBDeviceRuntime& rt = runtime[idx];
     if (!rt.in_use) return;
+    if (rt.hid_type != USB_HID_NONE) Mouse::ForgetRealMouse();   // the next movement says again
+    // a bridge Open must not find this device again during teardown
+    devices[idx].connected = false;
+    UsbBridge::OnDeviceGone((int)(S - g_xs), idx);
 
-    // a hub takes its whole subtree with it (nested hubs, their children). (satoru)
+    // a hub takes its whole subtree with it (nested hubs, their children).
     for (int j = 0; j < USB_MAX_DEVICES; j++) {
         if (j != idx && runtime[j].in_use && runtime[j].parent == (uint8_t)idx)
             TeardownDevice(j);
     }
 
-    // the audio driver must stop streaming before the slot goes away (satoru)
+    // the audio driver must stop streaming before the slot goes away
     if (rt.has_audio && g_audio_attach_fn)
         g_audio_attach_fn((int)(S - g_xs) * USB_MAX_DEVICES + idx, false);
 
-    // Disable Slot so the controller releases the device context (satoru).
+    // Disable Slot so the controller releases the device context.
+    bool slot_ok = true;
     if (rt.slot) {
         xHCI_TRB cmd = {};
         cmd.control = TRB_TYPE(TRB_DISABLE_SLOT) | ((uint32_t)rt.slot << 24);
         xHCI_TRB result = {};
-        SubmitCommand(&cmd, &result);
-        dcbaa[rt.slot] = 0;
+        bool sent = SubmitCommand(&cmd, &result);
+        slot_ok = sent && ((result.status >> 24) & 0xFF) == TRB_CC_SUCCESS;
+        if (slot_ok) dcbaa[rt.slot] = 0;
+        else usb_log("USB: slot %d disable failed, keeping its memory\n", (int)rt.slot);
     }
     bool had_kbd = false;
     for (int e = 0; e < rt.n_intr; e++) {
         if (rt.intr[e].role == USB_HID_KEYBOARD) had_kbd = true;
-        if (rt.intr[e].ring) KernelHeap::Free(rt.intr[e].ring);
-        if (rt.intr[e].buf)  KernelHeap::Free(rt.intr[e].buf);
     }
+    for (int e = 0; e < rt.n_intr; e++)
+        if (rt.intr[e].role == USB_HID_CONTROLS) {   // unplugged with a button down: let it go
+            const uint8_t up[8] = {0};
+            Keyboard::ProcessUSBReport((uint8_t)((int)(S - g_xs) * USB_MAX_DEVICES + idx), up, 8);
+        }
     if (had_kbd)
         Keyboard::RemoveUSBDevice((uint8_t)((int)(S - g_xs) * USB_MAX_DEVICES + idx));
-    if (rt.is_msd) MsdUnregisterBlockDev(idx);   // drop the sd node before the rings go (satoru)
-    if (rt.device_ctx) KernelHeap::Free(rt.device_ctx);
-    if (rt.input_ctx)  KernelHeap::Free(rt.input_ctx);
-    if (rt.ep0_ring)   KernelHeap::Free(rt.ep0_ring);
-    if (rt.bulk_in_ring)  KernelHeap::Free(rt.bulk_in_ring);   // msd teardown (satoru)
-    if (rt.bulk_out_ring) KernelHeap::Free(rt.bulk_out_ring);
-    if (rt.bulk_bounce)   KernelHeap::Free(rt.bulk_bounce);
-    if (rt.iso_ring)      PMM::FreeBytes(rt.iso_ring, 4096);   // pmm page, not a heap block (satoru)
-    if (rt.iso_fb_ring)   PMM::FreeBytes(rt.iso_fb_ring, 4096);
+    if (rt.is_msd) MsdUnregisterBlockDev(idx);   // drop the sd node before the rings go
+    if (slot_ok) {
+        for (int e = 0; e < rt.n_intr; e++) {
+            if (rt.intr[e].ring) usb_free_aligned(rt.intr[e].ring);
+            if (rt.intr[e].buf)  usb_free_aligned(rt.intr[e].buf);
+        }
+        if (rt.device_ctx) usb_free_aligned(rt.device_ctx);
+        if (rt.input_ctx)  usb_free_aligned(rt.input_ctx);
+        if (rt.ep0_ring)   usb_free_aligned(rt.ep0_ring);
+        if (rt.bulk_in_ring)  usb_free_aligned(rt.bulk_in_ring);   // msd teardown
+        if (rt.bulk_out_ring) usb_free_aligned(rt.bulk_out_ring);
+        if (rt.bulk_bounce)   usb_free_aligned(rt.bulk_bounce);
+        if (rt.iso_ring)      PMM::FreeBytes(rt.iso_ring, 4096);   // pmm page, not a heap block
+        if (rt.iso_fb_ring)   PMM::FreeBytes(rt.iso_fb_ring, 4096);
+    }
 
     int ctl = (int)(S - g_xs);
     g_halt_mask[ctl][idx] = 0;
@@ -2609,7 +3351,7 @@ void USB::TeardownDevice(int idx) {
     usb_memset(&rt, 0, sizeof(rt));
 }
 
-// printable device path: root port, then each hub port on the chain. (satoru)
+// printable device path: root port, then each hub port on the chain.
 static int usb_rt_path(const USBDeviceRuntime* rtbase, int idx, char* out, int cap) {
     if (idx < 0 || idx >= USB_MAX_DEVICES || cap <= 0) return 0;
     const USBDeviceRuntime& rt = rtbase[idx];
@@ -2617,7 +3359,7 @@ static int usb_rt_path(const USBDeviceRuntime* rtbase, int idx, char* out, int c
     if (rt.parent != 0xFF && rt.depth > 1)
         p = usb_rt_path(rtbase, rt.parent, out, cap);
     char num[8]; int n = 0;
-    uint32_t v = (uint32_t)rt.port;             // root port is 0 based in logs (satoru)
+    uint32_t v = (uint32_t)rt.port;             // root port is 0 based in logs
     if (rt.parent != 0xFF) v = rt.parent_port;
     char rev[8]; int r = 0;
     while (v) { rev[r++] = (char)('0' + v % 10); v /= 10; }
@@ -2630,7 +3372,7 @@ static int usb_rt_path(const USBDeviceRuntime* rtbase, int idx, char* out, int c
 
 // address one device at the given topology position (root port or hub port),
 // read its descriptors, configure it, and arm every interrupt endpoint. the
-// caller has already reset the port and learned the speed. (satoru)
+// caller has already reset the port and learned the speed.
 bool USB::EnumerateDeviceAt(int root_port, uint32_t route, uint8_t depth,
                             uint8_t parent, uint8_t parent_port, uint8_t speed) {
     if (speed == 0) return false;
@@ -2643,17 +3385,18 @@ bool USB::EnumerateDeviceAt(int root_port, uint32_t route, uint8_t depth,
         return false;
     }
 
-    // find a free runtime/devices slot (satoru).
+    // find a free runtime/devices slot.
     int idx = -1;
     for (int i = 0; i < USB_MAX_DEVICES; i++) {
         if (!runtime[i].in_use) { idx = i; break; }
     }
     if (idx < 0) {
+        Limits::Full(Limits::USB_DEV);
         usb_log("USB: no free device slot for port %d\n", (int)root_port);
         return false;
     }
 
-    // enable slot (satoru).
+    // enable slot.
     xHCI_TRB enable_cmd = {};
     enable_cmd.control = TRB_TYPE(TRB_ENABLE_SLOT);
     xHCI_TRB result = {};
@@ -2674,6 +3417,7 @@ bool USB::EnumerateDeviceAt(int root_port, uint32_t route, uint8_t depth,
     rt.port = (uint8_t)root_port;
     rt.speed = speed;
     rt.hid_type = USB_HID_NONE;
+    rt.has_video = false;
     rt.depth = depth;
     rt.parent = parent;
     rt.parent_port = parent_port;
@@ -2681,7 +3425,7 @@ bool USB::EnumerateDeviceAt(int root_port, uint32_t route, uint8_t depth,
 
     // ls/fs behind a high-speed hub needs the parent's transaction translator:
     // the hub slot id, the 1-based port, and mtt for multi-tt hubs. a fs hub
-    // has no tt, and hs/ss devices do not use one. (satoru)
+    // has no tt, and hs/ss devices do not use one.
     if (parent != 0xFF && (speed == USB_SPEED_FULL || speed == USB_SPEED_LOW)) {
         USBDeviceRuntime& ph = runtime[parent];
         if (ph.in_use && ph.speed == USB_SPEED_HIGH) {
@@ -2707,7 +3451,7 @@ bool USB::EnumerateDeviceAt(int root_port, uint32_t route, uint8_t depth,
     }
 
     // read the first 8 bytes to learn bMaxPacketSize0 for full/low speed, then
-    // the full 18-byte device descriptor (satoru).
+    // the full 18-byte device descriptor.
     USBDeviceDescriptor desc = {};
     if ((speed == USB_SPEED_FULL || speed == USB_SPEED_LOW) &&
         ControlTransferEP(idx, 0x80, USB_REQ_GET_DESCRIPTOR,
@@ -2761,7 +3505,7 @@ bool USB::EnumerateDeviceAt(int root_port, uint32_t route, uint8_t depth,
     dev.manufacturer[0] = 0;
 
     // configure the interrupt endpoints (or bulk pair). if this device is not
-    // a usable HID/hub we still keep it enumerated for DumpInfo. (satoru)
+    // a usable HID/hub we still keep it enumerated for DumpInfo.
     if (ConfigureDevice(idx, (const uint8_t*)&desc)) {
         if (rt.hid_type == USB_HID_KEYBOARD)
             Keyboard::AddUSBDevice((uint8_t)((int)(S - g_xs) * USB_MAX_DEVICES + idx));
@@ -2784,17 +3528,17 @@ bool USB::EnumerateDeviceAt(int root_port, uint32_t route, uint8_t depth,
     }
 
     // a hub brings its own ports up now, after its endpoint is armed so a
-    // connect change that happens during the scan is latched too. (satoru)
+    // connect change that happens during the scan is latched too.
     if (rt.is_hub) HubStart(idx);
 
-    // usb audio: hand a device with an audio-class interface to the audio driver (satoru)
+    // usb audio: hand a device with an audio-class interface to the audio driver
     if (rt.has_audio && g_audio_attach_fn)
         g_audio_attach_fn((int)(S - g_xs) * USB_MAX_DEVICES + idx, true);
 
     return true;
 }
 
-// full per-port bring-up for a root hub port: reset, learn the speed, address. (satoru)
+// full per-port bring-up for a root hub port: reset, learn the speed, address.
 bool USB::EnumeratePort(int port) {
     if (!IsPortConnected(port)) return false;
     ResetPort(port);
@@ -2816,13 +3560,13 @@ bool USB::EnumerateDevices() {
     for (int port = 0; port < (int)max_ports; port++) {
         EnumeratePort(port);
     }
-    // process status changes latched while the tree was being brought up (satoru)
+    // process status changes latched while the tree was being brought up
     ServiceHubs();
     ServiceRootPorts();
     return true;
 }
 
-// usb hub class (usb 2.0 chapter 11) (satoru)
+// usb hub class (usb 2.0 chapter 11)
 
 int USB::FindHubChild(int hubidx, uint8_t port) {
     for (int i = 0; i < USB_MAX_DEVICES; i++)
@@ -2849,7 +3593,7 @@ bool USB::HubReadDescriptor(int idx, const USBDeviceDescriptor* dd) {
     if (!ControlTransferEP(idx, 0xA0, USB_REQ_GET_DESCRIPTOR,
                            (uint16_t)(type << 8), 0, sizeof(buf), buf)) {
         // some hubs answer the class descriptor with the usb2 type even when
-        // they advertise superspeed; try the other one before giving up. (satoru)
+        // they advertise superspeed; try the other one before giving up.
         usb_memset(buf, 0, sizeof(buf));
         type = ss ? USB_DESC_HUB : USB_DESC_HUB_SS;
         if (!ControlTransferEP(idx, 0xA0, USB_REQ_GET_DESCRIPTOR,
@@ -2857,7 +3601,7 @@ bool USB::HubReadDescriptor(int idx, const USBDeviceDescriptor* dd) {
             return false;
     }
     // some hubs answer a superspeed descriptor request with the usb2 type
-    // byte; the first fields are identical, so accept either. (satoru)
+    // byte; the first fields are identical, so accept either.
     if (buf[0] < 7 || (buf[1] != USB_DESC_HUB && buf[1] != USB_DESC_HUB_SS)) return false;
     uint8_t ports = buf[2];
     if (ports == 0) return false;
@@ -2894,7 +3638,7 @@ bool USB::HubClearPortFeature(int idx, uint8_t port, uint16_t feature) {
 
 // tell the transaction translator to drop its state for an endpoint after a
 // failed split transfer (usb 2.0 11.24.2.8, linux usb_hub_clear_tt_buffer).
-// without this a single error can wedge one TT buffer for good. (satoru)
+// without this a single error can wedge one TT buffer for good.
 void USB::HubClearTt(int idx, uint8_t ep_addr, uint8_t xfer_type) {
     USBDeviceRuntime& rt = runtime[idx];
     if (!rt.tt_hub_slot) return;
@@ -2902,7 +3646,7 @@ void USB::HubClearTt(int idx, uint8_t ep_addr, uint8_t xfer_type) {
     if (hub < 0) return;
     // the request names the usb device address. the controller picks it at
     // address-device and reports it in the output slot context (dword 3 bits
-    // 7:0); it is not the slot id. (satoru)
+    // 7:0); it is not the slot id.
     uint8_t addr = rt.device_ctx ? (uint8_t)(((const uint32_t*)rt.device_ctx)[3] & 0xFF) : 0;
     if (!addr) return;
     static bool in_clear = false;
@@ -2915,7 +3659,7 @@ void USB::HubClearTt(int idx, uint8_t ep_addr, uint8_t xfer_type) {
     if (in) devinfo |= 0x8000;
     uint16_t ttport = rt.tt_mtt ? rt.tt_port : 1;
     // called from the hid poll (the gui's Mouse::Poll among others): a dead hub
-    // must not freeze the desktop for 5 s per request. (satoru)
+    // must not freeze the desktop for 5 s per request.
     uint32_t saved_to = g_ctl_timeout_ms;
     g_ctl_timeout_ms = 250;
     ControlTransferEP(hub, 0x23, USB_HUB_REQ_CLEAR_TT, devinfo, ttport, 0, nullptr);
@@ -2925,7 +3669,7 @@ void USB::HubClearTt(int idx, uint8_t ep_addr, uint8_t xfer_type) {
 
 // set PORT_RESET, wait for the hub to finish, clear the change bits and report
 // the negotiated speed. usb 2 waits for reset to drop with the connection
-// still up; usb 3 waits for link state U0. (satoru)
+// still up; usb 3 waits for link state U0.
 bool USB::HubResetPort(int idx, uint8_t port, uint8_t* out_speed) {
     USBDeviceRuntime& rt = runtime[idx];
     if (out_speed) *out_speed = 0;
@@ -2933,8 +3677,8 @@ bool USB::HubResetPort(int idx, uint8_t port, uint8_t* out_speed) {
 
     uint16_t st = 0, ch = 0;
     bool done = false;
-    uint64_t t0 = Scheduler::NowMs();
-    for (int it = 0; it < 100 && Scheduler::NowMs() - t0 < 1000; it++) {
+    uint64_t t0 = Timer::GetRealMs64();
+    for (int it = 0; it < 100 && Timer::GetRealMs64() - t0 < 1000; it++) {
         usb_delay_ms(10);
         if (!HubGetPortStatus(idx, port, &st, &ch)) return false;
         if (rt.hub_ss) {
@@ -2961,7 +3705,7 @@ bool USB::HubResetPort(int idx, uint8_t port, uint8_t* out_speed) {
 
     // consume the change bits this reset produced. only clear the ones the
     // hub actually reports, so a hub that does not implement a selector is
-    // never sent an unsupported clear request. (satoru)
+    // never sent an unsupported clear request.
     if (ch & USB_HUB_PORT_C_RESET || !rt.hub_ss)
         HubClearPortFeature(idx, port, USB_HUB_FEAT_C_PORT_RESET);
     if (rt.hub_ss) {
@@ -2977,7 +3721,7 @@ bool USB::HubResetPort(int idx, uint8_t port, uint8_t* out_speed) {
     if (ch & USB_HUB_PORT_C_ENABLE || !rt.hub_ss)
         HubClearPortFeature(idx, port, USB_HUB_FEAT_C_PORT_ENABLE);
 
-    // TRSTRCY is 10 ms; linux adds 40 ms before addressing the device. (satoru)
+    // TRSTRCY is 10 ms; linux adds 40 ms before addressing the device.
     usb_delay_ms(50);
 
     uint8_t speed;
@@ -2989,6 +3733,9 @@ bool USB::HubResetPort(int idx, uint8_t port, uint8_t* out_speed) {
     return true;
 }
 
+// next retry time for a hub port that failed bring-up five times
+static uint64_t g_hub_retry_ms[USB_MAX_CTL][USB_MAX_DEVICES][32];
+
 bool USB::HubPortBringup(int idx, uint8_t port, uint16_t status) {
     USBDeviceRuntime& rt = runtime[idx];
     (void)status;
@@ -2997,8 +3744,31 @@ bool USB::HubPortBringup(int idx, uint8_t port, uint16_t status) {
                 (int)rt.slot, (int)port, (int)USB_MAX_HUB_DEPTH);
         return false;
     }
+    if (port >= 32) return false;
+    int ctl = (int)(S - g_xs);
+    if (ctl < 0 || ctl >= USB_MAX_CTL) ctl = 0;
+    uint64_t now = Timer::GetRealMs64();
+    if (rt.hub_fail[port] >= 5) {
+        uint64_t at = g_hub_retry_ms[ctl][idx][port];
+        if (at && now < at) return false;
+        g_hub_retry_ms[ctl][idx][port] = 0;
+    }
+    auto failed = [&]() {
+        if (rt.hub_fail[port] < 255) rt.hub_fail[port]++;
+        if (rt.hub_fail[port] >= 5) {
+            uint64_t t = Timer::GetRealMs64();
+            uint32_t secs = 30u + (uint32_t)((t / 1000u + (uint32_t)port * 7u + (uint32_t)idx * 13u) % 31u);
+            g_hub_retry_ms[ctl][idx][port] = t + (uint64_t)secs * 1000ull;
+            if (rt.hub_fail[port] == 5)
+                usb_log("USB: hub %d port %d failed %d times, retrying in %d s\n",
+                        (int)rt.slot, (int)port, (int)rt.hub_fail[port], (int)secs);
+        }
+    };
     uint8_t speed = 0;
-    if (!HubResetPort(idx, port, &speed)) return false;
+    if (!HubResetPort(idx, port, &speed)) {
+        failed();
+        return false;
+    }
     uint32_t child_route = rt.route |
         ((uint32_t)port << (4 * (rt.depth ? (rt.depth - 1) : 0)));
     bool ok = EnumerateDeviceAt(rt.port, child_route, (uint8_t)(rt.depth + 1),
@@ -3006,6 +3776,10 @@ bool USB::HubPortBringup(int idx, uint8_t port, uint16_t status) {
     if (!ok) {
         usb_log("USB: hub %d port %d reset ok but enumeration failed\n", (int)rt.slot, (int)port);
         HubClearPortFeature(idx, port, USB_HUB_FEAT_PORT_ENABLE);
+        failed();
+    } else {
+        rt.hub_fail[port] = 0;
+        g_hub_retry_ms[ctl][idx][port] = 0;
     }
     return ok;
 }
@@ -3019,6 +3793,7 @@ void USB::HubPortChanged(int idx, uint8_t port) {
     int child = FindHubChild(idx, port);
 
     if (!connected) {
+        if (port < 32) rt.hub_fail[port] = 0;
         if (child >= 0) {
             char path[32];
             usb_rt_path(runtime, child, path, sizeof(path));
@@ -3037,7 +3812,7 @@ void USB::HubPortChanged(int idx, uint8_t port) {
     if (child >= 0) {
         // already enumerated: consume the change bits. a real connect change
         // (fast replug) or a port that lost enable means the old device is
-        // gone, so tear its subtree down and address the port again. (satoru)
+        // gone, so tear its subtree down and address the port again.
         bool redo = (ch & USB_HUB_PORT_C_CONNECTION) ||
                     ((ch & USB_HUB_PORT_C_ENABLE) && !(st & USB_HUB_PORT_ENABLE));
         HubClearPortFeature(idx, port, USB_HUB_FEAT_C_PORT_CONNECTION);
@@ -3054,13 +3829,14 @@ void USB::HubPortChanged(int idx, uint8_t port) {
         if (redo) {
             usb_log("USB: hub %d port %d re-connected, re-enumerating\n", (int)rt.slot, (int)port);
             TeardownDevice(child);
+            if (port < 32) rt.hub_fail[port] = 0;
             usb_delay_ms(20);
             HubPortBringup(idx, port, st);
         }
         return;
     }
 
-    // a new device appeared. debounce briefly, then reset and address it. (satoru)
+    // a new device appeared. debounce briefly, then reset and address it.
     HubClearPortFeature(idx, port, USB_HUB_FEAT_C_PORT_CONNECTION);
     HubClearPortFeature(idx, port, USB_HUB_FEAT_C_PORT_ENABLE);
     if (ch & USB_HUB_PORT_C_OVER_CURRENT) HubClearPortFeature(idx, port, USB_HUB_FEAT_C_PORT_OVER_CURRENT);
@@ -3084,7 +3860,7 @@ void USB::DispatchHubReport(int idx, int epi, const uint8_t* report, int len) {
     (void)epi;
     rt.hub_dirty = true;
     if (!report || len < 1) return;
-    // bit 0 is the hub itself; bit n is port n. (satoru)
+    // bit 0 is the hub itself; bit n is port n.
     if (report[0] & 0x01) rt.hub_hub_status = true;
     for (uint8_t p = 1; p <= rt.hub_ports && p < 32; p++) {
         int byte = p >> 3;
@@ -3117,9 +3893,9 @@ void USB::HubServiceOne(int idx) {
 }
 
 // service hub status changes after the event ring drain. never runs inside a
-// control-transfer wait: syncing ports there could eat the outer completion. (satoru)
+// control-transfer wait: syncing ports there could eat the outer completion.
 void USB::ServiceHubs() {
-    uint32_t now = Scheduler::NowMs();
+    uint32_t now = Timer::GetRealMs64();
     for (int pass = 0; pass < 3; pass++) {
         bool any = false;
         for (int i = 0; i < USB_MAX_DEVICES; i++) {
@@ -3131,7 +3907,7 @@ void USB::ServiceHubs() {
             } else if (pass == 0 && (int32_t)(now - rt.hub_next_poll) >= 0) {
                 // fallback scan: an interrupt can be lost (or a hub may not
                 // implement the status endpoint well), and a missed connect
-                // would leave the port dead forever. (satoru)
+                // would leave the port dead forever.
                 rt.hub_next_poll = now + 1000;
                 for (uint8_t p = 1; p <= rt.hub_ports && p < 32; p++) {
                     uint16_t st = 0, ch = 0;
@@ -3151,7 +3927,7 @@ void USB::ServiceHubs() {
 
 // power the hub ports on and enumerate what is already plugged in. ports are
 // always powered on a superspeed hub; usb 2 hubs follow the logical power
-// switching mode and wait bPwrOn2PwrGood. (satoru)
+// switching mode and wait bPwrOn2PwrGood.
 bool USB::HubStart(int idx) {
     USBDeviceRuntime& rt = runtime[idx];
     if (!rt.is_hub) return false;
@@ -3166,15 +3942,13 @@ bool USB::HubStart(int idx) {
             (int)rt.hub_pwr_good * 2);
 
     if (!rt.hub_ss) {
-        // every port gets its own PORT_POWER, ganged hubs included, as linux
-        // hub_power_on does. ganged only means the supply is shared: a port
-        // that never saw the request stays in the powered-off state and never
-        // reports a connection. powering port 1 alone left ports 2-4 of the
-        // laptop's hub (1a40:0101, ganged) dead. (satoru)
+        // every port gets its own PORT_POWER, ganged hubs included, as linux hub_power_on
+        // does. ganged only means the supply is shared: a port that never saw the
+        // request stays powered off and reports no connection; port 1 alone is not enough.
         for (uint8_t p = 1; p <= rt.hub_ports; p++)
             HubSetPortFeature(idx, p, USB_HUB_FEAT_PORT_POWER);
         uint32_t delay = (uint32_t)rt.hub_pwr_good * 2;
-        if (delay < 100) delay = 100;            // power stable time for an external hub (satoru)
+        if (delay < 100) delay = 100;            // power stable time for an external hub
         usb_delay_ms(delay);
     } else {
         usb_delay_ms(100);
@@ -3182,7 +3956,7 @@ bool USB::HubStart(int idx) {
     usb_log("USB: hub %d ports powered, scanning\n", (int)rt.slot);
 
     for (uint8_t p = 1; p <= rt.hub_ports && p < 32; p++) {
-        if (p > USB_HUB_MAX_ROUTE_PORTS) break;  // route string limit (satoru)
+        if (p > USB_HUB_MAX_ROUTE_PORTS) break;  // route string limit
         uint16_t st = 0, ch = 0;
         if (!HubGetPortStatus(idx, p, &st, &ch)) {
             usb_log("USB: hub %d port %d status read FAILED\n", (int)rt.slot, (int)p);
@@ -3191,13 +3965,13 @@ bool USB::HubStart(int idx) {
         if (ch) HubPortChanged(idx, p);
         else if (st & USB_HUB_PORT_CONNECTION) HubPortBringup(idx, p, st);
     }
-    rt.hub_next_poll = Scheduler::NowMs() + 1000;
+    rt.hub_next_poll = Timer::GetRealMs64() + 1000;
     return true;
 }
 
-// a port status change event seen while a control/bulk wait owned the event
-// ring is latched here and serviced after the wait. dropping it used to lose a
-// hot plug that happened during a hub child enumeration. (satoru)
+// a port status change seen while a control or bulk wait owns the event ring is latched
+// here and handled after that wait. dropping it would lose a hot plug that happens during
+// a hub child enumeration.
 void USB::NotePortStatus(const xHCI_TRB& ev) {
     uint8_t port_id = (uint8_t)((ev.parameter >> 24) & 0xFF);
     if (port_id >= 1 && port_id <= 32)
@@ -3224,18 +3998,111 @@ void USB::ServiceRootPorts() {
 // drain the event ring once per call: re-arm interrupt endpoints whose
 // transfer completed (dispatching their reports) and (re)enumerate / tear down
 // ports on Port Status Change events. designed to be called at ~1 khz from the
-// input poll loop (satoru).
+// input poll loop.
+static uint64_t g_poll_last_ms;
+static uint32_t g_poll_gap_max_ms;
+
+void USB::ResetPollGap() {
+    g_poll_last_ms = 0;
+    g_poll_gap_max_ms = 0;
+}
+
+uint32_t USB::PollGapMaxMs() { return g_poll_gap_max_ms; }
+
 void USB::PollHID() {
-    // controller 0 exactly as before, then any extra controller (satoru)
+    uint64_t now = Timer::GetRealMs64();
+    if (g_poll_last_ms && now > g_poll_last_ms) {
+        uint64_t d = now - g_poll_last_ms;
+        if (d > g_poll_gap_max_ms) g_poll_gap_max_ms = d > 0xFFFFFFFFu ? 0xFFFFFFFFu : (uint32_t)d;
+    }
+    g_poll_last_ms = now;
+    if (!IoTryLock()) return;   // a synchronous transfer owns the controllers and dispatches reports itself
+    // controller 0 exactly as before, then any extra controller
     XhciState* saved = S;
     for (int c = 0; c < g_nctl; c++) {
         S = &g_xs[c];
         PollOne(c);
     }
+    // the bridged bluetooth dongle's queued work (cheap when unused)
+    if (!g_usb_sync_claim) {
+        g_usb_sync_claim = true;
+        UsbBridge::Service();
+        g_usb_sync_claim = false;
+    }
     S = saved ? saved : &g_xs[0];
+    const uint64_t took = Timer::GetRealMs64() - now;
+    if (took > 20) {
+        static uint32_t s_n = 0;
+        if (s_n++ < 64) usb_log("USB: one poll held the input lock %d ms\n", (int)took);
+    }
+    bool do_audio = g_audio_service_fn && !g_usb_sync_claim && (!g_hot_expected || g_hot_served);
+    IoUnlock();
     // usb audio housekeeping (recovery, hotplug backend switch) runs here, in the
-    // input process, never under the audio pump lock (satoru)
-    if (g_audio_service_fn && !g_usb_sync_claim) g_audio_service_fn();
+    // input process, outside the controller lock so it can take its own locks
+    if (do_audio) g_audio_service_fn();
+}
+
+void USB::StartHotplug(uint32_t pid, void (*yield)()) { g_hot_pid = pid; g_hot_yield = yield; }
+
+// take what is on the ring, for reports that arrive during a plug-in delay
+void USB::DrainForeign() {
+    for (int n = 0; n < g_evt_trbs; n++) {
+        xHCI_TRB ev = {};
+        xHCI_TRB* evt = &event_ring[event_ring_idx];
+        if (((evt->control & TRB_CYCLE) != 0) != event_ccs) return;
+        if (!PollEventRing(&ev, 1)) return;
+        const uint8_t type = (ev.control >> 10) & 0x3F;
+        if (type == TRB_TRANSFER_EVT) ForeignEvent(ev);
+        else if (type == TRB_PORT_STATUS) NotePortStatus(ev);
+    }
+}
+
+void USB::ServiceHotplug() {
+    if (g_usb_sync_claim) return;
+    if (!IoTryLock()) return;   // a slow transfer owns the controller; the next pass comes back
+    g_usb_sync_claim = true;
+    g_hot_running = true;
+    XhciState* saved = S;
+    for (int c = 0; c < g_nctl; c++) {
+        S = &g_xs[c];
+        if (!detected) continue;
+        ServiceHubs();
+        S = &g_xs[c];
+        ServiceRootPorts();
+    }
+    S = &g_xs[0];
+    S = saved ? saved : &g_xs[0];
+    IoUnlock();
+    // audio housekeeping runs without the controller lock held; it try-locks
+    // for its own usb work
+    if (g_audio_service_fn) g_audio_service_fn();
+    g_hot_served = true;
+    g_hot_running = false;
+    g_usb_sync_claim = false;
+}
+
+static bool g_usb_slept = false;
+void USB::SleepStop() {
+    uint64_t t0 = Timer::GetRealMs64();
+    while (g_usb_sync_claim && Timer::GetRealMs64() - t0 < 3000) Scheduler::SleepMs(1);
+    UsbIoGuard io;
+    g_usb_sync_claim = true;
+    g_usb_slept = g_nctl > 0;
+    for (int c = 0; c < g_nctl; c++) {
+        S = &g_xs[c];
+        if (!detected) continue;
+        for (int i = 0; i < USB_MAX_DEVICES; i++) if (runtime[i].in_use) TeardownDevice(i);
+        Reset();
+    }
+    S = &g_xs[0];
+}
+void USB::SleepStart() {
+    if (g_usb_slept) {
+        UsbIoGuard io;
+        Init();
+    }
+    g_usb_slept = false;
+    g_usb_sync_claim = false;
 }
 
 void USB::PollOne(int ctl) {
@@ -3243,20 +4110,41 @@ void USB::PollOne(int ctl) {
 
     // a synchronous bulk/bot wait owns the shared event ring right now: stay
     // out so we do not swallow its completion event. it re-arms + dispatches
-    // hid reports it drains itself, so input stays alive. (satoru)
+    // hid reports it drains itself, so input stays alive.
     if (g_usb_sync_claim) return;
 
+    {   // lock lights, when a lock key changed
+        static uint32_t seen[USB_MAX_CTL];
+        uint8_t leds = 0;
+        if (ctl >= 0 && ctl < USB_MAX_CTL && leds_due(&seen[ctl], &leds))
+            for (int i = 0; i < USB_MAX_DEVICES; i++) {
+                if (!runtime[i].slot) continue;
+                for (int e = 0; e < runtime[i].n_intr; e++) {
+                    UsbIntrEp& kb = runtime[i].intr[e];
+                    if (!kb.used || kb.role != USB_HID_KEYBOARD) continue;
+                    uint8_t id = 0;
+                    bool has = kb.boot;
+                    for (int h = 0; h < kb.hid_n; h++) if (kb.hid[h].has_led) { id = kb.hid[h].id; has = true; }
+                    if (!has) continue;
+                    uint8_t msg[2] = { id, leds };
+                    bool late = false;
+                    ControlTransferEPTimeout(i, 0x21, 0x09, (uint16_t)(0x0200 | id), kb.iface,
+                                             id ? 2 : 1, id ? msg : msg + 1, 100, &late);
+                }
+            }
+    }
+
     // bounded drain so a misbehaving controller cannot wedge the input loop
-    // (satoru).
-    for (int guard = 0; guard < USB_RING_TRBS; guard++) {
+    //.
+    for (int guard = 0; guard < g_evt_trbs; guard++) {
         xHCI_TRB* evt = &event_ring[event_ring_idx];
         bool cycle = (evt->control & TRB_CYCLE) != 0;
-        if (cycle != event_ccs) break;   // ring empty (satoru)
+        if (cycle != event_ccs) break;   // ring empty
 
         xHCI_TRB ev = *evt;
 
         event_ring_idx++;
-        if (event_ring_idx >= USB_RING_TRBS) {
+        if (event_ring_idx >= g_evt_trbs) {
             event_ring_idx = 0;
             event_ccs = !event_ccs;
         }
@@ -3268,52 +4156,61 @@ void USB::PollOne(int ctl) {
             uint8_t ep_id = (ev.control >> 16) & 0x1F;
             int idx = FindDeviceBySlot(slot);
             if (idx < 0) continue;
+            if (UsbBridge::OnTransferEvent(ctl, slot, ep_id, ev)) continue;
             int iep = FindIntrEp(idx, ep_id);
             if (iep >= 0) {
                 HandleIntrCompletion(idx, iep, (uint8_t)((ev.status >> 24) & 0xFF),
                                      ev.status & 0x00FFFFFF);
             } else if (runtime[idx].iso_dci && runtime[idx].iso_dci == ep_id) {
-                // isoch audio transfer event: hand it to the audio driver (satoru)
+                // isoch audio transfer event: hand it to the audio driver
                 if (g_iso_event_fn)
                     g_iso_event_fn((int)(S - g_xs) * USB_MAX_DEVICES + idx, ev.parameter,
                                    (uint8_t)((ev.status >> 24) & 0xFF), ev.status & 0x00FFFFFF);
             } else if (runtime[idx].iso_fb_dci && runtime[idx].iso_fb_dci == ep_id) {
                 // feedback endpoint (async sink): same callback, the driver
-                // tells the two rings apart by the trb pointer. (satoru)
+                // tells the two rings apart by the trb pointer.
                 if (g_iso_event_fn)
                     g_iso_event_fn((int)(S - g_xs) * USB_MAX_DEVICES + idx, ev.parameter,
                                    (uint8_t)((ev.status >> 24) & 0xFF), ev.status & 0x00FFFFFF);
             }
+        } else if (type == TRB_HOST_CTRL_EVT) {
+            // completion code 21 = event ring full: completions were lost
+            static uint32_t s_n = 0;
+            if (s_n++ < 16)
+                usb_log("USB: host controller event, code %d%s\n", (int)((ev.status >> 24) & 0xFF),
+                        ((ev.status >> 24) & 0xFF) == 21 ? " (event ring full)" : "");
+        } else if (type == TRB_PORT_STATUS && (HotplugOn() || g_hot_expected)) {
+            NotePortStatus(ev);
         } else if (type == TRB_PORT_STATUS) {
-            // parameter[31:24] holds the 1-based port id (satoru).
+            // parameter[31:24] holds the 1-based port id.
             uint8_t port_id = (uint8_t)((ev.parameter >> 24) & 0xFF);
             int port = (int)port_id - 1;
             if (port >= 0 && port < (int)max_ports) {
                 // acknowledge connect/enable change bits by writing them back
-                // (RW1CS) while preserving the rw bits (satoru).
+                // (RW1CS) while preserving the rw bits.
                 uint32_t portsc = ReadPort(port);
                 WritePort(port, (portsc & 0x0E00C3E0) | (portsc & 0x00FE0000));
 
                 bool connected = (portsc & XHCI_PORTSC_CCS) != 0;
                 int existing = FindRootDeviceByPort((uint8_t)port);
                 if (connected && existing < 0) {
-                    EnumeratePort(port);            // hot-plug attach (satoru)
+                    EnumeratePort(port);            // hot-plug attach
                 } else if (!connected && existing >= 0) {
-                    TeardownDevice(existing);       // hot-unplug detach, hub subtree follows (satoru)
+                    TeardownDevice(existing);       // hot-unplug detach, hub subtree follows
                 }
             }
         }
         // command-completion events are consumed by SubmitCommand's own poll;
-        // any that land here are stale and safely ignored (satoru).
+        // any that land here are stale and safely ignored.
     }
 
-    // tell the controller how far we have consumed (satoru).
+    // tell the controller how far we have consumed.
     UpdateERDP();
 
     // recover halted interrupt endpoints: Reset Endpoint (trb 14), then Set TR
     // Dequeue Pointer (trb 16) to our current enqueue slot with its cycle bit,
     // dropping the failed td, then queue a fresh transfer. a device that keeps
-    // failing is given up on after 50 tries. (satoru)
+    // failing is given up on after 50 tries.
     for (int idx = 0; idx < USB_MAX_DEVICES; idx++) {
         uint8_t mask = g_halt_mask[ctl][idx];
         if (!mask) continue;
@@ -3326,7 +4223,7 @@ void USB::PollOne(int ctl) {
             if (!ep.used || !ep.ring) continue;
             if (g_intr_resets[ctl][idx][e] >= 50) continue;
             g_intr_resets[ctl][idx][e]++;
-            HubClearTt(idx, ep.ep_addr, 3);   // interrupt split state on the parent tt (satoru)
+            HubClearTt(idx, ep.ep_addr, 3);   // interrupt split state on the parent tt
             xHCI_TRB c = {};
             c.control = TRB_TYPE(14) | ((uint32_t)rt.slot << 24) | ((uint32_t)ep.ep_id << 16);
             xHCI_TRB r = {};
@@ -3342,11 +4239,14 @@ void USB::PollOne(int ctl) {
         }
     }
 
+    IntrWatchdog(ctl);   // an unarmed keyboard/mouse endpoint is re-armed here
+
     // hub port changes and the periodic hub scan run outside the drain so a
     // control transfer cannot consume this loop's next event. children are
-    // enumerated here, after every hid endpoint has been re-armed. (satoru)
+    // enumerated here, after every hid endpoint has been re-armed.
+    if (HotplugOn() || g_hot_expected) return;   // the hotplug process does these
     ServiceHubs();
-    // root port changes that arrived during those (nested) control transfers (satoru)
+    // root port changes that arrived during those (nested) control transfers
     ServiceRootPorts();
 }
 
@@ -3356,7 +4256,7 @@ const USBDeviceInfo* USB::GetDevice(int index) {
 }
 
 // public control transfer: map the external device index to its runtime slot
-// and run the transfer on ep0 (satoru).
+// and run the transfer on ep0.
 bool USB::ControlTransfer(int device, uint8_t bmRequestType, uint8_t bRequest,
                           uint16_t wValue, uint16_t wIndex, uint16_t wLength,
                           void* data) {
@@ -3369,7 +4269,7 @@ bool USB::BulkRead(int device, uint8_t endpoint, void* buffer, int length,
                    int* out_transferred) {
     if (device < 0 || device >= USB_MAX_DEVICES) return false;
     USBDeviceRuntime& rt = runtime[device];
-    // real xhci bulk-in through the device's configured bulk endpoint (satoru)
+    // real xhci bulk-in through the device's configured bulk endpoint
     if (!rt.in_use || !rt.bulk_in_ring || endpoint != rt.bulk_in_ep) return false;
     return BulkTransferEP(device, true, buffer, length, out_transferred);
 }
@@ -3377,7 +4277,7 @@ bool USB::BulkRead(int device, uint8_t endpoint, void* buffer, int length,
 bool USB::BulkWrite(int device, uint8_t endpoint, const void* buffer, int length) {
     if (device < 0 || device >= USB_MAX_DEVICES) return false;
     USBDeviceRuntime& rt = runtime[device];
-    // real xhci bulk-out through the device's configured bulk endpoint (satoru)
+    // real xhci bulk-out through the device's configured bulk endpoint
     if (!rt.in_use || !rt.bulk_out_ring || endpoint != rt.bulk_out_ep) return false;
     int got = 0;
     if (!BulkTransferEP(device, false, (void*)buffer, length, &got)) return false;
@@ -3424,7 +4324,7 @@ void USB::DumpInfo(char* out, int max_len) {
 
     for (int i = 0; i < device_count; i++) {
         const USBDeviceInfo& d = devices[i];
-        if (!d.connected) continue; // skip torn-down / gap slots (satoru)
+        if (!d.connected) continue; // skip torn-down / gap slots
         char dpath[32];
         usb_rt_path(runtime, i, dpath, sizeof(dpath));
         append("  Device "); append_num(i);
@@ -3444,12 +4344,12 @@ void USB::DumpInfo(char* out, int max_len) {
             append("Empty");
         }
         // raw portsc: power (bit 9), link state (bits 8:5), enabled (bit 1).
-        // tells "nothing plugged in" from "port unpowered / link down". (satoru)
+        // tells "nothing plugged in" from "port unpowered / link down".
         append(" portsc=0x"); append_hex(ReadPort(p), 8);
         append("\n");
     }
 
-    // extra controllers (e.g. the cpu's type-c xhci), same layout, own header (satoru)
+    // extra controllers (e.g. the cpu's type-c xhci), same layout, own header
     XhciState* saved = S;
     for (int c = 1; c < g_nctl; c++) {
         S = &g_xs[c];
@@ -3484,35 +4384,29 @@ void USB::DumpInfo(char* out, int max_len) {
     out[pos] = 0;
 }
 
-// extra controllers, kbdiag, and the isoch api for usb audio (satoru)
+// extra controllers, kbdiag, and the isoch api for usb audio
 
 // put a pci function into D0 if it sits in a lower power state (pm capability
 // pmcsr bits 1:0). the cpu's type-c xhci may be powered down by firmware; linux
 // xhci-pci does this through the pci core before probing. what we cannot know
-// without the laptop: whether tcss also needs an acpi _PS0 / pmc mux request. (satoru)
+// without the laptop: whether tcss also needs an acpi _PS0 / pmc mux request.
 static void usb_pci_to_d0(uint8_t bus, uint8_t dev, uint8_t func) {
     uint32_t addr = (1u << 31) | ((uint32_t)bus << 16) | ((uint32_t)dev << 11) | ((uint32_t)func << 8);
-    outl(0xCF8, addr | 0x04);
-    uint32_t sc = inl(0xCFC);
+    uint32_t sc = PCI::Read32Raw(addr | 0x04);
     if (!((sc >> 16) & 0x10)) { usb_log("USB: %d:%d.%d has no pci capability list\n", (int)bus, (int)dev, (int)func); return; }
-    outl(0xCF8, addr | 0x34);
-    uint32_t ptr = inl(0xCFC) & 0xFC;
+    uint32_t ptr = PCI::Read32Raw(addr | 0x34) & 0xFC;
     bool found = false;
     for (int guard = 0; guard < 48 && ptr >= 0x40; guard++) {
-        outl(0xCF8, addr | ptr);
-        uint32_t v = inl(0xCFC);
+        uint32_t v = PCI::Read32Raw(addr | ptr);
         if ((v & 0xFF) == 0x01) {
-            outl(0xCF8, addr | (ptr + 4));
-            uint32_t pm = inl(0xCFC);
+            uint32_t pm = PCI::Read32Raw(addr | (ptr + 4));
             usb_log("USB: %d:%d.%d pm cap at %x pmcsr=%x power state D%d\n",
                     (int)bus, (int)dev, (int)func, ptr, pm, (int)(pm & 3));
             if (pm & 3) {
-                outl(0xCF8, addr | (ptr + 4));
-                outl(0xCFC, pm & ~3u);
-                uint64_t t0 = Scheduler::NowMs();
-                for (uint64_t i = 0; i < 20000000ull && Scheduler::NowMs() - t0 < 12; i++) __asm__ __volatile__("pause");
-                outl(0xCF8, addr | (ptr + 4));
-                usb_log("USB: %d:%d.%d moved to D0, pmcsr now %x\n", (int)bus, (int)dev, (int)func, inl(0xCFC));
+                PCI::Write32Raw(addr | (ptr + 4), pm & ~3u);
+                uint64_t t0 = Timer::GetRealMs64();
+                for (uint64_t i = 0; i < 20000000ull && Timer::GetRealMs64() - t0 < 12; i++) __asm__ __volatile__("pause");
+                usb_log("USB: %d:%d.%d moved to D0, pmcsr now %x\n", (int)bus, (int)dev, (int)func, PCI::Read32Raw(addr | (ptr + 4)));
             }
             found = true;
             break;
@@ -3528,7 +4422,7 @@ void USB::ProbeSecondaries() {
         if (c.driven) continue;
         if (g_nctl >= USB_MAX_CTL) { usb_log("USB: xHCI %d:%d.%d not driven (controller table full)\n", (int)c.bus, (int)c.dev, (int)c.func); continue; }
         usb_pci_to_d0(c.bus, c.dev, c.func);
-        // re-read the port count now the function is awake (the scan read it before) (satoru)
+        // re-read the port count now the function is awake (the scan read it before)
         uint64_t phys = ((uint64_t)c.bar_hi << 32) | c.bar_lo;
         uint32_t ports = 0;
         if (phys) {
@@ -3562,14 +4456,25 @@ const USBDeviceRuntime* USB::GidRuntime(int gid) {
     return GidValid(gid) ? &g_xs[gid / USB_MAX_DEVICES].x_runtime[gid % USB_MAX_DEVICES] : nullptr;
 }
 
-// reset endpoint then set tr dequeue to the producer position (xhci 4.6.8 / 4.6.10) (satoru)
+// reset endpoint then set tr dequeue to the producer position (xhci 4.6.8 / 4.6.10)
 bool USB::RecoverEp(int idx, uint8_t dci, xHCI_TRB* ring, int ring_idx, bool cycle) {
     USBDeviceRuntime& rt = runtime[idx];
+    // a reset is only taken by a halted endpoint (xhci 4.6.8). one that timed out still runs:
+    // it answered the reset and the new dequeue pointer with 19 (context state error), its old
+    // transfer stayed queued, and a stick that paused for some seconds was gone for the whole
+    // session. so: halted = reset, anything else = stop first.
     xHCI_TRB c = {};
     c.control = TRB_TYPE(14) | ((uint32_t)rt.slot << 24) | ((uint32_t)dci << 16);
     xHCI_TRB r = {};
     bool ok1 = SubmitCommand(&c, &r);
     uint8_t cc1 = (uint8_t)((r.status >> 24) & 0xFF);
+    if (cc1 == 19) {
+        xHCI_TRB st = {};
+        st.control = TRB_TYPE(15) | ((uint32_t)rt.slot << 24) | ((uint32_t)dci << 16);
+        xHCI_TRB rs = {};
+        ok1 = SubmitCommand(&st, &rs);
+        cc1 = (uint8_t)((rs.status >> 24) & 0xFF);
+    }
     xHCI_TRB d = {};
     d.parameter = KernelPhysOf(&ring[ring_idx]) | (cycle ? 1u : 0u);
     d.control = TRB_TYPE(16) | ((uint32_t)rt.slot << 24) | ((uint32_t)dci << 16);
@@ -3581,12 +4486,13 @@ bool USB::RecoverEp(int idx, uint8_t dci, xHCI_TRB* ring, int ring_idx, bool cyc
 }
 
 // an event for an endpoint nobody was waiting on, seen inside an audio-driven
-// control transfer / command: finish what PollHID would have done (satoru)
+// control transfer / command: finish what PollHID would have done
 void USB::ForeignEvent(const xHCI_TRB& ev) {
     uint8_t slot = (ev.control >> 24) & 0xFF;
     uint8_t ep_id = (ev.control >> 16) & 0x1F;
     int idx = FindDeviceBySlot(slot);
     if (idx < 0) return;
+    if (UsbBridge::OnTransferEvent((int)(S - g_xs), slot, ep_id, ev)) return;
     USBDeviceRuntime& rt = runtime[idx];
     uint8_t cc = (ev.status >> 24) & 0xFF;
     int iep = FindIntrEp(idx, ep_id);
@@ -3603,15 +4509,23 @@ void USB::ForeignEvent(const xHCI_TRB& ev) {
     }
 }
 
-bool USB::GidControl(int gid, uint8_t bmRequestType, uint8_t bRequest,
-                     uint16_t wValue, uint16_t wIndex, uint16_t wLength, void* data) {
+void USB::UseController(int ctl) { if (ctl >= 0 && ctl < g_nctl) S = &g_xs[ctl]; }
+
+bool USB::GidControlEx(int gid, uint8_t bmRequestType, uint8_t bRequest,
+                       uint16_t wValue, uint16_t wIndex, uint16_t wLength, void* data,
+                       uint32_t timeout_ms, bool* timed_out) {
+    if (timed_out) *timed_out = false;
     if (!GidValid(gid)) return false;
+    UsbIoGuard io;
     XhciState* sv = S; bool svf = g_dispatch_foreign;
     S = &g_xs[GidCtl(gid)]; g_dispatch_foreign = true;
     int idx = GidIdx(gid);
-    bool ok = ControlTransferEP(idx, bmRequestType, bRequest, wValue, wIndex, wLength, data);
-    if (!ok) {
-        // a stalled request halts ep0; without this the next request would hang too (satoru)
+    bool to = false;
+    bool ok = ControlTransferEPTimeout(idx, bmRequestType, bRequest, wValue, wIndex, wLength,
+                                       data, timeout_ms, &to);
+    if (timed_out) *timed_out = to;
+    if (!ok && !to) {
+        // a stalled request halts ep0; without this the next request would hang too
         USBDeviceRuntime& rt = runtime[idx];
         RecoverEp(idx, 1, rt.ep0_ring, rt.ep0_idx, rt.ep0_cycle);
     }
@@ -3619,49 +4533,78 @@ bool USB::GidControl(int gid, uint8_t bmRequestType, uint8_t bRequest,
     return ok;
 }
 
-bool USB::GidGetConfig(int gid, int index, uint8_t* buf, int cap, int* out_len) {
+bool USB::GidControl(int gid, uint8_t bmRequestType, uint8_t bRequest,
+                     uint16_t wValue, uint16_t wIndex, uint16_t wLength, void* data) {
+    return GidControlEx(gid, bmRequestType, bRequest, wValue, wIndex, wLength, data,
+                        g_ctl_timeout_ms, nullptr);
+}
+
+bool USB::GidGetConfigEx(int gid, int index, uint8_t* buf, int cap, int* out_len,
+                         uint32_t timeout_ms, bool* timed_out) {
+    if (timed_out) *timed_out = false;
     if (!GidValid(gid) || !buf || cap < 9) return false;
+    UsbIoGuard io;
     XhciState* sv = S; bool svf = g_dispatch_foreign;
     S = &g_xs[GidCtl(gid)]; g_dispatch_foreign = true;
     int idx = GidIdx(gid);
-    bool ok = false;
+    bool ok = false, to = false;
     int total = 0;
-    if (ControlTransferEP(idx, 0x80, USB_REQ_GET_DESCRIPTOR, (uint16_t)((USB_DESC_CONFIG << 8) | (index & 0xFF)), 0, 9, buf)) {
+    if (ControlTransferEPTimeout(idx, 0x80, USB_REQ_GET_DESCRIPTOR, (uint16_t)((USB_DESC_CONFIG << 8) | (index & 0xFF)), 0, 9, buf, timeout_ms, &to)) {
         total = buf[2] | (buf[3] << 8);
         if (total > cap) total = cap;
         if (total >= 9) {
-            ok = ControlTransferEP(idx, 0x80, USB_REQ_GET_DESCRIPTOR, (uint16_t)((USB_DESC_CONFIG << 8) | (index & 0xFF)),
-                                   0, (uint16_t)total, buf);
+            ok = ControlTransferEPTimeout(idx, 0x80, USB_REQ_GET_DESCRIPTOR, (uint16_t)((USB_DESC_CONFIG << 8) | (index & 0xFF)),
+                                          0, (uint16_t)total, buf, timeout_ms, &to);
         }
     }
+    if (!ok && to) {
+        USBDeviceRuntime& rt = runtime[idx];
+        // the timeout path already stopped ep0 and moved its dequeue; leave it stopped
+        (void)rt;
+    } else if (!ok) {
+        USBDeviceRuntime& rt = runtime[idx];
+        RecoverEp(idx, 1, rt.ep0_ring, rt.ep0_idx, rt.ep0_cycle);
+    }
     g_dispatch_foreign = svf; S = sv;
+    if (timed_out) *timed_out = to;
     if (ok && out_len) *out_len = total;
     return ok;
 }
 
-bool USB::GidSetConfig(int gid, uint8_t config_value) {
+bool USB::GidGetConfig(int gid, int index, uint8_t* buf, int cap, int* out_len) {
+    return GidGetConfigEx(gid, index, buf, cap, out_len, g_ctl_timeout_ms, nullptr);
+}
+
+bool USB::GidSetConfigEx(int gid, uint8_t config_value, uint32_t timeout_ms, bool* timed_out) {
+    if (timed_out) *timed_out = false;
     if (!GidValid(gid)) return false;
+    UsbIoGuard io;
     XhciState* sv = S; bool svf = g_dispatch_foreign;
     S = &g_xs[GidCtl(gid)]; g_dispatch_foreign = true;
     int idx = GidIdx(gid);
     USBDeviceRuntime& rt = runtime[idx];
-    bool ok = true;
+    bool ok = true, to = false;
     if (rt.cfg_value != config_value) {
         if (rt.cfg_value != 0) {
-            // leaving a configuration the hid code already set up: deconfigure the
-            // slot's endpoints first (configure endpoint with DC), and forget the
-            // interrupt/bulk endpoints that no longer exist (satoru)
+            // when leaving a configuration that the hid code set up, deconfigure the slot's endpoints
+            // first (configure endpoint with DC), then forget the interrupt and bulk endpoints.
             xHCI_TRB cmd = {};
             cmd.control = TRB_TYPE(TRB_CONFIG_EP) | (1u << 9) | ((uint32_t)rt.slot << 24);
             xHCI_TRB res = {};
-            SubmitCommand(&cmd, &res);
+            bool deconf_ok = SubmitCommand(&cmd, &res) &&
+                             ((res.status >> 24) & 0xFF) == TRB_CC_SUCCESS;
             usb_log("USB: slot %d deconfigure cc %d (config %d -> %d)\n", (int)rt.slot,
                     (int)((res.status >> 24) & 0xFF), (int)rt.cfg_value, (int)config_value);
+            if (!deconf_ok) {
+                g_dispatch_foreign = svf; S = sv;
+                if (timed_out) *timed_out = to;
+                return false;
+            }
             bool had_kbd = false;
             for (int e = 0; e < rt.n_intr; e++) {
                 if (rt.intr[e].role == USB_HID_KEYBOARD) had_kbd = true;
-                if (rt.intr[e].ring) KernelHeap::Free(rt.intr[e].ring);
-                if (rt.intr[e].buf)  KernelHeap::Free(rt.intr[e].buf);
+                if (rt.intr[e].ring) usb_free_aligned(rt.intr[e].ring);
+                if (rt.intr[e].buf)  usb_free_aligned(rt.intr[e].buf);
             }
             if (had_kbd) Keyboard::RemoveUSBDevice((uint8_t)((int)(S - g_xs) * USB_MAX_DEVICES + idx));
             usb_memset(rt.intr, 0, sizeof(rt.intr));
@@ -3670,33 +4613,41 @@ bool USB::GidSetConfig(int gid, uint8_t config_value) {
             g_halt_mask[(int)(S - g_xs)][idx] = 0;
             rt.iso_dci = 0;
         }
-        ok = ControlTransferEP(idx, 0x00, USB_REQ_SET_CONFIG, config_value, 0, 0, nullptr);
+        ok = ControlTransferEPTimeout(idx, 0x00, USB_REQ_SET_CONFIG, config_value, 0, 0, nullptr,
+                                      timeout_ms, &to);
         if (ok) rt.cfg_value = config_value;
-        else RecoverEp(idx, 1, rt.ep0_ring, rt.ep0_idx, rt.ep0_cycle);
+        else if (!to) RecoverEp(idx, 1, rt.ep0_ring, rt.ep0_idx, rt.ep0_cycle);
     }
     g_dispatch_foreign = svf; S = sv;
+    if (timed_out) *timed_out = to;
     return ok;
+}
+
+bool USB::GidSetConfig(int gid, uint8_t config_value) {
+    return GidSetConfigEx(gid, config_value, g_ctl_timeout_ms, nullptr);
 }
 
 bool USB::IsoOpen(int gid, const UsbIsoParams& p, uint32_t* out_period_us) {
     if (!GidValid(gid)) return false;
+    UsbIoGuard io;
     XhciState* sv = S; bool svf = g_dispatch_foreign;
     S = &g_xs[GidCtl(gid)]; g_dispatch_foreign = true;
     int idx = GidIdx(gid);
     USBDeviceRuntime& rt = runtime[idx];
     bool ok = false;
     do {
-        if (rt.iso_dci) break;                                   // already open (satoru)
+        if (rt.iso_dci) break;                                   // already open
         bool in = (p.ep_addr & 0x80) != 0;
         uint8_t dci = (uint8_t)(((p.ep_addr & 0x0F) * 2) + (in ? 1 : 0));
         if (dci < 2 || dci > 31) break;
         xHCI_TRB* ring = (xHCI_TRB*)PMM::AllocBytes(4096);
+        usb_dma_check("iso-ring", ring);
         if (!ring) break;
         usb_memset(ring, 0, 4096);
         ring[USB_ISO_RING_TRBS - 1].parameter = KernelPhysOf(ring);
         ring[USB_ISO_RING_TRBS - 1].control = TRB_TYPE(TRB_LINK) | TRB_ENT;
         // service interval as linux xhci_parse_exponent_interval (+3 on full speed:
-        // bInterval counts 1 ms frames there, the field counts 125 us units) (satoru)
+        // bInterval counts 1 ms frames there, the field counts 125 us units)
         uint32_t bi = p.b_interval; if (bi < 1) bi = 1; if (bi > 16) bi = 16;
         uint32_t xint = bi - 1;
         if (rt.speed == USB_SPEED_FULL) xint += 3;
@@ -3709,7 +4660,7 @@ bool USB::IsoOpen(int gid, const UsbIsoParams& p, uint32_t* out_period_us) {
 
         // explicit feedback endpoint: second isoch endpoint, always IN. its
         // ring is kept across a close so a completion racing the teardown
-        // cannot touch freed memory; the device teardown frees it. (satoru)
+        // cannot touch freed memory; the device teardown frees it.
         bool want_fb = p.fb_ep_addr && (p.fb_ep_addr & 0x80) && p.fb_max_packet;
         uint8_t fb_dci = 0;
         xHCI_TRB* fb_ring = nullptr;
@@ -3721,6 +4672,7 @@ bool USB::IsoOpen(int gid, const UsbIsoParams& p, uint32_t* out_period_us) {
         if (want_fb) {
             fb_ring = rt.iso_fb_ring;
             if (!fb_ring) fb_ring = (xHCI_TRB*)PMM::AllocBytes(4096);
+            usb_dma_check("iso-fb-ring", fb_ring);
             if (!fb_ring) { want_fb = false; fb_dci = 0; }
             else {
                 usb_memset(fb_ring, 0, 4096);
@@ -3740,13 +4692,13 @@ bool USB::IsoOpen(int gid, const UsbIsoParams& p, uint32_t* out_period_us) {
         if (want_fb && ents < fb_dci) ents = fb_dci;
         slot_ctx[0] = (slot_ctx[0] & ~((uint32_t)0x1F << 27)) | (ents << 27);
 
-        // fill the data endpoint context (satoru)
+        // fill the data endpoint context
         icc[0] = 0;
         icc[1] = (1u << 0) | (1u << dci);
         uint32_t* epc = EndpointCtx(idx, dci);
         usb_memset(epc, 0, ctx_stride);
         epc[0] = (xint << 16) | (mult << 8);
-        // CErr 0 for isoch, EPType 1 = isoch out, 5 = isoch in (satoru)
+        // CErr 0 for isoch, EPType 1 = isoch out, 5 = isoch in
         epc[1] = (0u << 1) | ((in ? 5u : 1u) << 3) | (burst << 8) | ((uint32_t)p.max_packet << 16);
         uint64_t deq = KernelPhysOf(ring) | 1;
         epc[2] = (uint32_t)deq;
@@ -3791,7 +4743,7 @@ bool USB::IsoOpen(int gid, const UsbIsoParams& p, uint32_t* out_period_us) {
             break;
         }
         // feedback endpoint refused (bandwidth or a picky controller): drop
-        // it and configure the data endpoint alone, open loop. (satoru)
+        // it and configure the data endpoint alone, open loop.
         if (want_fb) {
             usb_log("USB: feedback endpoint refused, falling back to open loop\n");
             icc[1] = (1u << 0) | (1u << dci);
@@ -3818,6 +4770,7 @@ bool USB::IsoOpen(int gid, const UsbIsoParams& p, uint32_t* out_period_us) {
 
 void USB::IsoClose(int gid) {
     if (!GidValid(gid)) return;
+    UsbIoGuard io;
     XhciState* sv = S; bool svf = g_dispatch_foreign;
     S = &g_xs[GidCtl(gid)]; g_dispatch_foreign = true;
     int idx = GidIdx(gid);
@@ -3825,11 +4778,11 @@ void USB::IsoClose(int gid) {
     uint8_t dci = rt.iso_dci, fb_dci = rt.iso_fb_dci;
     if (dci || fb_dci) {
         xHCI_TRB* ring = rt.iso_ring;
-        rt.iso_dci = 0; rt.iso_fb_dci = 0;                       // events for them are ignored from here (satoru)
+        rt.iso_dci = 0; rt.iso_fb_dci = 0;                       // events for them are ignored from here
         rt.iso_ring = nullptr;
         // the feedback page is kept: isoch is not running while no td is queued
         // (g_fb_open is false), and the next open reuses it, so a completion
-        // racing a close can never touch a freed page. (satoru)
+        // racing a close can never touch a freed page.
         xHCI_TRB r = {};
         if (dci) {
             xHCI_TRB st = {};
@@ -3861,9 +4814,15 @@ bool USB::IsoQueue(int gid, const void* data, uint32_t len, bool ioc) {
     if (c >= g_nctl) return false;
     USBDeviceRuntime& rt = g_xs[c].x_runtime[i];
     if (!rt.in_use || !rt.iso_ring || !rt.iso_dci) return false;
+    // the isoch data buffer (USB audio PCM slots) is handed to the controller
+    // by physical address. it comes from PMM::AllocBytes with no 4 GiB bound,
+    // so a 32-bit-only xHCI (AC64 clear) would drop its high bits and DMA the
+    // wrong frame. rings/ctx are already checked at alloc; this is the one
+    // data pointer that was not.
+    usb_dma_check("iso-data", data);
     xHCI_TRB* t = &rt.iso_ring[rt.iso_idx];
     t->parameter = KernelPhysOf(data);
-    t->status = len & 0x1FFFF;                                   // td size 0, interrupter 0 (satoru)
+    t->status = len & 0x1FFFF;                                   // td size 0, interrupter 0
     __asm__ __volatile__("" ::: "memory");
     t->control = TRB_TYPE(TRB_ISOCH) | TRB_ISO_SIA | (ioc ? TRB_IOC : 0) | (rt.iso_cycle ? TRB_CYCLE : 0);
     rt.iso_idx++;
@@ -3896,13 +4855,14 @@ uint32_t USB::IsoEpState(int gid) {
     XhciState* st = &g_xs[c];
     USBDeviceRuntime& rt = st->x_runtime[i];
     if (!rt.in_use || !rt.iso_dci || !rt.device_ctx) return 7;
-    // output device context: slot context first, then ep contexts by dci (satoru)
+    // output device context: slot context first, then ep contexts by dci
     volatile uint32_t* ep = (volatile uint32_t*)(rt.device_ctx + (uint32_t)rt.iso_dci * st->x_ctx_stride);
     return ep[0] & 7u;
 }
 
 bool USB::IsoRecover(int gid) {
     if (!GidValid(gid)) return false;
+    UsbIoGuard io;
     XhciState* sv = S; bool svf = g_dispatch_foreign;
     S = &g_xs[GidCtl(gid)]; g_dispatch_foreign = true;
     int idx = GidIdx(gid);
@@ -3913,13 +4873,14 @@ bool USB::IsoRecover(int gid) {
     return ok;
 }
 
-// feedback endpoint queue/kick/state/recover, same shape as the data ones. (satoru)
+// feedback endpoint queue/kick/state/recover, same shape as the data ones.
 bool USB::IsoQueueFb(int gid, const void* data, uint32_t len, bool ioc) {
     if (gid < 0) return false;
     int c = gid / USB_MAX_DEVICES, i = gid % USB_MAX_DEVICES;
     if (c >= g_nctl) return false;
     USBDeviceRuntime& rt = g_xs[c].x_runtime[i];
     if (!rt.in_use || !rt.iso_fb_ring || !rt.iso_fb_dci) return false;
+    usb_dma_check("iso-fb-data", data);   // same 4 GiB guard as IsoQueue
     xHCI_TRB* t = &rt.iso_fb_ring[rt.iso_fb_idx];
     t->parameter = KernelPhysOf(data);
     t->status = len & 0x1FFFF;
@@ -3961,6 +4922,7 @@ uint32_t USB::IsoEpStateFb(int gid) {
 
 bool USB::IsoRecoverFb(int gid) {
     if (!GidValid(gid)) return false;
+    UsbIoGuard io;
     XhciState* sv = S; bool svf = g_dispatch_foreign;
     S = &g_xs[GidCtl(gid)]; g_dispatch_foreign = true;
     int idx = GidIdx(gid);
@@ -3973,7 +4935,7 @@ bool USB::IsoRecoverFb(int gid) {
 
 // self test for the hid report parser (kurono.usbtest=1). the descriptors are
 // the qemu keyboard/tablet ones plus a synthetic report-id gaming mouse with
-// 16 bit signed relative axes. (satoru)
+// 16 bit signed relative axes.
 bool USB::SelfTest() {
     static const uint8_t kbd[] = {
         0x05,0x01, 0x09,0x06, 0xA1,0x01, 0x75,0x01, 0x95,0x08, 0x05,0x07,
@@ -4043,7 +5005,7 @@ bool USB::SelfTest() {
         check("gaming mouse 16 bit axes", lay[0].x.valid && lay[0].x.size == 16 &&
               lay[0].x.relative && lay[0].y.off == 24 && lay[0].wheel.off == 40);
         uint8_t rpt[7] = { 0x01, 0x05, 0x10, 0xF0, 0x40, 0x00, 0xFF };
-        // layout offsets start after the report id byte. (satoru)
+        // layout offsets start after the report id byte.
         const uint8_t* d = rpt + 1;
         check("gaming mouse buttons", hid_bits(d, 6, lay[0].btn_off, lay[0].btn_count) == 5);
         check("gaming mouse signed x", hid_svalue(d, 6, lay[0].x) == -4080);
@@ -4051,12 +5013,566 @@ bool USB::SelfTest() {
         check("gaming mouse wheel", hid_svalue(d, 6, lay[0].wheel) == -1);
     }
 
+    {
+        // unplugging a usb keyboard must release the keys/modifiers it held
+        uint8_t rpt[8] = { 0x02, 0, 0x04, 0, 0, 0, 0, 0 };   // left shift + key a
+        Keyboard::ProcessUSBReport(63, rpt, sizeof(rpt));
+        bool down0 = Keyboard::IsKeyDown(KEY_LSHIFT) && Keyboard::IsKeyDown(KEY_A);
+        Keyboard::RemoveUSBDevice(63);
+        bool up = !Keyboard::IsKeyDown(KEY_LSHIFT) && !Keyboard::IsKeyDown(KEY_A);
+        Keyboard::FlushBuffers();
+        check("usb keyboard unplug releases held keys", down0 && up);
+    }
+
+    // a bulk wait must not lose its budget to another device's reports
+    {
+        static xHCI_TRB evring[USB_EVENT_TRBS] __attribute__((aligned(64)));
+        static xHCI_TRB bring[USB_RING_TRBS] __attribute__((aligned(64)));
+        static uint8_t bounce[USB_BULK_BOUNCE] __attribute__((aligned(4096)));
+        static uint8_t mmio[4096] __attribute__((aligned(64)));
+        XhciState* sv = S;
+        int c = -1;
+        for (int k = g_nctl; k < USB_MAX_CTL; k++) { c = k; break; }
+        bool ok = false;
+        if (c >= 0) {
+            XhciState& fx = g_xs[c];
+            usb_memset(&fx, 0, sizeof(fx));
+            usb_memset(evring, 0, sizeof(evring));
+            usb_memset(bring, 0, sizeof(bring));
+            usb_memset(mmio, 0, sizeof(mmio));
+            for (int i = 0; i < 8; i++) bounce[i] = (uint8_t)(0x40 + i);
+            fx.x_bar0 = mmio;
+            fx.x_cap_length = 0x40;
+            fx.x_event_ring = evring;
+            fx.x_event_ring_idx = 0;
+            fx.x_event_ccs = true;
+            fx.x_ctx_stride = 32;
+            USBDeviceRuntime& rt = fx.x_runtime[0];
+            rt.in_use = true;
+            rt.slot = 1;
+            rt.bulk_in_ring = bring;
+            rt.bulk_in_idx = 0;
+            rt.bulk_in_cycle = true;
+            rt.bulk_in_dci = 3;
+            rt.bulk_in_ep = 0x81;
+            rt.bulk_bounce = bounce;
+            S = &fx;
+            uint64_t my_trb = KernelPhysOf(&bring[0]);
+            uint32_t fctl = TRB_TYPE(TRB_TRANSFER_EVT) | (2u << 24) | (1u << 16) | TRB_CYCLE;
+            uint32_t fst = (uint32_t)(TRB_CC_SUCCESS << 24);
+            for (int i = 0; i < 20; i++) {
+                evring[i].parameter = 0;
+                evring[i].status = fst;
+                evring[i].control = fctl;
+            }
+            evring[20].parameter = my_trb;
+            evring[20].status = fst;
+            evring[20].control = TRB_TYPE(TRB_TRANSFER_EVT) | (1u << 24) | (3u << 16) | TRB_CYCLE;
+            uint8_t out[8] = {};
+            bool got = BulkTransferEP(0, true, out, 8, nullptr);
+            ok = got;
+            for (int i = 0; i < 8 && ok; i++) if (out[i] != (uint8_t)(0x40 + i)) ok = false;
+            S = sv;
+            usb_memset(&fx, 0, sizeof(fx));
+        }
+        check("bulk wait past 16 foreign events", ok);
+    }
+
+    // PollHID must not touch a controller while a synchronous transfer owns the lock
+    {
+        static XhciState saved0;
+        static xHCI_TRB evring2[USB_EVENT_TRBS] __attribute__((aligned(64)));
+        static uint8_t mmio2[4096] __attribute__((aligned(64)));
+        static uint8_t halt_save[USB_MAX_DEVICES];
+        for (int i = 0; i < USB_MAX_DEVICES; i++) { halt_save[i] = g_halt_mask[0][i]; g_halt_mask[0][i] = 0; }
+        XhciState* sv = S;
+        int saved_nctl = g_nctl;
+        saved0 = g_xs[0];
+        usb_memset(&g_xs[0], 0, sizeof(g_xs[0]));
+        usb_memset(evring2, 0, sizeof(evring2));
+        usb_memset(mmio2, 0, sizeof(mmio2));
+        g_xs[0].x_detected = true;
+        g_xs[0].x_bar0 = mmio2;
+        g_xs[0].x_cap_length = 0x40;
+        g_xs[0].x_event_ring = evring2;
+        g_xs[0].x_event_ring_idx = 0;
+        g_xs[0].x_event_ccs = true;
+        g_xs[0].x_ctx_stride = 32;
+        evring2[0].status = (uint32_t)(TRB_CC_SUCCESS << 24);
+        evring2[0].control = TRB_TYPE(TRB_TRANSFER_EVT) | (1u << 24) | (3u << 16) | TRB_CYCLE;
+        g_nctl = 1;
+        bool skipped = false;
+        {
+            UsbIoGuard io;
+            PollHID();
+            skipped = (g_xs[0].x_event_ring_idx == 0);
+        }
+        S = sv;
+        g_xs[0] = saved0;
+        g_nctl = saved_nctl;
+        for (int i = 0; i < USB_MAX_DEVICES; i++) g_halt_mask[0][i] = halt_save[i];
+        check("PollHID skips while controller lock is held", skipped);
+    }
+
+    {
+        // RescanForeign must use the controller named by gid, not the current S
+        int ca = g_nctl, cb = g_nctl + 1;
+        if (cb < USB_MAX_CTL) {
+            XhciState* sv = S;
+            static XhciState save_a, save_b;
+            save_a = g_xs[ca]; save_b = g_xs[cb];
+            usb_memset(&g_xs[ca], 0, sizeof(XhciState));
+            usb_memset(&g_xs[cb], 0, sizeof(XhciState));
+            g_xs[ca].x_detected = true;
+            g_xs[ca].x_runtime[0].in_use = true;
+            g_xs[ca].x_runtime[0].is_msd = true;
+            g_xs[ca].x_runtime[0].msd_ready = true;
+            g_xs[ca].x_runtime[0].msd_block_size = 0;
+            g_xs[ca].x_runtime[0].msd_blocks = 100;
+            g_xs[cb].x_detected = true;
+            g_xs[cb].x_runtime[0].msd_ready = false;
+            int old_nctl = g_nctl;
+            g_nctl = cb + 1;
+            int gid = ca * USB_MAX_DEVICES;
+            ForeignParts::Reset(&g_usb_ft[gid]);
+            S = &g_xs[cb];
+            RescanForeign(gid);
+            bool ok = ForeignParts::Count(&g_usb_ft[gid]) == -1;
+            ForeignParts::Reset(&g_usb_ft[gid]);
+            S = sv;
+            g_nctl = old_nctl;
+            g_xs[ca] = save_a; g_xs[cb] = save_b;
+            check("RescanForeign uses the gid's controller", ok);
+        } else {
+            check("RescanForeign uses the gid's controller", false);
+        }
+    }
+    {
+        // a hub port failing bring-up must stop retrying after 5 attempts
+        int c = g_nctl;
+        bool ok = false;
+        if (c < USB_MAX_CTL) {
+            XhciState* sv = S;
+            static XhciState save_x;
+            static xHCI_TRB evring[USB_EVENT_TRBS] __attribute__((aligned(64)));
+            static xHCI_TRB cmdring[USB_RING_TRBS] __attribute__((aligned(64)));
+            static xHCI_TRB ep0ring[USB_RING_TRBS] __attribute__((aligned(64)));
+            static uint8_t mmio[4096] __attribute__((aligned(64)));
+            save_x = g_xs[c];
+            usb_memset(&g_xs[c], 0, sizeof(XhciState));
+            usb_memset(evring, 0, sizeof(evring));
+            usb_memset(cmdring, 0, sizeof(cmdring));
+            usb_memset(ep0ring, 0, sizeof(ep0ring));
+            usb_memset(mmio, 0, sizeof(mmio));
+            XhciState& fx = g_xs[c];
+            fx.x_detected = true;
+            fx.x_bar0 = mmio;
+            fx.x_cap_length = 0x40;
+            fx.x_ctx_stride = 32;
+            fx.x_event_ring = evring;
+            fx.x_event_ring_idx = 0;
+            fx.x_event_ccs = true;
+            fx.x_cmd_ring = cmdring;
+            fx.x_cmd_ring_idx = 0;
+            fx.x_cmd_cycle = true;
+            USBDeviceRuntime& rt = fx.x_runtime[0];
+            rt.in_use = true;
+            rt.slot = 1;
+            rt.is_hub = true;
+            rt.hub_ports = 1;
+            rt.speed = USB_SPEED_HIGH;
+            rt.depth = 0;
+            rt.ep0_ring = ep0ring;
+            rt.ep0_idx = 0;
+            rt.ep0_cycle = true;
+            ep0ring[USB_RING_TRBS - 1].parameter = KernelPhysOf(ep0ring);
+            ep0ring[USB_RING_TRBS - 1].control = TRB_TYPE(TRB_LINK) | TRB_ENT;
+            int n = 0;
+            for (int a = 0; a < 6; a++) {
+                evring[n].status = (uint32_t)(6u << 24);
+                evring[n].control = TRB_TYPE(TRB_TRANSFER_EVT) | (1u << 24) | (1u << 16) | TRB_CYCLE;
+                n++;
+                for (int k = 0; k < 2; k++) {
+                    evring[n].parameter = KernelPhysOf(&cmdring[a * 2 + k]);
+                    evring[n].status = (uint32_t)(TRB_CC_SUCCESS << 24);
+                    evring[n].control = TRB_TYPE(TRB_CMD_COMPLETE) | TRB_CYCLE;
+                    n++;
+                }
+            }
+            S = &fx;
+            int old_nctl = g_nctl;
+            g_nctl = c + 1;
+            // a port left at the limit retries when its wait is over
+            rt.hub_fail[2] = 5;
+            HubPortBringup(0, 2, 0);
+            bool retry_ok = (fx.x_event_ring_idx == 3);
+            for (int a = 0; a < 6; a++) HubPortBringup(0, 1, 0);
+            bool stop_ok = (fx.x_event_ring_idx == 18);
+            HubPortBringup(0, 2, 0);   // just retried: still waiting
+            bool wait_ok = (fx.x_event_ring_idx == 18);
+            ok = retry_ok && stop_ok && wait_ok;
+            S = sv;
+            g_nctl = old_nctl;
+            g_xs[c] = save_x;
+        }
+        check("hub port bringup stops after five failures", ok);
+    }
+    {
+        // failed disable-slot must keep rings/buffers; success frees them
+        int c = g_nctl;
+        bool fail_ok = false;
+        if (c < USB_MAX_CTL) {
+            XhciState* sv = S;
+            static XhciState save;
+            static xHCI_TRB evring[USB_EVENT_TRBS] __attribute__((aligned(64)));
+            static xHCI_TRB cmdring[USB_RING_TRBS] __attribute__((aligned(64)));
+            static uint64_t dcb[64];
+            uint8_t* p_dev = (uint8_t*)usb_alloc_aligned(4096, 4096);
+            uint8_t* p_in  = (uint8_t*)usb_alloc_aligned(4096, 4096);
+            uint8_t* p_ep0 = (uint8_t*)usb_alloc_aligned(4096, 4096);
+            uint8_t* p_ir  = (uint8_t*)usb_alloc_aligned(4096, 4096);
+            uint8_t* p_ib  = (uint8_t*)usb_alloc_aligned(4096, 4096);
+            size_t used0 = KernelHeap::GetUsed();
+            if (p_dev && p_in && p_ep0 && p_ir && p_ib) {
+                save = g_xs[c];
+                int old_nctl = g_nctl;
+                usb_memset(&g_xs[c], 0, sizeof(XhciState));
+                usb_memset(evring, 0, sizeof(evring));
+                usb_memset(cmdring, 0, sizeof(cmdring));
+                usb_memset(dcb, 0, sizeof(dcb));
+                XhciState& fx = g_xs[c];
+                fx.x_detected = true;
+                fx.x_cap_length = 0x40;
+                fx.x_ctx_stride = 32;
+                fx.x_cmd_ring = cmdring;
+                fx.x_cmd_ring_idx = 0;
+                fx.x_cmd_cycle = true;
+                fx.x_event_ring = evring;
+                fx.x_event_ring_idx = 0;
+                fx.x_event_ccs = true;
+                fx.x_dcbaa = dcb;
+                USBDeviceRuntime& rt = fx.x_runtime[0];
+                rt.in_use = true;
+                rt.slot = 1;
+                rt.speed = USB_SPEED_HIGH;
+                rt.port = 0;
+                rt.depth = 0;
+                rt.parent = 0xFF;
+                rt.device_ctx = p_dev;
+                rt.input_ctx = p_in;
+                rt.ep0_ring = (xHCI_TRB*)p_ep0;
+                rt.intr[0].used = true;
+                rt.intr[0].role = USB_HID_MOUSE;
+                rt.intr[0].ring = (xHCI_TRB*)p_ir;
+                rt.intr[0].buf = p_ib;
+                rt.n_intr = 1;
+                g_nctl = c + 1;
+                S = &fx;
+                evring[0].parameter = KernelPhysOf(&cmdring[0]);
+                evring[0].status = (4u << 24);
+                evring[0].control = TRB_TYPE(TRB_CMD_COMPLETE) | TRB_CYCLE;
+                TeardownDevice(0);
+                fail_ok = KernelHeap::GetUsed() >= used0;
+                USB::S = sv;
+                g_nctl = old_nctl;
+                g_xs[c] = save;
+            }
+            if (fail_ok) {
+                if (p_dev) usb_free_aligned(p_dev);
+                if (p_in) usb_free_aligned(p_in);
+                if (p_ep0) usb_free_aligned(p_ep0);
+                if (p_ir) usb_free_aligned(p_ir);
+                if (p_ib) usb_free_aligned(p_ib);
+            }
+        }
+        check("teardown keeps memory when disable slot fails", fail_ok);
+    }
+    {
+        // failed deconfigure must keep the hid endpoint rings and buffers
+        int c = g_nctl;
+        bool ok = false;
+        if (c < USB_MAX_CTL) {
+            XhciState* sv = S;
+            static XhciState save;
+            static xHCI_TRB evring[USB_EVENT_TRBS] __attribute__((aligned(64)));
+            static xHCI_TRB cmdring[USB_RING_TRBS] __attribute__((aligned(64)));
+            uint8_t* p_ir = (uint8_t*)usb_alloc_aligned(4096, 4096);
+            uint8_t* p_ib = (uint8_t*)usb_alloc_aligned(4096, 4096);
+            size_t used0 = KernelHeap::GetUsed();
+            if (p_ir && p_ib) {
+                save = g_xs[c];
+                int old_nctl = g_nctl;
+                usb_memset(&g_xs[c], 0, sizeof(XhciState));
+                usb_memset(evring, 0, sizeof(evring));
+                usb_memset(cmdring, 0, sizeof(cmdring));
+                XhciState& fx = g_xs[c];
+                fx.x_detected = true;
+                fx.x_cap_length = 0x40;
+                fx.x_ctx_stride = 32;
+                fx.x_cmd_ring = cmdring;
+                fx.x_cmd_ring_idx = 0;
+                fx.x_cmd_cycle = true;
+                fx.x_event_ring = evring;
+                fx.x_event_ring_idx = 0;
+                fx.x_event_ccs = true;
+                USBDeviceRuntime& rt = fx.x_runtime[0];
+                rt.in_use = true;
+                rt.slot = 1;
+                rt.cfg_value = 1;
+                rt.intr[0].used = true;
+                rt.intr[0].role = USB_HID_KEYBOARD;
+                rt.intr[0].ring = (xHCI_TRB*)p_ir;
+                rt.intr[0].buf = p_ib;
+                rt.n_intr = 1;
+                g_nctl = c + 1;
+                S = &fx;
+                evring[0].parameter = KernelPhysOf(&cmdring[0]);
+                evring[0].status = (4u << 24);
+                evring[0].control = TRB_TYPE(TRB_CMD_COMPLETE) | TRB_CYCLE;
+                bool to = false;
+                bool rv = GidSetConfigEx(c * USB_MAX_DEVICES, 2, 50, &to);
+                ok = !rv && rt.n_intr == 1 && rt.intr[0].used &&
+                     rt.intr[0].ring == (xHCI_TRB*)p_ir && rt.intr[0].buf == p_ib &&
+                     KernelHeap::GetUsed() >= used0;
+                USB::S = sv;
+                g_nctl = old_nctl;
+                g_xs[c] = save;
+            }
+            if (ok) {
+                if (p_ir) usb_free_aligned(p_ir);
+                if (p_ib) usb_free_aligned(p_ib);
+            }
+        }
+        check("set-config keeps memory when deconfigure fails", ok);
+    }
+    {
+        size_t used0 = KernelHeap::GetUsed();
+        void* p1 = usb_alloc_aligned(4096, 4096);
+        void* p2 = usb_alloc_aligned(USB_BULK_BOUNCE, USB_BULK_BOUNCE);
+        bool aligned = p1 && p2 && (((uintptr_t)p1 & 4095u) == 0) &&
+                       (((uintptr_t)p2 & (USB_BULK_BOUNCE - 1)) == 0);
+        usb_free_aligned(p1);
+        usb_free_aligned(p2);
+        check("aligned usb allocations are freed", aligned && KernelHeap::GetUsed() == used0);
+    }
+    check("usb bridge set-alt endpoints", UsbBridge::SelfTest());
+
     usb_log("[usbtest] hid layout parser %s (%d failures)\n", fails ? "FAILED" : "PASSED", fails);
     return fails == 0;
 }
 
+// two kernel processes take the controller lock in a tight loop: they must never
+// be inside it together (kurono.usbtest2=1).
+static volatile int g_ut2_in, g_ut2_both, g_ut2_go, g_ut2_done;
+static void usbtest2_worker() {
+    while (!__atomic_load_n(&g_ut2_go, __ATOMIC_ACQUIRE)) Scheduler::SleepMs(1);
+    for (int i = 0; i < 3000; i++) {
+        UsbIoGuard io;
+        if (__atomic_exchange_n(&g_ut2_in, 1, __ATOMIC_ACQ_REL))
+            __atomic_store_n(&g_ut2_both, 1, __ATOMIC_RELEASE);
+        for (volatile int k = 0; k < 2000; k++) __asm__ __volatile__("pause");
+        __atomic_store_n(&g_ut2_in, 0, __ATOMIC_RELEASE);
+    }
+    __atomic_add_fetch(&g_ut2_done, 1, __ATOMIC_ACQ_REL);
+    for (;;) Scheduler::SleepMs(60000);
+}
+static volatile int g_id_stop, g_id_phase, g_id_active, g_id_max_ms;
+static volatile int g_yield_ready, g_yield_done, g_disk_done2, g_disk_busy;
+
+void USB::SelfTestThreadsEntry() {
+    Scheduler::SleepMs(1000);
+    __atomic_store_n(&g_ut2_in, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_ut2_both, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_ut2_go, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_ut2_done, 0, __ATOMIC_RELAXED);
+    Scheduler::SpawnKernelProcess("ut2a", usbtest2_worker, PRIO_NORMAL, 64, 16384);
+    Scheduler::SpawnKernelProcess("ut2b", usbtest2_worker, PRIO_NORMAL, 64, 16384);
+    __atomic_store_n(&g_ut2_go, 1, __ATOMIC_RELEASE);
+    uint64_t t0 = Timer::GetRealMs64();
+    while (__atomic_load_n(&g_ut2_done, __ATOMIC_ACQUIRE) < 2 &&
+           Timer::GetRealMs64() - t0 < 15000)
+        Scheduler::SleepMs(10);
+    bool ok = __atomic_load_n(&g_ut2_done, __ATOMIC_ACQUIRE) >= 2 &&
+              !__atomic_load_n(&g_ut2_both, __ATOMIC_ACQUIRE);
+    SerialLogger::Log(ok ? "[usbtest2] serialize: PASS\r\n" : "[usbtest2] serialize: FAIL\r\n");
+    int c = g_nctl;
+    bool bf_ok = false;
+    if (c < USB_MAX_CTL) {
+        static XhciState save;
+        static xHCI_TRB evring[USB_EVENT_TRBS] __attribute__((aligned(64)));
+        static xHCI_TRB bring[USB_RING_TRBS] __attribute__((aligned(64)));
+        static uint8_t bounce[USB_BULK_BOUNCE] __attribute__((aligned(4096)));
+        static uint8_t mmio[4096] __attribute__((aligned(64)));
+        XhciState* sv = S;
+        int old_nctl = g_nctl;
+        save = g_xs[c];
+        usb_memset(&g_xs[c], 0, sizeof(XhciState));
+        usb_memset(evring, 0, sizeof(evring));
+        usb_memset(bring, 0, sizeof(bring));
+        usb_memset(bounce, 0, sizeof(bounce));
+        usb_memset(mmio, 0, sizeof(mmio));
+        XhciState& fx = g_xs[c];
+        fx.x_detected = true;
+        fx.x_bar0 = mmio;
+        fx.x_cap_length = 0x40;
+        fx.x_ctx_stride = 32;
+        fx.x_event_ring = evring;
+        fx.x_event_ring_idx = 0;
+        fx.x_event_ccs = true;
+        USBDeviceRuntime& rt = fx.x_runtime[0];
+        rt.in_use = true;
+        rt.slot = 1;
+        rt.bulk_in_ring = bring;
+        rt.bulk_in_idx = 0;
+        rt.bulk_in_cycle = true;
+        rt.bulk_in_dci = 3;
+        rt.bulk_in_ep = 0x81;
+        rt.bulk_bounce = bounce;
+        for (int i = 0; i < 8; i++) bounce[i] = (uint8_t)(0x60 + i);
+        evring[0].parameter = 0;
+        evring[0].status = (uint32_t)(TRB_CC_SUCCESS << 24);
+        evring[0].control = TRB_TYPE(TRB_TRANSFER_EVT) | (2u << 24) | (1u << 16) | TRB_CYCLE;
+        g_evt_trbs = USB_EVENT_TRBS;
+        g_bf_left = 4500;
+        g_bf_trb = KernelPhysOf(&bring[0]);
+        g_nctl = c + 1;
+        S = &fx;
+        uint8_t out[8] = {0};
+        bool ok = BulkTransferEP(0, true, out, 8, nullptr);
+        g_bf_left = 0;
+        bf_ok = ok;
+        for (int i = 0; i < 8 && bf_ok; i++) if (out[i] != (uint8_t)(0x60 + i)) bf_ok = false;
+        S = sv;
+        g_nctl = old_nctl;
+        g_xs[c] = save;
+    }
+    SerialLogger::Log(bf_ok ? "[usbtest2] bulk wait past 4096 events: PASS\r\n"
+                            : "[usbtest2] bulk wait past 4096 events: FAIL\r\n");
+    bool id_ok = false;
+    {
+        g_id_stop = 0;
+        g_id_phase = 0;
+        g_id_active = 0;
+        g_id_max_ms = 0;
+        g_yield_ready = 0;
+        g_yield_done = 0;
+        g_disk_done2 = 0;
+        g_disk_busy = 0;
+        Scheduler::SpawnKernelProcess("idinput", []() {
+            uint64_t last = Timer::GetRealMs64();
+            while (!__atomic_load_n(&g_id_stop, __ATOMIC_ACQUIRE)) {
+                g_input_lock.Lock();
+                uint64_t t = Timer::GetRealMs64();
+                g_input_lock.Unlock();
+                if (__atomic_load_n(&g_id_active, __ATOMIC_ACQUIRE)) {
+                    int w = (int)(t - last);
+                    if (w > g_id_max_ms) g_id_max_ms = w;
+                }
+                last = t;
+                Scheduler::SleepMs(4);
+            }
+            for (;;) Scheduler::SleepMs(60000);
+        }, PRIO_NORMAL, 64, 16384);
+        Scheduler::SpawnKernelProcess("idhotplug", []() {
+            while (!__atomic_load_n(&g_id_stop, __ATOMIC_ACQUIRE)) {
+                if (__atomic_load_n(&g_id_phase, __ATOMIC_ACQUIRE) == 1) {
+                    g_input_lock.Lock();
+                    USB::ServiceHotplug();
+                    g_input_lock.Unlock();
+                }
+                Scheduler::SleepMs(1);
+            }
+            for (;;) Scheduler::SleepMs(60000);
+        }, PRIO_NORMAL, 64, 16384);
+        // a service-cpu process holds the usb lock like a slow failing disk read
+        Scheduler::SpawnKernelProcess("audio", []() {
+            while (!__atomic_load_n(&g_id_stop, __ATOMIC_ACQUIRE)) {
+                int ph = __atomic_load_n(&g_id_phase, __ATOMIC_ACQUIRE);
+                if (ph == 1) {
+                    {
+                        __atomic_store_n(&g_disk_busy, 1, __ATOMIC_RELEASE);
+                        UsbIoGuard io;
+                        uint64_t t0 = Timer::GetRealMs64();
+                        while (Timer::GetRealMs64() - t0 < 400) __asm__ __volatile__("pause");
+                        __atomic_store_n(&g_disk_busy, 0, __ATOMIC_RELEASE);
+                    }
+                    Scheduler::SleepMs(10);
+                } else if (ph == 2) {
+                    while (__atomic_load_n(&g_id_phase, __ATOMIC_ACQUIRE) == 2 &&
+                           !__atomic_load_n(&g_yield_ready, __ATOMIC_ACQUIRE))
+                        __asm__ __volatile__("pause");
+                    if (__atomic_load_n(&g_id_phase, __ATOMIC_ACQUIRE) == 2 &&
+                        !__atomic_load_n(&g_disk_done2, __ATOMIC_ACQUIRE)) {
+                        __atomic_store_n(&g_disk_busy, 1, __ATOMIC_RELEASE);
+                        UsbIoGuard io;
+                        uint64_t t0 = Timer::GetRealMs64();
+                        while (Timer::GetRealMs64() - t0 < 400) __asm__ __volatile__("pause");
+                        __atomic_store_n(&g_disk_busy, 0, __ATOMIC_RELEASE);
+                        __atomic_store_n(&g_disk_done2, 1, __ATOMIC_RELEASE);
+                    } else {
+                        Scheduler::SleepMs(1);
+                    }
+                } else {
+                    Scheduler::SleepMs(1);
+                }
+            }
+            for (;;) Scheduler::SleepMs(60000);
+        }, PRIO_NORMAL, 64, 16384);
+        Scheduler::SpawnKernelProcess("idyield", []() {
+            while (!__atomic_load_n(&g_id_stop, __ATOMIC_ACQUIRE)) {
+                if (__atomic_load_n(&g_id_phase, __ATOMIC_ACQUIRE) == 2 &&
+                    !__atomic_load_n(&g_yield_done, __ATOMIC_ACQUIRE)) {
+                    __atomic_store_n(&g_yield_done, 1, __ATOMIC_RELEASE);
+                    g_input_lock.Lock();
+                    UsbIoGuard io;
+                    __atomic_store_n(&g_yield_ready, 1, __ATOMIC_RELEASE);
+                    if (g_hot_yield) g_hot_yield();
+                    g_input_lock.Unlock();
+                }
+                Scheduler::SleepMs(1);
+            }
+            for (;;) Scheduler::SleepMs(60000);
+        }, PRIO_NORMAL, 64, 16384);
+        Scheduler::SleepMs(50);
+        // hotplug pass while a slow usb transfer owns the controller
+        g_id_max_ms = 0;
+        __atomic_store_n(&g_id_phase, 1, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_id_active, 1, __ATOMIC_RELEASE);
+        Scheduler::SleepMs(900);
+        __atomic_store_n(&g_id_active, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_id_phase, 0, __ATOMIC_RELEASE);
+        while (__atomic_load_n(&g_disk_busy, __ATOMIC_ACQUIRE)) Scheduler::SleepMs(1);
+        Scheduler::SleepMs(50);
+        int max_hp = g_id_max_ms;
+        // and a hotplug yield while a transfer still owns the controller
+        g_id_max_ms = 0;
+        __atomic_store_n(&g_yield_ready, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_yield_done, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_disk_done2, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_id_active, 1, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_id_phase, 2, __ATOMIC_RELEASE);
+        Scheduler::SleepMs(650);
+        __atomic_store_n(&g_id_active, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_id_phase, 0, __ATOMIC_RELEASE);
+        Scheduler::SleepMs(50);
+        int max_y = g_id_max_ms;
+        __atomic_store_n(&g_id_stop, 1, __ATOMIC_RELEASE);
+        Scheduler::SleepMs(20);
+        id_ok = max_hp < 200 && max_y < 200;
+        SerialLogger::Log(id_ok ? "[usbtest2] input lock during usb i/o: PASS\r\n"
+                                : "[usbtest2] input lock during usb i/o: FAIL\r\n");
+        SerialLogger::Log("[usbtest2] input wait ms hotplug=");
+        SerialLogger::LogDec(max_hp);
+        SerialLogger::Log(" yield=");
+        SerialLogger::LogDec(max_y);
+        SerialLogger::Log("\r\n");
+    }
+    SerialLogger::Log("[usbtest2] done\r\n");
+    for (;;) Scheduler::SleepMs(60000);
+}
+
 // it is bound as a keyboard, and how many interrupt transfers ever completed.
-// zero completions on a keyboard that was typed on = the endpoint never ran. (satoru)
+// zero completions on a keyboard that was typed on = the endpoint never ran.
 void USB::LogKbDiag() {
     int nkb = 0;
     for (int c = 0; c < g_nctl; c++) {
@@ -4072,12 +5588,9 @@ void USB::LogKbDiag() {
                         (uint32_t)st->x_devices[i].vendor_id, (uint32_t)st->x_devices[i].product_id,
                         ep.role == USB_HID_KEYBOARD ? "keyboard" : (ep.role == USB_HID_MOUSE ? "mouse" : "hub"),
                         (int)st->intr_done[i], (int)st->intr_err[i], ep.armed ? 1 : 0);
-                // what the controller thinks of this endpoint, read from the
-                // output context: state 1 running, 2 halted, 3 stopped, 4 error,
-                // and its dequeue slot next to our enqueue slot. an armed
-                // endpoint that is silent with state 1 is waiting on the
-                // device; any other state means it stopped without an event
-                // reaching us. memory reads only. (satoru)
+                // what the controller thinks of this endpoint, read from the output context: state 1 running,
+                // 2 halted, 3 stopped, 4 error, plus its dequeue slot. state 1 with no traffic means it waits on
+                // the device; any other state means it stopped without an event.
                 if (rt.device_ctx && ep.ring) {
                     const uint32_t* oc = (const uint32_t*)(rt.device_ctx + (uint32_t)ep.ep_id * st->x_ctx_stride);
                     const uint32_t* sc = (const uint32_t*)rt.device_ctx;
@@ -4095,7 +5608,7 @@ void USB::LogKbDiag() {
 }
 
 // [usbports] all controllers, all ports, raw portsc, even when nothing is
-// attached, so the next laptop log shows where a usb-c device landed. (satoru)
+// attached, so the next laptop log shows where a usb-c device landed.
 void USB::LogAllPorts() {
     XhciState* sv = S;
     for (int c = 0; c < g_nctl; c++) {

@@ -1,17 +1,7 @@
-// memtest - fill most of free ram from ring 3 and verify every word.
-//
-// The physical memory manager used to stop at 16 GB. Now that it manages all
-// the ram (up to the 512 GB identity map), this is the user-space proof: map
-// anonymous chunks until a share of free memory is used, write a pattern that
-// depends on the virtual address of every 8-byte word, then read it all back.
-// A frame handed to two pages, a page table pointing at the wrong frame, or a
-// kernel identity write landing in a user page all show up as a mismatch.
-//
-// The kernel side (kurono.memtest=1) samples how many frames above 16 GB are in
-// use while this runs and prints the peak, so a PASS also says the test really
-// lived above the old cap.
-//
-// usage: memtest [percent-of-free]   (default 75)
+// memtest - fill most of free ram from ring 3 and verify every word. The physical memory manager
+// manages all the ram, up to the 512 GB identity map. This is the user-space check: map anonymous
+// chunks until a share of the free memory is used, write a pattern that depends on the virtual address
+// of every 8-byte word, then read it all back.
 
 #include <stdint.h>
 #include <stdlib.h>
@@ -100,7 +90,7 @@ int main(int argc, char** argv) {
     logs("[memtest] pass1 written, verifying\n");
     unsigned long bad = verify(nch, s1);
     logs("[memtest] pass1 mismatches="); logu(bad); logs("\n");
-    // hold the peak so the kernel sampler sees it, then a second, inverted pass. (satoru)
+    // hold the peak so the kernel sampler sees it, then a second, inverted pass.
     logs("[memtest] PEAK holding\n");
     usleep(1500000);
     fill(nch, s2);
@@ -111,4 +101,4 @@ int main(int argc, char** argv) {
     logu(have >> 20); logs("\n");
     return bad + bad2 == 0 ? 0 : 1;
 }
-// end (satoru)
+// end of file.

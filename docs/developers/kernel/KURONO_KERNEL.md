@@ -3,9 +3,8 @@
 The boot coordinator and main loop for the whole OS. Most important single file in the
 project.
 
-Not a stub. The live C++ equivalent of a kernel boot script. Everything Kurono
-initialises, registers and runs goes through it. Hunting a boot-time problem? Start
-here.
+The C++ equivalent of a kernel boot script. Everything Kurono initialises, registers and runs goes
+through it. When hunting a boot problem, start here.
 
 ## Boot order
 
@@ -42,7 +41,7 @@ Runs forever after boot. Every pass:
 8. update and render the desktop
 9. refresh periodic views like the task manager
 
-Polling on purpose. Not a limitation, it's what the hardware compatibility story needs.
+Polling is deliberate. The hardware compatibility work depends on it.
 
 ## Emergency mode
 

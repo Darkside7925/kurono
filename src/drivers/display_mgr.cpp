@@ -53,7 +53,7 @@ bool DisplayManager::Init() {
         backend = DISPLAY_BACKEND_VIRTIO_GPU;
         if (InitVirtIOGPU()) {
             initialized = true;
-            DetectDisplays();   // build multi-monitor list (satoru)
+            DetectDisplays();   // build multi-monitor list
             return true;
         }
     }
@@ -63,7 +63,7 @@ bool DisplayManager::Init() {
         backend = DISPLAY_BACKEND_BGA;
         if (InitBGA()) {
             initialized = true;
-            DetectDisplays();   // build multi-monitor list (satoru)
+            DetectDisplays();   // build multi-monitor list
             return true;
         }
     }
@@ -94,7 +94,6 @@ bool DisplayManager::Init() {
         fb_info.size = fb_info.pitch * fb_info.height;
         fb_info.double_buffered = false;
 
-        // find matching mode
         for (int i = 0; i < num_modes; i++) {
             if (modes[i].width == fb_info.width && modes[i].height == fb_info.height) {
                 current_mode = i;
@@ -103,7 +102,7 @@ bool DisplayManager::Init() {
         }
 
         initialized = true;
-        DetectDisplays();   // build multi-monitor list (satoru)
+        DetectDisplays();   // build multi-monitor list
         return true;
     }
 
@@ -120,7 +119,6 @@ bool DisplayManager::InitBGA() {
     fb_info.size = fb_info.pitch * fb_info.height;
     fb_info.double_buffered = false;
 
-    // find matching mode
     for (int i = 0; i < num_modes; i++) {
         if (modes[i].width == fb_info.width && modes[i].height == fb_info.height) {
             current_mode = i;
@@ -128,19 +126,15 @@ bool DisplayManager::InitBGA() {
         }
     }
 
-    // read edid if available
     ReadEDID(&monitor);
 
     return fb_info.address != nullptr;
 }
 
 bool DisplayManager::InitVirtIOGPU() {
-    // default to 1080p. qemu's virtio-gpu advertises a 1280x800 "preferred"
-    // mode through GetDisplayInfo, but the guest drives the real scanout size
-    // and the host window resizes to match whatever we set -- so we create a
-    // 1920x1080 resource. only adopt the host-reported geometry when it is
-    // strictly larger (e.g. a 4k panel on real hardware) so we never downgrade
-    // a bigger display below 1080p. (satoru)
+    // the default display is 1080p. qemu advertises 1280x800, but the guest drives the scanout and
+    // the host window resizes to match. adopt the host geometry only when it is strictly larger, so
+    // a 4k panel is never downgraded.
     uint32_t w = 1920, h = 1080;
     uint32_t hw = 0, hh = 0;
     if (VirtIOGPU::GetDisplayInfo(0, &hw, &hh) && hw >= 1920 && hh >= 1080) {
@@ -159,16 +153,12 @@ bool DisplayManager::InitVirtIOGPU() {
     fb_info.address = KernelHeap::Alloc(pages * 4096);
     if (!fb_info.address) return false;
 
-    // create virtio gpu resource
-    uint32_t res = VirtIOGPU::CreateResource2D(w, h, VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM);
-    if (res == 0) return false;
-
-    VirtIOGPU::AttachBacking(res, fb_info.address, fb_info.size);
-    VirtIOGPU::SetScanout(0, res, 0, 0, w, h);
+    // create the scanout resource through the driver so fb_resource_id follows it
+    if (!VirtIOGPU::SetFramebuffer(fb_info.address, w, h)) return false;
 
     // point Graphics at this virtio backing buffer so all UI rendering lands in
     // the resource that gets transferred to the host each present, and enable
-    // the per-frame host transfer in the gui loop. (satoru)
+    // the per-frame host transfer in the gui loop.
     Graphics::ReinitForResolution((uintptr_t)fb_info.address, w, h, fb_info.pitch, 32);
     Graphics::SetVirtioPresent(true);
 
@@ -207,7 +197,7 @@ bool DisplayManager::SetResolution(uint32_t width, uint32_t height, uint8_t bpp)
             break;
         case DISPLAY_BACKEND_KLD:
             // queued to the container; the bridge re-creates the dumb buffer and
-            // applies the geometry when DISPLAY_DONE arrives. (satoru)
+            // applies the geometry when DISPLAY_DONE arrives.
             result = KldDisplay::RequestMode(width, height);
             break;
         default:
@@ -235,9 +225,8 @@ bool DisplayManager::SetResolution(uint32_t width, uint32_t height, uint8_t bpp)
         }
     }
 
-    // free old back buffer first to prevent leaks across mode changes.
-    // KernelHeap exposes Free in this codebase; if it doesn't, we still
-    // null the pointer so we don't keep a dangling reference.
+    // free the old back buffer first, so mode changes do not leak it. The pointer is nulled either
+    // way, so nothing dangling is left behind.
     if (double_buffered && back_buffer) {
         KernelHeap::Free(back_buffer);
         back_buffer = nullptr;
@@ -267,16 +256,10 @@ bool DisplayManager::SetModeVirtIOGPU(uint32_t w, uint32_t h, uint8_t bpp) {
     int pages = (w * h * 4 + 4095) / 4096;
     void* new_fb = KernelHeap::Alloc(pages * 4096);
     if (!new_fb) return false;
-
-    uint32_t res = VirtIOGPU::CreateResource2D(w, h, VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM);
-    if (res == 0) {
+    if (!VirtIOGPU::SetFramebuffer(new_fb, w, h)) {
         KernelHeap::Free(new_fb);
         return false;
     }
-
-    VirtIOGPU::AttachBacking(res, new_fb, w * h * 4);
-    VirtIOGPU::SetScanout(0, res, 0, 0, w, h);
-
     // free the previous framebuffer allocation now that scanout is on the new one
     void* prev = fb_info.address;
     fb_info.address = new_fb;
@@ -431,8 +414,8 @@ float DisplayManager::GetScaling() { return scaling_factor; }
 bool DisplayManager::ReadEDID(MonitorInfo* info) {
     if (!info) return false;
 
-    // edid is typically read via ddc/i2c (gmbus on intel, aux on displayport).
-    // for now, populate from detected gpu info + current resolution.
+    // edid is usually read over ddc/i2c, gmbus on intel and aux on displayport. Until that is done,
+    // the monitor is filled in from the detected gpu info and the current resolution.
     info->connected = true;
     info->native_width = fb_info.width;
     info->native_height = fb_info.height;
@@ -462,19 +445,15 @@ bool DisplayManager::ReadEDID(MonitorInfo* info) {
 
 const MonitorInfo& DisplayManager::GetMonitorInfo() { return monitor; }
 
-//  multi-monitor detection (satoru)
-//  reuses the early pci scan performed by GpuProbe (which already enumerates
-//  every class 0x03 display controller and its bars) instead of re-walking
-//  the bus, then turns each usable controller into a MonitorInfo laid out
-//  left-to-right across a virtual desktop. monitors[0] is always the primary
-//  and mirrors GetMonitorInfo(); the existing single-monitor api is unchanged.
+// multi-monitor detection reuses GpuProbe's pci scan instead of walking the bus again. each
+// usable controller becomes a monitor laid out left to right, and monitors[0] is the primary.
 int DisplayManager::DetectDisplays() {
     monitor_count = 0;
     fb_secondary = {};
     for (int i = 0; i < DISPLAY_MAX_MONITORS; i++) monitors[i] = {};
 
     // primary monitor - make sure `monitor` is populated (the virtio/native
-    // init paths don't call ReadEDID like InitBGA does). (satoru)
+    // init paths don't call ReadEDID like InitBGA does).
     if (!monitor.connected) {
         ReadEDID(&monitor);
     }
@@ -485,7 +464,7 @@ int DisplayManager::DetectDisplays() {
     if (monitors[0].native_height == 0) monitors[0].native_height = fb_info.height;
     monitor_count = 1;
 
-    // pull the system gpu inventory from the early probe. (satoru)
+    // pull the system gpu inventory from the early probe.
     const GpuProbeResult& gpr = GpuProbe::GetResult();
 
     // tag the primary monitor with the gpu that drives the panel.
@@ -497,16 +476,11 @@ int DisplayManager::DetectDisplays() {
         monitors[0].vendor_id    = pg.vendor_id;
     }
 
-    // running x-origin for left-to-right virtual-desktop layout. (satoru)
+    // running x-origin for left-to-right virtual-desktop layout.
     int32_t next_origin_x = (int32_t)monitors[0].native_width;
 
-    // additional usable display controllers become extra outputs. "usable"
-    // means a distinct controller (not the primary) that exposes a linear
-    // framebuffer aperture via one of its bars. (satoru)
-    // a pci display controller is NOT an output: the old code listed every extra
-    // gpu as a monitor, which on a single-screen hybrid laptop invented a second
-    // screen with no scanout. only real framebuffers (Outputs, from the efi gop
-    // handles) become monitors now. (satoru)
+    // an extra output must be a real framebuffer, not just another pci display controller. listing
+    // every extra gpu invented a screen with no scanout on hybrid laptops.
     (void)next_origin_x; (void)gpr;
     for (int i = 1; i < Outputs::Total() && monitor_count < DISPLAY_MAX_MONITORS; i++) {
         const Output* o = Outputs::Get(i);
@@ -531,7 +505,7 @@ int DisplayManager::DetectDisplays() {
     // if we found a second output, expose a ram-backed virtual framebuffer
     // for it at the primary resolution. scanning this out to the secondary
     // controller's physical display needs per-vendor modeset code, so the
-    // compositor can render into it but presentation is a follow-up. (satoru)
+    // compositor can render into it but presentation is a follow-up.
     if (monitor_count >= 2 && !Graphics::MultiActive() && fb_info.width > 0 && fb_info.height > 0) {
         fb_secondary.width  = fb_info.width;
         fb_secondary.height = fb_info.height;
@@ -541,9 +515,9 @@ int DisplayManager::DetectDisplays() {
         fb_secondary.double_buffered = false;
         int pages = (fb_secondary.size + 4095) / 4096;
         fb_secondary.address = KernelHeap::Alloc(pages * 4096);
-        // TODO (satoru): drive fb_secondary to the secondary controller's
-        // scanout - needs per-vendor modeset (intel ggtt/pipe-b, virtio
-        // second scanout, etc.); until then it is a compositor-only surface.
+        // fb_secondary is not driven to the secondary controller's scanout yet. That needs a per-vendor
+        // modeset (intel ggtt and pipe b, a virtio second scanout, and so on). Until then it is a
+        // compositor-only surface.
         if (!fb_secondary.address) {
             // allocation failed - keep the output listed but with no fb.
             fb_secondary.size = 0;

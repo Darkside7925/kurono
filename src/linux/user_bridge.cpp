@@ -1,7 +1,8 @@
-//  kurono linux subsystem - user bridge implementation
-//  bidirectional ken ↔ linux user synchronization
+// kurono linux subsystem: user bridge implementation.
+// keeps ken users and linux users in sync in both directions.
 
 #include "user_bridge.h"
+#include "../shell/clistyle.h"
 #include "../security/ken.h"
 #include "../fs/kvfs.h"
 #include "../drivers/serial.h"
@@ -215,7 +216,6 @@ UBSyncResult UserBridge::SyncFromLinux() {
         // parse this line
         char username[32], home[64], shell[32];
         int uid = -1, gid = -1;
-        // copy line to temp buffer
         char tmp[256];
         int len = (int)(eol - line);
         if (len >= (int)sizeof(tmp)) len = sizeof(tmp) - 1;
@@ -226,9 +226,8 @@ UBSyncResult UserBridge::SyncFromLinux() {
 
         // only import regular users (uid >= 1000)
         // nobody/nogroup (65534) are kernel conventions, not accounts to
-        // recreate in ken. (satoru)
+        // recreate in ken.
         if (uid >= 1000 && uid < 65534 && username[0]) {
-            // check if this user exists in ken
             if (!KEN::FindUser(username)) {
                 // create in ken
                 KEN::CreateUser(username, "kurono", KEN_USER);
@@ -414,43 +413,33 @@ int UserBridge::ResolveConflict(const char* username, UBSyncDirection winner) {
 }
 
 void UserBridge::DumpStatus(char* out, int max_out) {
-    int p = 0;
-    p = ub_pa(out, p, max_out, "User Bridge Status\n");
-    p = ub_pa(out, p, max_out, "══════════════════════════════════════\n");
-    p = ub_pa(out, p, max_out, "Direction:  ");
-    switch (direction) {
-        case UB_KEN_TO_LINUX: p = ub_pa(out, p, max_out, "KEN → Linux\n"); break;
-        case UB_LINUX_TO_KEN: p = ub_pa(out, p, max_out, "Linux → KEN\n"); break;
-        case UB_BIDIRECTIONAL: p = ub_pa(out, p, max_out, "Bidirectional\n"); break;
-    }
-    p = ub_pa(out, p, max_out, "Policy:     ");
-    switch (conflict_policy) {
-        case UB_KEN_WINS:    p = ub_pa(out, p, max_out, "KEN wins\n"); break;
-        case UB_LINUX_WINS:   p = ub_pa(out, p, max_out, "Linux wins\n"); break;
-        case UB_NEWEST_WINS:  p = ub_pa(out, p, max_out, "Newest wins\n"); break;
-        case UB_MANUAL:       p = ub_pa(out, p, max_out, "Manual\n"); break;
-    }
-    p = ub_pa(out, p, max_out, "Auto-sync:  ");
-    p = ub_pa(out, p, max_out, auto_sync ? "enabled\n" : "disabled\n");
-    p = ub_pa(out, p, max_out, "Mapped:     ");
-    p = ub_pad(out, p, max_out, mapped_count);
-    p = ub_pa(out, p, max_out, " users\n");
-    p = ub_pa(out, p, max_out, "──────────────────────────────────────\n");
+    int p = 0, mx = max_out;
+    const char* dir = "both ways";
+    if (direction == UB_KEN_TO_LINUX) dir = "ken to linux";
+    if (direction == UB_LINUX_TO_KEN) dir = "linux to ken";
+    const char* rule = "ask";
+    if (conflict_policy == UB_KEN_WINS)    rule = "ken wins";
+    if (conflict_policy == UB_LINUX_WINS)  rule = "linux wins";
+    if (conflict_policy == UB_NEWEST_WINS) rule = "newest wins";
 
+    p = Cli::Title(out, p, mx, "Users", "kurono and linux");
+    p = Cli::Row(out, p, mx, "sync", dir);
+    p = Cli::Row(out, p, mx, "conflicts", rule);
+    p = Cli::RowState(out, p, mx, "automatic", auto_sync ? Cli::GOOD : Cli::OFF, auto_sync ? "on" : "off");
+    if (mapped_count) p = Cli::Put(out, p, mx, "\n");
     for (int i = 0; i < mapped_count; i++) {
         UBMappedUser* m = &mapped[i];
-        p = ub_pa(out, p, max_out, "  ");
-        p = ub_pa(out, p, max_out, m->username);
-        int nm = ub_slen(m->username);
-        for (int j = nm; j < 16; j++) p = ub_pa(out, p, max_out, " ");
-        p = ub_pa(out, p, max_out, " KEN:");
-        p = ub_pad(out, p, max_out, m->ken_uid);
-        p = ub_pa(out, p, max_out, " Linux:");
-        p = ub_pad(out, p, max_out, m->linux_uid);
-        if (m->conflict) p = ub_pa(out, p, max_out, " [CONFLICT]");
-        if (!m->synced)  p = ub_pa(out, p, max_out, " [UNSYNCED]");
-        p = ub_pa(out, p, max_out, "\n");
+        p = Cli::Put(out, p, mx, "  ");
+        p = Cli::Col(out, p, mx, m->username, 18);
+        p = Cli::Dim(out, p, mx, "ken ");
+        p = Cli::Num(out, p, mx, m->ken_uid);
+        p = Cli::Dim(out, p, mx, "  linux ");
+        p = Cli::Num(out, p, mx, m->linux_uid);
+        if (m->conflict)     { p = Cli::Put(out, p, mx, "  "); p = Cli::State(out, p, mx, Cli::BAD, "conflict"); }
+        else if (!m->synced) { p = Cli::Put(out, p, mx, "  "); p = Cli::State(out, p, mx, Cli::WARN, "not synced"); }
+        p = Cli::Put(out, p, mx, "\n");
     }
+    p = Cli::Put(out, p, mx, "\n");
 }
 
 //  auto-sync tick

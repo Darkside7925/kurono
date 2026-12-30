@@ -14,9 +14,9 @@
 //
 // Callbacks run on ONE dedicated lx_rcu kthread, never on system_wq: a work
 // item is allowed to call_rcu() and then rcu_barrier() without deadlocking, and
-// a callback cannot occupy a workqueue worker. (satoru)
+// a callback cannot occupy a workqueue worker.
 //
-// end (satoru)
+// end
 
 #include <linux/kernel.h>
 #include <linux/rcupdate.h>
@@ -85,8 +85,8 @@ void lx_rcu_thread_unregister(struct lx_task *t)
         return;
     __atomic_store_n(&e->snapshot, 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&e->nesting, 0, __ATOMIC_RELEASE);
+    e->task = NULL;                 // before the slot is free: the next owner writes it
     __atomic_store_n(&e->used, 0, __ATOMIC_RELEASE);
-    e->task = NULL;
 }
 
 static struct lx_rcu_thread *lx_rcu_mine(void)
@@ -237,7 +237,7 @@ static int lx_rcu_thread(void *arg)
             if (c->is_barrier) {
                 // the waiter may return and reuse its stack as soon as the wake
                 // lands, so read on_stack before waking and never touch c again
-                // after the wake. (satoru)
+                // after the wake.
                 bool on_stack = c->on_stack;
                 __atomic_store_n(&c->done, 1, __ATOMIC_RELEASE);
                 lx_os_futex_wake((volatile unsigned int *)&c->done, 0x7fffffff);
@@ -298,14 +298,14 @@ void rcu_barrier(void)
 // SRCU
 // readers may sleep and are rare, so a per-struct counter is fine. the wake is
 // waiter-gated exactly like classic RCU, and callbacks run on the lx_rcu
-// thread. (satoru)
+// thread.
 
 static struct lx_srcu g_srcu[32];
 static volatile unsigned int g_srcu_init_log;
 
 static struct lx_srcu *lx_srcu_find(struct srcu_struct *ssp, bool create)
 {
-    lx_flock(&g_srcu[0].lock);   // one table lock, entry 0's word (satoru)
+    lx_flock(&g_srcu[0].lock);   // one table lock, entry 0's word
     for (int i = 0; i < (int)(sizeof(g_srcu) / sizeof(g_srcu[0])); i++) {
         if (g_srcu[i].ssp == ssp) {
             lx_funlock(&g_srcu[0].lock);
@@ -410,4 +410,4 @@ void srcu_barrier(struct srcu_struct *ssp)
     }
 }
 
-// end (satoru)
+// end of file.

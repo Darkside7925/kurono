@@ -1,10 +1,7 @@
-// mincoretest - Linux mincore semantics self-test (musl static).
-//
-// Runs under glrun on the native Linux ABI. Checks the review contract: order
-// (EINVAL before length 0), a fresh untouched anonymous range is valid but not
-// resident, touching one page shows only that page, a hole is ENOMEM, a kernel
-// vec address and a read-only vec are EFAULT, and a wrapping range is ENOMEM.
-// prints "[mincoretest] PASS <n>/<n>" or the failing checks. (satoru)
+// mincoretest - Linux mincore semantics self-test (musl static). Runs under glrun on the native Linux
+// ABI. It checks these cases: order (EINVAL before length 0), a fresh untouched anonymous range is
+// valid but not resident, touching one page shows only that page, a hole is ENOMEM, a kernel vec
+// address and a read-only vec are EFAULT, and a wrapping range is ENOMEM.
 #define _GNU_SOURCE
 #include <errno.h>
 #include <stdio.h>
@@ -30,13 +27,13 @@ int main(void) {
     const size_t pg = 4096;
 
     // a fresh anon mapping, never touched: demand-zero pages are valid mappings
-    // but not resident. (satoru)
+    // but not resident.
     unsigned char* m = mmap(NULL, 3 * pg, PROT_READ | PROT_WRITE,
                             MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     check("mmap3", m != MAP_FAILED);
     if (m == MAP_FAILED) return 1;
 
-    // a fresh, untouched vec too: mincore must fault its page in itself. (satoru)
+    // a fresh, untouched vec too: mincore must fault its page in itself.
     unsigned char* v = mmap(NULL, 4 * pg, PROT_READ | PROT_WRITE,
                             MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     check("mmapvec", v != MAP_FAILED);
@@ -88,4 +85,4 @@ int main(void) {
     return g_fail ? 1 : 0;
 }
 
-// end (satoru)
+// end of file.

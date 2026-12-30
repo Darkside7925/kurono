@@ -1,9 +1,13 @@
-// kui_raster.cpp: ports of the kernel's drawing code onto a clipped pixel target (satoru)
-// sources: drivers/graphics.cpp (FillRect, FillRectRounded, FillRectAlpha, DrawPixel, BlendPixel, (satoru)
-// lines, DrawCircle), ui/modern_draw.cpp (round_rect, RoundOutline, Shadow, Mix, area_scale), (satoru)
-// ui/wm_motion.cpp (SoftShadow) and ui/font.cpp (glyph rows, the 8x16 fallback). the arithmetic is (satoru)
-// kept exactly, only "inside the screen" became "inside the clip box". (satoru)
+// kui_raster.cpp: ports of the kernel's drawing code onto a clipped pixel target
+// sources: drivers/graphics.cpp (FillRect, FillRectRounded, FillRectAlpha, DrawPixel, BlendPixel,
+// lines, DrawCircle), ui/modern_draw.cpp (round_rect, RoundOutline, Shadow, Mix, area_scale),
+// ui/wm_motion.cpp (SoftShadow) and ui/font.cpp (glyph rows, the 8x16 fallback). the arithmetic is
+// kept exactly, only "inside the screen" became "inside the clip box".
 #include "kui_raster.h"
+#if defined(KUI_BACKEND_WAYLAND)
+#include "ring3/kui_rec.h"
+#include "kui_uitext.h"
+#endif
 #include "kui.h"
 #include "../ui/vga_font.h"
 
@@ -25,9 +29,17 @@ uint32_t BlendColors(uint32_t src, uint32_t dst, uint8_t alpha) {
     return 0xFF000000u | (r << 16) | (g << 8) | b;
 }
 
-// Graphics:: (satoru)
+// Graphics::
 
 void DrawPixel(Target& t, int x, int y, uint32_t c) {
+#if defined(KUI_BACKEND_WAYLAND)
+    if (t.rec) {
+        const int i[] = { x, y, (int)c };
+        rec::Custom([](Target& t, const int* i, const float* f, const void* p) { (void)f; (void)p; (void)i; DrawPixel(t, i[0], i[1], (uint32_t)i[2]); }, rec::Box{ x, y, x + 1, y + 1 },
+                    i, 3, 2, nullptr, 0, 0, nullptr, 0, false);
+        return;
+    }
+#endif
     if (!t.px || !in_clip(t, x, y)) return;
     uint8_t a = (uint8_t)(c >> 24);
     if (a == 0) return;
@@ -37,6 +49,14 @@ void DrawPixel(Target& t, int x, int y, uint32_t c) {
 }
 
 void BlendPixel(Target& t, int x, int y, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+#if defined(KUI_BACKEND_WAYLAND)
+    if (t.rec) {
+        const int i[] = { x, y, r, g, b, a };
+        rec::Custom([](Target& t, const int* i, const float* f, const void* p) { (void)f; (void)p; (void)i; BlendPixel(t, i[0], i[1], (uint8_t)i[2], (uint8_t)i[3], (uint8_t)i[4], (uint8_t)i[5]); }, rec::Box{ x, y, x + 1, y + 1 },
+                    i, 6, 2, nullptr, 0, 0, nullptr, 0, false);
+        return;
+    }
+#endif
     if (a == 0) return;
     uint32_t rgb = 0xFF000000u | ((uint32_t)r << 16) | ((uint32_t)g << 8) | b;
     if (a == 255) { DrawPixel(t, x, y, rgb); return; }
@@ -47,6 +67,15 @@ void BlendPixel(Target& t, int x, int y, uint8_t r, uint8_t g, uint8_t b, uint8_
 }
 
 void FillRect(Target& t, int x, int y, int w, int h, uint32_t c) {
+#if defined(KUI_BACKEND_WAYLAND)
+    if (t.rec) {
+        if (uitext::g_on) uitext::Box(x, y, w, h);
+        const int i[] = { x, y, w, h, (int)c };
+        rec::Custom([](Target& t, const int* i, const float* f, const void* p) { (void)f; (void)p; (void)i; FillRect(t, i[0], i[1], i[2], i[3], (uint32_t)i[4]); }, rec::Box{ x, y, x + w, y + h },
+                    i, 5, 2, nullptr, 0, 0, nullptr, 0, (c >> 24) >= 0xF0);
+        return;
+    }
+#endif
     if (!t.px) return;
     int r = x + w, b = y + h;
     if (x < t.x0) x = t.x0;
@@ -73,6 +102,15 @@ void FillRect(Target& t, int x, int y, int w, int h, uint32_t c) {
 }
 
 void FillRectAlpha(Target& t, int x, int y, int w, int h, uint8_t a, uint32_t c) {
+#if defined(KUI_BACKEND_WAYLAND)
+    if (t.rec) {
+        if (uitext::g_on) uitext::Box(x, y, w, h);
+        const int i[] = { x, y, w, h, a, (int)c };
+        rec::Custom([](Target& t, const int* i, const float* f, const void* p) { (void)f; (void)p; (void)i; FillRectAlpha(t, i[0], i[1], i[2], i[3], (uint8_t)i[4], (uint32_t)i[5]); }, rec::Box{ x, y, x + w, y + h },
+                    i, 6, 2, nullptr, 0, 0, nullptr, 0, false);
+        return;
+    }
+#endif
     if (a == 0 || w <= 0 || h <= 0 || !t.px) return;
     if (a == 255) { FillRect(t, x, y, w, h, c | 0xFF000000u); return; }
     int r = x + w, b = y + h;
@@ -99,6 +137,15 @@ void FillRectAlpha(Target& t, int x, int y, int w, int h, uint8_t a, uint32_t c)
 }
 
 void FillRectRounded(Target& t, int x, int y, int w, int h, int r, uint32_t c) {
+#if defined(KUI_BACKEND_WAYLAND)
+    if (t.rec) {
+        if (uitext::g_on) uitext::Box(x, y, w, h);
+        const int i[] = { x, y, w, h, r, (int)c };
+        rec::Custom([](Target& t, const int* i, const float* f, const void* p) { (void)f; (void)p; (void)i; FillRectRounded(t, i[0], i[1], i[2], i[3], i[4], (uint32_t)i[5]); }, rec::Box{ x - 1, y - 1, x + w + 1, y + h + 1 },
+                    i, 6, 2, nullptr, 0, 0, nullptr, 0, false);
+        return;
+    }
+#endif
     if (r <= 0 || r > h / 2 || r > w / 2) { FillRect(t, x, y, w, h, c); return; }
     FillRect(t, x + r, y, w - 2 * r, h, c);
     FillRect(t, x, y + r, r, h - 2 * r, c);
@@ -134,6 +181,14 @@ static void bresenham(Target& t, int x0, int y0, int x1, int y1, uint32_t c) {
 }
 
 void Line(Target& t, int x0, int y0, int x1, int y1, uint32_t c, int thickness) {
+#if defined(KUI_BACKEND_WAYLAND)
+    if (t.rec) {
+        const int i[] = { x0, y0, x1, y1, (int)c, thickness };
+        rec::Custom([](Target& t, const int* i, const float* f, const void* p) { (void)f; (void)p; (void)i; Line(t, i[0], i[1], i[2], i[3], (uint32_t)i[4], i[5]); }, rec::Box{ (x0 < x1 ? x0 : x1) - thickness - 1, (y0 < y1 ? y0 : y1) - thickness - 1, (x0 > x1 ? x0 : x1) + thickness + 2, (y0 > y1 ? y0 : y1) + thickness + 2 },
+                    i, 6, 10, nullptr, 0, 0, nullptr, 0, false);
+        return;
+    }
+#endif
     if (thickness <= 1) { bresenham(t, x0, y0, x1, y1, c); return; }
     for (int i = -thickness / 2; i <= thickness / 2; i++)
         for (int j = -thickness / 2; j <= thickness / 2; j++)
@@ -141,6 +196,14 @@ void Line(Target& t, int x0, int y0, int x1, int y1, uint32_t c, int thickness) 
 }
 
 void CircleMid(Target& t, int cx, int cy, int radius, uint32_t c, bool filled) {
+#if defined(KUI_BACKEND_WAYLAND)
+    if (t.rec) {
+        const int i[] = { cx, cy, radius, (int)c, filled ? 1 : 0 };
+        rec::Custom([](Target& t, const int* i, const float* f, const void* p) { (void)f; (void)p; (void)i; CircleMid(t, i[0], i[1], i[2], (uint32_t)i[3], i[4] != 0); }, rec::Box{ cx - radius - 1, cy - radius - 1, cx + radius + 2, cy + radius + 2 },
+                    i, 5, 2, nullptr, 0, 0, nullptr, 0, false);
+        return;
+    }
+#endif
     if (radius <= 0) { DrawPixel(t, cx, cy, c); return; }
     int x = 0, y = radius, d = 1 - radius;
     while (x <= y) {
@@ -161,7 +224,7 @@ void CircleMid(Target& t, int cx, int cy, int radius, uint32_t c, bool filled) {
     }
 }
 
-// MDraw:: (satoru)
+// MDraw::
 
 static inline uint32_t blend256(uint32_t src, uint32_t dst, int a256) {
     if (a256 >= 256) return src | 0xFF000000u;
@@ -272,11 +335,29 @@ static void round_rect(Target& t, int x, int y, int w, int h, int r, uint32_t to
 }
 
 void RoundRect(Target& t, int x, int y, int w, int h, int r, uint32_t top, uint32_t bottom, int alpha) {
+#if defined(KUI_BACKEND_WAYLAND)
+    if (t.rec) {
+        if (uitext::g_on) uitext::Box(x, y, w, h);
+        const int i[] = { x, y, w, h, r, (int)top, (int)bottom, alpha };
+        rec::Custom([](Target& t, const int* i, const float* f, const void* p) { (void)f; (void)p; (void)i; RoundRect(t, i[0], i[1], i[2], i[3], i[4], (uint32_t)i[5], (uint32_t)i[6], i[7]); }, rec::Box{ x - 1, y - 1, x + w + 1, y + h + 1 },
+                    i, 8, 2, nullptr, 0, 0, nullptr, 0, false);
+        return;
+    }
+#endif
     Hole none = {0, 0, 0, 0, 0, false};
     round_rect(t, x, y, w, h, r, top, bottom, alpha, none);
 }
 
 void RoundOutline(Target& t, int x, int y, int w, int h, int r, uint32_t c, int alpha) {
+#if defined(KUI_BACKEND_WAYLAND)
+    if (t.rec) {
+        if (uitext::g_on) uitext::Box(x, y, w, h);
+        const int i[] = { x, y, w, h, r, (int)c, alpha };
+        rec::Custom([](Target& t, const int* i, const float* f, const void* p) { (void)f; (void)p; (void)i; RoundOutline(t, i[0], i[1], i[2], i[3], i[4], (uint32_t)i[5], i[6]); }, rec::Box{ x - 1, y - 1, x + w + 1, y + h + 1 },
+                    i, 7, 2, nullptr, 0, 0, nullptr, 0, false);
+        return;
+    }
+#endif
     if (w <= 2 || h <= 2 || alpha <= 0 || !t.px) return;
     if (r * 2 > w) r = w / 2;
     if (r * 2 > h) r = h / 2;
@@ -303,6 +384,14 @@ void RoundOutline(Target& t, int x, int y, int w, int h, int r, uint32_t c, int 
 }
 
 void Shadow(Target& t, int x, int y, int w, int h, int r, int spread, int dy, int alpha) {
+#if defined(KUI_BACKEND_WAYLAND)
+    if (t.rec) {
+        const int i[] = { x, y, w, h, r, spread, dy, alpha };
+        rec::Custom([](Target& t, const int* i, const float* f, const void* p) { (void)f; (void)p; (void)i; Shadow(t, i[0], i[1], i[2], i[3], i[4], i[5], i[6], i[7]); }, rec::Box{ x - spread - 2, y - spread - 2 + (dy < 0 ? dy : 0), x + w + spread + 2, y + h + spread + 2 + (dy > 0 ? dy : 0) },
+                    i, 8, 2, nullptr, 0, 0, nullptr, 0, false);
+        return;
+    }
+#endif
     if (spread <= 0 || alpha <= 0 || !t.px) return;
     int per = alpha / spread;
     if (per < 1) per = 1;
@@ -329,7 +418,7 @@ void Shadow(Target& t, int x, int y, int w, int h, int r, int spread, int dy, in
     }
 }
 
-// WMMotion::SoftShadow (satoru)
+// WMMotion::SoftShadow
 
 static inline uint32_t scale2(uint32_t a, uint32_t w) {
     uint32_t rb = (((a & 0xFF00FFu) * w) >> 8) & 0xFF00FFu;
@@ -351,6 +440,15 @@ static void fall_init() {
 }
 
 void SoftShadow(Target& t, float x, float y, float w, float h, float r, float blur, float dy, int alpha) {
+#if defined(KUI_BACKEND_WAYLAND)
+    if (t.rec) {
+        const int i[] = { alpha };
+        const float f[] = { x, y, w, h, r, blur, dy };
+        rec::Custom([](Target& t, const int* i, const float* f, const void* p) { (void)f; (void)p; (void)i; SoftShadow(t, f[0], f[1], f[2], f[3], f[4], f[5], f[6], i[0]); }, rec::Box{ (int)(x - blur) - 3, (int)(y + dy - blur) - 3, (int)(x + w + blur) + 4, (int)(y + dy + h + blur) + 4 },
+                    i, 1, 0, f, 7, 2, nullptr, 0, false);
+        return;
+    }
+#endif
     if (alpha <= 0 || w < 1.0f || h < 1.0f || !t.px) return;
     if (!g_fall_ok) fall_init();
     if (alpha > 255) alpha = 255;
@@ -427,9 +525,19 @@ void SoftShadow(Target& t, float x, float y, float w, float h, float r, float bl
     }
 }
 
-// images (satoru)
+// images
 
 void Blit(Target& t, int x, int y, const uint32_t* src, int w, int h, int stride) {
+#if defined(KUI_BACKEND_WAYLAND)
+    if (t.rec) {
+        if (!src || w <= 0 || h <= 0) return;
+        rec::Pic q(src, w, h, stride);
+        const int i[] = { x, y, w, h, q.stride, q.kind, q.h0, q.h1 };
+        rec::Custom([](Target& t, const int* i, const float*, const void* p) { const uint32_t* s = rec::Pic::Get(p, i[5]); (void)s; Blit(t, i[0], i[1], s, i[2], i[3], i[4]); }, rec::Box{ x, y, x + w, y + h },
+                    i, 8, 2, nullptr, 0, 0, q.p, q.n);
+        return;
+    }
+#endif
     if (!t.px || !src) return;
     for (int j = 0; j < h; j++) {
         int py = y + j;
@@ -442,6 +550,16 @@ void Blit(Target& t, int x, int y, const uint32_t* src, int w, int h, int stride
 }
 
 void BlitAlpha(Target& t, int x, int y, const uint32_t* src, int w, int h, int stride, int alpha) {
+#if defined(KUI_BACKEND_WAYLAND)
+    if (t.rec) {
+        if (!src || w <= 0 || h <= 0) return;
+        rec::Pic q(src, w, h, stride);
+        const int i[] = { x, y, w, h, q.stride, alpha, q.kind, q.h0, q.h1 };
+        rec::Custom([](Target& t, const int* i, const float*, const void* p) { const uint32_t* s = rec::Pic::Get(p, i[6]); (void)s; BlitAlpha(t, i[0], i[1], s, i[2], i[3], i[4], i[5]); }, rec::Box{ x, y, x + w, y + h },
+                    i, 9, 2, nullptr, 0, 0, q.p, q.n);
+        return;
+    }
+#endif
     if (!t.px || !src || alpha <= 0) return;
     if (alpha > 255) alpha = 255;
     for (int j = 0; j < h; j++) {
@@ -458,6 +576,16 @@ void BlitAlpha(Target& t, int x, int y, const uint32_t* src, int w, int h, int s
 }
 
 void BlitPremul(Target& t, int x, int y, const uint32_t* px, int w, int h, int stride, int alpha) {
+#if defined(KUI_BACKEND_WAYLAND)
+    if (t.rec) {
+        if (!px || w <= 0 || h <= 0) return;
+        rec::Pic q(px, w, h, stride);
+        const int i[] = { x, y, w, h, q.stride, alpha, q.kind, q.h0, q.h1 };
+        rec::Custom([](Target& t, const int* i, const float*, const void* p) { const uint32_t* s = rec::Pic::Get(p, i[6]); (void)s; BlitPremul(t, i[0], i[1], s, i[2], i[3], i[4], i[5]); }, rec::Box{ x, y, x + w, y + h },
+                    i, 9, 2, nullptr, 0, 0, q.p, q.n);
+        return;
+    }
+#endif
     if (!t.px || !px || alpha <= 0) return;
     int ga = alpha >= 255 ? 256 : alpha;
     for (int j = 0; j < h; j++) {
@@ -484,6 +612,16 @@ void BlitPremul(Target& t, int x, int y, const uint32_t* px, int w, int h, int s
 }
 
 void BlitScaled(Target& t, int dx, int dy, int dw, int dh, const uint32_t* src, int w, int h, int stride) {
+#if defined(KUI_BACKEND_WAYLAND)
+    if (t.rec) {
+        if (!src || w <= 0 || h <= 0) return;
+        rec::Pic q(src, w, h, stride);
+        const int i[] = { dx, dy, dw, dh, w, h, q.stride, q.kind, q.h0, q.h1 };
+        rec::Custom([](Target& t, const int* i, const float*, const void* p) { const uint32_t* s = rec::Pic::Get(p, i[7]); (void)s; BlitScaled(t, i[0], i[1], i[2], i[3], s, i[4], i[5], i[6]); }, rec::Box{ dx, dy, dx + dw, dy + dh },
+                    i, 10, 2, nullptr, 0, 0, q.p, q.n);
+        return;
+    }
+#endif
     if (!t.px || !src || dw <= 0 || dh <= 0 || w <= 0 || h <= 0) return;
     uint32_t sx_step = (uint32_t)(((uint64_t)w << 16) / (uint32_t)dw);
     uint32_t sy_step = (uint32_t)(((uint64_t)h << 16) / (uint32_t)dh);
@@ -512,6 +650,16 @@ void BlitScaled(Target& t, int dx, int dy, int dw, int dh, const uint32_t* src, 
 }
 
 void BlitNearest(Target& t, int dx, int dy, int dw, int dh, const uint32_t* src, int w, int h, int stride) {
+#if defined(KUI_BACKEND_WAYLAND)
+    if (t.rec) {
+        if (!src || w <= 0 || h <= 0) return;
+        rec::Pic q(src, w, h, stride);
+        const int i[] = { dx, dy, dw, dh, w, h, q.stride, q.kind, q.h0, q.h1 };
+        rec::Custom([](Target& t, const int* i, const float*, const void* p) { const uint32_t* s = rec::Pic::Get(p, i[7]); (void)s; BlitNearest(t, i[0], i[1], i[2], i[3], s, i[4], i[5], i[6]); }, rec::Box{ dx, dy, dx + dw, dy + dh },
+                    i, 10, 2, nullptr, 0, 0, q.p, q.n);
+        return;
+    }
+#endif
     if (!t.px || !src || dw <= 0 || dh <= 0 || w <= 0 || h <= 0) return;
     uint32_t sx_step = (uint32_t)(((uint64_t)w << 16) / (uint32_t)dw);
     uint32_t sy_step = (uint32_t)(((uint64_t)h << 16) / (uint32_t)dh);
@@ -530,9 +678,18 @@ void BlitNearest(Target& t, int dx, int dy, int dw, int dh, const uint32_t* src,
     }
 }
 
-// text helpers (satoru)
+// text helpers
 
 void Glyph(Target& t, int x, int y, const uint8_t* cov, int w, int h, uint32_t c) {
+#if defined(KUI_BACKEND_WAYLAND)
+    if (t.rec) {
+        if (!cov || w <= 0 || h <= 0) return;
+        const int i[] = { x, y, w, h, (int)c };
+        rec::Custom([](Target& t, const int* i, const float*, const void* p) { Glyph(t, i[0], i[1], (const uint8_t*)p, i[2], i[3], (uint32_t)i[4]); }, rec::Box{ x, y, x + w, y + h },
+                    i, 5, 2, nullptr, 0, 0, cov, (uint32_t)(w * h));
+        return;
+    }
+#endif
     if (!t.px || !cov) return;
     uint8_t r = (uint8_t)(c >> 16), g = (uint8_t)(c >> 8), b = (uint8_t)c;
     for (int j = 0; j < h; j++) {
@@ -555,6 +712,18 @@ int Bitmap8x16Width(float pxh, const char* s, int n) {
 }
 
 int Bitmap8x16(Target& t, int x, int y, float pxh, const char* s, int n, uint32_t c) {
+#if defined(KUI_BACKEND_WAYLAND)
+    if (t.rec) {
+        if (!s) return 0;
+        int k = 0; while (s[k] && k < n && k < 2000) k++;
+        const int adv = Bitmap8x16Width(pxh, s, k);
+        char b[2001]; for (int j = 0; j < k; j++) b[j] = s[j]; b[k] = 0;
+        const int i[] = { x, y, k, (int)c }; const float f[] = { pxh };
+        rec::Custom([](Target& t, const int* i, const float* f, const void* p) { Bitmap8x16(t, i[0], i[1], f[0], (const char*)p, i[2], (uint32_t)i[3]); },
+                    rec::Box{ x - 2, y - 2, x + adv + 4, y + (int)(pxh * 2.0f) + 4 }, i, 4, 2, f, 1, 0, b, (uint32_t)k + 1);
+        return adv;
+    }
+#endif
     if (!s) return 0;
     int scale = (int)(pxh / 16.0f + 0.5f);
     if (scale < 1) scale = 1;
@@ -615,4 +784,4 @@ void AreaScale(const uint32_t* src, int n, uint32_t* dst, int s) {
 }  // namespace raster
 }  // namespace kui
 
-// end (satoru)
+// end of file.

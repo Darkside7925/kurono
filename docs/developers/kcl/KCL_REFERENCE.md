@@ -56,7 +56,7 @@ Statements are separated by newlines or `;`. `then`/`do` are optional sugar.
 
 - arithmetic: `+, * / %` (int stays int; any float operand promotes to float)
 - `+` also concatenates when either operand is a string, and joins two lists
-- `*` repeats a string (`"ab" * 3` → `"ababab"`)
+- `*` repeats a string, so `"ab" * 3` gives `"ababab"`
 - comparison: `== != < > <= >=` (numbers and strings)
 - boolean: `and`, `or`, `not`
 - indexing: `x[i]` on lists/strings; negative `i` counts from the end
@@ -73,17 +73,17 @@ Statements are separated by newlines or `;`. `then`/`do` are optional sugar.
 | float    | 1          | convert string/int/bool to float                |
 | abs      | 1          | absolute value (preserves int/float)            |
 | sqrt     | 1          | square root (Newton's method, returns float)    |
-| rand     | 0-2        | `rand()`→[0,32767], `rand(n)`→[0,n), `rand(a,b)`→[a,b] |
+| rand     | 0-2        | `rand()`->[0,32767], `rand(n)`->[0,n), `rand(a,b)`->[a,b] |
 | min/max  | 1+         | minimum / maximum of the arguments              |
 | type     | 1          | type name as a string                           |
-| append   | 2          | `append(list, value)` → grown list              |
-| remove   | 2          | `remove(list, index)` → list without that index |
+| append   | 2          | `append(list, value)` -> grown list              |
+| remove   | 2          | `remove(list, index)` -> list without that index |
 | upper    | 1          | uppercase a string                              |
 | lower    | 1          | lowercase a string                              |
-| read     | 1          | read a file from KVFS → string                  |
-| write    | 2          | `write(path, content)` → bool (success)         |
-| exists   | 1          | does a KVFS path exist → bool                   |
-| exec     | 1          | run a shell command → its output string         |
+| read     | 1          | read a file from KVFS -> string                  |
+| write    | 2          | `write(path, content)` -> bool (success)         |
+| exists   | 1          | does a KVFS path exist -> bool                   |
+| exec     | 1          | run a shell command -> its output string         |
 | sleep    | 1          | sleep N milliseconds                            |
 
 Lists are value types: `append`/`remove` return a new list, so the idiom is

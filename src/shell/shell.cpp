@@ -1,10 +1,20 @@
-#include "../system/kernel_slots.h"   // kslot command (satoru)
-#include "../system/error_screen.h"   // errscreen command (satoru)
-#include "../kernel/panic.h"   // the panic framebuffer for kscreen (satoru)
-#include "../kernel/kscreen.h"   // the kscreen preview command (satoru)
-#include "../apps/system_settings.h"   // the settings command (satoru)
+#include "../kernel/guard_test.h"
+#include "../ui/emoji_kernel.h"
+#include "../ui/kcast.h"   // screen sharing overlay and picker input
+#include "../system/fault_screen.h"
+#include "../system/print_service.h"   // printing
+#include "../fs/pathbuf.h"
+#include "../system/kernel_slots.h"   // kslot command
+#include "../system/recovery_copy.h"   // kos recovery
+#include "../system/kos.h"            // kos command
+#include "../system/kswap.h"          // kos swap
+#include "../system/error_screen.h"   // errscreen command
+#include "../kernel/panic.h"   // the panic framebuffer for kscreen
+#include "../kernel/kscreen.h"   // the kscreen preview command
+#include "../apps/system_settings.h"   // the settings command
 #include "shell.h"
-#include "../system/kasset.h"   // on-demand assets (satoru)
+#include "clistyle.h"
+#include "../system/kasset.h"   // on-demand assets
 #include "linux_cmds.h"
 #include "windows_cmds.h"
 #include "../system/conduit.h"
@@ -12,20 +22,27 @@
 #include "../system/ui_config.h"
 #include "../ui/desktop.h"
 #include "../ui/boot_anim.h"
+#include "../system/setup_screen.h"
+#include "../ui/lockscreen.h"   // the entry overlay
+#include "../system/screen_power.h"
+#include "../ui/camera_prompt.h"   // the camera question dims the whole output
 #include "../fs/kfs.h"
 #include "../fs/kvfs.h"
+#include "../fs/vfs_walk.h"   // mount-aware tree removal
 #include "../fs/persist.h"
+#include "../fs/datafs.h"   // SyncAll before a profile rename
 #include "../linux/ext4.h"
 #include "../kernel/heap.h"
-#include "../kernel/memboot.h"   // memboot: boot ram census (satoru)
+#include "../kernel/memboot.h"   // memboot: boot ram census
 #include "../kernel/userspace.h"
 #include "../kernel/elf_loader.h"
 #include "../linux/linux_syscall.h"
 #include "../apps/denji_app.h"
-#include "../kui/kui_kernel.h"   // ring-3 kui apps (satoru)
+#include "../kui/kui_kernel.h"   // ring-3 kui apps
+namespace kui { namespace Launch { bool Open(const char* path); } }   // kui/kui_launch.cpp
 #include "../apps/firefox_launcher.h"
 #include "../system/claude_host.h"
-#include "../system/opencode_host.h"   // (satoru)
+#include "../system/opencode_host.h"
 #include "../drivers/disklog.h"
 #include "../drivers/usb.h"
 #include "../drivers/hwinfo.h"
@@ -36,34 +53,84 @@
 #include "../proc/scheduler.h"
 #include "../proc/smp.h"
 #include "../proc/kernel_processes.h"
-#include "../proc/kernel_locks.h"   // g_input_lock: shared with the input/gui pollers (satoru)
+#include "../proc/kernel_locks.h"   // g_input_lock: shared with the input/gui pollers
 #include "../proc/spinlock.h"
-#include "../kernel/dbgwatch.h"   // kurono.envwatch (satoru)
-#include "../kernel/vmm.h"   // kurono.envwatch: stack-top frame (satoru)
-extern bool g_envwatch;   // kurono.envwatch=1, kurono_kernel.cpp (satoru)
+#include "../kernel/dbgwatch.h"   // kurono.envwatch
+#include "../kernel/vmm.h"   // kurono.envwatch: stack-top frame
+extern bool g_envwatch;   // kurono.envwatch=1, kurono_kernel.cpp
+char g_ff_prefs[200] = {0};    // kurono.ffpref=NAME:VALUE,...
+bool g_ff_e10s = false;        // kurono.ffe10s=1: let firefox run content processes (default: the launcher's kill switch)
+char g_ff_log[64] = {0};       // kurono.fflog=SPEC
+char g_ff_httplog[48] = {0};   // kurono.ffhttplog=SUBSTR
+// firefox workaround prefs that slow it; a set bit keeps its old values
+// (kurono.ffbrake=N, 255 = all): 1 http cache, 2 conn limits, prefetch, 4 gc, 8 webrender threads
+// 16 single-thread style/parser/apz/repaints, 32 fixed 60 hz, 64 cache deleted, 128 focus test.
+int g_ff_brake = 0;
+bool g_ff_run_owner = true;    // kurono.ffrunowner=0: leave $XDG_RUNTIME_DIR owned by root
+bool FfPkgStampDiffers();   // packages/pkgmgr.cpp: FIREFOX.TAR differs from the installed package
+bool FfNextWanted();        // packages/pkgmgr.cpp
+int  FfInstalledMajor();
+bool FfNextUsable();        // packages/pkgmgr.cpp: FFNEXT.TAR is chosen and whole
+bool FfNextRefused();       // packages/pkgmgr.cpp: a profile copy did not fit
+void FfNextRefuse();
+void FfNextRefusalClear();
+extern int g_ff_channel;
+// the profile folder of the installed firefox. 140 keeps kurono.default, a newer
+// one gets kurono.ff<major> so it never touches that profile.
+static char g_ff_profile[16] = "kurono.default";
+static const char* ffp(const char* s) {
+    static char buf[4][768];
+    static int turn;
+    char* out = buf[turn = (turn + 1) & 3];
+    int n = 0;
+    while (*s && n < 750) {
+        const char* k = "kurono.default";
+        int i = 0;
+        while (k[i] && s[i] == k[i]) i++;
+        if (!k[i]) {
+            for (const char* q = g_ff_profile; *q && n < 750; q++) out[n++] = *q;
+            s += i;
+        } else {
+            out[n++] = *s++;
+        }
+    }
+    out[n] = 0;
+    return out;
+}
+bool g_ff_unload_keep = true;   // kurono.ffunload=0: old: drop the tree at exit even if the next save then deletes it
+bool g_ff_auto_reinstall = true;   // kurono.ffautoreinstall=0: keep the saved install even when FIREFOX.TAR changed
+bool g_ff_reinstall = false;   // kurono.ffreinstall=1: skip the saved install, reinstall (FIREFOX.TAR first)
+bool g_ff_codecs = true;        // kurono.ffcodecs=0: no h.264, hevc, aac or mp3 for firefox.
+bool g_ff_audioipc = false;     // kurono.ffaudioipc=1: firefox remotes content audio through the parent
+bool g_ff_inproc_dec = true;   // kurono.ffinprocdec=0: back to the firefox default (no in-process decoders)
 #include "../media/embedded_media.h"
-#include "../userprogs/embedded_userprogs.h"   // ffmpeg on-demand symbols (satoru)
+#include "../system/openwith.h"
+bool KuiLaunchQueueOpen(const char* path);   // kui_launch.cpp
+#include "../userprogs/embedded_userprogs.h"   // ffmpeg on-demand symbols
 #include "../drivers/serial.h"
 #include "../drivers/hda.h"
 #include "../drivers/audio_server.h"
 #include "../drivers/usb_audio.h"
 #include "../drivers/graphics.h"
-#include "../drivers/outputs.h"   // `display` command (satoru)
+#include "../drivers/outputs.h"   // `display` command
 #include "../drivers/gpu_probe.h"
-#include "../drivers/intel_display_probe.h"   // `gpuprobe` (satoru)
-#include "../drivers/intel_dp_aux.h"          // `gpuaux` (satoru)
-#include "../drivers/intel_modeset.h"         // `gpumode` (satoru)
-#include "../ui/frame_pacer.h"                // pacer cap follows a live rate switch (satoru)
-#include "../drivers/intel_accel.h"           // `gpuaccel` + hardware cursor pump hook (satoru)
-#include "../drivers/intel_gt.h"              // `gpuaccel gttest` (satoru)
-#include "../ui/gfx_bench.h"                 // `gfxbench` (satoru)
+#include "../drivers/intel_display_probe.h"   // `gpuprobe`
+#include "../drivers/intel_dp_aux.h"          // `gpuaux`
+#include "../drivers/intel_modeset.h"         // `gpumode`
+#include "../hyper/load.h"
+#include "../hyper/hyper.h"
+#include "../ui/frame_pacer.h"                // pacer cap follows a live rate switch
+#include "../drivers/intel_accel.h"           // `gpuaccel` + hardware cursor pump hook
+#include "../drivers/intel_gt.h"              // `gpuaccel gttest`
+#include "../ui/gfx_bench.h"                 // `gfxbench`
+#include "../ui/gfx_trace.h"                 // `gfxtrace`
 #include "../drivers/nvidia_gpu.h"
 #include "../drivers/amd_gpu.h"
 #include "../drivers/intel_gpu.h"
 #include "../drivers/display_mgr.h"
 #include "../hal/hal.h"
 #include "../hal/cpufreq.h"
-#include "../drivers/cpu_detect.h"   // IsHypervisor: firefox default url (satoru)
+#include "../drivers/cpu_detect.h"   // IsHypervisor: firefox default url
 #include "../system/screenshot.h"
 #include "../ui/notification.h"
 #include "../kernel/time.h"
@@ -81,13 +148,14 @@ extern bool g_envwatch;   // kurono.envwatch=1, kurono_kernel.cpp (satoru)
 #include "../virt/pci_passthrough.h"
 #include "../drivers/mouse.h"
 #include "../drivers/keyboard.h"
-#include "../ui/wayland_server.h"   // route scroll to the surface under the pointer (satoru)
+#include "../ui/wayland_server.h"   // route scroll to the surface under the pointer
+#include "../ui/gui_lock.h"         // g_gui_lock: this pump vs the gui render
 #include "../system/input_manager.h"
-#include "../security/ken.h"   // ken policy / passwd commands (satoru)
-#include "../security/ksa.h"    // ksa status for `ken policy` (satoru)
+#include "../security/ken.h"   // ken policy / passwd commands
+#include "../security/ksa.h"    // ksa status for `ken policy`
 #include "../kcl/kcl.h"
-#include "../kernel/taskmem.h"   // kurono.taskmem=1 app scopes (satoru)
-// test rig globals, defined in hal/hal.cpp (satoru)
+#include "../kernel/taskmem.h"   // kurono.taskmem=1 app scopes
+// test rig globals, defined in hal/hal.cpp
 extern volatile uint32_t g_ffcrash_secs;
 extern volatile uint64_t g_ffcrash_as, g_ffcrash_at;
 extern volatile int g_ffreopen_left;
@@ -97,6 +165,73 @@ extern volatile int g_ffreopen_left;
 CmdEnvironment KuronoShell::current_env = ENV_KURONO;
 ShellCommand KuronoShell::commands[SHELL_MAX_COMMANDS];
 int KuronoShell::command_count = 0;
+
+// set by a handler that has an exit status (kos, vm xrun); /dev/kshell hands it
+// to kcmd. one slot per calling task: kshell commands run in their caller's
+// syscall and may block (vm xrun, kos install), so keep one slot per calling task.
+namespace {
+struct ExitSlot { void* who; int st; };
+ExitSlot g_exit_slots[32];
+volatile int g_exit_lock = 0;
+void exit_lock() { while (__atomic_exchange_n(&g_exit_lock, 1, __ATOMIC_ACQUIRE)) __asm__ __volatile__("pause"); }
+void exit_unlock() { __atomic_store_n(&g_exit_lock, 0, __ATOMIC_RELEASE); }
+}
+void KuronoShell::SetExitStatus(int st) {
+    void* me = (void*)Scheduler::GetCurrentProcess();
+    exit_lock();
+    int free_i = -1, hit = -1;
+    for (int i = 0; i < 32; i++) {
+        if (g_exit_slots[i].who == me) { hit = i; break; }
+        if (!g_exit_slots[i].who && free_i < 0) free_i = i;
+    }
+    int i = hit >= 0 ? hit : free_i;
+    if (i < 0) i = 0;   // full: recycle (a stale status is the worst case)
+    if (st) { g_exit_slots[i].who = me; g_exit_slots[i].st = st; }
+    else if (hit >= 0) g_exit_slots[hit].who = nullptr;
+    exit_unlock();
+}
+int KuronoShell::TakeExitStatus() {
+    void* me = (void*)Scheduler::GetCurrentProcess();
+    int st = 0;
+    exit_lock();
+    for (int i = 0; i < 32; i++)
+        if (g_exit_slots[i].who == me) { st = g_exit_slots[i].st; g_exit_slots[i].who = nullptr; break; }
+    exit_unlock();
+    return st;
+}
+// what a pipe feeds the running command. per task, terminals run side by side.
+// quiet: the segment's output goes into the pipe, not to the terminal
+namespace {
+struct PipeSlot { void* who; const char* data; int len; bool quiet; };
+PipeSlot g_pipe_slots[16];
+void* pipe_me() {
+    void* me = (void*)Scheduler::GetCurrentProcess();
+    return me ? me : (void*)1;
+}
+PipeSlot* pipe_cur() {
+    void* me = pipe_me();
+    for (int i = 0; i < 16; i++) if (g_pipe_slots[i].who == me) return &g_pipe_slots[i];
+    return nullptr;
+}
+PipeSlot* pipe_claim() {
+    void* me = pipe_me();
+    exit_lock();
+    PipeSlot* s = nullptr;
+    for (int i = 0; i < 16 && !s; i++)
+        if (!g_pipe_slots[i].who) { s = &g_pipe_slots[i]; s->who = me; s->data = nullptr; s->len = 0; s->quiet = false; }
+    exit_unlock();
+    return s;
+}
+}
+const char* KuronoShell::PipeInput(int* len) {
+    PipeSlot* s = pipe_cur();
+    if (len) *len = s && s->data ? s->len : 0;
+    return s ? s->data : nullptr;
+}
+bool KuronoShell::PipedOutput() {
+    PipeSlot* s = pipe_cur();
+    return s && s->quiet;
+}
 ShellAlias KuronoShell::aliases[SHELL_MAX_ALIAS];
 int KuronoShell::alias_count = 0;
 char KuronoShell::history[SHELL_MAX_HIST][SHELL_MAX_CMD];
@@ -135,6 +270,10 @@ static bool seq(const char* a, const char* b) {
     return *a == 0 && *b == 0;
 }
 
+static bool shas(const char* s, const char* part) {
+    for (; *s; s++) { int k = 0; while (part[k] && s[k] == part[k]) k++; if (!part[k]) return true; }
+    return false;
+}
 static bool sstart(const char* s, const char* prefix) {
     while (*prefix) { if (*s != *prefix) return false; s++; prefix++; }
     return true;
@@ -144,8 +283,8 @@ static bool should_show_guest_command(const char* name) {
     bool enabled = Hypervisor::IsLinuxGuestEnabled();
     LinuxGuestProfile profile = Hypervisor::GetLinuxGuestProfile();
 
-    // ken's aliases stay callable but are not advertised in the help list. (satoru)
-    if (seq(name, "supr") || seq(name, "sudo") || seq(name, "ken")) return false;   // ken: old name of amdo (satoru)
+    // ken's aliases stay callable but are not advertised in the help list.
+    if (seq(name, "supr") || seq(name, "sudo") || seq(name, "ken")) return false;   // ken: old name of amdo
 
     if (seq(name, "alpine") || seq(name, "apk") || seq(name, "ffmpeg") ||
         seq(name, "ffprobe") || seq(name, "pwsh-setup")) {
@@ -209,7 +348,12 @@ void KuronoShell::Init() {
 void KuronoShell::RegisterCommand(const char* name, const char* desc,
                                    CmdEnvironment env, const char* category,
                                    ShellCmdHandler handler) {
-    if (command_count >= SHELL_MAX_COMMANDS) return;
+    if (command_count >= SHELL_MAX_COMMANDS) {
+        SerialLogger::Log("[shell] command table full, dropped ");
+        SerialLogger::Log(name);
+        SerialLogger::Log("\r\n");
+        return;
+    }
     ShellCommand& c = commands[command_count++];
     scpy(c.name, name, 32);
     scpy(c.description, desc, 64);
@@ -284,8 +428,9 @@ int KuronoShell::ResolveConflict(int choice, char* output, int max_output) {
 
     // parse the original command line for args
     const char* argv[SHELL_MAX_ARGS];
-    int argc = ParseArgs(conflict_cmdline, argv, SHELL_MAX_ARGS);
-    if (argc == 0) return 0;
+    char words[SHELL_MAX_CMD];
+    int argc = ParseArgs(conflict_cmdline, argv, SHELL_MAX_ARGS, words);
+    if (argc <= 0) return 0;
 
     static KuronoShell shell_singleton;
     int r = cmd->handler(&shell_singleton, argc, argv, output, max_output);
@@ -390,15 +535,19 @@ int KuronoShell::GetHistoryCount() {
     return history_count < SHELL_MAX_HIST ? history_count : SHELL_MAX_HIST;
 }
 
-int KuronoShell::ParseArgs(const char* line, const char** argv, int max_args) {
-    static char arg_buf[SHELL_MAX_CMD];
+// the words stay in arg_buf, which the caller keeps as long as the command runs;
+// one buffer per shell is required because another shell can open while a
+// command is still using its arguments.
+int KuronoShell::ParseArgs(const char* line, const char** argv, int max_args, char (&arg_buf)[SHELL_MAX_CMD]) {
     scpy(arg_buf, line, SHELL_MAX_CMD);
+    for (int n = 0; line[n]; n++) if (n >= SHELL_MAX_CMD - 1) return -1;   // cut: refuse
 
     int argc = 0;
     int i = 0;
-    while (arg_buf[i] && argc < max_args) {
+    while (arg_buf[i]) {
         while (is_space(arg_buf[i])) i++;
         if (!arg_buf[i]) break;
+        if (argc >= max_args) return -1;   // never run with some of the arguments
 
         if (arg_buf[i] == '"') {
             i++;
@@ -433,7 +582,7 @@ void KuronoShell::ClearOutputChunkCallback() {
     g_shell_chunk_udata = nullptr;
 }
 
-// sched=2 per-worker shell context (see shell.h). (satoru)
+// sched=2 per-worker shell context (see shell.h).
 struct ShellWorkerCtx { void* kproc; volatile bool cancel; bool inc_used; };
 static ShellWorkerCtx g_shctx[8];
 static ShellWorkerCtx* shctx_cur() {
@@ -456,6 +605,7 @@ void KuronoShell::RequestCommandCancelFor(void* worker_kproc) {
 void KuronoShell::EmitIncrementalRange(const char* buf, int from, int to_exclusive) {
     if (!g_shell_chunk_cb || !buf || from >= to_exclusive || to_exclusive < from)
         return;
+    if (PipeSlot* ps = pipe_cur()) if (ps->quiet) return;
     if (ShellWorkerCtx* c = shctx_cur()) c->inc_used = true;
     else g_shell_incremental_used = true;
     constexpr int kChunk = 256;
@@ -488,14 +638,15 @@ bool KuronoShell::IsCommandCancelRequested() {
 }
 
 extern "C" void ff_main_ring_dump();
-// firefox jit tier (kurono.ffjit=N on the boot cmdline). (satoru)
-static int g_ff_jit_level = 0;
+// firefox jit tier (kurono.ffjit=N on the boot cmdline). default 4 uses all tiers:
+// baseline, ion, wasm; kurono.ffjit=0 is interpreter-only.
+static int g_ff_jit_level = 4;
 void KuronoShell::SetFirefoxJit(int level) { g_ff_jit_level = level; }
 int  KuronoShell::GetFirefoxJit()          { return g_ff_jit_level; }
 
 // set only for the duration of PumpModalUI(): lets the pump run while a ksa
 // prompt is up and makes it route input to the prompt instead of the desktop.
-// (satoru)
+//
 static bool g_pump_modal = false;
 
 void KuronoShell::PumpUI() {
@@ -503,17 +654,8 @@ void KuronoShell::PumpUI() {
     static uint32_t last_pump_ms = 0;
     if (reentrant) return;
 
-    // bsp only, unconditionally: several syscall-path call sites are ungated,
-    // so a firefox thread on an AP could drive this whole ui pipeline (input
-    // drain, wayland event emission, compositor, swap) CONCURRENTLY with the
-    // gui process - racing the wayland tx stream (duplicate serials, torn
-    // events gtk silently drops = input dead in firefox) and the damage/swap
-    // machinery (stale partial swaps = window-drag ghosts). (satoru)
-    // kurono.svccpu: the gui and input procs live on a cpu of their own, which
-    // nothing on cpu 0 can starve, so this stopgap pump would only be a second
-    // ui pipeline running beside them. a long loop on the desktop cpu that pumps
-    // the ui (a download, a connect wait, shell output) instead lets the gui have
-    // that cpu once its slice is over. (satoru)
+    // this is bsp only, because an ungated firefox thread on an ap could drive the ui
+    // pipeline beside the gui; with kurono.svccpu this pump would be a second pipeline.
     if (Scheduler::UiCpu() != 0 && !g_pump_modal) {
         if (SMP::CpuIndex() == Scheduler::UiCpu()) Scheduler::CondResched();
         return;
@@ -521,9 +663,9 @@ void KuronoShell::PumpUI() {
     if (SMP::CpuIndex() != 0) return;
     // a modal normally stands the generic pump down; the modal's own waiter
     // uses PumpModalUI() to opt back in, and a starved gui lets this shared
-    // pump composite + service the modal as the fallback. (satoru)
+    // pump composite + service the modal as the fallback.
     if (KSA::SecureDesktopActive() && !g_pump_modal && !KSA::ModalActive()) return;
-    TaskMem::UiScope _tmui;   // kurono.taskmem=1: desktop work riding another task's syscall is the gui's (satoru)
+    TaskMem::UiScope _tmui;   // kurono.taskmem=1: desktop work riding another task's syscall is the gui's
 
     /* Always advance the wallclock so Time::GetTicks() (consumed by ping/DNS/etc.)
        keeps moving even while a synchronous shell command blocks the kernel
@@ -532,19 +674,11 @@ void KuronoShell::PumpUI() {
     if (real_elapsed > 0)
         TimeManager::AdvanceByMs(real_elapsed);
 
-    // a LIVE gui process already owns input + rendering - this pump is only
-    // the stopgap for when the gui process is starved/blocked. running both
-    // is a second concurrent ui pipeline, which is exactly the race above.
-    // "live" = heartbeat stamped within 100ms (the gui loop stamps it every
-    // iteration; a blocked/starved gui goes silent for much longer). (satoru)
-    //
-    // NOTE: this returns WITHOUT yielding on purpose. PumpUI is called from the
-    // int-0x80 syscall entry (linux_syscall.cpp) while kls_lock is HELD, on
-    // every bsp syscall - yielding here would either deadlock (the scheduler
-    // could run a path that needs kls_lock) or cost a context switch per
-    // syscall. the block-and-yield discipline belongs at the specific BLOCKING
-    // wait loops (they deschedule / SleepMs after releasing kls_lock), not in
-    // this shared entry pump. (satoru)
+    // the gui loop is parked on purpose: no desktop over a lock or a dark screen
+    if (LockScreen::IsUp() || ScreenPower::IsOff()) return;
+
+    // this pump is only for a starved or blocked gui, detected by a heartbeat older
+    // than 100 ms. it does not yield because PumpUI runs with kls_lock held on every bsp syscall.
     if (!g_pump_modal) {
         uint32_t hb = KernelProcesses::LastGuiFrameMs();
         if (hb != 0 && (uint32_t)(Timer::GetRealMs() - hb) < 100u) return;
@@ -555,25 +689,23 @@ void KuronoShell::PumpUI() {
     last_pump_ms = now_ms;
     reentrant = true;
 
-    // poll the input DEVICES here, not just InputManager. when firefox is up
-    // this PumpUI (driven from firefox's own syscalls on the bsp) is what
-    // actually renders + services input - the dedicated InputProcess/GUIProcess
-    // kernel processes are starved by firefox's userland threads (measured:
-    // Mouse::Poll ran once then never). without polling the device here the
-    // scroll wheel (and fresh button/motion state) never reached the ring while
-    // the browser owned the screen. under g_input_lock like the other two
-    // pollers so no path ever reenters the 8042/backdoor mid-transaction. (satoru)
+    // this pump and the gui render both mutate window and taskbar state, so it takes
+    // g_gui_lock for the whole body. kls then gui is the legal order.
+    GuiLockGuard _guig;
+
+    // while firefox is up this pump services input because the input and gui processes
+    // are starved. it polls the devices here and takes g_input_lock.
     {
         SpinLockCpuGuard guard(g_input_lock);
         Keyboard::Poll();
         Mouse::Poll();
         // usb hid is only read by InputProcess, which starves while a ring-3 program owns the
         // bsp: on a machine whose keyboard and mouse are usb (real laptops) input went dead
-        // the moment claude or firefox started. ps/2 hid this in the vm. (satoru)
+        // the moment claude or firefox started. ps/2 hid this in the vm.
         USB::PollHID();
     }
 
-    // the same starvation stops the audio pump and the log worker. (satoru)
+    // the same starvation stops the audio pump and the log worker.
     AudioServer::LockedTick();
     {
         static uint32_t s_last_flush_ms = 0;
@@ -591,11 +723,18 @@ void KuronoShell::PumpUI() {
     }
 
     // while a ksa modal is up the devices still feed the shared rings, but the
-    // prompt consumes them - not the desktop behind it. (satoru)
+    // prompt consumes them - not the desktop behind it.
     bool modal = KSA::ModalActive();
     if (!modal) InputManager::Poll();
     if (modal) {
         KSA::PumpPromptInput();
+    } else if (KCast::PickerActive()) {
+        while (Mouse::HasEvent()) Mouse::GetEvent();
+        KCast::HandlePointer(Mouse::mx, Mouse::my, Mouse::IsLeftDown(), Mouse::LeftClicked());
+        while (Keyboard::HasChar()) Keyboard::GetChar();
+        Graphics::MarkUIDirty();
+    } else if (SetupScreen::Active()) {
+        SetupScreen::PumpInput();   // the setup covers the desktop and takes the input
     } else {
 
     int scroll_delta = 0;
@@ -626,20 +765,20 @@ void KuronoShell::PumpUI() {
         while (Keyboard::HasChar()) {
             kb = Keyboard::GetChar();
             // real held state, not false: a hardcoded false here spuriously
-            // toggled the wl_pointer button edge mid-hold = double clicks. (satoru)
+            // toggled the wl_pointer button edge mid-hold = double clicks.
             DesktopEnvironment::HandleInput(Mouse::mx, Mouse::my, Mouse::IsLeftDown(), false, kb);
         }
     }
 
+    {
+        int notches = WaylandServer::PumpFinger(Mouse::mx, Mouse::my);   // two fingers on the pad
+        Window* fw = notches ? WindowManager::GetFocusedWindow() : nullptr;
+        if (fw && fw->input && !WaylandServer::IsWaylandWindow(fw->id)) { TaskMem::WindowScope _tms(fw->id); fw->input(fw, 3, notches, 0); }
+    }
     if (scroll_delta != 0) {
-        // scroll targets the surface under the POINTER (real-compositor
-        // behaviour), which also sidesteps a stale wm focus: firefox briefly
-        // owns two windows during its subsurface re-home, so focused_id can
-        // point at a since-closed window and GetFocusedWindow returns null -
-        // the reason wheel events reached here but never scrolled the page.
-        // route wayland windows straight to the compositor by pointer; fall
-        // back to the focused native window's handler otherwise. (satoru)
-        WaylandServer::ForwardPointerAxis(Mouse::mx, Mouse::my, 0, scroll_delta * 32);
+        // scroll targets the surface under the pointer, which avoids a stale focus when
+        // firefox owns two windows during a subsurface move.
+        WaylandServer::ForwardWheelSteps(Mouse::mx, Mouse::my, scroll_delta);   // flips to the wl axis sign
         Window* fw = WindowManager::GetFocusedWindow();
         if (fw && fw->input && !WaylandServer::IsWaylandWindow(fw->id))
             { TaskMem::WindowScope _tms(fw->id); fw->input(fw, 3, scroll_delta, 0); }
@@ -654,63 +793,59 @@ void KuronoShell::PumpUI() {
     // diagnostic ring is dumped from here too (it paces itself to 20s).
     ff_main_ring_dump();
     DesktopEnvironment::Update();
-    // damage-gated like the gui loop. this pump runs inside the syscalls of
-    // whatever is on the bsp (firefox, once it is up) with kls_lock held, so a
-    // frame drawn here is time that app loses. it used to draw a full frame at
-    // up to 60fps whenever the gui heartbeat looked stale - which it always
-    // does once the app keeps the bsp busy - so under emulation the desktop
-    // took nearly the whole core. now: draw on damage, a requested frame
-    // deadline, or a live animation/drag; otherwise only a slow fallback
-    // (clock), spaced at 8x the last pumped frame's cost and at least 1s.
+    // damage-gated like the gui loop. This pump runs inside the syscalls of whatever is on the bsp
+    // (firefox, once it is up) with kls_lock held, so a frame drawn here costs that app time. Draw
+    // only on damage, on a requested frame deadline or during a live animation or drag. Otherwise
+    // run a slow fallback (clock), spaced at 8x the last pumped frame's cost and at least 1s.
     if (g_pump_modal || Graphics::ShouldRender()) {
         static uint32_t s_pump_cost_ms = 0, s_pump_last_ms = 0;
         uint32_t t = Timer::GetRealMs();
         bool want = Graphics::ConsumeUIDirty();
         if (Graphics::ConsumeFrameDue(t)) want = true;
         if (WindowManager::HasActiveAnimations() || WindowManager::IsDragging()) want = true;
-        if (KSA::ModalActive()) want = true;   // hover/typed echo, fallback or not (satoru)
+        if (KSA::ModalActive()) want = true;   // hover/typed echo, fallback or not
+        if (KCast::PickerActive()) want = true;   // screen sharing picker frames
+        if (SetupScreen::WantsFrame()) want = true;   // the setup's scene plays
         static int s_pump_mx = -1, s_pump_my = -1;   // the cursor is drawn per frame
         if (Mouse::mx != s_pump_mx || Mouse::my != s_pump_my) {
             // the hardware cursor plane moves without a frame when the intel
-            // accel stage owns it (kurono.igpu.accel=1). (satoru)
+            // accel stage owns it (kurono.igpu.accel=1).
             if (!IntelAccel::CursorUpdate(Mouse::mx, Mouse::my)) {
                 want = true;
-                // software cursor: repaint under the old and new footprint. (satoru)
+                // software cursor: repaint under the old and new footprint.
                 if (s_pump_mx >= 0) Mouse::DamageCursor(s_pump_mx, s_pump_my);
                 Mouse::DamageCursor(Mouse::mx, Mouse::my);
             }
             s_pump_mx = Mouse::mx; s_pump_my = Mouse::my;
         }
         uint32_t fb = s_pump_cost_ms * 8 > 1000u ? s_pump_cost_ms * 8 : 1000u;
-        // the gui loop renders under g_fb_lock. under kurono.sched=2 it runs
-        // on another cpu and can be mid-frame (or preempted holding the lock)
-        // when its heartbeat looks stale here: drawing and presenting from the
-        // same back buffer at the same time tore frames and lost damage. this
-        // pump now skips the frame while the lock is held. it does not take
-        // the lock itself: it runs inside other threads' syscalls, and one of
-        // those blocking with the lock held would stall the gui loop. (satoru)
-        // a two-flag handshake with the gui loop (Graphics::PumpEnter): the
-        // pump announces itself, then backs off if the gui is in a frame; the
-        // gui waits (bounded) for a pump that got in first. two renders never
-        // share the scissor, clip and damage state. (satoru)
+        // the gui loop renders under g_fb_lock and can be mid-frame when its heartbeat
+        // looks stale. under kurono.sched=2 this pump skips the frame while that lock is held.
         bool may_draw = Graphics::PumpEnter();
         if (may_draw && (want || (uint32_t)(t - s_pump_last_ms) >= fb)) {
             s_pump_last_ms = t;
-            // the same damage scissor passes as the gui loop (kurono.gfx.scissor=1) (satoru)
-            if (Graphics::ScissorEnabled() && !BootAnim::Active() && !BootAnim::CoversScreen() && !KSA::ModalActive())
+            // the same damage scissor passes as the gui loop (kurono.gfx.scissor=1)
+            const bool ksa_hold = KSA::ModalActive() && KSA::ModalBackdropReady();
+            if (ksa_hold) {
+                // the new look's modal holds its dimmed backdrop; no desktop repaint
+            } else if (SetupScreen::Active())
+                SetupScreen::Render();   // the setup draws the whole frame
+            else if (Graphics::ScissorEnabled() && !BootAnim::Active() && !BootAnim::CoversScreen() && !KSA::ModalActive() && !CameraPrompt::QuestionActive() && !LockScreen::EntryActive() && !KCast::PickerActive())
                 DesktopEnvironment::RenderScissored();
             else
                 DesktopEnvironment::Render();
-            if (KSA::ModalActive()) KSA::RenderPromptOverlay();   // modal over the live desktop (satoru)
+            if (KSA::ModalActive()) KSA::RenderPromptOverlay();   // modal over the live desktop
+            LockScreen::EntryComposite();   // the desktop rising out of the lock screen
+            KCast::RenderOverlay();   // sharing picker and stop mark, above the scene
             Mouse::DrawAt(Mouse::mx, Mouse::my);
-            BootAnim::Composite();   // boot animation overlay, no-op when done (satoru)
+            BootAnim::Composite();   // boot animation overlay, no-op when done
             Graphics::SwapBuffers();
             s_pump_cost_ms = Timer::GetRealMs() - t;
         } else if (!may_draw && want) {
-            Graphics::MarkUIDirty();   // the gui loop draws it instead (satoru)
+            Graphics::MarkUIDirty();   // the gui loop draws it instead
         }
         // land page flips the slower pipe deferred (kurono.igpu.flip=1); this
-        // pump is the only compositor that runs while an app owns the bsp. (satoru)
+        // pump is the only compositor that runs while an app owns the bsp.
         if (may_draw && IntelAccel::FlipBusy()) IntelAccel::FlipService();
         Graphics::PumpLeave();
     }
@@ -724,6 +859,8 @@ void KuronoShell::PumpModalUI() {
     g_pump_modal = false;
 }
 
+static int pipe_split(const char* s, int from);
+
 int KuronoShell::Execute(const char* cmdline, char* output, int max_output) {
     if (!cmdline || !cmdline[0]) return 0;
     output[0] = 0;
@@ -731,11 +868,14 @@ int KuronoShell::Execute(const char* cmdline, char* output, int max_output) {
     ClearCommandCancel();
     g_shell_incremental_used = false;
 
-    // add to history
-    AddHistory(cmdline);
+    // a pipe segment is not a typed line: no history, no selector
+    const bool piping = pipe_cur() != nullptr;
+    // a line that can hold a wi-fi password is not kept
+    const bool secret = sstart(cmdline, "wifi connect ") || (sstart(cmdline, "nmcli ") && shas(cmdline, " password "));
+    if (!piping && !secret) AddHistory(cmdline);
 
     // if there's a pending conflict, check if the user typed a number to resolve it
-    if (conflict_pending) {
+    if (conflict_pending && !piping) {
         int choice = 0;
         if (cmdline[0] >= '1' && cmdline[0] <= '9' && (cmdline[1] == 0 || cmdline[1] == ' ')) {
             choice = cmdline[0] - '0';
@@ -752,11 +892,7 @@ int KuronoShell::Execute(const char* cmdline, char* output, int max_output) {
     ExpandVars(cmdline, expanded, SHELL_MAX_CMD);
 
     // check for pipes
-    bool has_pipe = false;
-    for (int i = 0; expanded[i]; i++) {
-        if (expanded[i] == '|') { has_pipe = true; break; }
-    }
-    if (has_pipe) return ExecutePiped(expanded, output, max_output);
+    if (pipe_split(expanded, 0) >= 0) return ExecutePiped(expanded, output, max_output);
 
     // check for cross-env prefix: "linux:cmd" or "windows:cmd"
     const char* actual_cmd = expanded;
@@ -775,7 +911,13 @@ int KuronoShell::Execute(const char* cmdline, char* output, int max_output) {
 
     // parse args
     const char* argv[SHELL_MAX_ARGS];
-    int argc = ParseArgs(actual_cmd, argv, SHELL_MAX_ARGS);
+    char words[SHELL_MAX_CMD];
+    int argc = ParseArgs(actual_cmd, argv, SHELL_MAX_ARGS, words);
+    if (argc < 0) {
+        if (temp_env) current_env = saved_env;
+        sappend(output, 0, max_output, "the command is too long for the Kurono shell\n");
+        return 1;
+    }
     if (argc == 0) {    
         if (temp_env) current_env = saved_env;
         return 0;
@@ -820,8 +962,8 @@ int KuronoShell::Execute(const char* cmdline, char* output, int max_output) {
             }
         }
 
-        if (total > 1) {
-            // multiple os backends have this command → present selector
+        if (total > 1 && !(piping && reg_count > 0)) {
+            // more than one os backend has this command, so show a selector.
             conflict_pending = true;
             conflict_count = total;
             scpy(conflict_cmdline, actual_cmd, SHELL_MAX_CMD);
@@ -856,7 +998,7 @@ int KuronoShell::Execute(const char* cmdline, char* output, int max_output) {
             return p;
         }
 
-        // single dynamic-only match (no registered cmd) → execute directly
+        // a single match that is dynamic only (no registered command) runs directly.
         if (total == 1 && reg_count == 0) {
             int r = 0;
             if (conflict_backend[0] == CB_ALPINE)
@@ -878,14 +1020,14 @@ int KuronoShell::Execute(const char* cmdline, char* output, int max_output) {
         result = cmd->handler(&shell_singleton, argc, argv, output, max_output);
     } else {
         // check if it's a kcl script - run it through the kcl interpreter.
-        // resolve a bare name against the cwd if it isn't already a path. (satoru)
+        // resolve a bare name against the cwd if it isn't already a path.
         int nlen = slen(argv[0]);
         if (nlen > 4 && argv[0][nlen-4] == '.' && argv[0][nlen-3] == 'k' &&
             argv[0][nlen-2] == 'c' && argv[0][nlen-1] == 'l') {
             if (KVFS::Exists(argv[0])) {
                 result = KCL::ExecFile(argv[0], output, max_output);
             } else {
-                char path[KVFS_MAX_PATH];
+                PathBuf path;
                 const char* cwd = KVFS::GetCwd();
                 int pi = 0;
                 for (int i = 0; cwd && cwd[i] && pi < KVFS_MAX_PATH - 1; i++) path[pi++] = cwd[i];
@@ -907,50 +1049,95 @@ int KuronoShell::Execute(const char* cmdline, char* output, int max_output) {
     return result;
 }
 
+// index of the next '|' outside quotes from `from`, else -1. a quote opens only
+// at the start of a word, the same rule as ParseArgs
+static int pipe_split(const char* s, int from) {
+    char quote = 0;
+    bool word_start = true;
+    for (int i = from; s[i]; i++) {
+        char c = s[i];
+        if (quote) { if (c == quote) { quote = 0; word_start = false; } continue; }
+        if (c == '|') return i;
+        if (word_start && (c == '"' || c == '\'')) quote = c;
+        word_start = (c == ' ' || c == '\t');
+    }
+    return -1;
+}
+
+static const int PIPE_BUF_BYTES = 64 * 1024;
+
 int KuronoShell::ExecutePiped(const char* cmdline, char* output, int max_output) {
-    // split by |
-    char segments[8][SHELL_MAX_CMD];
-    int seg_count = 0;
-    int si = 0;
+    if (!output || max_output <= 0) return 0;
+    output[0] = 0;
 
-    for (int i = 0; cmdline[i]; i++) {
-        if (cmdline[i] == '|') {
-            segments[seg_count][si] = 0;
-            seg_count++;
-            si = 0;
-            if (seg_count >= 8) break;
-        } else {
-            if (si < SHELL_MAX_CMD - 1) segments[seg_count][si++] = cmdline[i];
+    // refuse an empty stage before anything runs
+    for (int from = 0;;) {
+        int bar = pipe_split(cmdline, from);
+        int end = bar < 0 ? slen(cmdline) : bar;
+        int i = from;
+        while (i < end && (cmdline[i] == ' ' || cmdline[i] == '\t')) i++;
+        if (i == end) {
+            SetExitStatus(2);
+            const bool oror = from > 0 && cmdline[from] == '|';
+            return sappend(output, 0, max_output, oror ? "ksh: '||' is not supported\n"
+                                                       : "ksh: syntax error near '|'\n");
         }
-    }
-    segments[seg_count][si] = 0;
-    seg_count++;
-
-    // execute in sequence, piping output → input
-    char buf_a[SHELL_OUTPUT_BUF];
-    char buf_b[SHELL_OUTPUT_BUF];
-    buf_a[0] = 0;
-    buf_b[0] = 0;
-
-    for (int i = 0; i < seg_count; i++) {
-        // trim leading spaces
-        const char* seg = segments[i];
-        while (*seg == ' ') seg++;
-
-        char* in_buf = (i % 2 == 0) ? buf_a : buf_b;
-        char* out_buf = (i % 2 == 0) ? buf_b : buf_a;
-        out_buf[0] = 0;
-
-        // for piped commands, we'd need stdin passing (simplified: just execute)
-        Execute(seg, out_buf, SHELL_OUTPUT_BUF);
-
-        // if first command, we've set up output. subsequent would need stdin.
+        if (bar < 0) break;
+        from = bar + 1;
     }
 
-    // copy final output
-    char* final_buf = (seg_count % 2 == 0) ? buf_a : buf_b;
-    scpy(output, final_buf, max_output);
-    return slen(output);
+    char* mem = (char*)KernelHeap::Alloc(2 * PIPE_BUF_BYTES + SHELL_MAX_CMD);
+    PipeSlot* slot = pipe_cur();
+    const bool nested = slot != nullptr;
+    if (!slot && mem) slot = pipe_claim();
+    if (!mem || !slot) {
+        if (mem) KernelHeap::Free(mem);
+        SetExitStatus(1);
+        return sappend(output, 0, max_output, mem ? "ksh: too many pipelines at once\n" : "ksh: out of memory for a pipe\n");
+    }
+    const PipeSlot saved = *slot;
+    char* bufs[2] = { mem, mem + PIPE_BUF_BYTES };
+    char* seg = mem + 2 * PIPE_BUF_BYTES;
+
+    int len = 0, n = 0;
+    bool cut = false, last = false;
+    const char* result = bufs[0];
+    for (int from = 0; !last; n++) {
+        int bar = pipe_split(cmdline, from);
+        last = bar < 0;
+        int end = last ? slen(cmdline) : bar;
+        int si = 0;
+        while (cmdline[from] == ' ') from++;
+        for (int i = from; i < end && si < SHELL_MAX_CMD - 1; i++) seg[si++] = cmdline[i];
+        seg[si] = 0;
+        from = bar + 1;
+
+        char* out_buf = bufs[n & 1];
+        for (int i = 0; i < PIPE_BUF_BYTES; i++) out_buf[i] = 0;
+        slot->data = n ? bufs[(n - 1) & 1] : saved.data;
+        slot->len = n ? len : saved.len;
+        slot->quiet = !last || saved.quiet;
+        Execute(seg, out_buf, PIPE_BUF_BYTES);
+        out_buf[PIPE_BUF_BYTES - 1] = 0;
+        len = slen(out_buf);
+        result = out_buf;
+        if (len >= PIPE_BUF_BYTES - 16) cut = true;
+        // the status of a pipeline is the last command's
+        if (!last) TakeExitStatus();
+        if (!last && IsCommandCancelRequested()) break;
+    }
+    if (nested) *slot = saved;
+    else slot->who = nullptr;
+
+    int p = 0;
+    static const char note[] = "\n[pipe: output cut]\n";
+    const bool clipped = len >= max_output;
+    const int room = (cut || clipped) ? max_output - (int)sizeof(note) : max_output - 1;
+    while (p < len && p < room) { output[p] = result[p]; p++; }
+    if (p >= 0 && p < max_output) output[p] = 0;
+    if (cut || clipped) p = sappend(output, p, max_output, note);
+    KernelHeap::Free(mem);
+    return p;
 }
 
 int KuronoShell::ExecuteCrossEnv(const char* cmdline, char* output, int max_output) {
@@ -1169,7 +1356,7 @@ int KuronoShell::RunViaPwsh(const char* cmdline, char* output, int max_output) {
     return p;
 }
 
-// recovery toolbox command names (see cmd_rtool) (satoru)
+// recovery toolbox command names (see cmd_rtool)
 static const char* const RTOOL_NAMES[] = {
     "ntfsfix", "ntfsinfo", "ntfsls", "ntfscat", "ntfsclone", "ntfsundelete",
     "ntfsresize", "ntfslabel", "ntfscluster", "ntfscmp", "mkntfs",
@@ -1180,12 +1367,16 @@ static const char* const RTOOL_NAMES[] = {
 
 namespace ShellBuiltins {
     int cmd_crash(KuronoShell*, int, const char**, char*, int);
+    int cmd_kguard(KuronoShell*, int, const char**, char*, int);
+    int cmd_hacked(KuronoShell*, int, const char**, char*, int);
     int cmd_gpu(KuronoShell*, int, const char**, char*, int);
     int cmd_gpuprobe(KuronoShell*, int, const char**, char*, int);
     int cmd_gpuaux(KuronoShell*, int, const char**, char*, int);
     int cmd_gpumode(KuronoShell*, int, const char**, char*, int);
+    int cmd_hyper(KuronoShell*, int, const char**, char*, int);
     int cmd_gpuaccel(KuronoShell*, int, const char**, char*, int);
     int cmd_gfxbench(KuronoShell*, int, const char**, char*, int);
+    int cmd_gfxtrace(KuronoShell*, int, const char**, char*, int);
     int cmd_display(KuronoShell*, int, const char**, char*, int);
     int cmd_kurono(KuronoShell*, int, const char**, char*, int);
     int cmd_memboot(KuronoShell*, int, const char**, char*, int);
@@ -1198,7 +1389,7 @@ namespace ShellBuiltins {
     int cmd_recovery(KuronoShell*, int, const char**, char*, int);
     int cmd_audio(KuronoShell*, int, const char**, char*, int);
     int cmd_wltest(KuronoShell*, int, const char**, char*, int);
-    int cmd_kapp(KuronoShell*, int, const char**, char*, int);   // kui/kui_launch.cpp (satoru)
+    int cmd_kapp(KuronoShell*, int, const char**, char*, int);   // kui/kui_launch.cpp
     int cmd_pthtest(KuronoShell*, int, const char**, char*, int);
     int cmd_mmapreuse(KuronoShell*, int, const char**, char*, int);
     int cmd_mmapholetest(KuronoShell*, int, const char**, char*, int);
@@ -1208,6 +1399,8 @@ namespace ShellBuiltins {
     int cmd_kscreen(KuronoShell*, int, const char**, char*, int);
     int cmd_errscreen(KuronoShell*, int, const char**, char*, int);
     int cmd_kslot(KuronoShell*, int, const char**, char*, int);
+    int cmd_kos(KuronoShell*, int, const char**, char*, int);
+    int cmd_open(KuronoShell*, int, const char**, char*, int);
     int cmd_fdtest(KuronoShell*, int, const char**, char*, int);
     int cmd_playvideo(KuronoShell*, int, const char**, char*, int);
     int cmd_persisttest(KuronoShell*, int, const char**, char*, int);
@@ -1227,16 +1420,19 @@ void KuronoShell::RegisterBuiltins() {
     for (int i = 0; RTOOL_NAMES[i]; i++)
         RegisterCommand(RTOOL_NAMES[i], "Recovery toolbox (static linux binary)", ENV_AUTO, "recovery", cmd_rtool);
     RegisterCommand("wltest",   "Run the wl_shm wayland render test", ENV_AUTO, "media", cmd_wltest);
-    RegisterCommand("kapp",     "Run a ring-3 kui app from /system/apps", ENV_AUTO, "media", cmd_kapp);   // (satoru)
+    RegisterCommand("kapp",     "Run a ring-3 kui app from /system/apps", ENV_AUTO, "media", cmd_kapp);
+    RegisterCommand("xdg-open", "Open a file or link with the right program", ENV_AUTO, "system", cmd_open);
+    RegisterCommand("open",     "Open a file or link with the right program", ENV_AUTO, "system", cmd_open);
+    RegisterCommand("kos",      "Control the system from a shell: kos help", ENV_AUTO, "system", cmd_kos);
     RegisterCommand("pthtest",  "Run the pthreads (clone+futex) smoke test", ENV_AUTO, "media", cmd_pthtest);
     RegisterCommand("mmapreuse","Run the mmap hole reuse tests (t1|t2|t3|all)", ENV_AUTO, "system", cmd_mmapreuse);
     RegisterCommand("mmapholetest","Run the mmap hole cache self-test", ENV_AUTO, "system", cmd_mmapholetest);
     RegisterCommand("sleeptest","Run the interruptible-sleep timing/signal test", ENV_AUTO, "system", cmd_sleeptest);
-    RegisterCommand("sigtest",  "Run the signal delivery + sigaltstack test", ENV_AUTO, "system", cmd_sigtest);   // (satoru)
-    RegisterCommand("settings", "Open Settings, optionally on a page (settings network)", ENV_AUTO, "system", cmd_settings_open);   // (satoru)
-    RegisterCommand("kscreen",  "Draw an error screen preview: kscreen blue|choices|red", ENV_AUTO, "system", cmd_kscreen);   // (satoru)
-    RegisterCommand("errscreen","Inject a driver failure: errscreen display|second|wifi|disk|iommu ok|ok2|fail", ENV_AUTO, "system", cmd_errscreen);   // (satoru)
-    RegisterCommand("kslot",    "Kurono versions: kslot status|stage <file>|previous|recovery", ENV_AUTO, "system", cmd_kslot);   // (satoru)
+    RegisterCommand("sigtest",  "Run the signal delivery + sigaltstack test", ENV_AUTO, "system", cmd_sigtest);
+    RegisterCommand("settings", "Open Settings, optionally on a page (settings network)", ENV_AUTO, "system", cmd_settings_open);
+    RegisterCommand("kscreen",  "Draw an error screen preview: kscreen blue|choices|red", ENV_AUTO, "system", cmd_kscreen);
+    RegisterCommand("errscreen","Inject a driver failure: errscreen display|second|wifi|disk|iommu ok|ok2|fail", ENV_AUTO, "system", cmd_errscreen);
+    RegisterCommand("kslot",    "Kurono versions: kslot status|stage <file>|previous|recovery", ENV_AUTO, "system", cmd_kslot);
     RegisterCommand("fdtest",   "Run the close-on-exec + unix socket table test", ENV_AUTO, "system", cmd_fdtest);
     RegisterCommand("firefox",  "Launch Firefox (installs it first if needed)", ENV_AUTO, "apps", cmd_firefox);
     RegisterCommand("claude",   "Run Claude Code (loads the CLAUDE file from the KURONO partition)", ENV_AUTO, "apps", cmd_claude);
@@ -1258,12 +1454,16 @@ void KuronoShell::RegisterBuiltins() {
     RegisterCommand("shutdown", "Shutdown system",              ENV_KURONO, "builtin", cmd_shutdown);
     RegisterCommand("restart",  "Restart shell",                ENV_KURONO, "builtin", cmd_restart);
     RegisterCommand("crash",    "Trigger kernel panic test",  ENV_KURONO, "system",  cmd_crash);
+    RegisterCommand("kguard",   "Kernel self tests that disturb", ENV_KURONO, "system", cmd_kguard);
+    RegisterCommand("hacked",   "Drill: Kurono thinks someone broke in (bend, door, shelter, pool)", ENV_KURONO, "system", cmd_hacked);
     RegisterCommand("gpu",      "Show GPU information",        ENV_KURONO, "system",  cmd_gpu);
     RegisterCommand("gpuprobe", "Read-only Intel display register report", ENV_AUTO, "system", cmd_gpuprobe);
     RegisterCommand("gpuaux",   "Intel DP AUX report: DPCD + EDID of attached sinks", ENV_AUTO, "system", cmd_gpuaux);
+    RegisterCommand("hyper",    "The hypervisor below Kurono: status | word", ENV_AUTO, "system", cmd_hyper);
     RegisterCommand("gpumode",  "Intel external DP on pipe B: status | light [hz] | rate HZ | off", ENV_AUTO, "system", cmd_gpumode);
     RegisterCommand("gpuaccel", "Intel display acceleration: status | on | off | test", ENV_AUTO, "system", cmd_gpuaccel);
     RegisterCommand("gfxbench", "compositor cursor/drag benchmark: run | last | scissor on|off", ENV_AUTO, "system", cmd_gfxbench);
+    RegisterCommand("gfxtrace", "last frames + histogram from the kurono.gfxtrace ring", ENV_AUTO, "system", cmd_gfxtrace);
     RegisterCommand("display",  "List / arrange display outputs", ENV_KURONO, "system",  cmd_display);
     RegisterCommand("sysinfo",  "System information",           ENV_KURONO, "builtin", cmd_sysinfo);
 
@@ -1286,19 +1486,19 @@ void KuronoShell::RegisterBuiltins() {
     RegisterCommand("pwd",       "Print working directory",      ENV_KURONO, "filesystem",cmd_pwd);
     RegisterCommand("usermode",  "Run ring-3 demo process",      ENV_KURONO, "system",  cmd_usermode);
 
-    // ksa / ken - hypervisor-backed privilege prompts + auth policy. (satoru)
-    // amdo is the command name (renamed from ken on the owner's request); ken stays a hidden alias. (satoru)
+    // ksa and ken for hypervisor-backed privilege prompts and auth policy. amdo is the
+    // command name; ken stays a hidden alias.
     RegisterCommand("amdo",     "Privilege & auth policy (KSA)", ENV_KURONO, "security", cmd_ken);
     RegisterCommand("ken",      "Hidden alias for amdo", ENV_KURONO, "security", cmd_ken);
     // sudo-style aliases: `sudo <command>` and the superseded `supr <command>`
     // run it through the ken approval gate. ENV_AUTO so the terminal's bridge
-    // stubs exist. help hides both alias spellings. (satoru)
+    // stubs exist. help hides both alias spellings.
     RegisterCommand("sudo",      "Run a command with administrator approval", ENV_AUTO, "security", cmd_ken);
     RegisterCommand("supr",      "Hidden alias for amdo", ENV_AUTO, "security", cmd_ken);
 
     // alpine vm bridge commands - embed alpine into shell
     RegisterCommand("alpine",   "Run command in Alpine VM",     ENV_KURONO, "system",  cmd_alpine);
-    // ffmpeg registered above as the real embedded musl-static transcoder (satoru)
+    // ffmpeg registered above as the real embedded musl-static transcoder
     RegisterCommand("ffprobe",  "Media info (Alpine ffprobe)",  ENV_KURONO, "system",  cmd_ffprobe);
     RegisterCommand("apk",      "Alpine package manager",       ENV_KURONO, "package", cmd_apk);
     RegisterCommand("codecs",   "List registered codecs",       ENV_KURONO, "system",  cmd_codecs);
@@ -1307,7 +1507,7 @@ void KuronoShell::RegisterBuiltins() {
     RegisterCommand("kurono",  "Kurono system control",        ENV_KURONO, "system",  cmd_kurono);
     RegisterCommand("memboot", "Boot-time ram census by subsystem", ENV_AUTO, "system", cmd_memboot);
 
-    // phase 8: screenshots, cpu frequency, power management. (satoru)
+    // screenshots, cpu frequency and power management commands.
     RegisterCommand("screenshot","Capture screen to a BMP",      ENV_KURONO, "system",  cmd_screenshot);
     RegisterCommand("cpufreq",  "Show per-core CPU frequency",   ENV_KURONO, "system",  cmd_cpufreq);
     RegisterCommand("poweroff", "Power off the machine",         ENV_KURONO, "system",  cmd_poweroff);
@@ -1321,30 +1521,28 @@ namespace ShellBuiltins {
 int cmd_help(KuronoShell* sh, int argc, const char** argv, char* out, int maxo) {
     (void)argc; (void)argv;
     int p = 0;
-    p = sappend(out, p, maxo, "╔══════════════════════════════════════════╗\n");
-    p = sappend(out, p, maxo, "║          Kurono OS Shell v1.0           ║\n");
-    p = sappend(out, p, maxo, "╚══════════════════════════════════════════╝\n\n");
+    p = Cli::Title(out, p, maxo, "Kurono", "every command, by kind");
 
     // group by category
-    const char* cats[] = {"builtin", "filesystem", "text", "system", "network", "security", "package", nullptr};
-    const char* cat_names[] = {"Built-in", "Filesystem", "Text", "System", "Network", "Security", "Package"};
+    const char* cats[] = {"builtin", "filesystem", "text", "system", "network", "security", "package", "media", "linux", "virt", nullptr};
+    const char* cat_names[] = {"Built-in", "Filesystem", "Text", "System", "Network", "Security", "Package", "Media", "Linux", "Virtual machines"};
 
     for (int ci = 0; cats[ci]; ci++) {
         bool has_any = false;
         for (int i = 0; i < sh->GetCommandCount(); i++) {
             ShellCommand* c = &sh->GetCommands()[i];
-            if (seq(c->category, cats[ci]) && should_show_guest_command(c->name)) {
+            // a name registered for two environments is one line
+            bool seen = false;
+            for (int j = 0; j < i && !seen; j++) seen = seq(sh->GetCommands()[j].name, c->name);
+            if (!seen && seq(c->category, cats[ci]) && should_show_guest_command(c->name)) {
                 if (!has_any) {
-                    p = sappend(out, p, maxo, " ");
-                    p = sappend(out, p, maxo, cat_names[ci]);
-                    p = sappend(out, p, maxo, ":\n");
+                    p = sappend(out, p, maxo, "  ");
+                    p = Cli::Bold(out, p, maxo, cat_names[ci]);
+                    p = sappend_char(out, p, maxo, '\n');
                     has_any = true;
                 }
-                p = sappend(out, p, maxo, "   ");
-                p = sappend(out, p, maxo, c->name);
-                // pad to 14 chars
-                int nl = slen(c->name);
-                for (int j = nl; j < 14; j++) p = sappend_char(out, p, maxo, ' ');
+                p = sappend(out, p, maxo, "  ");
+                p = Cli::Col(out, p, maxo, c->name, 15);
                 p = sappend(out, p, maxo, c->description);
                 p = sappend_char(out, p, maxo, '\n');
             }
@@ -1352,19 +1550,20 @@ int cmd_help(KuronoShell* sh, int argc, const char** argv, char* out, int maxo) 
         if (has_any) p = sappend_char(out, p, maxo, '\n');
     }
 
-    p = sappend(out, p, maxo, " Cross-env piping: linux:ls /home | windows:findstr user\n");
-    p = sappend(out, p, maxo, " Switch env: switch linux | switch windows | switch kurono\n");
+    p = Cli::Note(out, p, maxo, "switch linux, switch windows and switch kurono change the command set");
+    p = Cli::Note(out, p, maxo, "linux:ls runs one command from another set without switching");
+    p = sappend_char(out, p, maxo, '\n');
     return p;
 }
 
 int cmd_version(KuronoShell* sh, int argc, const char** argv, char* out, int maxo) {
     (void)sh; (void)argc; (void)argv;
-    return sappend(out, 0, maxo, "Kurono OS 1.0.0 \"Aurora\"\nHybrid Kernel - Linux · Windows · Kurono\n");
+    return sappend(out, 0, maxo, "Kurono 0.7.9\n");
 }
 
 int cmd_denji(KuronoShell* sh, int argc, const char** argv, char* out, int maxo) {
     (void)sh; (void)argc; (void)argv;
-    if (KuiKernel::LaunchRing3("denji"))   // ring 3 by default, the kernel build is the fallback (satoru)
+    if (KuiKernel::LaunchRing3("denji"))   // ring 3 by default, the kernel build is the fallback
         return sappend(out, 0, maxo, "Opened the media player.\n");
     DenjiApp::Open();
     if (DenjiApp::IsOpen()) {
@@ -1393,8 +1592,20 @@ int cmd_vgpu(KuronoShell* sh, int argc, const char** argv, char* out, int maxo) 
                                : "passthrough failed (see serial log).\n");
         }
         if (sub && sub[0]=='r') { // reclaim
+            const int before = PCIPassthrough::Count();
+            if (!before) return sappend(out, 0, maxo, "no passthrough devices to reclaim.\n");
             PCIPassthrough::ReclaimAll();
-            return sappend(out, 0, maxo, "all passthrough devices reclaimed.\n");
+            const int left = PCIPassthrough::Count();
+            int rp = sappend(out, 0, maxo, "reclaimed ");
+            rp = sappend_int(out, rp, maxo, before - left);
+            rp = sappend(out, rp, maxo, " of ");
+            rp = sappend_int(out, rp, maxo, before);
+            rp = sappend(out, rp, maxo, " passthrough devices.\n");
+            if (left) {
+                KuronoShell::SetExitStatus(1);
+                rp = sappend(out, rp, maxo, "the rest belong to a running guest.\n");
+            }
+            return rp;
         }
     }
 
@@ -1548,6 +1759,27 @@ int cmd_exit(KuronoShell* sh, int argc, const char** argv, char* out, int maxo) 
     return sappend(out, 0, maxo, "Goodbye.\n");
 }
 
+// a drill, not an attack: nothing is touched, the screen after a fault opens over the desktop
+// and restore goes back to it (system/fault_screen.cpp)
+int cmd_hacked(KuronoShell* sh, int argc, const char** argv, char* out, int maxo) {
+    (void)sh;
+    static const char* const places[4] = { "bend", "door", "shelter", "pool" };
+    int place = -1;
+    for (int i = 0; argc >= 2 && i < 4; i++) if (seq(argv[1], places[i])) place = i;
+    if (argc >= 2 && place < 0) return sappend(out, 0, maxo, "hacked [bend|door|shelter|pool]\n");
+    if (!FaultScreen::AskBreach(place)) return sappend(out, 0, maxo, "hacked: not now\n");
+    int p = sappend(out, 0, maxo, "someone is inside.\n");
+    p = sappend(out, p, maxo, "they are reading kernel memory.\n");
+    return sappend(out, p, maxo, "shutting every door ...\n");
+}
+
+// kguard NAME: a self test that disturbs the running system (kernel/guard_test.cpp)
+int cmd_kguard(KuronoShell* sh, int argc, const char** argv, char* out, int maxo) {
+    (void)sh;
+    const char* m = argc >= 2 ? GuardTest::Run(argv[1]) : nullptr;
+    return sappend(out, 0, maxo, m ? m : "Usage: kguard diskclose|btlist|borrowed|rmtree\n");
+}
+
 int cmd_crash(KuronoShell* sh, int argc, const char** argv, char* out, int maxo) {
     (void)sh;
     // determine crash method from argument (default: div0)
@@ -1563,7 +1795,7 @@ int cmd_crash(KuronoShell* sh, int argc, const char** argv, char* out, int maxo)
             "xorl %%ecx, %%ecx\n\t"   // ecx = 0
             "movl $1, %%eax\n\t"       // eax = 1
             "xorl %%edx, %%edx\n\t"    // edx = 0  (edx:eax = dividend)
-            "divl %%ecx\n\t"           // divide by zero → #de
+            "divl %%ecx\n\t"           // divide by zero, which raises #de.
             ::: "eax", "ecx", "edx", "memory"
         );
     } else if (seq(method, "null")) {
@@ -1587,14 +1819,15 @@ int cmd_crash(KuronoShell* sh, int argc, const char** argv, char* out, int maxo)
         cmd_crash(sh, argc, argv, out, maxo);
     } else if (seq(method, "gpf")) {
         p = sappend(out, p, maxo, "Crash: General protection fault (#GP, vector 13)\n");
-        // load a bogus value into a segment register → #gp
+        // load a bogus value into a segment register, which raises #gp.
         __asm__ __volatile__(
             "movw $0xFFFF, %%ax\n\t"
             "movw %%ax, %%ds\n\t"
             ::: "eax", "memory"
         );
     } else {
-        p = sappend(out, p, maxo, "Usage: crash [div0|null|ud2|int3|gpf|overflow]\n");
+        if (const char* m = GuardTest::Panic(method)) return sappend(out, p, maxo, m);   // rbp rsp irq lock two
+        p = sappend(out, p, maxo, "Usage: crash [div0|null|ud2|int3|gpf|overflow|rbp|rsp|irq|lock|two]\n");
         p = sappend(out, p, maxo, "  div0     - Divide-by-zero (#DE)\n");
         p = sappend(out, p, maxo, "  null     - NULL ptr write (#PF)\n");
         p = sappend(out, p, maxo, "  ud2      - Invalid opcode (#UD)\n");
@@ -1606,13 +1839,9 @@ int cmd_crash(KuronoShell* sh, int argc, const char** argv, char* out, int maxo)
     return p; // unreachable for real crashes
 }
 
-// display: list outputs and arrange them. changes are queued to the gui loop. (satoru)
-//   display                 list outputs
-//   display on|off N        switch output N on or off (never output 0)
-//   display primary N       make output N the primary (menu bar, dock, icons)
-//   display swap A B        exchange two outputs in the left-to-right order
-//   display layout h|v      lay outputs out horizontally or vertically
-//   display scale [PCT]     show / set the ui scale (100 125 150 200)
+// display: list outputs and arrange them; changes are queued to the gui loop.
+// display on|off N (never output 0)   display primary N (menu bar, dock, icons)
+// display swap A B   display layout h|v   display scale [PCT] (100 125 150 200)
 int cmd_display(KuronoShell* sh, int argc, const char** argv, char* out, int maxo) {
     (void)sh;
     int p = 0;
@@ -1681,7 +1910,7 @@ int cmd_display(KuronoShell* sh, int argc, const char** argv, char* out, int max
 }
 
 // re-runs the stage 0 intel display probe: same [igpu] lines into the
-// serial log and into the terminal. read-only. (satoru)
+// serial log and into the terminal. read-only.
 int cmd_gpuprobe(KuronoShell* sh, int argc, const char** argv, char* out, int maxo) {
     (void)sh; (void)argc; (void)argv;
     return IntelDisplayProbe::Run(out, maxo);
@@ -1689,18 +1918,33 @@ int cmd_gpuprobe(KuronoShell* sh, int argc, const char** argv, char* out, int ma
 
 // re-runs the stage 1 dp aux probe (dpcd + edid reads, no modeset): the
 // [igpu-aux] lines go to the serial log and the terminal. when stage 0 has
-// no usable engine on record it reruns that first (serial only). (satoru)
+// no usable engine on record it reruns that first (serial only).
 int cmd_gpuaux(KuronoShell* sh, int argc, const char** argv, char* out, int maxo) {
     (void)sh; (void)argc; (void)argv;
     if (!IntelDisplayProbe::Mmio()) IntelDisplayProbe::Run(nullptr, 0);
     return IntelDpAux::Run(out, maxo);
 }
 
-// stage 2: `gpumode status`, `gpumode light [hz]` (light the external dp
-// sink stage 1 found, edid timing nearest hz at the native resolution,
-// default 60), `gpumode off`, `gpumode rate HZ` (live re-light, same path
-// as Settings > Display). [igpu-mode] lines go to the serial log and the
-// terminal. (satoru)
+// gpumode has status, light, off and rate for the external dp sink, defaulting to
+// 60 hz. the hypervisor (kurono.hyper=1) shows its tiles.
+int cmd_hyper(KuronoShell* sh, int argc, const char** argv, char* out, int maxo) {
+    (void)sh;
+    auto eq = [](const char* a, const char* b) { while (*a && *a == *b) { a++; b++; } return *a == *b; };
+    if (!Hyper::Active()) return sappend(out, 0, maxo, "The hypervisor is off (boot option kurono.hyper=1).\n");
+    const uint64_t has = Hyper::Call(HV_CALL_COUNT, HV_COUNT_HAS);
+    if (argc >= 2 && eq(argv[1], "word")) {
+        if (has & 1) return sappend(out, 0, maxo, "There is a word already. Press Ctrl+Alt+Del, then F3, to change it.\n");
+        const uint32_t said = Hyper::Setup();
+        return sappend(out, 0, maxo, said == HV_SAID_SET ? "OK\n" : said == HV_SAID_SKIPPED ? "Later, then.\n" : "Not possible in this start: the hypervisor needs the built-in keyboard, a plain picture and a key from the EFI start.\n");
+    }
+    int p = sappend(out, 0, maxo, "The hypervisor is on.\n");
+    p = sappend(out, p, maxo, has & 1 ? "Word: set\n" : "Word: none (hyper word)\n");
+    p = sappend(out, p, maxo, has & 2 ? "Administrator password: known\n" : "Administrator password: not known, Kurono asks itself\n");
+    p = sappend(out, p, maxo, has & 4 ? "Rescue code: set\n" : "Rescue code: none\n");
+    p = sappend(out, p, maxo, has & 32 ? "Kept: closed with a key from the security chip\n" : has & 16 ? "Kept: closed with a key from the firmware, there is no security chip\n" : "Kept: until the next start only\n");
+    p = sappend(out, p, maxo, has & 8 ? "Keyboard: Ctrl+Alt+Del goes to the hypervisor\n" : "Keyboard: none it can see\n");
+    return p;
+}
 int cmd_gpumode(KuronoShell* sh, int argc, const char** argv, char* out, int maxo) {
     (void)sh;
     const char* sub = argc >= 2 ? argv[1] : "status";
@@ -1713,7 +1957,7 @@ int cmd_gpumode(KuronoShell* sh, int argc, const char** argv, char* out, int max
     }
     if (eq(sub, "off")) return IntelModeset::Off(out, maxo);
     if (eq(sub, "rate")) {
-        // live switch of the lit pipe b timing, same path as Settings. (satoru)
+        // live switch of the lit pipe b timing, same path as Settings.
         uint32_t hz = 0;
         if (argc >= 3) for (const char* c = argv[2]; *c >= '0' && *c <= '9'; c++) hz = hz * 10 + (uint32_t)(*c - '0');
         if (!hz) return sappend(out, 0, maxo, "usage: gpumode rate HZ\n");
@@ -1730,12 +1974,8 @@ int cmd_gpumode(KuronoShell* sh, int argc, const char** argv, char* out, int max
     return p;
 }
 
-// stage 3a: intel hardware cursor plane. status | on | off | test. the `on`
-// and `test` subcommands run the same self-test the boot flag does, with the
-// same rollback, and log [igpu-accel] lines to serial and to the terminal.
-// (satoru)
-// gfxbench: the self-driving cursor and drag benchmark (results in the log,
-// one [gfxbench] line per phase), and the damage scissor switch. (satoru)
+// gfxbench has the intel hardware cursor plane: status, on, off and test, plus the
+// cursor and drag benchmark and the scissor switch.
 int cmd_gfxbench(KuronoShell* sh, int argc, const char** argv, char* out, int maxo) {
     (void)sh;
     const char* sub = argc >= 2 ? argv[1] : "run";
@@ -1760,6 +2000,15 @@ int cmd_gfxbench(KuronoShell* sh, int argc, const char** argv, char* out, int ma
     return n;
 }
 
+// gfxtrace: the last frames from the gui kproc's ring + a histogram, read
+// straight from the shell context (no serial).
+int cmd_gfxtrace(KuronoShell* sh, int argc, const char** argv, char* out, int maxo) {
+    (void)sh; (void)argc; (void)argv;
+    if (GfxTrace::DumpLast(out, maxo) <= 0) { out[0] = 0; scat(out, "gfxtrace: no data\n", maxo); }
+    int m = 0; while (out[m]) m++;
+    return m;
+}
+
 int cmd_gpuaccel(KuronoShell* sh, int argc, const char** argv, char* out, int maxo) {
     (void)sh;
     const char* sub = argc >= 2 ? argv[1] : "status";
@@ -1774,13 +2023,13 @@ int cmd_gpuaccel(KuronoShell* sh, int argc, const char** argv, char* out, int ma
         if (p < maxo - 1) p += IntelGt::Status(out + p, maxo - p);
         return p;
     }
-    // the blitter self-tests again (fill, copy, coherency, resubmit, throughput) (satoru)
+    // the blitter self-tests again (fill, copy, coherency, resubmit, throughput)
     if (eq(sub, "gttest")) return IntelGt::SelfTest(out, maxo);
     if (eq(sub, "gtoff")) {
         IntelGt::Off("gpuaccel gtoff");
         return sappend(out, 0, maxo, "gt off\n");
     }
-    // stage 2b page flip on its own, without re-running the cursor self-test (satoru)
+    // page flip on its own, without re-running the cursor self-test.
     if (eq(sub, "flipon")) return IntelAccel::FlipEnable(out, maxo);
     if (eq(sub, "flipoff")) {
         IntelAccel::FlipDisable("gpuaccel flipoff");
@@ -1814,16 +2063,14 @@ int cmd_gpu(KuronoShell* sh, int argc, const char** argv, char* out, int maxo) {
         p = sappend(out, p, maxo, b);
     };
 
-    p = sappend(out, p, maxo, "\033[36m╔══════════════════════════════════════════╗\033[0m\n");
-    p = sappend(out, p, maxo, "\033[36m║        Kurono OS - GPU Information       ║\033[0m\n");
-    p = sappend(out, p, maxo, "\033[36m╚══════════════════════════════════════════╝\033[0m\n\n");
+    p = Cli::Title(out, p, maxo, "Graphics");
 
     const GpuProbeResult& gpr = GpuProbe::GetResult();
-    p = sappend(out, p, maxo, " \033[33mDetected GPUs:\033[0m ");
+    p = Cli::Key(out, p, maxo, "found");
     app_num(gpr.count);
     p = sappend(out, p, maxo, "\n");
 
-    p = sappend(out, p, maxo, " \033[33mTopology:\033[0m     ");
+    p = Cli::Key(out, p, maxo, "layout");
     switch (gpr.topology) {
         case GPU_TOPO_SINGLE:           p = sappend(out, p, maxo, "Single GPU"); break;
         case GPU_TOPO_OPTIMUS_MUXLESS:  p = sappend(out, p, maxo, "NVIDIA Optimus (Muxless)"); break;
@@ -1838,24 +2085,25 @@ int cmd_gpu(KuronoShell* sh, int argc, const char** argv, char* out, int maxo) {
     // list all probed gpus
     for (int i = 0; i < gpr.count && i < GPU_PROBE_MAX; i++) {
         const GpuInfo& g = gpr.gpus[i];
-        p = sappend(out, p, maxo, " \033[32m[");
-        app_num(i);
-        p = sappend(out, p, maxo, "]\033[0m ");
-        p = sappend(out, p, maxo, g.desc);
-        p = sappend(out, p, maxo, "\n     PCI ");
+        p = sappend(out, p, maxo, "  ");
+        p = Cli::Bold(out, p, maxo, g.desc);
+        p = sappend_char(out, p, maxo, '\n');
+        p = Cli::Key(out, p, maxo, "pci");
         app_num(g.bus); p = sappend(out, p, maxo, ":");
         app_num(g.device); p = sappend(out, p, maxo, ".");
         app_num(g.function);
-        p = sappend(out, p, maxo, "  ID: 0x");
+        p = sappend_char(out, p, maxo, '\n');
+        p = Cli::Key(out, p, maxo, "id"); p = sappend(out, p, maxo, "0x");
         app_hex(g.vendor_id);
         p = sappend(out, p, maxo, ":0x");
         app_hex(g.device_id);
-        p = sappend(out, p, maxo, "  Role: ");
+        p = sappend_char(out, p, maxo, '\n');
+        p = Cli::Key(out, p, maxo, "role");
         switch (g.role) {
-            case GPU_ROLE_PRIMARY:   p = sappend(out, p, maxo, "\033[32mPRIMARY\033[0m"); break;
-            case GPU_ROLE_SECONDARY: p = sappend(out, p, maxo, "\033[33mSECONDARY\033[0m"); break;
-            case GPU_ROLE_VIRTUAL:   p = sappend(out, p, maxo, "\033[36mVIRTUAL\033[0m"); break;
-            default:                 p = sappend(out, p, maxo, "UNKNOWN"); break;
+            case GPU_ROLE_PRIMARY:   p = sappend(out, p, maxo, "main"); break;
+            case GPU_ROLE_SECONDARY: p = sappend(out, p, maxo, "second"); break;
+            case GPU_ROLE_VIRTUAL:   p = sappend(out, p, maxo, "virtual"); break;
+            default:                 p = sappend(out, p, maxo, "unknown"); break;
         }
         p = sappend(out, p, maxo, "\n");
     }
@@ -1863,19 +2111,19 @@ int cmd_gpu(KuronoShell* sh, int argc, const char** argv, char* out, int maxo) {
 
     if (NvidiaGPU::IsDetected()) {
         const NvidiaGPUInfo& nv = NvidiaGPU::GetInfo();
-        p = sappend(out, p, maxo, " \033[32m[NVIDIA]\033[0m ");
+        p = sappend(out, p, maxo, "  \033[1mNVIDIA\033[0m  ");
         p = sappend(out, p, maxo, nv.name);
-        p = sappend(out, p, maxo, "\n   Arch: ");
+        p = sappend(out, p, maxo, "\n  \033[90march\033[0m        ");
         p = sappend(out, p, maxo, NvidiaGPU::GetArchName());
         p = sappend(out, p, maxo, "  VRAM: ");
         app_num(nv.vram_mb);
         p = sappend(out, p, maxo, " MB  Mem: ");
         p = sappend(out, p, maxo, NvidiaGPU::GetMemTypeName());
-        p = sappend(out, p, maxo, "\n   BAR0: 0x");
+        p = sappend(out, p, maxo, "\n  \033[90mbar0\033[0m        0x");
         app_hex((uint32_t)(nv.bar0 >> 32)); app_hex((uint32_t)(nv.bar0 & 0xFFFFFFFF));
         p = sappend(out, p, maxo, "  BAR1: 0x");
         app_hex((uint32_t)(nv.bar1 >> 32)); app_hex((uint32_t)(nv.bar1 & 0xFFFFFFFF));
-        p = sappend(out, p, maxo, "\n   State: ");
+        p = sappend(out, p, maxo, "\n  \033[90mstate\033[0m       ");
         switch (NvidiaGPU::GetState()) {
             case GPU_STATE_INITIALIZED: p = sappend(out, p, maxo, "\033[32mReady\033[0m"); break;
             case GPU_STATE_DETECTED:    p = sappend(out, p, maxo, "\033[33mDetected\033[0m"); break;
@@ -1887,13 +2135,13 @@ int cmd_gpu(KuronoShell* sh, int argc, const char** argv, char* out, int maxo) {
 
     if (AmdGPU::IsAvailable()) {
         const AmdGPUInfo& amd = AmdGPU::GetInfo();
-        p = sappend(out, p, maxo, " \033[31m[AMD]\033[0m ");
+        p = sappend(out, p, maxo, "  \033[1mAMD\033[0m  ");
         p = sappend(out, p, maxo, amd.name);
-        p = sappend(out, p, maxo, "\n   Arch: ");
+        p = sappend(out, p, maxo, "\n  \033[90march\033[0m        ");
         p = sappend(out, p, maxo, AmdGPU::GetArchName());
         p = sappend(out, p, maxo, "  DCE: ");
         p = sappend(out, p, maxo, AmdGPU::GetDisplayEngineName());
-        p = sappend(out, p, maxo, "\n   CUs: ");
+        p = sappend(out, p, maxo, "\n  \033[90munits\033[0m       ");
         app_num(amd.compute_units);
         p = sappend(out, p, maxo, "  SPs: ");
         app_num(amd.stream_processors);
@@ -1902,67 +2150,68 @@ int cmd_gpu(KuronoShell* sh, int argc, const char** argv, char* out, int maxo) {
         p = sappend(out, p, maxo, " MB");
         if (amd.resizable_bar) p = sappend(out, p, maxo, "  \033[32mReBAR\033[0m");
         if (amd.hardware_raytracing) p = sappend(out, p, maxo, "  \033[33mRT\033[0m");
-        p = sappend(out, p, maxo, "\n   BAR0: 0x");
+        p = sappend(out, p, maxo, "\n  \033[90mbar0\033[0m        0x");
         app_hex((uint32_t)(amd.bar0 >> 32)); app_hex((uint32_t)(amd.bar0 & 0xFFFFFFFF));
         p = sappend(out, p, maxo, "\n\n");
     }
 
     if (IntelGPU::IsDetected()) {
         const IntelGPUInfo& ig = IntelGPU::GetInfo();
-        p = sappend(out, p, maxo, " \033[34m[Intel]\033[0m ");
+        p = sappend(out, p, maxo, "  \033[1mIntel\033[0m  ");
         p = sappend(out, p, maxo, ig.name);
-        p = sappend(out, p, maxo, "\n   Gen: ");
+        p = sappend(out, p, maxo, "\n  \033[90mfamily\033[0m      ");
         p = sappend(out, p, maxo, IntelGPU::GetGenName());
-        p = sappend(out, p, maxo, "\n   BAR0: 0x");
+        p = sappend(out, p, maxo, "\n  \033[90mbar0\033[0m        0x");
         app_hex((uint32_t)(ig.bar0 >> 32)); app_hex((uint32_t)(ig.bar0 & 0xFFFFFFFF));
         p = sappend(out, p, maxo, " (MMIO)  BAR2: 0x");
         app_hex((uint32_t)(ig.bar2 >> 32)); app_hex((uint32_t)(ig.bar2 & 0xFFFFFFFF));
         p = sappend(out, p, maxo, " (GMADR)");
         if (ig.pipe_a.enabled) {
-            p = sappend(out, p, maxo, "\n   Pipe A: ");
+            p = sappend(out, p, maxo, "\n  \033[90mpipe a\033[0m      ");
             app_num(ig.pipe_a.width); p = sappend(out, p, maxo, "x");
             app_num(ig.pipe_a.height);
             p = sappend(out, p, maxo, " @ 0x");
             app_hex((uint32_t)ig.pipe_a.surface_addr);
         }
         if (ig.pipe_b.enabled) {
-            p = sappend(out, p, maxo, "\n   Pipe B: ");
+            p = sappend(out, p, maxo, "\n  \033[90mpipe b\033[0m      ");
             app_num(ig.pipe_b.width); p = sappend(out, p, maxo, "x");
             app_num(ig.pipe_b.height);
         }
         p = sappend(out, p, maxo, "\n\n");
     }
 
-    p = sappend(out, p, maxo, " \033[33mDisplay Backend:\033[0m ");
+    p = Cli::Key(out, p, maxo, "drawn by");
     p = sappend(out, p, maxo, DisplayManager::GetBackendName());
     p = sappend(out, p, maxo, "\n");
-    p = sappend(out, p, maxo, " \033[33mResolution:\033[0m     ");
+    p = Cli::Key(out, p, maxo, "screen");
     app_num(Graphics::GetWidth()); p = sappend(out, p, maxo, "x");
     app_num(Graphics::GetHeight()); p = sappend(out, p, maxo, "x");
-    app_num(Graphics::GetBpp()); p = sappend(out, p, maxo, "bpp");
-    p = sappend(out, p, maxo, "  Pitch: ");
+    app_num(Graphics::GetBpp());
+    p = sappend(out, p, maxo, ", ");
     app_num(Graphics::GetPitch());
-    p = sappend(out, p, maxo, "\n");
-    p = sappend(out, p, maxo, " \033[33mFramebuffer:\033[0m    0x");
+    p = sappend(out, p, maxo, " bytes a row\n");
+    p = Cli::Key(out, p, maxo, "memory"); p = sappend(out, p, maxo, "0x");
     uintptr_t fb_a = (uintptr_t)Graphics::GetBuffer();
     app_hex((uint32_t)(fb_a >> 32)); app_hex((uint32_t)(fb_a & 0xFFFFFFFF));
-    p = sappend(out, p, maxo, "  WC: ");
-    p = sappend(out, p, maxo, Graphics::IsFramebufferWC() ? "\033[32mYes\033[0m" : "\033[31mNo\033[0m");
+    p = sappend(out, p, maxo, "\n");
+    p = Cli::RowState(out, p, maxo, "write mode", Graphics::IsFramebufferWC() ? Cli::GOOD : Cli::BAD,
+                      Graphics::IsFramebufferWC() ? "fast" : "slow");
     p = sappend(out, p, maxo, "\n");
 
     return p;
 }
 
 // serialize the in-memory kvfs tree to the persistent ext4 image so the desktop
-// filesystem survives a reboot/shutdown. no-op if no ext4 target is mounted. (satoru)
-static void persist_kvfs() {
-    if (!PersistStore::Available()) return;
+// filesystem survives a reboot/shutdown. no-op if no ext4 target is mounted.
+static bool persist_kvfs() {
+    if (!PersistStore::Available()) return false;
     // mirror the kvfs user-data subtrees (/home, /etc, /root) to a real on-disk
     // KFS filesystem on the nvme data disk - re-seeded /usr binaries + the big
     // sample media are skipped (size-capped) and re-filled by the boot seeding.
     // KFS::WriteFile uses contiguous runs + multi-page dma, so this completes in
-    // a handful of commands. (satoru)
-    PersistStore::SaveTree();
+    // a handful of commands.
+    return PersistStore::SaveTree();
 }
 
 int cmd_reboot(KuronoShell* sh, int argc, const char** argv, char* out, int maxo) {
@@ -1983,7 +2232,7 @@ int cmd_shutdown(KuronoShell* sh, int argc, const char** argv, char* out, int ma
 
 // persisttest - prove the kvfs persistence loop end to end. first run writes a
 // marker and flushes it to the ext4 data disk; after a reboot the boot-mount +
-// restore brings it back, so a second run reports it survived. (satoru)
+// restore brings it back, so a second run reports it survived.
 int cmd_persisttest(KuronoShell* sh, int argc, const char** argv, char* out, int maxo) {
     (void)sh; (void)argc; (void)argv;
     const char* path = "/home/user/.persisttest";
@@ -1995,20 +2244,27 @@ int cmd_persisttest(KuronoShell* sh, int argc, const char** argv, char* out, int
         p = sappend(out, p, maxo, "\"\n");
         return p;
     }
-    KVFS::WriteString(path, "kurono-persist-v1");
+    if (KVFS::WriteString(path, "kurono-persist-v1") < 0) {
+        KuronoShell::SetExitStatus(1);
+        return sappend(out, 0, maxo, "PERSIST FAIL: could not write the marker file\n");
+    }
     int p = sappend(out, 0, maxo, "PERSIST CREATED: wrote marker to ");
     p = sappend(out, p, maxo, path);
     p = sappend(out, p, maxo, "\n");
     if (PersistStore::Available()) {
-        persist_kvfs();
-        p = sappend(out, p, maxo, "PERSIST SAVED: flushed kvfs to the raw nvme store; reboot + rerun to verify\n");
+        if (persist_kvfs()) {
+            p = sappend(out, p, maxo, "PERSIST SAVED: kvfs written to the disk store; reboot + rerun to verify\n");
+        } else {
+            KuronoShell::SetExitStatus(1);
+            p = sappend(out, p, maxo, "PERSIST FAIL: the save did not complete (see serial log)\n");
+        }
     } else {
         p = sappend(out, p, maxo, "PERSIST WARN: no nvme data disk present -> will NOT survive a reboot\n");
     }
     return p;
 }
 
-// capture the framebuffer to a bmp; explicit path or auto-timestamped. (satoru)
+// capture the framebuffer to a bmp; explicit path or auto-timestamped.
 int cmd_screenshot(KuronoShell* sh, int argc, const char** argv, char* out, int maxo) {
     (void)sh;
     int p = 0;
@@ -2036,7 +2292,7 @@ int cmd_screenshot(KuronoShell* sh, int argc, const char** argv, char* out, int 
     return p;
 }
 
-// per-core current/base/turbo frequency + active governor. (satoru)
+// per-core current/base/turbo frequency + active governor.
 int cmd_cpufreq(KuronoShell* sh, int argc, const char** argv, char* out, int maxo) {
     (void)sh; (void)argc; (void)argv;
     int p = 0;
@@ -2049,13 +2305,16 @@ int cmd_cpufreq(KuronoShell* sh, int argc, const char** argv, char* out, int max
         if (!ci || !ci->present) continue;
         p = sappend(out, p, maxo, "cpu");
         p = sappend_int(out, p, maxo, i);
-        p = sappend(out, p, maxo, ": cur ");
-        p = sappend_int(out, p, maxo, (int)ci->cur_mhz);
-        p = sappend(out, p, maxo, " MHz  base ");
-        p = sappend_int(out, p, maxo, (int)ci->base_mhz);
-        p = sappend(out, p, maxo, " MHz  turbo ");
-        p = sappend_int(out, p, maxo, (int)ci->turbo_mhz);
-        p = sappend(out, p, maxo, " MHz  gov ");
+        // 0 = the cpu does not say
+        const struct { const char* name; int mhz; } hz[3] = {
+            { ": cur ", (int)ci->cur_mhz }, { "  base ", (int)ci->base_mhz }, { "  turbo ", (int)ci->turbo_mhz } };
+        for (int k = 0; k < 3; k++) {
+            p = sappend(out, p, maxo, hz[k].name);
+            if (hz[k].mhz <= 0) { p = sappend(out, p, maxo, "unknown"); continue; }
+            p = sappend_int(out, p, maxo, hz[k].mhz);
+            p = sappend(out, p, maxo, " MHz");
+        }
+        p = sappend(out, p, maxo, "  gov ");
         const char* gov = "unknown";
         switch (ci->governor) {
             case CPUFreq::GOV_PERFORMANCE: gov = "performance"; break;
@@ -2070,7 +2329,7 @@ int cmd_cpufreq(KuronoShell* sh, int argc, const char** argv, char* out, int max
     return p;
 }
 
-// soft power-off after persisting the desktop fs. does not return. (satoru)
+// soft power-off after persisting the desktop fs. does not return.
 int cmd_poweroff(KuronoShell* sh, int argc, const char** argv, char* out, int maxo) {
     (void)sh; (void)argc; (void)argv;
     int p = sappend(out, 0, maxo, "Powering off...\n");
@@ -2079,8 +2338,7 @@ int cmd_poweroff(KuronoShell* sh, int argc, const char** argv, char* out, int ma
     return p;
 }
 
-// acpi s3 suspend-to-ram; the power worker saves first and reports if the
-// platform cannot enter s3. (satoru)
+// the power worker saves, then the screen goes off and locks
 int cmd_suspend(KuronoShell* sh, int argc, const char** argv, char* out, int maxo) {
     (void)sh; (void)argc; (void)argv;
     int p = sappend(out, 0, maxo, "Suspending...\n");
@@ -2103,22 +2361,13 @@ int cmd_restart(KuronoShell* sh, int argc, const char** argv, char* out, int max
 int cmd_sysinfo(KuronoShell* sh, int argc, const char** argv, char* out, int maxo) {
     (void)argc; (void)argv;
     int p = 0;
-    p = sappend(out, p, maxo, "╔══════════════════════════════════════════╗\n");
-    p = sappend(out, p, maxo, "║          Kurono OS System Info          ║\n");
-    p = sappend(out, p, maxo, "╠══════════════════════════════════════════╣\n");
-    p = sappend(out, p, maxo, "║ OS:       Kurono OS 1.0.0 \"Aurora\"      ║\n");
-    p = sappend(out, p, maxo, "║ Kernel:   kurono-kernel 1.0.0           ║\n");
-    p = sappend(out, p, maxo, "║ Arch:     x86 (i386)                    ║\n");
-    p = sappend(out, p, maxo, "║ User:     ");
     const char* u = sh->GetVar("USER");
-    p = sappend(out, p, maxo, u ? u : "user");
-    for (int i = slen(u ? u : "user"); i < 30; i++) p = sappend_char(out, p, maxo, ' ');
-    p = sappend(out, p, maxo, "║\n");
-    p = sappend(out, p, maxo, "║ Env:      ");
-    p = sappend(out, p, maxo, sh->EnvName(sh->GetEnv()));
-    for (int i = slen(sh->EnvName(sh->GetEnv())); i < 30; i++) p = sappend_char(out, p, maxo, ' ');
-    p = sappend(out, p, maxo, "║\n");
-    p = sappend(out, p, maxo, "╚══════════════════════════════════════════╝\n");
+    p = Cli::Title(out, p, maxo, "Kurono", "0.7.9");
+    p = Cli::Row(out, p, maxo, "version", "0.7.9");
+    p = Cli::Row(out, p, maxo, "arch", "x86_64");
+    p = Cli::Row(out, p, maxo, "user", u ? u : "user");
+    p = Cli::Row(out, p, maxo, "commands", sh->EnvName(sh->GetEnv()));
+    p = sappend_char(out, p, maxo, '\n');
     return p;
 }
 
@@ -2152,10 +2401,7 @@ int cmd_whoami(KuronoShell* sh, int argc, const char** argv, char* out, int maxo
 }
 
 int cmd_uname(KuronoShell* sh, int argc, const char** argv, char* out, int maxo) {
-    (void)sh;
-    if (argc >= 2 && seq(argv[1], "-a"))
-        return sappend(out, 0, maxo, "KuronoOS kurono-machine 1.0.0 i686 Kurono/x86\n");
-    return sappend(out, 0, maxo, "KuronoOS\n");
+    return LinuxCmds::cmd_uname(sh, argc, argv, out, maxo);
 }
 
 int cmd_hostname(KuronoShell* sh, int argc, const char** argv, char* out, int maxo) {
@@ -2195,22 +2441,7 @@ int cmd_date(KuronoShell* sh, int argc, const char** argv, char* out, int maxo) 
 }
 
 int cmd_uptime(KuronoShell* sh, int argc, const char** argv, char* out, int maxo) {
-    (void)sh; (void)argc; (void)argv;
-    uint32_t ticks = Time::GetTicks();
-    uint32_t seconds = ticks / 1000;
-    uint32_t days = seconds / 86400;
-    uint32_t hours = (seconds % 86400) / 3600;
-    uint32_t minutes = (seconds % 3600) / 60;
-    int p = 0;
-    p = sappend(out, p, maxo, "up ");
-    p = sappend_int(out, p, maxo, days);
-    p = sappend(out, p, maxo, " days, ");
-    p = sappend_int(out, p, maxo, hours);
-    p = sappend_char(out, p, maxo, ':');
-    if (minutes < 10) p = sappend_char(out, p, maxo, '0');
-    p = sappend_int(out, p, maxo, minutes);
-    p = sappend_char(out, p, maxo, '\n');
-    return p;
+    return LinuxCmds::cmd_uptime(sh, argc, argv, out, maxo);
 }
 
 int cmd_usermode(KuronoShell* sh, int argc, const char** argv, char* out, int maxo) {
@@ -2244,11 +2475,11 @@ int cmd_usermode(KuronoShell* sh, int argc, const char** argv, char* out, int ma
 // its stdout/stderr back into the terminal. e.g. "ffmpeg -version" or
 // "ffmpeg -i /tmp/in.wav /tmp/out.wav". paths like /tmp resolve into kvfs
 // via LinuxSyscall::ResolvePath. single-threaded (the binary is built so;
-// pass -threads 1 if a filter ever tries to spawn workers). (satoru)
+// pass -threads 1 if a filter ever tries to spawn workers).
 int cmd_ffmpeg(KuronoShell* sh, int argc, const char** argv, char* out, int mx) {
     (void)sh;
     if (!Userspace::IsReady()) Userspace::Init();
-    KAsset::EnsureVfsFile("/usr/bin/ffmpeg", "FFMPEG  ELF", _binary_ffmpeg_elf_start, _binary_ffmpeg_elf_end);   // on demand (satoru)
+    KAsset::EnsureVfsFile("/usr/bin/ffmpeg", "FFMPEG  ELF", _binary_ffmpeg_elf_start, _binary_ffmpeg_elf_end);   // on demand
     if (!KVFS::Exists("/usr/bin/ffmpeg")) {
         return sappend(out, 0, mx, "ffmpeg: /usr/bin/ffmpeg not present in this build\n");
     }
@@ -2257,15 +2488,16 @@ int cmd_ffmpeg(KuronoShell* sh, int argc, const char** argv, char* out, int mx) 
         return sappend(out, 0, mx, "ffmpeg: failed to load binary (out of memory?)\n");
     }
     // build a null-terminated argv copy (the shell's argv is not guaranteed
-    // null-terminated, and build_initial_stack scans for the null). (satoru)
+    // null-terminated, and build_initial_stack scans for the null).
     const char* av[40];
+    if (argc > 39) return sappend(out, 0, mx, "too many arguments\n");
     int n = 0;
-    for (int i = 0; i < argc && n < 39; i++) av[n++] = argv[i];
+    for (int i = 0; i < argc; i++) av[n++] = argv[i];
     av[n] = nullptr;
     const char* envp[] = { "PATH=/usr/bin", "HOME=/home/user", "TMPDIR=/tmp", nullptr };
 
     LinuxSyscall::ClearConsoleOutput();
-    int rc = Userspace::RunProcessWithArgs(proc, av, envp, 1000, 1000);   // user program (satoru)
+    int rc = Userspace::RunProcessWithArgs(proc, av, envp, 1000, 1000);   // user program
     int p = LinuxSyscall::ReadConsoleOutput(out, mx - 1);
     if (p < 0) p = 0;
     out[p] = 0;
@@ -2275,7 +2507,7 @@ int cmd_ffmpeg(KuronoShell* sh, int argc, const char** argv, char* out, int mx) 
         p = sappend(out, p, mx, ")\n");
     }
     // free the process (stack + address space). DestroyProcess has a
-    // double-free guard so this is safe on an already-exited task. (satoru)
+    // double-free guard so this is safe on an already-exited task.
     Scheduler::DestroyProcess(proc);
     return p;
 }
@@ -2283,7 +2515,7 @@ int cmd_ffmpeg(KuronoShell* sh, int argc, const char** argv, char* out, int mx) 
 // recovery toolbox - musl-static rescue tools unpacked to /system/bin at boot
 // from the embedded recovery_tools.tar. every name here is a shell command that
 // runs /system/bin/<name> (linux /usr/bin/<name>) as a real ring-3 linux process and returns its
-// stdout/stderr, same mechanism as cmd_ffmpeg above. (satoru)
+// stdout/stderr, same mechanism as cmd_ffmpeg above.
 int cmd_rtool(KuronoShell* sh, int argc, const char** argv, char* out, int mx) {
     (void)sh;
     if (argc < 1 || !argv[0]) return 0;
@@ -2302,20 +2534,23 @@ int cmd_rtool(KuronoShell* sh, int argc, const char** argv, char* out, int mx) {
         return sappend(out, p, mx, ": failed to load binary\n");
     }
     const char* av[40];
+    if (argc > 39) return sappend(out, 0, mx, "too many arguments\n");
     int n = 0;
-    for (int i = 0; i < argc && n < 39; i++) av[n++] = argv[i];
+    for (int i = 0; i < argc; i++) av[n++] = argv[i];
     av[n] = nullptr;
-    bool pty = TerminalApp::PtyBegin();   // interactive tools (busybox sh) get a real tty (satoru)
-    bool from_user = LinuxSyscall::BridgeTty() >= 0;   // launched by a ring-3 shell (satoru)
+    bool pty = TerminalApp::PtyBegin();   // interactive tools (busybox sh) get a real tty
+    bool from_user = LinuxSyscall::BridgeTty() >= 0;   // launched by a ring-3 shell
     // the terminal's own shell is `busybox sh`; it must run as the normal user
     // so everything typed into it is unprivileged and sudo is the way up. other
-    // recovery tools launched by a kernel gate (rtest) stay privileged. (satoru)
+    // recovery tools launched by a kernel gate (rtest) stay privileged.
     bool term_shell = (seq(argv[0], "busybox") && argc > 1 &&
                        (seq(argv[1], "sh") || seq(argv[1], "-sh")));
-    const char* envp[] = { "PATH=/system/bin:/usr/bin", "HOME=/root", "TMPDIR=/tmp",
+    uint32_t rtool_uid = (from_user || term_shell) ? 1000u : 0u;
+    // HOME follows the uid, so a user's shell does not get HOME=/root and write under
+    // /root, which would hit the system-path approval prompt.
+    const char* envp[] = { "PATH=/system/bin:/usr/bin", rtool_uid ? "HOME=/home/user" : "HOME=/root", "TMPDIR=/tmp",
                            pty ? "TERM=xterm-256color" : "TERM=dumb", nullptr };
     LinuxSyscall::ClearConsoleOutput();
-    uint32_t rtool_uid = (from_user || term_shell) ? 1000u : 0u;
     int rc = Userspace::RunProcessWithArgs(proc, av, envp, rtool_uid, rtool_uid);
     if (pty) TerminalApp::PtyEnd();
     int p = LinuxSyscall::ReadConsoleOutput(out, mx - 1);
@@ -2333,7 +2568,7 @@ int cmd_rtool(KuronoShell* sh, int argc, const char** argv, char* out, int mx) {
 // `audio [status|restart|stop|tone]` - audio diagnostics and recovery.
 // restart reopens the active backend (usb audio included) without a reboot;
 // stop force-frees every mixer stream so a stuck playback ends. both are also
-// the backend of the /dev/kaudio command channel. (satoru)
+// the backend of the /dev/kaudio command channel.
 int cmd_audio(KuronoShell* sh, int argc, const char** argv, char* out, int mx) {
     (void)sh;
     int p = 0;
@@ -2341,11 +2576,12 @@ int cmd_audio(KuronoShell* sh, int argc, const char** argv, char* out, int mx) {
     bool usb_active = (AudioServer::ActiveBackend() != nullptr) &&
                       AudioServer::ActiveBackend() == AudioServer::FindBackend("usbaudio");
     if (sub[0] == 'u' && sub[1] == 's' && sub[2] == 'e') {
-        // audio use hda|usb - pick the backend by hand (also stops hotplug auto-switching) (satoru)
+        // audio use hda|usb - pick the backend by hand (also stops hotplug auto-switching)
         const char* want = (argc >= 3) ? argv[2] : "";
         const char* be = (want[0] == 'u') ? "usbaudio" : (want[0] == 'h') ? "hda" : nullptr;
         if (!be) return sappend(out, p, mx, "usage: audio use hda|usb\n");
         UsbAudio::NoteUserChoice();
+        AudioServer::NoteUserChoice();   // also stops the kld auto-follow
         bool ok = AudioServer::UseBackend(be);
         p = sappend(out, p, mx, ok ? "audio: now using " : "audio: could not switch to ");
         p = sappend(out, p, mx, be);
@@ -2364,9 +2600,17 @@ int cmd_audio(KuronoShell* sh, int argc, const char** argv, char* out, int mx) {
         p = sappend(out, p, mx, n == 1 ? " stream\n" : " streams\n");
     } else if (sub[0] == 't') {
         // short on purpose: PlayTone does not pace itself against the mixer
-        // stream ring, so anything much past ~0.3 s is truncated (satoru)
-        AudioServer::PlayTone(440, 300, 70);
-        p = sappend(out, p, mx, "audio: played 440 Hz 300 ms tone\n");
+        // stream ring, so anything much past ~0.3 s is truncated
+        AudioBackend* be = AudioServer::ActiveBackend();
+        if (be && be->IsReady()) {
+            AudioServer::PlayTone(440, 300, 70);
+            p = sappend(out, p, mx, "audio: queued a 440 Hz 300 ms tone on ");
+            p = sappend(out, p, mx, AudioServer::ActiveBackendName());
+            p = sappend_char(out, p, mx, '\n');
+        } else {
+            KuronoShell::SetExitStatus(1);
+            p = sappend(out, p, mx, "audio: no output is ready, nothing was played\n");
+        }
     } else if (sub[0] != 's') {
         return sappend(out, p, mx, "usage: audio [status|restart|stop|tone|use hda|usb]\n");
     }
@@ -2385,10 +2629,7 @@ int cmd_audio(KuronoShell* sh, int argc, const char** argv, char* out, int mx) {
     return p;
 }
 
-// `recovery` - the rescue entry point. bare: shows the drives, the os and the
-// toolbox. `recovery ai <question>` hands the question to the deepseek agent
-// (dsai), which inspects the machine through the read-only /dev/kshell gate.
-// (satoru)
+// `recovery` - the rescue entry point. bare: shows the drives, the os and the toolbox.
 int cmd_recovery(KuronoShell* sh, int argc, const char** argv, char* out, int mx) {
     (void)sh;
     int p = 0;
@@ -2398,7 +2639,7 @@ int cmd_recovery(KuronoShell* sh, int argc, const char** argv, char* out, int mx
         if (!Userspace::IsReady()) Userspace::Init();
         Process* proc = ElfLoader::LoadELF64FromVFS("/usr/bin/dsai", "dsai");
         if (!proc) return sappend(out, 0, mx, "recovery: failed to load dsai\n");
-        // join the rest of the line into one prompt argument (satoru)
+        // join the rest of the line into one prompt argument
         static char prompt[1024];
         int q = 0;
         for (int i = 2; i < argc; i++) {
@@ -2416,7 +2657,7 @@ int cmd_recovery(KuronoShell* sh, int argc, const char** argv, char* out, int mx
         const char* envp[] = { "PATH=/usr/bin", "HOME=/root",
                                "DSAI_MODEL=deepseek-v4-flash", nullptr };
         LinuxSyscall::ClearConsoleOutput();
-        int rc = Userspace::RunProcessWithArgs(proc, av, envp, 1000, 1000);   // user program (satoru)
+        int rc = Userspace::RunProcessWithArgs(proc, av, envp, 1000, 1000);   // user program
         p = LinuxSyscall::ReadConsoleOutput(out, mx - 1);
         if (p < 0) p = 0;
         out[p] = 0;
@@ -2427,11 +2668,11 @@ int cmd_recovery(KuronoShell* sh, int argc, const char** argv, char* out, int mx
         return p;
     }
 
-    p = sappend(out, p, mx, "=== kurono recovery ===\n\n-- system --\n");
+    p = sappend(out, p, mx, "\n  \033[1mRecovery\033[0m\n\n  \033[1mSystem\033[0m\n");
     p += KuronoShell::Execute("kurono:uname -a", out + p, mx - p - 1);
-    p = sappend(out, p, mx, "\n-- drives --\n");
+    p = sappend(out, p, mx, "\n  \033[1mDrives\033[0m\n");
     p += KuronoShell::Execute("lsblk", out + p, mx - p - 1);
-    p = sappend(out, p, mx, "\n-- toolbox (/usr/bin) --\n");
+    p = sappend(out, p, mx, "\n  \033[1mTools\033[0m  \033[90m/usr/bin\033[0m\n");
     int shown = 0;
     for (int i = 0; RTOOL_NAMES[i]; i++) {
         char path[64] = "/system/bin/";
@@ -2457,14 +2698,8 @@ int cmd_recovery(KuronoShell* sh, int argc, const char** argv, char* out, int mx
     return p;
 }
 
-// `claude [args]` - runs the real, unmodified claude code cli (linux x64 musl, ~300 mb). the
-// binary is NOT in the kernel image: it is the root file CLAUDE on the fat32 partition labelled
-// KURONO, read (never written) into memory on first use and exposed as /system/bin/claude (guest /usr/bin/claude).
-// env for the process comes from shell variables (ANTHROPIC_BASE_URL, ANTHROPIC_API_KEY,
-// ANTHROPIC_AUTH_TOKEN, ANTHROPIC_MODEL) and from NAME=value lines in /etc/claude.env, both set
-// at runtime by the user - nothing is baked into the image. HOME is /home/user, which the
-// persistent store (SaveTree) keeps, so ~/.claude survives a reboot. this runs claude to
-// completion and prints its output when it ends (no pty yet), so use `claude -p "..."`. (satoru)
+// this runs the real claude code cli from the root file CLAUDE on the fat32
+// partition. its env comes from shell variables and /etc/claude.env, and HOME is /home/user.
 int cmd_claude(KuronoShell* sh, int argc, const char** argv, char* out, int mx) {
     (void)sh;
     static char args[480];
@@ -2496,9 +2731,9 @@ int cmd_claude(KuronoShell* sh, int argc, const char** argv, char* out, int mx) 
         for (int k = 0; k < vl; k++) env[e++] = v[k];
         env[e++] = ' ';
     }
-    // NAME=value lines, no spaces in values: /etc/claude.env, then the root file CLAUDE.ENV on the
-    // KURONO partition (read only, the owner's own choice to keep a token there). exported shell
-    // variables came first so they win. the values are never logged. (satoru)
+    // NAME=value lines with no spaces in values: /etc/claude.env, then the root file
+    // CLAUDE.ENV on the KURONO partition, read only. exported shell variables came
+    // first so they win; the values are never logged.
     for (int src = 0; src < 2; src++) {
         static char file[400];
         static const char ENV_83[11] = { 'C','L','A','U','D','E',' ',' ','E','N','V' };
@@ -2521,8 +2756,8 @@ int cmd_claude(KuronoShell* sh, int argc, const char** argv, char* out, int mx) 
                     int ll = (int)__builtin_strlen(ln);
                     bool eq = false, sp = false;
                     for (int q = 0; q < ll; q++) { if (ln[q] == '=') eq = true; if (ln[q] == ' ') sp = true; }
-                    // a NAME already in env (exported variable, or an earlier file) wins: the
-                    // process takes the first match, and a duplicate here used to beat a typed export. (satoru)
+                    // a NAME already in env (an exported variable or an earlier file) wins: the
+                    // process takes the first match.
                     bool dup = false;
                     if (eq) {
                         int nl2 = 0;
@@ -2552,15 +2787,22 @@ int cmd_claude(KuronoShell* sh, int argc, const char** argv, char* out, int mx) 
     msg[0] = 0;
     LinuxSyscall::ClearConsoleOutput();
     // from the desktop terminal, run attached to a pty: the terminal becomes a vt100
-    // screen, keys go to claude's stdin, output is shown live (satoru)
+    // screen, keys go to claude's stdin, output is shown live
     bool pty = TerminalApp::PtyBegin();
+    uint32_t cl_t0 = Timer::GetRealMs(); uint64_t cl_f0 = PMM::GetFreeMemory() >> 20;
+    SerialLogger::Log("[claude] start from the terminal\r\n");
     int rc = ClaudeHost::Run(args, env, msg, sizeof(msg));
     if (pty) TerminalApp::PtyEnd();
+    // no arguments and no text of claude in here
+    SerialLogger::Log("[claude] ended after "); SerialLogger::LogDec((int)(Timer::GetRealMs() - cl_t0));
+    SerialLogger::Log(" ms, exit "); SerialLogger::LogDec(rc);
+    SerialLogger::Log(", free memory "); SerialLogger::LogDec((int)cl_f0);
+    SerialLogger::Log(" to "); SerialLogger::LogDec((int)(PMM::GetFreeMemory() >> 20)); SerialLogger::Log(" MB\r\n");
     // keep ~/.claude (config, sessions, history) across a reboot: write the user-data
     // trees (/home, /etc, /root) to the persistent KFS volume now, not only at shutdown. no-op
-    // without a writable KURONO.KFS; only that file is ever written. (satoru)
+    // without a writable KURONO.KFS; only that file is ever written.
     if (rc >= 0 && PersistStore::Available()) PersistStore::SaveTree();
-    ClaudeHost::ReleaseImage();   // give the 300 mb image back while claude is not running (satoru)
+    ClaudeHost::ReleaseImage();   // give the 300 mb image back while claude is not running
     int p = LinuxSyscall::ReadConsoleOutput(out, mx - 1);
     if (p < 0) p = 0;
     out[p] = 0;
@@ -2575,7 +2817,7 @@ int cmd_claude(KuronoShell* sh, int argc, const char** argv, char* out, int mx) 
 // file. no args opens its tui on a pty in this terminal; `opencode run <prompt>` answers once.
 // provider keys: exported variables below, then /etc/opencode.env and the OPENCODE.ENV root
 // file (OpenCodeHost::AugmentExecEnv). values are never logged. ~/.local/share/opencode
-// (sessions, auth) is saved to the persistent store after the run. (satoru)
+// (sessions, auth) is saved to the persistent store after the run.
 int cmd_opencode(KuronoShell* sh, int argc, const char** argv, char* out, int mx) {
     (void)sh;
     static char args[2048];
@@ -2616,9 +2858,9 @@ int cmd_opencode(KuronoShell* sh, int argc, const char** argv, char* out, int mx
     bool pty = TerminalApp::PtyBegin();
     int rc = OpenCodeHost::Run(args, env, msg, sizeof(msg));
     if (pty) TerminalApp::PtyEnd();
-    for (int i = 0; i < e; i++) env[i] = 0;   // no key copy left in the static buffer (satoru)
+    for (int i = 0; i < e; i++) env[i] = 0;   // no key copy left in the static buffer
     if (rc >= 0 && PersistStore::Available()) PersistStore::SaveTree();
-    OpenCodeHost::ReleaseImage();   // give the ~210 mb image back while opencode is not running (satoru)
+    OpenCodeHost::ReleaseImage();   // give the ~210 mb image back while opencode is not running
     int p = LinuxSyscall::ReadConsoleOutput(out, mx - 1);
     if (p < 0) p = 0;
     out[p] = 0;
@@ -2632,9 +2874,9 @@ int cmd_opencode(KuronoShell* sh, int argc, const char** argv, char* out, int mx
 // run the embedded wl_shm wayland test client as a real ring-3 linux process.
 // proves the compositor's shared-memory render path (memfd -> mmap -> SCM_RIGHTS
 // -> wl_shm pool -> buffer -> commit). run it from a desktop terminal to see a
-// blue toplevel window appear. (satoru)
+// blue toplevel window appear.
 int cmd_wltest(KuronoShell* sh, int argc, const char** argv, char* out, int mx) {
-    (void)sh; (void)argc; (void)argv;
+    (void)sh;
     if (!Userspace::IsReady()) Userspace::Init();
     if (!KVFS::Exists("/usr/bin/wl_shm_test")) {
         return sappend(out, 0, mx, "wltest: /usr/bin/wl_shm_test not present in this build\n");
@@ -2643,12 +2885,14 @@ int cmd_wltest(KuronoShell* sh, int argc, const char** argv, char* out, int mx) 
     if (!proc) {
         return sappend(out, 0, mx, "wltest: failed to load binary (out of memory?)\n");
     }
-    const char* av[] = { "wl_shm_test", nullptr };
+    // wltest gest: the touchpad gesture client
+    const char* av[] = { "wl_shm_test", argc > 1 ? argv[1] : nullptr, nullptr };
     const char* envp[] = { "PATH=/usr/bin", "HOME=/home/user",
                            "XDG_RUNTIME_DIR=/system/run/user/1000",
                            "WAYLAND_DISPLAY=wayland-0", nullptr };
     LinuxSyscall::ClearConsoleOutput();
-    int rc = Userspace::RunProcessWithArgs(proc, av, envp, 1000, 1000);   // user program (satoru)
+    const int uid = argc > 1 ? 0 : 1000;   // gest writes its lines to /dev/kmsg
+    int rc = Userspace::RunProcessWithArgs(proc, av, envp, uid, uid);   // user program
     int p = LinuxSyscall::ReadConsoleOutput(out, mx - 1);
     if (p < 0) p = 0;
     out[p] = 0;
@@ -2661,7 +2905,7 @@ int cmd_wltest(KuronoShell* sh, int argc, const char** argv, char* out, int mx) 
 
 // run the embedded pthreads smoke test - proves CLONE_THREAD + the futex-backed
 // mutex (serialisation) + pthread_join. a correct run prints "counter=200000
-// PASS". (satoru)
+// PASS".
 int cmd_pthtest(KuronoShell* sh, int argc, const char** argv, char* out, int mx) {
     (void)sh; (void)argc; (void)argv;
     if (!Userspace::IsReady()) Userspace::Init();
@@ -2675,11 +2919,11 @@ int cmd_pthtest(KuronoShell* sh, int argc, const char** argv, char* out, int mx)
     const char* av[] = { "pthread_test", nullptr };
     const char* envp[] = { "PATH=/usr/bin", "HOME=/home/user", nullptr };
     LinuxSyscall::ClearConsoleOutput();
-    int rc = Userspace::RunProcessWithArgs(proc, av, envp, 1000, 1000);   // user program (satoru)
+    int rc = Userspace::RunProcessWithArgs(proc, av, envp, 1000, 1000);   // user program
     int p = LinuxSyscall::ReadConsoleOutput(out, mx - 1);
     if (p < 0) p = 0;
     out[p] = 0;
-    // echo the test's own output to serial for the gate logs. (satoru)
+    // echo the test's own output to serial for the gate logs.
     SerialLogger::Log("[pthtest] out begin\r\n");
     if (out[0]) SerialLogger::Log(out);
     SerialLogger::Log("\r\n[pthtest] out end\r\n");
@@ -2691,7 +2935,7 @@ int cmd_pthtest(KuronoShell* sh, int argc, const char** argv, char* out, int mx)
 }
 
 // L2 hole-cache self-test: 1e6 random insert/take/forget ops against a page
-// bitmap model; no workload needed. (satoru)
+// bitmap model; no workload needed.
 int cmd_mmapholetest(KuronoShell* sh, int argc, const char** argv, char* out, int mx) {
     (void)sh;
     if (!LinuxSyscall::MmapReuseEnabled())
@@ -2716,7 +2960,7 @@ int cmd_mmapholetest(KuronoShell* sh, int argc, const char** argv, char* out, in
 }
 
 // L2 mmap hole reuse test. echoes the program output to serial so the result
-// reaches the log (the terminal's text buffer is not serialized). (satoru)
+// reaches the log (the terminal's text buffer is not serialized).
 int cmd_mmapreuse(KuronoShell* sh, int argc, const char** argv, char* out, int mx) {
     (void)sh;
     if (!Userspace::IsReady()) Userspace::Init();
@@ -2742,7 +2986,7 @@ int cmd_mmapreuse(KuronoShell* sh, int argc, const char** argv, char* out, int m
     SerialLogger::LogDec(rc);
     SerialLogger::Log("\r\n");
     LinuxSyscall::MmapAuditDump();
-    LinuxSyscall::MmapReuseDump();   // flush timeouts / unproven holes for the gate logs (satoru)
+    LinuxSyscall::MmapReuseDump();   // flush timeouts / unproven holes for the gate logs
     p = sappend(out, p, mx, "\nmmapreuse: exited (code ");
     p = sappend_int(out, p, mx, rc);
     p = sappend(out, p, mx, ")\n");
@@ -2752,7 +2996,7 @@ int cmd_mmapreuse(KuronoShell* sh, int argc, const char** argv, char* out, int m
 
 // run the embedded interruptible-sleep self-test. prints "[sleeptest] ..." and
 // a final "SLEEPTEST PASS"/"SLEEPTEST FAIL n"; the runner logs the captured
-// output to com1. (satoru)
+// output to com1.
 int cmd_sleeptest(KuronoShell* sh, int argc, const char** argv, char* out, int mx) {
     (void)sh; (void)argc; (void)argv;
     if (!Userspace::IsReady()) Userspace::Init();
@@ -2778,7 +3022,7 @@ int cmd_sleeptest(KuronoShell* sh, int argc, const char** argv, char* out, int m
 }
 
 // draw an error screen preview straight to the framebuffer (testing the
-// renderer outside a real failure). the desktop repaints over it. (satoru)
+// renderer outside a real failure). the desktop repaints over it.
 int cmd_kscreen(KuronoShell* sh, int argc, const char** argv, char* out, int mx) {
     (void)sh;
     KScreen::Fb fb;
@@ -2790,6 +3034,13 @@ int cmd_kscreen(KuronoShell* sh, int argc, const char** argv, char* out, int mx)
     char code[16];
     static const char* const kChoices[] = { "Use basic display", "Restart into Recovery", "Open terminal", "Restart" };
     if (mode[0] == 'r') {
+        // the real panic layout (panic.cpp), sample values.
+        int pct = 100;
+        if (argc >= 3) { pct = 0; for (const char* q = argv[2]; *q >= '0' && *q <= '9'; q++) pct = pct * 10 + (*q - '0'); }
+        KernelPanic::DrawPreview(pct);
+        return sappend(out, 0, mx, "kscreen: panic preview drawn\n");
+    }
+    if (mode[0] == 'R') {
         s.tone = KScreen::TONE_RED;
         s.headline = "Kurono ran into a problem it couldn't recover from and needs to restart.";
         s.body = "A crash report was saved. When Kurono starts again it will show what happened.";
@@ -2816,19 +3067,34 @@ int cmd_kscreen(KuronoShell* sh, int argc, const char** argv, char* out, int mx)
     return sappend(out, 0, mx, "kscreen: drawn\n");
 }
 
-// fault injection for the driver error flow (recovery R4/R5). (satoru)
+// kos: screenshots, windows, settings, wifi, processes, logs, boot flags, kernel install
+int cmd_kos(KuronoShell* sh, int argc, const char** argv, char* out, int mx) {
+    (void)sh;
+    // `kos recovery ...` is the protected recovery copy
+    if (argc >= 2 && argv[1] && argv[1][0] == 'r' && argv[1][1] == 'e' && argv[1][2] == 'c' && argv[1][3] == 'o' && argv[1][4] == 'v' && argv[1][5] == 'e' && argv[1][6] == 'r' && argv[1][7] == 'y' && !argv[1][8])
+        return RecoveryCopy::Command(argc, argv, out, mx);
+    if (argc >= 2 && argv[1] && argv[1][0] == 's' && argv[1][1] == 'w' && argv[1][2] == 'a' && argv[1][3] == 'p' && !argv[1][4]) {
+        int st = KSwap::Command(argc, argv, out, mx);
+        KuronoShell::SetExitStatus(st);
+        int n = 0; while (out[n]) n++;
+        return n;
+    }
+    return Kos::Command(argc, argv, out, mx);
+}
+
+// this is the fault injection command for the driver error flow.
 int cmd_errscreen(KuronoShell* sh, int argc, const char** argv, char* out, int mx) {
     (void)sh;
     return ErrorScreen::TestCommand(argc, argv, out, mx);
 }
 
-// A/B kernel slots (platform 3a). (satoru)
+// this command switches between the two kernel slots.
 int cmd_kslot(KuronoShell* sh, int argc, const char** argv, char* out, int mx) {
     (void)sh;
     return KernelSlots::Command(argc, argv, out, mx);
 }
 
-// open the settings window, on a page when one is named. (satoru)
+// open the settings window, on a page when one is named.
 int cmd_settings_open(KuronoShell* sh, int argc, const char** argv, char* out, int mx) {
     (void)sh;
     if (argc >= 2 && argv[1] && argv[1][0]) SystemSettings::OpenPage(argv[1]);
@@ -2836,7 +3102,7 @@ int cmd_settings_open(KuronoShell* sh, int argc, const char** argv, char* out, i
     return sappend(out, 0, mx, "settings: opened\n");
 }
 
-// run /usr/bin/signal_test (handlers, masks, sigaltstack) like sleeptest. (satoru)
+// run /usr/bin/signal_test (handlers, masks, sigaltstack) like sleeptest.
 int cmd_sigtest(KuronoShell* sh, int argc, const char** argv, char* out, int mx) {
     (void)sh; (void)argc; (void)argv;
     if (!Userspace::IsReady()) Userspace::Init();
@@ -2859,15 +3125,32 @@ int cmd_sigtest(KuronoShell* sh, int argc, const char** argv, char* out, int mx)
     return p;
 }
 
+// open FILE|URL: hand it to the desktop, which picks the program by kind
+int cmd_open(KuronoShell* sh, int argc, const char** argv, char* out, int mx) {
+    if (argc != 2) return sappend(out, 0, mx, "usage: xdg-open FILE|URL\n");
+    const char* a = argv[1];
+    char path[256];
+    int p = 0;
+    if (a[0] != '/' && !OpenWith::url_ok(a)) {
+        const char* cwd = sh->GetVar("PWD");
+        OpenWith::put(path, p, sizeof(path), cwd ? cwd : "/");
+        if (p && path[p - 1] != '/') OpenWith::put(path, p, sizeof(path), "/");
+    }
+    OpenWith::put(path, p, sizeof(path), a);
+    if (!OpenWith::url_ok(path) && !KVFS::Exists(path)) return sappend(out, 0, mx, "xdg-open: no such file\n");
+    if (!KuiLaunchQueueOpen(path)) return sappend(out, 0, mx, "xdg-open: not a path or link it can open\n");
+    return 0;
+}
+
 // run the embedded close-on-exec / unix socket self-test; the output is
-// mirrored to the serial log for headless rigs. (satoru)
+// mirrored to the serial log for headless rigs.
 int cmd_fdtest(KuronoShell* sh, int argc, const char** argv, char* out, int mx) {
     (void)sh; (void)argc; (void)argv;
     if (!Userspace::IsReady()) Userspace::Init();
     if (!KVFS::Exists("/usr/bin/fdtest"))
         return sappend(out, 0, mx, "fdtest: /usr/bin/fdtest not present in this build\n");
     // straight from the embedded blob: LoadELF64FromVFS wants a 64 mb heap
-    // bounce buffer, which a busy desktop may not have. (satoru)
+    // bounce buffer, which a busy desktop may not have.
     Process* proc = ElfLoader::LoadELF64(EmbeddedUserprogs::FdTestData(), EmbeddedUserprogs::FdTestSize(), "fdtest");
     if (!proc) return sappend(out, 0, mx, "fdtest: failed to load binary\n");
     const char* av[] = { "/usr/bin/fdtest", nullptr };
@@ -2885,38 +3168,61 @@ int cmd_fdtest(KuronoShell* sh, int argc, const char** argv, char* out, int mx) 
     return p;
 }
 
-// launch firefox. if it isn't installed yet, run the kpkg streaming installer
-// first (download+extract into /apps/firefox), then exec it through the
-// FirefoxLauncher (which seeds the env + execve /apps/firefox/firefox via
-// ld-kurono -> musl). this is the single entrypoint used by the terminal and
-// by the gui autorun. (satoru)
-// embedded xkeyboard-config ustar tree (Makefile objcopy of assets_xkb.tar);
-// unpacked to kvfs at firefox launch so gtk/gecko can build an xkb keymap. (satoru)
+// this launches firefox, installing it through kpkg first if needed. it is the
+// entrypoint for the terminal and gui autorun, and unpacks xkeyboard-config at launch.
 extern "C" {
     extern const unsigned char _binary_kurono_xkb_start[] __attribute__((weak));
     extern const unsigned char _binary_kurono_xkb_end[]   __attribute__((weak));
 }
-// embedded DejaVu TTFs (Makefile objcopy of assets_fonts.tar); unpacked to
-// /system/fonts at firefox launch. without a real text font fontconfig returns
-// zero families and gecko's gfxPlatformFontList::GetDefaultFontLocked
-// MOZ_RELEASE_ASSERTs (mFontFamilies.Count() > 0) -> abort. the firefox tar's
-// own fonts dir is unreliable here (fontconfig never surfaced them); /system/fonts
-// is fontconfig's primary <dir> so this is the dependable path. (satoru)
+// these DejaVu fonts unpack to /system/fonts at firefox launch. without a real text
+// font fontconfig returns no families and gecko aborts.
 extern "C" {
     extern const unsigned char _binary_kurono_fonts_start[] __attribute__((weak));
     extern const unsigned char _binary_kurono_fonts_end[]   __attribute__((weak));
 }
-// embedded nss runtime libs (Makefile objcopy of assets_nsslibs.tar); unpacked
-// to /apps/firefox/lib at firefox launch. the firefox tar ships libsoftokn3.so
-// with DT_NEEDED libsqlite3.so.0 but NO libsqlite3 anywhere (libmozsqlite3.so
-// exports zero dynamic symbols), so softoken's dlopen failed, NSS/PSM never
-// initialized, and every https connection died with the "Personal Security
-// Manager" error before cert9.db was even opened. a musl-built libsqlite3.so.0
-// satisfies the dep; extraction at launch also heals persisted installs. (satoru)
+// these nss libraries unpack to /apps/firefox/lib. the firefox tar's libsoftokn3
+// needs libsqlite3.so.0 but ships none, so softoken failed and https died.
 extern "C" {
     extern const unsigned char _binary_kurono_nsslibs_start[] __attribute__((weak));
     extern const unsigned char _binary_kurono_nsslibs_end[]   __attribute__((weak));
 }
+// the decoders firefox has no copy of (h.264, hevc, aac, mp3): it dlopens libavcodec.so.59 from
+// LD_LIBRARY_PATH, and without one most video sites say "install the required video codecs".
+extern "C" {
+    extern const unsigned char _binary_ffavc_so_start[] __attribute__((weak));
+    extern const unsigned char _binary_ffavc_so_end[]   __attribute__((weak));
+    extern const unsigned char _binary_ffavu_so_start[] __attribute__((weak));
+    extern const unsigned char _binary_ffavu_so_end[]   __attribute__((weak));
+}
+// NSSLIB.TAR: unpack each file only where firefox has none of its own, so a complete
+// package is never mixed with these (the 140.11 one lacks softoken, freebl and the
+// root certificates, which are dlopened and so were missed by its dependency walk:
+// no https page opened at all). ustar, regular files only.
+static bool ff_unpack_nss(const uint8_t* t, uint32_t len) {
+    bool all = true;
+    KVFS::Mkdirs("/apps/firefox/lib");
+    for (uint32_t o = 0; o + 512 <= len && t[o]; ) {
+        const uint8_t* h = t + o;
+        uint64_t sz = 0;
+        for (int i = 124; i < 136; i++) if (h[i] >= '0' && h[i] <= '7') sz = sz * 8 + (uint64_t)(h[i] - '0');
+        if (sz > len - o - 512) return false;
+        if (h[156] == '0' || !h[156]) {
+            char path[160];
+            static const char pre[] = "/apps/firefox/";
+            int n = 0;
+            for (; pre[n]; n++) path[n] = pre[n];
+            for (int i = 0; i < 100 && h[i] && n < (int)sizeof(path) - 1; i++) path[n++] = (char)h[i];
+            path[n] = 0;
+            if (!KVFS::Exists(path)) {
+                if (KVFS::WriteFile(path, h + 512, (uint32_t)sz) != KVFS_OK) all = false;
+                else KVFS::Chmod(path, 0755);
+            }
+        }
+        o += 512 + (uint32_t)((sz + 511) & ~511ull);
+    }
+    return all;
+}
+
 
 // embedded icu common data (Makefile objcopy of assets/icu/icudt78l.dat).
 // weak so a build without the file still links.
@@ -2933,7 +3239,7 @@ extern "C" {
 
 // the firefox runtime assets are linked in by default; a KURONO_PACK_FFRT=1 build
 // loads them from the KURONO partition root the first time firefox starts
-// (8.3 names, see KAsset). (satoru)
+// (8.3 names, see KAsset).
 static const uint8_t* ff_asset(const char* name83, const uint8_t* s, const uint8_t* e, uint32_t* len) {
     if (KAsset::Linked(s, e)) { *len = (uint32_t)(e - s); return s; }
     const uint8_t* d = KAsset::Data(name83, s, e);
@@ -2945,7 +3251,7 @@ static const uint8_t* ff_asset(const char* name83, const uint8_t* s, const uint8
 // launch where the KURONO root does not have one, write the linked copy out
 // (8.3 name) so a later KURONO_PACK_FFRT build finds it. this is what lets an
 // unmodified gold disk (FIREFOX.TAR only) become self-sufficient after one boot.
-// a pack-only build has no linked copy and simply uses what is on the volume. (satoru)
+// a pack-only build has no linked copy and simply uses what is on the volume.
 static void ff_deliver(const char* name83, const uint8_t* s, const uint8_t* e) {
     if (!KAsset::Linked(s, e)) return;
     uint64_t have = 0;
@@ -2965,12 +3271,7 @@ static void ff_deliver(const char* name83, const uint8_t* s, const uint8_t* e) {
 // name to go by), so gtk aborts on its first icon. magic + globs2 cover the
 // formats the built-in loaders decode.
 static const unsigned char kMimeMagic[] = { 0x4d, 0x49, 0x4d, 0x45, 0x2d, 0x4d, 0x61, 0x67, 0x69, 0x63, 0x00, 0x0a, 0x5b, 0x35, 0x30, 0x3a, 0x69, 0x6d, 0x61, 0x67, 0x65, 0x2f, 0x70, 0x6e, 0x67, 0x5d, 0x0a, 0x3e, 0x30, 0x3d, 0x00, 0x08, 0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x0a, 0x5b, 0x35, 0x30, 0x3a, 0x69, 0x6d, 0x61, 0x67, 0x65, 0x2f, 0x6a, 0x70, 0x65, 0x67, 0x5d, 0x0a, 0x3e, 0x30, 0x3d, 0x00, 0x03, 0xff, 0xd8, 0xff, 0x0a, 0x5b, 0x35, 0x30, 0x3a, 0x69, 0x6d, 0x61, 0x67, 0x65, 0x2f, 0x67, 0x69, 0x66, 0x5d, 0x0a, 0x3e, 0x30, 0x3d, 0x00, 0x04, 0x47, 0x49, 0x46, 0x38, 0x0a, 0x5b, 0x35, 0x30, 0x3a, 0x69, 0x6d, 0x61, 0x67, 0x65, 0x2f, 0x62, 0x6d, 0x70, 0x5d, 0x0a, 0x3e, 0x30, 0x3d, 0x00, 0x02, 0x42, 0x4d, 0x0a, 0x5b, 0x35, 0x30, 0x3a, 0x69, 0x6d, 0x61, 0x67, 0x65, 0x2f, 0x76, 0x6e, 0x64, 0x2e, 0x6d, 0x69, 0x63, 0x72, 0x6f, 0x73, 0x6f, 0x66, 0x74, 0x2e, 0x69, 0x63, 0x6f, 0x6e, 0x5d, 0x0a, 0x3e, 0x30, 0x3d, 0x00, 0x04, 0x00, 0x00, 0x01, 0x00, 0x0a };
-// gschemas.compiled for gtk3's org.gtk.Settings.{FileChooser,ColorChooser,Debug,
-// EmojiChooser} (glib-compile-schemas 2.84 from the gtk3 schema xml). the firefox
-// package ships no gsettings schemas, and gtk's file chooser (open file, save page
-// as, a download's "save as") g_error()s "No GSettings schemas are installed" -
-// a breakpoint trap that killed firefox. gio reads it from
-// $XDG_DATA_DIRS/glib-2.0/schemas. (satoru)
+// this embeds gschemas.compiled for gtk3, since firefox ships no settings schemas.
 static const unsigned char kGSchemasCompiled[] = {
     0x47, 0x56, 0x61, 0x72, 0x69, 0x61, 0x6e, 0x74, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x18, 0x00, 0x00, 0x00,
     0xac, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x28, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00,
@@ -3101,10 +3402,9 @@ static const char kMimeGlobs2[] =
     "50:image/vnd.microsoft.icon:*.ico\n"
     ;
 
-// sched=2: launches no longer queue behind one shell, so a relaunch (dock icon,
-// terminal, the ffreopen rig) could start a second firefox on the same profile
-// while the first runs. one instance at a time: the second launch is refused
-// while the first is anywhere between cmd_firefox entry and its exit. (satoru)
+// one firefox instance at a time: a second launch is refused while the first is
+// anywhere between cmd_firefox entry and exit, so it cannot start on the same profile
+// while the first runs.
 static volatile int g_ff_instance = 0;
 struct FfInstanceGuard {
     bool held = false;
@@ -3114,12 +3414,309 @@ struct FfInstanceGuard {
         held = __atomic_compare_exchange_n(&g_ff_instance, &z, 1, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
         return held;
     }
-    ~FfInstanceGuard() { if (held) __atomic_store_n(&g_ff_instance, 0, __ATOMIC_RELEASE); }
+    void drop() { if (held) __atomic_store_n(&g_ff_instance, 0, __ATOMIC_RELEASE); held = false; }
+    ~FfInstanceGuard() { drop(); }
 };
 
+#define FF_PROFILES "/home/user/.mozilla/firefox"
+// the first start of a newer firefox: its profile begins as a copy of the newest older one,
+// with logins, bookmarks and site data. the old profile is only read, so it is the backup and
+// what the older firefox goes on with. the copy is made under another name, synced, and
+// renamed when it is complete. false = it did not fit and nothing is left of it.
+struct FfProfCopy { const char* to; int cut; uint32_t files; uint64_t bytes; bool ok; };
+static void ff_prof_test_pause(const char* stage) {
+    const char* c = Kos::Cmdline();
+    if (!c) return;
+    char want[56] = "kurono.ffprof.pause=";
+    int wl = 20;
+    for (int i = 0; stage[i] && wl < 55; i++) want[wl++] = stage[i];
+    want[wl] = 0;
+    for (const char* p = c; p && *p; p++) {
+        if (p != c && p[-1] != ' ') continue;
+        int i = 0;
+        while (want[i] && p[i] == want[i]) i++;
+        if (!want[i] && (!p[i] || p[i] == ' ')) {
+            SerialLogger::Log("[fftl] profile test pause "); SerialLogger::Log(stage); SerialLogger::Log("\r\n");
+            for (;;) Scheduler::SleepMs(1000);
+        }
+    }
+}
+static bool ff_prof_copy_one(void* c, const char* path, const KVFSEntry& e, int depth) {
+    FfProfCopy& x = *(FfProfCopy*)c;
+    auto is = [&](const char* n) { int i = 0; while (n[i] && e.name[i] == n[i]) i++; return !n[i] && !e.name[i]; };
+    if (depth == 1 && (is("lock") || is(".parentlock"))) return true;   // of a running program
+    PathBuf to;
+    if (!to.ok()) return x.ok = false;
+    VfsWalk::JoinPath(to, KVFS_MAX_PATH, x.to, path + x.cut);
+    int r;
+    if (e.type == KVFS_DIR || e.type == KVFS_MOUNTPOINT) r = KVFS::Mkdirs(to);
+    else if (e.type == KVFS_FILE) {
+        r = KVFS::Copy(path, to);
+        const int n = KVFS::GetFileSize(path);
+        if (r >= 0 && KVFS::GetFileSize(to) != n) r = -1;
+        x.files++; x.bytes += n > 0 ? (uint64_t)n : 0;
+    } else return true;
+    KVFSStatInfo si;
+    if (r >= 0 && KVFS::StatInfo(path, &si) == KVFS_OK) { KVFS::Chmod(to, (uint16_t)si.mode); KVFS::Chown(to, (uint16_t)si.uid, (uint16_t)si.gid); }
+    if (r >= 0 && x.files == 1) ff_prof_test_pause("mid");
+    return x.ok = r >= 0;
+}
+static void ff_cat(char* d, int cap, const char* a, const char* b) {
+    int n = 0; while (*a && n < cap - 1) d[n++] = *a++; while (*b && n < cap - 1) d[n++] = *b++; d[n] = 0;
+}
+// the newest older profile firefox actually started, if any.
+static bool ff_profile_source(int major, char* from, int cap) {
+    char used[104];
+    for (int v = major - 1; v > 140; v--) {
+        char nm[16] = "/kurono.ff";
+        nm[10] = (char)('0' + v / 100); nm[11] = (char)('0' + v / 10 % 10); nm[12] = (char)('0' + v % 10); nm[13] = 0;
+        ff_cat(from, cap, FF_PROFILES, nm); ff_cat(used, sizeof(used), from, "/compatibility.ini");
+        if (KVFS::Exists(used)) return true;
+    }
+    ff_cat(from, cap, FF_PROFILES, "/kurono.default");
+    ff_cat(used, sizeof(used), from, "/compatibility.ini");
+    return KVFS::Exists(used);
+}
+// the profile copy of the 153 start, when it still has to be made. size in bytes, 0 none.
+struct FfProfBytes { uint64_t bytes; };
+static bool ff_prof_bytes_one(void* c, const char* path, const KVFSEntry& e, int depth) {
+    (void)depth;
+    if (e.type != KVFS_FILE) return true;
+    KVFSStatInfo si;
+    if (KVFS::StatInfo(path, &si, true) == KVFS_OK) ((FfProfBytes*)c)->bytes += si.size;
+    return true;
+}
+static uint64_t ff_prof_bytes(const char* path) {
+    FfProfBytes c{0};
+    VfsWalk::Walk(path, 0, ff_prof_bytes_one, &c);
+    return c.bytes;
+}
+static uint64_t ff_next_copy_need() {
+    if (KVFS::Exists(FF_PROFILES "/kurono.ff153/compatibility.ini")) return 0;
+    char from[80];
+    if (!ff_profile_source(153, from, sizeof(from))) return 0;
+    return ff_prof_bytes(from);
+}
+// free room where the profile lives: the ext4 data volume when it serves /home, else KFS.
+static bool ff_free_space(const char* path, uint64_t* free_b, uint64_t* total_b) {
+    if (DataFs::Active() && VfsWalk::OnMount(path)) {
+        Ext4Vol* v = DataFs::Volume();
+        uint64_t blocks = 0, bfree = 0, files = 0, ffree = 0; uint32_t bs = 0;
+        if (!v || v->StatFs(&blocks, &bfree, &files, &ffree, &bs) != 0 || !bs) return false;
+        *free_b = bfree * (uint64_t)bs; *total_b = blocks * (uint64_t)bs;
+        return true;
+    }
+    if (KFS::IsMounted()) { *free_b = KFS::FreeBytes(); *total_b = KFS::TotalBytes(); return true; }
+    return false;
+}
+// sync the copy before its rename, so a power cut cannot leave a renamed, incomplete profile.
+static bool ff_sync_profile(const char* path) {
+    if (VfsWalk::OnMount(path)) {
+        int r = DataFs::SyncAll();
+        if (r != 0) { SerialLogger::Log("[fftl] profile sync failed on the data volume: "); SerialLogger::LogDec(r); SerialLogger::Log("\r\n"); return false; }
+        return true;
+    }
+    if (PersistStore::Available()) {
+        if (!PersistStore::SaveTree() || PersistStore::LeftOutKey()) {
+            SerialLogger::Log("[fftl] profile sync failed on the store\r\n");
+            return false;
+        }
+    }
+    return true;
+}
+static bool ff_profile_carry(int major) {
+    char to[80], tmp[80], from[80], used[104];
+    ff_cat(to, sizeof(to), FF_PROFILES "/", g_ff_profile);
+    ff_cat(used, sizeof(used), to, "/compatibility.ini");   // firefox writes it at its first start
+    if (KVFS::Exists(used)) return true;
+    if (!ff_profile_source(major, from, sizeof(from))) return true;   // no older firefox ever ran here
+    ff_cat(tmp, sizeof(tmp), to, ".new");
+    if (KVFS::Exists(tmp)) VfsWalk::RmTree(tmp);
+    if (KVFS::Exists(to)) VfsWalk::RmTree(to);           // folders only, never started
+    const uint32_t t0 = Timer::GetTicks();
+    FfProfCopy x{tmp, 0, 0, 0, KVFS::Mkdirs(tmp) >= 0};
+    while (from[x.cut]) x.cut++;
+    x.cut++;                                             // the slash too
+    if (x.ok) { KVFS::Chown(tmp, 1000, 1000); KVFS::Chmod(tmp, 0700); if (VfsWalk::Walk(from, 0, ff_prof_copy_one, &x) < 0) x.ok = false; }
+    if (x.ok) { ff_prof_test_pause("copy"); x.ok = ff_sync_profile(tmp); }
+    if (x.ok) { ff_prof_test_pause("sync"); x.ok = KVFS::Move(tmp, to) == KVFS_OK; }
+    if (x.ok) ff_prof_test_pause("rename");
+    if (!x.ok) VfsWalk::RmTree(tmp);
+    SerialLogger::Log(x.ok ? "[fftl] profile carried over from " : "[fftl] profile NOT carried over from "); SerialLogger::Log(from);
+    SerialLogger::Log(" files="); SerialLogger::LogDec((int)x.files);
+    SerialLogger::Log(" kb="); SerialLogger::LogDec((int)(x.bytes >> 10));
+    SerialLogger::Log(" ms="); SerialLogger::LogDec((int)(Timer::GetTicks() - t0)); SerialLogger::Log("\r\n");
+    return x.ok;
+}
+
+// boot test hook (kurono.ffproftest=make:MB[:LEAVE], makefull:MB[:LEAVE], run):
+// makes a synthetic 140 profile on the store, then runs the real profile carry.
+struct FfProfSum { uint64_t h; uint64_t bytes; uint32_t files; int cut; uint8_t* buf; };
+static bool ff_prof_sum_one(void* c, const char* path, const KVFSEntry& e, int depth) {
+    (void)depth;
+    FfProfSum& x = *(FfProfSum*)c;
+    auto mix = [&](const uint8_t* p, uint32_t n) { for (uint32_t i = 0; i < n; i++) { x.h ^= p[i]; x.h *= 1099511628211ull; } };
+    mix((const uint8_t*)e.name, (uint32_t)__builtin_strlen(e.name));
+    if (e.type != KVFS_FILE) return true;
+    x.files++;
+    const char* rel = path + x.cut;
+    mix((const uint8_t*)rel, (uint32_t)__builtin_strlen(rel));
+    const uint32_t CH = 1u << 20;
+    int isz = KVFS::GetFileSize(path);
+    if (isz < 0) return false;
+    uint32_t sz = (uint32_t)isz;
+    for (uint32_t off = 0; off < sz; ) {
+        uint32_t n = (sz - off) > CH ? CH : (sz - off);
+        int got = KVFS::ReadFileAt(path, off, x.buf, n);
+        if (got <= 0) return false;
+        mix(x.buf, (uint32_t)got);
+        off += (uint32_t)got;
+    }
+    x.bytes += sz;
+    return true;
+}
+static uint64_t ff_prof_sum(const char* path, uint32_t* files_out, uint64_t* bytes_out) {
+    uint8_t* buf = (uint8_t*)KernelHeap::Alloc(1u << 20);
+    if (!buf) return 0;
+    FfProfSum x{1469598103934665603ull, 0, 0, 0, buf};
+    while (path[x.cut]) x.cut++;
+    x.cut++;
+    if (VfsWalk::Walk(path, 0, ff_prof_sum_one, &x) < 0) x.h = 0;
+    KernelHeap::Free(buf);
+    if (files_out) *files_out = x.files;
+    if (bytes_out) *bytes_out = x.bytes;
+    return x.h;
+}
+static void ff_prof_test_loghex(uint64_t h) {
+    static const char hx[] = "0123456789abcdef";
+    char b[17];
+    for (int i = 0; i < 16; i++) b[i] = hx[(h >> (60 - i * 4)) & 15];
+    b[16] = 0;
+    SerialLogger::Log(b);
+}
+static char g_ffprof_spec[64];
+static bool ff_pref(const char* s, const char* p) { while (*p) if (*s++ != *p++) return false; return true; }
+static void ff_prof_test_runner() {
+    Scheduler::SleepMs(3000);
+    char spec[64];
+    int si = 0;
+    for (; g_ffprof_spec[si] && si < 63; si++) spec[si] = g_ffprof_spec[si];
+    spec[si] = 0;
+    auto num = [](const char*& p, int def) { int v = 0, k = 0; while (*p >= '0' && *p <= '9') { v = v * 10 + (*p - '0'); p++; k++; } return k ? v : def; };
+    const char* p = spec;
+    bool make = ff_pref(p, "make:") || ff_pref(p, "makefull:");
+    if (make) {
+        bool full = ff_pref(p, "makefull:");
+        p += full ? 9 : 5;
+        int mb = num(p, 0), leave = 100;
+        if (*p == ':') { p++; leave = num(p, 100); }
+        const char* dir = FF_PROFILES "/kurono.default";
+        KVFS::Mkdirs(dir);
+        uint32_t fsz = 5 * 1024;
+        const char* ci = "LastVersion=140.0\n";
+        int cl = 0; while (ci[cl]) cl++;
+        if (KVFS::WriteFile("/home/user/.mozilla/firefox/kurono.default/compatibility.ini", ci, (uint32_t)cl) < 0) SerialLogger::Log("[ffproftest] compat write failed\r\n");
+        (void)fsz;
+        // data files of 32 MB, a handle per file is not needed: WriteFile takes the buffer
+        uint32_t left = (uint32_t)mb * 1024u * 1024u;
+        int fi = 0;
+        while (left) {
+            char path[80]; int n = 0;
+            const char* pre = FF_PROFILES "/kurono.default/data";
+            while (pre[n]) { path[n] = pre[n]; n++; }
+            path[n++] = (char)('0' + fi / 10); path[n++] = (char)('0' + fi % 10); path[n] = 0;
+            uint32_t part = left > (32u << 20) ? (32u << 20) : left;
+            uint8_t* b = (uint8_t*)KernelHeap::Alloc(part);
+            if (!b) { SerialLogger::Log("[ffproftest] make OOM\r\n"); for (;;) Scheduler::SleepMs(1000); }
+            for (uint32_t i = 0; i < part; i++) b[i] = (uint8_t)((i + fi) * 31 + (i >> 12));
+            int w = KVFS::WriteFile(path, b, part);
+            KernelHeap::Free(b);
+            if (w < 0) { SerialLogger::Log("[ffproftest] make write failed\r\n"); break; }
+            left -= part; fi++;
+        }
+        bool ok = true;
+        if (DataFs::Active()) ok = DataFs::SyncAll() == 0; else ok = PersistStore::SaveTree();
+        SerialLogger::Log(ok ? "[ffproftest] make saved\r\n" : "[ffproftest] make save FAILED\r\n");
+        if (full) {
+            uint64_t freeb = 0, tot = 0;
+            ff_free_space(dir, &freeb, &tot);
+            uint64_t keep = (uint64_t)leave << 20, safety = 32ull << 20;
+            uint64_t fill = freeb > keep + safety ? freeb - keep - safety : 0;
+            KVFS::Mkdirs("/home/user/ffill");
+            uint64_t done = 0; int ff = 0;
+            while (done < fill) {
+                uint32_t part = (fill - done) > (32u << 20) ? (32u << 20) : (uint32_t)(fill - done);
+                char path[64]; int n = 0;
+                const char* pre = "/home/user/ffill/fill";
+                while (pre[n]) { path[n] = pre[n]; n++; }
+                path[n++] = (char)('0' + ff / 10); path[n++] = (char)('0' + ff % 10); path[n] = 0;
+                uint8_t* b = (uint8_t*)KernelHeap::Alloc(part);
+                if (!b) break;
+                for (uint32_t i = 0; i < part; i++) b[i] = (uint8_t)((i + ff) * 17 + 5);
+                int w = KVFS::WriteFile(path, b, part);
+                KernelHeap::Free(b);
+                if (w < 0) break;
+                done += part; ff++;
+            }
+            bool ok2 = DataFs::Active() ? DataFs::SyncAll() == 0 : PersistStore::SaveTree();
+            uint64_t free2 = 0, tot2 = 0; ff_free_space(dir, &free2, &tot2);
+            SerialLogger::Log(ok2 ? "[ffproftest] fill saved" : "[ffproftest] fill save FAILED");
+            SerialLogger::Log(" mb="); SerialLogger::LogDec((int)(done >> 20));
+            SerialLogger::Log(" free_mb="); SerialLogger::LogDec((int)(free2 >> 20)); SerialLogger::Log("\r\n");
+            ok = ok && ok2;
+        }
+        uint32_t files = 0; uint64_t bytes = 0;
+        uint64_t sum = ff_prof_sum(dir, &files, &bytes);
+        uint64_t free3 = 0, tot3 = 0; ff_free_space(dir, &free3, &tot3);
+        SerialLogger::Log("[ffproftest] make ok="); SerialLogger::LogDec(ok ? 1 : 0);
+        SerialLogger::Log(" src="); ff_prof_test_loghex(sum);
+        SerialLogger::Log(" files="); SerialLogger::LogDec((int)files);
+        SerialLogger::Log(" mb="); SerialLogger::LogDec((int)(bytes >> 20));
+        SerialLogger::Log(" free_mb="); SerialLogger::LogDec((int)(free3 >> 20)); SerialLogger::Log("\r\n");
+    } else if (ff_pref(p, "run")) {
+        {
+            const char* pn = "kurono.ff153"; int i = 0;
+            for (; pn[i] && i < 15; i++) g_ff_profile[i] = pn[i];
+            g_ff_profile[i] = 0;
+        }
+        bool ok = ff_profile_carry(153);
+        uint32_t sf = 0, tf = 0; uint64_t sb = 0, tb = 0;
+        uint64_t ssum = ff_prof_sum(FF_PROFILES "/kurono.default", &sf, &sb);
+        uint64_t tsum = ff_prof_sum(FF_PROFILES "/kurono.ff153", &tf, &tb);
+        uint64_t freeb = 0, tot = 0; ff_free_space(FF_PROFILES, &freeb, &tot);
+        SerialLogger::Log("[ffproftest] run ok="); SerialLogger::LogDec(ok ? 1 : 0);
+        SerialLogger::Log(" src="); ff_prof_test_loghex(ssum);
+        SerialLogger::Log(" dst="); ff_prof_test_loghex(tsum);
+        SerialLogger::Log(" files="); SerialLogger::LogDec((int)sf);
+        SerialLogger::Log(" tfiles="); SerialLogger::LogDec((int)tf);
+        SerialLogger::Log(" free_mb="); SerialLogger::LogDec((int)(freeb >> 20)); SerialLogger::Log("\r\n");
+    }
+    for (;;) Scheduler::SleepMs(1000);
+}
+void FfProfileTestStart(const char* spec) {
+    int n = 0;
+    for (; spec && spec[n] && n < 63; n++) g_ffprof_spec[n] = spec[n];
+    g_ffprof_spec[n] = 0;
+    Scheduler::SpawnKernelProcess("ffproftest", ff_prof_test_runner, PRIO_NORMAL, 64, 64 * 1024);
+}
+
 int cmd_firefox(KuronoShell* sh, int argc, const char** argv, char* out, int mx) {
+    // firefox use 140 | firefox use 153: which one the next launch starts.
+    if (argc == 3 && seq(argv[1], "use")) {
+        const bool old = seq(argv[2], "140");
+        if (!old && !seq(argv[2], "153")) return sappend(out, 0, mx, "firefox: use 140 or use 153\n");
+        UIConfig::SetInt("firefox.next", old ? 0 : 1, true);
+        if (old) { /* keep a refusal until 153 is asked for again */ }
+        else FfNextRefusalClear();
+        g_ff_channel = -1;                                    // over the boot flag, or it would do nothing
+        KVFS::Unlink("/system/lib/firefox-deps.manifest");    // the next launch looks at the package again
+        return sappend(out, 0, mx, old ? "firefox: 140 from the next start, with its own profile as you left it\n"
+                                       : "firefox: 153 from the next start\n");
+    }
     // seed the partition with the linked firefox assets once, before anything
-    // tries to read them (must run before RestoreApps/extract below). (satoru)
+    // tries to read them (must run before RestoreApps/extract below).
+    PrintService::InstallRuntime();   // libcups for firefox's print dialog
+    PrintService::Ensure();
     ff_deliver("XKB     TAR", _binary_kurono_xkb_start, _binary_kurono_xkb_end);
     ff_deliver("FONTS   TAR", _binary_kurono_fonts_start, _binary_kurono_fonts_end);
     ff_deliver("NSSLIB  TAR", _binary_kurono_nsslibs_start, _binary_kurono_nsslibs_end);
@@ -3131,46 +3728,85 @@ int cmd_firefox(KuronoShell* sh, int argc, const char** argv, char* out, int mx)
         SerialLogger::Log("[fftl] firefox already running - second launch refused\r\n");
         return sappend(out, 0, mx, "firefox: already running\n");
     }
-    SerialLogger::Log("[fftl] cmd_firefox enter\r\n");   // launch timeline marker (satoru)
+    SerialLogger::Log("[fftl] cmd_firefox enter\r\n");   // launch timeline marker
     // write every log line to disk as printed until the first window paints (the
     // wayland first-paint marker turns it back off), so a freeze mid launch still
-    // leaves a log that is current up to the last line. (satoru)
-    if (DiskLog::Ready()) { DiskLog::SetEager(true); SerialLogger::Log("[fftl] eager disk log ON until first paint\r\n"); }
+    // leaves a log that is current up to the last line.
+    if (DiskLog::Ready()) { DiskLog::SetEagerLaunch(); SerialLogger::Log("[fftl] eager disk log ON until first paint\r\n"); }
+    struct EagerOff { ~EagerOff() { if (DiskLog::LaunchPainted()) SerialLogger::Log("[fftl] launch ended, eager disk log OFF\r\n"); } } eager_off;
     if (!Userspace::IsReady()) Userspace::Init();
     SerialLogger::Log("[fftl] userspace ready\r\n");
 
     const char* url = (argc >= 2) ? argv[1] : nullptr;
 
     int p = 0;
-    // lazy /apps restore: the boot restore (LoadTree) deliberately skips the big
-    // /apps subtree so its ~288 mb read does not run before the desktop is up
-    // (that early heap+timing state stalled firefox's threads before its wayland
-    // connect). if firefox is not in the live tree yet but a usable install is on
-    // the persist disk, restore it NOW -- at launch, the desktop already running,
-    // matching the working install path's memory+timing. (satoru)
+    // boot skips the big /apps subtree because its 288 mb read stalled firefox before
+    // the desktop. if firefox is installed on disk, restore it at launch.
     bool ff_installed_now = FirefoxLauncher::IsInstalled();
     SerialLogger::Log("[fftl] IsInstalled checked\r\n");
-    if (!ff_installed_now && PersistStore::HasPersistedFirefox()) {
+    {   // before a newer package replaces 140: the first 153 start copies the old profile.
+        // no room for that copy: refuse 153 now, remember it and tell the user once.
+        if (!g_ff_reinstall && FfNextUsable() && !FfNextRefused()) {
+            uint64_t need = ff_next_copy_need();
+            if (need) {
+                uint64_t freeb = 0, tot = 0;
+                const char* probe = FF_PROFILES "/kurono.default";
+                if (!KVFS::Exists(probe)) probe = FF_PROFILES;
+                if (ff_free_space(probe, &freeb, &tot)) {
+                    uint64_t want = need + need / 8 + (8ull << 20);
+                    if (freeb < want) {
+                        FfNextRefuse();
+                        SerialLogger::Log("[fftl] no room for the 153 profile copy: need_kb=");
+                        SerialLogger::LogDec((int)(want >> 10));
+                        SerialLogger::Log(" free_kb="); SerialLogger::LogDec((int)(freeb >> 10));
+                        SerialLogger::Log(": 140 starts\r\n");
+                        NotificationManager::Post("Firefox 153",
+                            "Not enough free space to copy your profile. Firefox 140 starts instead; free some space, then run firefox use 153.",
+                            NotificationManager::ICON_WARNING, 15000);
+                    }
+                }
+            }
+        }
+    }
+    // kurono.ffreinstall=1: a saved install is never replaced otherwise, so a new
+    // package (FIREFOX.TAR on the KURONO partition, else the origin) could not
+    // reach a machine that already has firefox. the fresh install persists over
+    // the old one.
+    {   // a new FIREFOX.TAR on the KURONO partition replaces the saved install once
+        // on an ext4 data volume /apps is in place and nothing is in KURONO.KFS: the file in the
+        // tree counts too, or a new package never replaced it there.
+        if (!g_ff_reinstall && g_ff_auto_reinstall && !ff_installed_now &&
+            (PersistStore::HasPersistedFirefox() || KVFS::Exists("/apps/firefox/firefox")) && FfPkgStampDiffers()) {
+            g_ff_reinstall = true;
+            SerialLogger::Log("[fftl] new FIREFOX.TAR on the partition: reinstalling over the saved install\r\n");
+        }
+    }
+    // back from the next channel without a FIREFOX.TAR to compare: the newer
+    // install is replaced all the same.
+    if (!g_ff_reinstall && !ff_installed_now && !FfNextWanted() &&
+        KVFS::Exists("/apps/firefox/application.ini") && FfInstalledMajor() > 140) {
+        g_ff_reinstall = true;
+        SerialLogger::Log("[fftl] the next firefox is installed and not asked for: reinstalling\r\n");
+    }
+    if (g_ff_reinstall) SerialLogger::Log("[fftl] ffreinstall: ignoring the saved install\r\n");
+    if (!ff_installed_now && !g_ff_reinstall && PersistStore::HasPersistedFirefox()) {
         SerialLogger::Log("[fftl] HasPersistedFirefox yes\r\n");
         p = sappend(out, p, mx, "firefox: restoring persisted install from disk...\n");
         PersistStore::RestoreApps();
-        // IsInstalled() also gates on /system/lib/firefox-deps.manifest, which
-        // lives under the non-persisted /kurono/system tree (rebuilt fresh each
-        // boot), so the restore of /apps alone does not bring it back. re-stamp
-        // it here from the package's own copy under /apps, exactly as the install
-        // path does, so the launcher gate passes on a restored boot. (satoru)
-        if (KVFS::Exists("/apps/firefox/firefox") &&
-            !KVFS::Exists("/system/lib/firefox-deps.manifest")) {
-            KVFS::Mkdirs("/system/lib");
-            KVFS::WriteString("/system/lib/firefox-deps.manifest",
-                              "# firefox deps resolved from /apps/firefox/lib\n");
-        }
-        // re-apply the gecko root-guard chowns the install path does. gecko runs
-        // as euid 0 here and refuses to start when $HOME / the xdg dirs / $TMPDIR
-        // are owned by a different uid ("Running as root ... is not supported").
-        // these dirs live under /kurono/user (and /kurono/system, /tmp), which is
-        // rebuilt FRESH each boot owned by uid 1000, so a restored boot trips the
-        // guard exactly like a fresh install before its chowns. mirror them. (satoru)
+    }
+
+    // IsInstalled() also gates on /system/lib/firefox-deps.manifest. That file lives under the
+    // non-persisted /kurono/system tree, which is rebuilt fresh each boot. The deps themselves resolve
+    // from the package's own /apps/firefox/lib, so this is only a boot-time stamp. Re-stamp it (and
+    // re-apply the gecko root-guard chowns) whenever the install is present but the stamp is not.
+    if (!g_ff_reinstall && KVFS::Exists("/apps/firefox/firefox") &&
+        !KVFS::Exists("/system/lib/firefox-deps.manifest")) {
+        KVFS::Mkdirs("/system/lib");
+        KVFS::WriteString("/system/lib/firefox-deps.manifest",
+                          "# firefox deps resolved from /apps/firefox/lib\n");
+        SerialLogger::Log("[fftl] re-stamped /system/lib/firefox-deps.manifest (no reinstall)\r\n");
+        // gecko runs as euid 0 and refuses when $HOME, the xdg dirs or $TMPDIR belong to
+        // another uid. those dirs are rebuilt each boot owned by uid 1000, so this re-chowns them.
         KVFS::Chown("/home/user", 0, 0);
         KVFS::Chown("/home/user/.config", 0, 0);
         KVFS::Chown("/home/user/.cache", 0, 0);
@@ -3182,13 +3818,8 @@ int cmd_firefox(KuronoShell* sh, int argc, const char** argv, char* out, int mx)
     }
 
     if (!FirefoxLauncher::IsInstalled()) {
-        // install through the kpkg-daemon WORKER PROCESS instead of inline. the
-        // download+extract is ~262 mb and running it on this thread (the kernel
-        // main loop) froze the whole desktop + mouse: the inline path only pumps
-        // the ui between coarse steps, so the big libxul write + slow recv stalled
-        // it. the daemon's worker is preemptively time-shared against the gui, so
-        // we enqueue + poll its status, pumping the ui each tick, and the desktop
-        // stays live the whole install. (satoru)
+        // the install runs in the kpkg-daemon worker instead of the kernel main loop, where
+        // it would freeze the desktop; the worker is time-shared with the gui.
         if (!KpkgDaemon::RequestInstall("firefox")) {
             p = sappend(out, p, mx, "firefox: kpkg-daemon is busy with another install; try again shortly.\n");
             return p;
@@ -3202,34 +3833,66 @@ int cmd_firefox(KuronoShell* sh, int argc, const char** argv, char* out, int mx)
             // keeps rendering the desktop + cursor and the daemon worker keeps
             // downloading/extracting. do NOT PumpUI here -- that would drive a
             // second full-screen blit from this thread, competing with the
-            // worker's network recv and crawling the download to a halt. (satoru)
+            // worker's network recv and crawling the download to a halt.
             Scheduler::SleepMs(50);
         }
         if (js.state != KpkgDaemon::KPKG_DONE || !FirefoxLauncher::IsInstalled()) {
+            if (js.state == KpkgDaemon::KPKG_FAILED && js.message[0]) {   // say why
+                p = sappend(out, p, mx, "firefox: ");
+                p = sappend(out, p, mx, js.message);
+                p = sappend(out, p, mx, "\n");
+            }
             p = sappend(out, p, mx, "firefox: background install failed; aborting launch.\n");
             return p;
         }
         // persist the fresh install (/apps/firefox) so the next boot restores it
         // from nvme instead of re-downloading + re-extracting it (saves ~145s per
-        // run once an nvme data disk is attached). (satoru)
+        // run once an nvme data disk is attached).
         SerialLogger::Log("[fftl] SaveTree start\r\n");
         bool saved_ok = PersistStore::SaveTree();
         SerialLogger::Log(saved_ok ? "[fftl] SaveTree end ok\r\n" : "[fftl] SaveTree end FAILED\r\n");
         if (saved_ok)
             p = sappend(out, p, mx, "firefox: install persisted to disk for next boot.\n");
         // a fresh install (re-)enables the desktop icon, even if the user
-        // deleted a previous one; the desktop sync picks it up within a tick. (satoru)
+        // deleted a previous one; the desktop sync picks it up within a tick.
         UIConfig::SetInt("desktop.firefox_icon", 1, true);
     }
 
     p = sappend(out, p, mx, "firefox: launching /apps/firefox/firefox via ld-kurono...\n");
 
-    // run firefox through ld-kurono ExecPIE directly (the proven dynamic-pie
-    // path used by dyntest), so we control the env passed on the user stack.
-    // the old FirefoxLauncher::Launch() used LSYS_EXECVE dispatched from kernel
-    // context, which returns -ENOSYS (sys_execve requires a live user task).
-    // we DON'T use ElfLoader::LoadELF64FromVFS because it hardcodes an envp
-    // without the wayland/egl vars gecko needs. (satoru)
+    {
+        int major = FfInstalledMajor();
+        const char* name = "kurono.default";
+        char next[16] = "kurono.ff";
+        if (major > 140 && major < 1000) {
+            next[9] = (char)('0' + major / 100); next[10] = (char)('0' + major / 10 % 10);
+            next[11] = (char)('0' + major % 10); next[12] = 0;
+            name = next;
+        }
+        int i = 0;
+        for (; name[i] && i < 15; i++) g_ff_profile[i] = name[i];
+        g_ff_profile[i] = 0;
+        SerialLogger::Log("[fftl] firefox "); SerialLogger::LogDec(major);
+        SerialLogger::Log(" profile "); SerialLogger::Log(g_ff_profile); SerialLogger::Log("\r\n");
+        if (name == next && !ff_profile_carry(major)) {
+            // better the old firefox with everything in it than the new one empty; remember
+            // the refusal and say it once, so later starts do not unpack 153 and 140 again.
+            if (!FfNextRefused()) {
+                FfNextRefuse();
+                SerialLogger::Log("[fftl] 153 profile not carried over: remembered, 140 starts\r\n");
+                NotificationManager::Post("Firefox 153",
+                    "Not enough free space to copy your profile. Firefox 140 starts instead; free some space, then run firefox use 153.",
+                    NotificationManager::ICON_WARNING, 15000);
+            }
+            KVFS::Unlink("/system/lib/firefox-deps.manifest");
+            g_ff_channel = 0;
+            ff_one.drop();
+            return cmd_firefox(sh, argc, argv, out, mx);
+        }
+    }
+
+    // runs firefox through ld-kurono ExecPIE so the environment is ours; LSYS_EXECVE from
+    // kernel context returns -ENOSYS.
     int fsz = KVFS::GetFileSize("/apps/firefox/firefox");
     if (fsz <= 0) {
         p = sappend(out, p, mx, "firefox: /apps/firefox/firefox missing or empty.\n");
@@ -3243,14 +3906,8 @@ int cmd_firefox(KuronoShell* sh, int argc, const char** argv, char* out, int mx)
         return p;
     }
 
-    // unpack the embedded xkeyboard-config tree so gtk/gecko's
-    // xkb_keymap_new_from_names(evdev/pc105/us) at wl_seat init finds its data
-    // (the firefox tar ships libxkbcommon but no config data); XKB_CONFIG_ROOT
-    // in the envp below points xkbcommon here. without it gdk aborts. (satoru)
-    // extract under /apps/firefox (where gecko already reads its own resources,
-    // so the path resolves identically for the firefox process) rather than
-    // /usr/share/X11 (whose canonical-layout symlinks resolve differently for a
-    // linux process than for the kernel's kvfs); XKB_CONFIG_ROOT points here. (satoru)
+    // this unpacks the xkeyboard-config tree so gtk and gecko can build a keymap at
+    // wl_seat init. it goes under /apps/firefox and XKB_CONFIG_ROOT points there.
     {
         uint32_t xkb_len = 0;
         const uint8_t* xkb = ff_asset("XKB     TAR", _binary_kurono_xkb_start, _binary_kurono_xkb_end, &xkb_len);
@@ -3261,11 +3918,16 @@ int cmd_firefox(KuronoShell* sh, int argc, const char** argv, char* out, int mx)
         SerialLogger::Log("\r\n");
         if (xok) p = sappend(out, p, mx, "firefox: unpacked xkeyboard-config data.\n");
         KAsset::Release("XKB     TAR");
+        if (!KVFS::Exists("/apps/firefox/xkb/rules/evdev")) {   // gdk aborts without it: exit 139 and no word
+            KernelHeap::Free(image);
+            p = sappend(out, p, mx, "firefox: XKB.TAR (keyboard data) could not be read from the KURONO partition.\n");
+            return p;
+        }
     }
 
     // unpack the embedded DejaVu TTFs into /system/fonts (fontconfig's primary
     // <dir>, where it definitely scans) so gecko finds a usable default font and
-    // does not abort with zero font families. mirrors the xkb unpack above. (satoru)
+    // does not abort with zero font families. mirrors the xkb unpack above.
     // assets_fonts.tar is gitignored, so a clean clone links without the blob;
     // the weak symbols are then null and there is nothing to unpack.
     {
@@ -3278,6 +3940,7 @@ int cmd_firefox(KuronoShell* sh, int argc, const char** argv, char* out, int mx)
         SerialLogger::Log("\r\n");
         if (fok) p = sappend(out, p, mx, "firefox: unpacked DejaVu fonts.\n");
         KAsset::Release("FONTS   TAR");
+        EmojiKernel::PublishForFirefox();   // colour emoji and symbols for gecko
     }
 
     // write the icu data where ICU_DATA (envp below) points. the package ships
@@ -3316,7 +3979,7 @@ int cmd_firefox(KuronoShell* sh, int argc, const char** argv, char* out, int mx)
         SerialLogger::Log("\r\n");
     }
 
-    // gsettings schemas for gtk's file chooser (see kGSchemasCompiled). (satoru)
+    // gsettings schemas for gtk's file chooser (see kGSchemasCompiled).
     {
         KVFS::Mkdirs("/apps/firefox/share/glib-2.0/schemas");
         int g = KVFS::WriteFile("/apps/firefox/share/glib-2.0/schemas/gschemas.compiled",
@@ -3325,15 +3988,13 @@ int cmd_firefox(KuronoShell* sh, int argc, const char** argv, char* out, int mx)
         SerialLogger::Log("\r\n");
     }
 
-    // unpack the embedded nss runtime libs (libsqlite3.so.0) into
-    // /apps/firefox/lib - the loader's second search dir, next to the other nss
-    // .so files - so libsoftokn3.so's DT_NEEDED resolves and NSS/PSM can
-    // initialize (the https "Personal Security Manager" fix). runs every launch
-    // so a persisted install from before this fix heals itself. (satoru)
+    // unpack the embedded nss runtime libs (libsqlite3.so.0) into /apps/firefox/lib, the
+    // loader's second search dir, so libsoftokn3.so's DT_NEEDED resolves and NSS can
+    // initialize. this runs every launch.
     {
         uint32_t nl_len = 0;
         const uint8_t* nl = ff_asset("NSSLIB  TAR", _binary_kurono_nsslibs_start, _binary_kurono_nsslibs_end, &nl_len);
-        bool nok = nl && PackageManager::ExtractTar((const char*)nl, (int)nl_len, "/apps/firefox");
+        bool nok = nl && ff_unpack_nss(nl, nl_len);
         SerialLogger::Log("[ffnss] len="); SerialLogger::LogDec(nl_len);
         SerialLogger::Log(" extract="); SerialLogger::LogDec(nok ? 1 : 0);
         SerialLogger::Log(" sqlite="); SerialLogger::LogDec(KVFS::Exists("/apps/firefox/lib/libsqlite3.so.0") ? 1 : 0);
@@ -3342,11 +4003,18 @@ int cmd_firefox(KuronoShell* sh, int argc, const char** argv, char* out, int mx)
         KAsset::Release("NSSLIB  TAR");
     }
 
+    // in /system/lib, so a new firefox package keeps them. kurono.ffcodecs=0 leaves them out.
+    if (g_ff_codecs) {
+        bool c = KAsset::EnsureVfsFile("/system/lib/libavutil.so.57", "FFAVU   SO ", _binary_ffavu_so_start, _binary_ffavu_so_end) &&
+                 KAsset::EnsureVfsFile("/system/lib/libavcodec.so.59", "FFAVC   SO ", _binary_ffavc_so_start, _binary_ffavc_so_end);
+        SerialLogger::Log(c ? "[ffcodecs] h264 hevc aac mp3 ready\r\n" : "[ffcodecs] no FFAVC.SO / FFAVU.SO on the Kurono partition\r\n");
+    }
+
     // pin gecko's compositor into the parent process (software webrender) and
     // run content in-process, via the autoconfig mechanism so no profile dir is
     // needed. without this the parent spawns a gpu process + content process and
     // blocks forever on their ipc (gl is stubbed) before ever mapping its
-    // toplevel window, so the wayland handshake completes but no window shows. (satoru)
+    // toplevel window, so the wayland handshake completes but no window shows.
     {
         KVFS::Mkdirs("/apps/firefox/defaults/pref");
         const char* ac =
@@ -3358,148 +4026,85 @@ int cmd_firefox(KuronoShell* sh, int argc, const char** argv, char* out, int mx)
             "//\n"
             "lockPref(\"layers.gpu-process.enabled\", false);\n"
             "lockPref(\"gfx.webrender.software\", true);\n"
-            // (satoru) open the kurono repo page on startup so a headless boot shows
-            // firefox rendering a real webpage (proof shot). page=1 => open homepage.
-            // (satoru) point the homepage at the LOCAL mirror (plain http, always 200)
-            // instead of real github (needs dns+tls+http2 over the wsl nat, unreliable).
-            // ff_net_run.sh serves the kurono repo page at http://10.0.2.2/kurono/.
-            "lockPref(\"browser.startup.homepage\", \"http://10.0.2.2/kurono/\");\n"
+            // homepage is firefox's own start page (about:home).
+            "lockPref(\"browser.startup.homepage\", \"about:home\");\n"
             "lockPref(\"browser.startup.page\", 1);\n"
-            // (satoru) firefox null-write MOZ_CRASH at page-load symbolized into the
+            // firefox null-write MOZ_CRASH at page-load symbolized into the
             // dom/media/webcodecs ImageTrack init; disable webcodecs + related media so
-            // that path is skipped for a plain page render. (satoru)
+            // that path is skipped for a plain page render.
             "lockPref(\"dom.media.webcodecs.enabled\", false);\n"
             "lockPref(\"dom.media.webcodecs.image.enabled\", false);\n"
             "lockPref(\"image.webp.enabled\", false);\n"
-            // firefox 140 is WEBRENDER-ONLY (the old basic/non-WR compositor is gone),
-            // so WR must come up or there is no compositor at all. the failed glxtest
-            // marks the GPU unusable in gfxInfo; force-enable WR so the SOFTWARE backend
-            // (cpu rasterizer, no GL needed) starts regardless of "no GPU detected" - 
-            // otherwise the compositor thread never starts and the main thread null-derefs
-            // the absent compositor (#PF CR2=0). (satoru)
+            // firefox 140 is WebRender-only, so this forces it on so the software backend
+            // starts even when glxtest marked the gpu unusable.
             "lockPref(\"gfx.webrender.force-enabled\", true);\n"
             "lockPref(\"gfx.webrender.all\", true);\n"
-            // (satoru) 2026-07-09: the SMP context-corruption is fixed (firefox no
-            // longer crashes, loads+lays out the page), but on screen only the page
-            // BACKGROUND (#0d1117) composites - the TEXT/content is missing. that
-            // content is rasterized by the rayon WRWorker pool; the render thread
-            // only does the bg fill. force SINGLE-THREADED SW-WR so the render
-            // thread rasters glyphs/boxes itself (no worker pool) - test whether the
-            // pool is the remaining content blocker. (satoru)
+            // this forces single-threaded software WebRender so the render thread rasters the glyphs.
             "lockPref(\"gfx.webrender.multithreading\", false);\n"
             "lockPref(\"gfx.webrender.enable-low-priority-pool\", false);\n"
-            // (satoru) SW-WR content frames go renderer thread -> rayon WRWorker pool
-            // (glyph/blob raster, scene build) -> SwComposite thread -> condvar back,
-            // all over RAW futex (rust-std/rayon bypass musl's pthread paths). the
-            // real fix is the kernel futex lost-wake race (atomic value-check+enqueue
-            // in futex_enqueue_and_block); with that fixed, multithreaded SW-WR is
-            // left ON so the fix is actually exercised. (workaround prefs
-            // gfx.webrender.multithreading=false + enable-low-priority-pool=false
-            // remain available if the futex fix regresses.) (satoru)
+            // disables remote content startup: SW-WR content runs over raw futex through the
+            // rayon WRWorker pool, and the kernel futex lost-wake race is not fixed yet.
             "lockPref(\"browser.tabs.remote.autostart\", false);\n"
             "lockPref(\"fission.autostart\", false);\n"
-            // (satoru) the network path fully works (firefox receives the whole
-            // http response), but the loaded document never PAINTS into the
-            // <browser> content area - it stays firefox's blank content canvas
-            // (0xFFF9F9FB), not the page. on a minimal wayland compositor firefox
-            // can consider the top-level content browsing context inactive/occluded
-            // and skip content painting (chrome still paints). force the content
-            // active + never-throttled so the parsed document lays out and paints.
+            // the network works but the document never paints into the browser content area.
+            // this forces the top-level content active and never throttled.
             "lockPref(\"layout.testing.top-level-always-active\", true);\n"
             "lockPref(\"dom.suspend_inactive.enabled\", false);\n"
             "lockPref(\"dom.min_background_timeout_value\", 4);\n"
             "lockPref(\"gfx.display.max-frame-rate\", 60);\n"
-            // (satoru) [cpx] confirms firefox composites its CHROME (toolbar light)
-            // but the web-CONTENT viewport stays firefox's blank canvas 0xFFF9F9FB
-            // even at readyState=complete (bodyLen=2973). the content document's
-            // presentation isn't painting. two likely gates on a headless wayland
-            // compositor with no hardware vsync:
-            //  1. INITIAL-PAINT SUPPRESSION: PresShell suppresses the first content
-            //     paint until nglayout.initialpaint.delay after the first reflow; if
-            //     that timer path is flaky the content never un-suppresses. force 0.
-            //  2. VSYNC-DRIVEN REFRESH DRIVER never ticks (no vsync source) so the
-            //     content refresh driver never composites; layout.frame_rate>0 forces
-            //     a SOFTWARE timer-driven refresh driver (chrome paints because it is
-            //     invalidated directly, but content relies on the driver ticking).
-            // (satoru)
+            // chrome composites but the web content stays blank even when loading is complete.
+            // this sets the initial paint delay to 0 and uses a timer-driven refresh driver.
             "lockPref(\"nglayout.initialpaint.delay\", 0);\n"
             "lockPref(\"nglayout.initialpaint.delay_in_oopif\", 0);\n"
             "lockPref(\"layout.frame_rate\", 60);\n"
-            // (satoru) content presShell PAINTS (paintCount reaches 3, bg computes
-            // to the dark page color) but the committed wl buffer's content region
-            // stays blank white and firefox commits NO other surface - so the paint
-            // produces an EMPTY visible scene. most likely the async-scroll
-            // DISPLAYPORT is empty/uninitialised (no active window/APZ init on this
-            // headless compositor), so WebRender culls all content display items.
-            // disable APZ so the content paints its real viewport rect directly
-            // instead of a (possibly empty) displayport. (satoru)
+            // the content presShell paints but the committed wl buffer stays white because the
+            // async-scroll displayport is empty. this disables APZ so content paints its real rect.
             "lockPref(\"layers.async-pan-zoom.enabled\", false);\n"
             "lockPref(\"apz.allow_zooming\", false);\n"
-            // (satoru) the content PAINTS (paintCount climbs) but its pixels never
-            // reach the committed wl buffer and firefox emits no extra surface, so
-            // the rendered content frame is not PRESENTED. WebRender partial-present
-            // + retained display lists only re-render/blit CHANGED regions; if the
-            // content's damage rect isn't applied on this compositor, the content
-            // (which appears AFTER the initial blank frame) is never re-presented.
-            // force full-frame rebuild + present so every frame carries the content.
+            // the content paints but its pixels never reach the committed wl buffer because
+            // partial present only re-renders changed regions. this forces a full-frame present.
             "lockPref(\"gfx.webrender.max-partial-present-rects\", 0);\n"
             "lockPref(\"gfx.partialpresent.force\", 0);\n"
             "lockPref(\"layout.display-list.retain\", false);\n"
-            // (satoru) focusmanager.testmode stays TRUE: flipping it to false was
-            // tried 2026-07-12 (suspect for clicks never focusing the url bar)
-            // and firefox then crashed DETERMINISTICALLY during startup - null+0x10
-            // write at libxul offset ~0xA83532E, same rsp both boots, before the
-            // window ever mapped. real native-focus processing hits a null
-            // somewhere on this compositor; keep testmode until that is
-            // symbolized + fixed.
+            // this keeps focusmanager.testmode true, because turning it off crashed firefox during startup.
             "lockPref(\"focusmanager.testmode\", true);\n"
-            // (satoru) TEMP: disable HTTP cache so the mirror page is refetched each
-            // boot (the golden profile cached the old page; needed to test whether a
-            // TRIVIAL page renders vs the real one -> content-specific SWGL failure).
+            // turn off the HTTP disk cache, so pages are fetched again on each boot.
             "lockPref(\"browser.cache.disk.enable\", false);\n"
             "lockPref(\"browser.cache.memory.enable\", false);\n"
             "lockPref(\"network.http.use-cache\", false);\n"
-            // (satoru) the kill -9 boots make firefox think it CRASHED, so it
-            // session-restores the golden profile's saved /kurono/ tab, overriding
-            // the homepage. disable crash restore so the fresh homepage loads.
+            // turn off session restore after a crash. Boots that end with kill -9 make firefox think
+            // it crashed, and it would restore the saved /kurono/ tab over the homepage. Disabling crash
+            // restore lets the fresh homepage load.
             "lockPref(\"browser.sessionstore.resume_from_crash\", false);\n"
             "lockPref(\"browser.sessionstore.max_resumed_crashes\", 0);\n"
-            // (satoru) [KDOC] showed the tab committed the mirror URL + received the
-            // full response, but readyState stays 'loading' with no <body> - the
-            // HTML parser parses 0 bytes. the html5 parser runs on a BACKGROUND
-            // parser thread and posts tree-ops to the main thread; that cross-thread
-            // hop is the fragile path on kurono. force the parser onto the main
-            // thread (which runs - the KDOC timer fires) so the received bytes
-            // tokenize + build the DOM without the parser-thread dispatch. (satoru)
+            // the tab gets the full response but readyState stays loading with no body, because
+            // the html5 parser parses zero bytes on its background thread. this forces the main thread.
             "lockPref(\"html5.offmainthread\", false);\n"
-            // single-threaded servo styling. with >1 thread, global_style_data.rs builds
-            // a rayon STYLE_THREAD_POOL whose ThreadPoolBuilder::build() prime-barrier
-            // (use_current_thread + parking_lot/futex) DEADLOCKS during nsLayoutStatics::
-            // Initialize on kurono - the workers spawn as nsThreads (the KX5: markers) but
-            // the barrier never completes, wedging the chrome main thread inside
-            // nsComponentManagerImpl::Init (KX2:I, CompMgrInit). layout.css.stylo-threads<=1
-            // makes stylo skip the pool entirely (None) and style on the main thread - 
-            // slower but correct, and it lets startup get past CompMgrInit. (satoru)
+            // with more than one styling thread the rayon style pool deadlocked during layout
+            // startup. this limits styling to one thread.
             "lockPref(\"layout.css.stylo-threads\", 1);\n"
-            // kill every helper CHILD PROCESS so the parent does everything itself
-            // and never blocks on a child-ipc handshake (the e10s launch deadlock
-            // that stops the window from mapping). (satoru)
+            // this kills every helper child so the parent never blocks on child ipc, and draws
+            // its own window buttons because gtk's never appear.
+            "defaultPref(\"browser.tabs.inTitlebar\", 0);\n"
             "lockPref(\"media.rdd-process.enabled\", false);\n"
             "lockPref(\"network.process.enabled\", false);\n"
             "lockPref(\"media.utility-process.enabled\", false);\n"
-            // and the last one still launched: opaque-response-blocking's JS
-            // validator starts a "utility" JSOracle child on the first page load
-            // (KX2:AsyncLaunch type=utility, ~5 s in, every boot). it exits at
-            // once here, but the fork() behind it turns every writable parent
-            // page copy-on-write while ~100 threads run. no fork, no window for
-            // lost stores. rev 2e36c464 StaticPrefList.yaml:2025. (satoru)
+            // with rdd and utility off, PDMFactory::CreateContentPDMs only starts the
+            // in-process decoders (ffvpx, ffmpeg, agnostic) when this is true, and on
+            // linux it defaults false: a build with the sandbox compiled in then has
+            // no decoder at all and canPlayType says "" to everything.
+            "lockPref(\"media.allow-audio-non-utility\", true);\n"
+            // this keeps cubeb in the content process because the audioipc stream to the parent
+            // never started. kurono.ffaudioipc=1 puts audioipc back.
+            "lockPref(\"media.cubeb.sandbox\", false);\n"
+            // kurono exposes audio only through its pulse server (no ALSA
+            // /dev/snd), so make the Rust pulse client the backend.
+            "lockPref(\"media.cubeb.backend\", \"pulse-rust\");\n"
+            // opaque-response-blocking's JS validator starts a utility child on first load, and
+            // its fork makes parent pages copy-on-write while threads run. this turns it off.
             "lockPref(\"browser.opaqueResponseBlocking.javascriptValidator\", false);\n"
-            // the FORK SERVER is itself a child process launched early via
-            // GeckoChildProcessHost; kurono can't fork+exec a fresh subprocess, so
-            // LaunchAndWaitForProcessHandle() blocks the main thread forever (the
-            // [stk] stall: main thread futex-waits in WaitForProcessHandle, no child
-            // ever reports a handle). disabling it stops the only remaining startup
-            // child launch so the parent does everything in-process. (satoru)
+            // the fork server is another child process launch, and this system cannot start a new
+            // program that way. launch blocks the main thread forever, so the pref disables it.
             "lockPref(\"dom.ipc.forkserver.enable\", false);\n"
             "lockPref(\"dom.ipc.processCount\", 1);\n"
             "lockPref(\"dom.ipc.processPrelaunch.enabled\", false);\n"
@@ -3511,37 +4116,30 @@ int cmd_firefox(KuronoShell* sh, int argc, const char** argv, char* out, int mx)
             // kurono's in-kernel d-bus has no org.freedesktop.portal.* service; firefox's
             // nsLookAndFeel sync ReadAll to portal.Settings (theme) never returns -> chrome
             // stalls after nsWindow::Create, before Show. skip the portal so firefox uses its
-            // built-in defaults instead of a sync d-bus roundtrip that hangs. (satoru)
+            // built-in defaults instead of a sync d-bus roundtrip that hangs.
             "lockPref(\"widget.use-xdg-desktop-portal.settings\", 0);\n"
             "lockPref(\"widget.use-xdg-desktop-portal.file-picker\", 0);\n"
             "lockPref(\"widget.use-xdg-desktop-portal.mime-handler\", 0);\n"
             "lockPref(\"widget.use-xdg-desktop-portal.location\", 0);\n"
             "lockPref(\"widget.use-xdg-desktop-portal.open-uri\", 0);\n"
-            // kurono's compositor blits wl_shm only; force dmabuf/vaapi off so the gfx path
-            // stays pure-shm software and never waits on a gbm dmabuf buffer alloc that the
-            // stub gbm device can't complete (140.12 does a dmabuf init the old build didn't). (satoru)
+            // Kurono's compositor blits wl_shm only, so force dmabuf and vaapi off and keep the
+            // graphics path in pure-shm software. otherwise firefox waits on a gbm dmabuf buffer
+            // allocation the stub gbm device cannot complete.
             "lockPref(\"widget.dmabuf.force-enabled\", false);\n"
             "lockPref(\"media.ffmpeg.vaapi.enabled\", false);\n"
+            // no pipewire or portal here: cameras are /dev/video*, but screen
+            // capture goes through the pipewire portal (kcastd)
+            "lockPref(\"media.webrtc.camera.allow-pipewire\", false);\n"
+            "lockPref(\"media.webrtc.capture.allow-pipewire\", true);\n"
+            // webrtc networking runs in the parent: the socket process is disabled
+            "lockPref(\"media.peerconnection.mtransport_process\", false);\n"
             "lockPref(\"media.hardware-video-decoding.enabled\", false);\n"
             // route chrome-context console + dump() to stderr -> serial so a js-level startup
             // stall is visible: the main thread spins in js/gc after nsWindow::Create with no
-            // c++ module log to show why. (satoru)
+            // c++ module log to show why.
             "lockPref(\"browser.dom.window.dump.enabled\", true);\n"
             "lockPref(\"devtools.console.stdout.chrome\", true);\n"
-            // RE-ENABLED baseline jit + native_regexp (satoru): the old build forced
-            // the pure bytecode interpreter because mprotect couldn't make jit code
-            // pages executable (the chrome js spun retrying the failing mprotect(RX)).
-            // now mprotect works correctly (region_owner for worker-thread mprotect,
-            // the smp stale-tlb retry, PROT_EXEC clears PTE_NX), so mprotect(RX) on a
-            // jit code buffer actually makes it executable. baseline jit compiles the
-            // chrome js to native code instead of interpreting it, which is the
-            // dominant startup cost - this is what lets the (interpreter-slow) browser
-            // window finish loading in a reasonable time. ion stays OFF (heavier W^X
-            // churn); baseline is enough. (satoru)
-            // real networking over the af_inet bridge: no quic (the udp bridge is
-            // dns-grade, not http/3-grade), no ipv6 (the stack is v4-only), and a
-            // tight connection cap - the kurono stack has 16 socket slots shared
-            // with the kernel's own use. (satoru)
+            // firefox's http/3 is turned off.
             "lockPref(\"network.http.http3.enable\", false);\n"
             "lockPref(\"network.dns.disableIPv6\", true);\n"
             "lockPref(\"network.http.max-connections\", 8);\n"
@@ -3550,42 +4148,19 @@ int cmd_firefox(KuronoShell* sh, int argc, const char** argv, char* out, int mx)
             "lockPref(\"network.captive-portal-service.enabled\", false);\n"
             "lockPref(\"network.dns.disablePrefetch\", true);\n"
             "lockPref(\"network.prefetch-next\", false);\n"
-            // baseline jit DISABLED 2026-07-12 (satoru): opening a new tab spun
-            // up fresh jit compilation that null-derefs (ring-3 #PF cr2=0 err=7,
-            // rip in the 0x1800_xxx jit-code reservation - a jit codegen bug on
-            // kurono, same class as the reverted ion crash). that faulted a
-            // firefox thread on an ap and (before the ap-fault containment) took
-            // the whole os down on new-tab. interpreter-only is slower but does
-            // not emit the broken native code, so new tabs no longer crash. flip
-            // back to true once the jit W^X/codegen path is fixed. (satoru)
+            // disables the baseline jit. new tabs compile fresh jit code that faults in the jit
+            // reservation, so interpreter-only is slower but does not crash.
             "lockPref(\"javascript.options.baselinejit\", false);\n"
-            // ion tested 2026-07-06 and REVERTED (satoru): with ion=true the run
-            // reached the window then died on a ring-3 #PF - a null WRITE (cr2=0
-            // err=7) with rip inside the jit-code reservation (0x1800_xxxxxxxx),
-            // i.e. ion-generated code itself misbehaving on kurono. mprotect
-            // already broadcasts tlb flushes, so it isn't the known stale-tlb
-            // class; diagnosing ion codegen is out of scope for now. baseline
-            // remains the workhorse.
+            // revert ion. with it on, the browser reached the window then faulted on a null write
+            // from jit code itself. the tlb flush was already correct, so this is code generation.
             "lockPref(\"javascript.options.ion\", false);\n"
-            // native_regexp DISABLED 2026-07-12 (satoru): with baseline+ion off,
-            // the regexp JIT was the LAST path still emitting native code into
-            // the 0x1800_xxx reservation - and it faulted the same way (ring-3
-            // #PF cr2=0, the panic-after-a-while + the crash when typing a
-            // search, since a search query compiles regexes). force the
-            // bytecode-interpreted regexp engine so NO jit codegen runs at all
-            // -> the 0x1800_xxx null-deref can never happen. slower regex, but
-            // the browser stops crashing. flip back once jit codegen is fixed. (satoru)
+            // disable the native regexp jit too. with the other compilers off it was the last
+            // path emitting native code, and searches faulted the same way. force the bytecode
+            // regexp engine.
             "lockPref(\"javascript.options.native_regexp\", false);\n"
-            // BASELINE INTERPRETER disabled 2026-07-12 (satoru): the panic that
-            // survived ion+baseline+native_regexp=off, at the SAME fixed rip
-            // 0x1800072F7F6D (cr2=0 null WRITE) on EVERY reload/search/new-tab,
-            // is not content-compiled code - it is the baseline INTERPRETER, a
-            // jit-generated interpreter loop firefox emits into the 0x1800_xxx
-            // reservation even with all jit COMPILERS off. it is the last thing
-            // writing native code, and its generated code null-derefs on kurono
-            // (a jit W^X/codegen bug). blinterp=false forces the pure c++
-            // bytecode interpreter - ZERO jit codegen - so 0x1800_xxx is never
-            // written or executed. slower js, but reload/search stop crashing. (satoru)
+            // disable the baseline interpreter. even with all jit compilers off, its generated
+            // interpreter loop was still written into the jit reservation and faulted at the same
+            // address. this forces the pure bytecode interpreter.
             "lockPref(\"javascript.options.blinterp\", false);\n"
             "lockPref(\"javascript.options.asmjs\", false);\n"
             "lockPref(\"javascript.options.wasm\", false);\n"
@@ -3595,98 +4170,36 @@ int cmd_firefox(KuronoShell* sh, int argc, const char** argv, char* out, int mx)
             // ONLY nx-set DATA protects (0 exec) on a 2MB stride = jemalloc/gc empty-chunk
             // decommit+recommit thrash on kurono. keep empty chunks committed + drop the
             // compacting gc so it stops mprotect-churning; mem.log dumps each gc to stderr
-            // (-> serial) to confirm whether it's thrashing and why. (satoru)
+            // (-> serial) to confirm whether it's thrashing and why.
             "lockPref(\"javascript.options.mem.gc_compacting\", false);\n"
             "lockPref(\"javascript.options.mem.gc_max_empty_chunk_count\", 10000);\n"
             "lockPref(\"javascript.options.mem.gc_min_empty_chunk_count\", 10000);\n"
-            // (satoru) BOOT-SPEED phase 1: mem.log=true routed every GC to stderr
-            // -> serial. with non-generational GC (below) forcing frequent startup
-            // GCs, that is a per-GC ring-0 serial write starving the cooperative
-            // scheduler (same mechanism as the mozlog flood above). the phase-0
-            // [ffcount] measurement proved the boot cost is interpreter+GC compute,
-            // not W^X, so cutting this self-inflicted serial load is a direct win.
-            // was true (a diagnostic); off for normal boots. (satoru)
+            // turn off gc logging. it sent every gc to serial, and with frequent startup
+            // collections that starved the scheduler. the boot cost was gc work, not memory protection.
             "lockPref(\"javascript.options.mem.log\", false);\n"
-            // RE-ENABLED generational + incremental GC (satoru): these were forced
-            // OFF for the old single-core cooperative scheduler to dodge nursery
-            // minor-GC mprotect churn. but non-generational forces EVERY allocation
-            // to be a TENURED chunk alloc, so chrome-JS startup stalled the main
-            // thread in GCRuntime::getOrAllocChunk(StallAndRetry) waiting on the GC
-            // background-alloc thread (the browser-window-open crawl). now that smp
-            // gives the GC helper threads real cores AND mprotect works correctly
-            // (region_owner + stale-tlb fixes), the nursery keeps short-lived
-            // startup objects OUT of tenured chunks (far fewer getOrAllocChunk
-            // stalls) and incremental GC spreads the work - startup progresses to
-            // the window instead of crawling. (satoru)
-            // non-generational + non-incremental (satoru): generational GC made the
-            // chrome main STALL in GCRuntime::getOrAllocChunk waiting on the
-            // background nursery-chunk alloc thread (stuck across dumps). the
-            // non-generational path allocates tenured chunks inline and progressed
-            // PAST this to window creation. keep it off + e10s off so startup
-            // advances to the window. (satoru)
+            // disable generational and incremental gc. generational made every allocation a
+            // tenured chunk, and startup stalled waiting on the background allocator thread. the
+            // non-generational path progressed to the window, so keep them off.
             "lockPref(\"javascript.options.mem.gc_incremental\", false);\n"
             "lockPref(\"javascript.options.mem.gc_generational\", false);\n"
-            // enable gecko module logging via PREFS - the env/cmdline MOZ_LOG paths
-            // produced nothing in this build, but prefs are confirmed-honored here
-            // (dom.ipc.processCount=1 took effect -> exactly 1 content proc). a
-            // logging.<module> pref calls LogModule::Get(module)->SetLevel; output
-            // goes to stderr -> serial. this is the diagnostic for the content
-            // launch handshake. (satoru)
-            // (satoru) DISABLED these verbose MOZ_LOG modules: gdb on the 140.11
-            // build (matching symbols) showed the main thread Ready-but-crawling, its
-            // whole stack in LogModuleManager::Print -> SprintfAppend during
-            // CompMgrInit -> firefox throttled to a near-halt formatting+writing log
-            // lines on the cooperative scheduler (even to /dev/null, the per-line
-            // overhead starves everything). the KX:/KX2: printf_stderr markers baked
-            // into libxul give the launch+connection trace without that overhead.
-            // re-enable a SINGLE module briefly if a specific MOZ_LOG trace is needed.
-            // "lockPref(\"logging.ForkService\", 5);\n"
-            // "lockPref(\"logging.NodeController\", 5);\n"
-            // "lockPref(\"logging.ipc\", 5);\n"
-            // "lockPref(\"logging.MessageChannel\", 5);\n"
-            // "lockPref(\"logging.DataPipe\", 5);\n"
-            // "lockPref(\"logging.SharedMemory\", 5);\n"
-            // (satoru) discard the debug-log flood to /dev/null. the baked debug
-            // logging writev's every line -> /tmp/mozlog -> the kernel [mozw] serial
-            // dump (~ms per line at 115200 baud); that writev is a ring-0 syscall and
-            // the timer preempt only fires on ring-3, so it starves the in-process
-            // software-webrender compositor. firefox thus opens its window + reaches
-            // browser-delayed-startup-finished but the compositor never gets cpu to
-            // paint/commit. /dev/null makes the writes ~free so the compositor runs
-            // and the window actually paints. (satoru)
+            // enable gecko logging through prefs, and disable the verbose debug modules. they
+            // formatted each line to the slow serial console and throttled startup, even to
+            // /dev/null. the built-in markers give the launch trace.
             "lockPref(\"logging.config.LOG_FILE\", \"/dev/null\");\n"
             "lockPref(\"logging.config.sync\", true);\n"
-            // (satoru) force the gfx font/cmap log modules to Disabled (level 0).
-            // MOZ_LOG env is a no-op in this build (see above) so these default ON,
-            // and gfxSparseBitSet::Dump (reached only when cmapdata logging is
-            // enabled) has a snprintf size-underflow: index += snprintf(&out[index],
-            // BUFSIZE-index, ...) in a loop, and a long fontconfig name ("DejaVu
-            // Sans:familylang=...") drives index past the 256-byte stack buffer ->
-            // BUFSIZE-index wraps to a huge size_t -> subsequent snprintf writes
-            // SMASH the caller's frame + stack canary. that is the DETERMINISTIC
-            // nsCaret::GetPaintGeometry stack-canary #gp that blocks page paint.
-            // disabling the module gates the Dump off entirely. (satoru)
+            // disable the font and cmap logging modules. one of them has a buffer size underflow
+            // when dumped, and a long font name overwrites the stack and kills the paint thread.
             "lockPref(\"logging.cmapdata\", 0);\n"
             "lockPref(\"logging.fontlist\", 0);\n"
             "lockPref(\"logging.fontinit\", 0);\n"
             "lockPref(\"logging.textrun\", 0);\n"
             "lockPref(\"logging.textrunui\", 0);\n"
             "lockPref(\"logging.textperf\", 0);\n"
-            // (satoru) and cubeb's: modules default ON in this build, so
-            // CubebUtils::InitLibrary started cubeb's async logger thread. an
-            // exit() before media shutdown (the "Close Firefox" profile dialog,
-            // a remote-instance handoff) then destroyed the still-joinable
-            // std::thread in ~cubeb_async_logger -> std::terminate -> abort
-            // ("terminate called without an active exception", the laptop's
-            // reopen death at firefox!mozalloc_abort). rev 2e36c464
-            // dom/media/CubebUtils.cpp:744, media/libcubeb/src/cubeb_log.cpp:142.
+            // disable cubeb logging. with it on, cubeb starts a logger thread that is destroyed
+            // while still joinable when firefox exits before media shutdown, which aborts.
             "lockPref(\"logging.cubeb\", 0);\n"
-            // kurono has no working outbound network for firefox; the remote
-            // startup services (RemoteSettings sync, region lookup, Normandy,
-            // safebrowsing, telemetry, captive-portal, connectivity) then retry
-            // in tight loops and SATURATE all cores, starving the compositor so
-            // the browser window never gets cpu to paint. hard-disable them so
-            // startup settles and the first frame renders. (satoru)
+            // network.online is true so offline pages still work; remote startup services are
+            // disabled elsewhere because they retry in tight loops and starve the compositor.
             "lockPref(\"network.online\", true);\n"
             "lockPref(\"browser.region.update.enabled\", false);\n"
             "lockPref(\"browser.region.network.url\", \"\");\n"
@@ -3713,25 +4226,22 @@ int cmd_firefox(KuronoShell* sh, int argc, const char** argv, char* out, int mx)
             "lockPref(\"network.trr.mode\", 5);\n"
             "lockPref(\"dom.push.enabled\", false);\n"
             "lockPref(\"browser.contentblocking.report.hide_vpn_banner\", true);\n"
-            // skip session restore + about:welcome. do NOT re-lock
-            // browser.startup.homepage/.page here: a later lockPref silently wins,
-            // and a second "about:blank"/page=0 pair here was overriding the mirror
-            // homepage + page=1 set earlier in this same cfg, so firefox opened a
-            // blank tab and never navigated. (satoru)
+            // skip session restore and about:welcome. do not re-lock browser.startup.homepage or
+            // .page here: a later lockPref silently wins, and a second about:blank/page=0 pair would
+            // override the homepage and page=1 set earlier in this cfg.
             "lockPref(\"browser.aboutwelcome.enabled\", false);\n"
             "lockPref(\"browser.sessionstore.resume_from_crash\", false);\n"
             "lockPref(\"browser.shell.checkDefaultBrowser\", false);\n"
+            // Firefox's own Ctrl+Q warning asks "Close window and quit Firefox?" and waits,
+            // looking like a hung quit. Ctrl+Q quits directly in Kurono.
+            "lockPref(\"browser.warnOnQuitShortcut\", false);\n"
             "lockPref(\"browser.dom.window.dump.enabled\", true);\n";
         {
-            static char cfgbuf[24576];   // the cfg literal is ~10-16kb; headroom for the jit overrides (satoru)
+            static char cfgbuf[24576];   // the cfg literal is ~10-16kb; headroom for the jit overrides
             int o = 0;
             for (const char* s = cfg; *s && o < (int)sizeof(cfgbuf) - 1; ) cfgbuf[o++] = *s++;
-            // jit re-enable experiment (kurono.ffjit=N): the historical jit
-            // crashes (fixed-rip null-faults in the 0x1800_xxx reservation)
-            // predate the madvise align-down fix + the tlb-quarantine proof-only
-            // release - both real corruptors that zeroed/sprayed live jit pages.
-            // a later lockPref wins, so append overrides instead of editing the
-            // literal. level 1 = blinterp, 2 = +baseline+native_regexp. (satoru)
+            // a boot switch to choose jit levels. kurono.ffjit=1 enables the interpreter, and 2 also
+            // enables baseline and native regexp.
             int jl = KuronoShell::GetFirefoxJit();
             if (jl >= 1) {
                 const char* j1 = "lockPref(\"javascript.options.blinterp\", true);\n";
@@ -3743,14 +4253,121 @@ int cmd_firefox(KuronoShell* sh, int argc, const char** argv, char* out, int mx)
                     "lockPref(\"javascript.options.native_regexp\", true);\n";
                 for (const char* s = j2; *s && o < (int)sizeof(cfgbuf) - 1; s++) cfgbuf[o++] = *s;
             }
-            // bare metal: the mirror homepage above (http://10.0.2.2/kurono/) only exists
-            // behind qemu's user net. on the laptop its syn went to the real router and
-            // was never answered (retransmits 1/2/4 s in klog240_1112b), so the window
-            // sat on a page that never loads. a later lockPref wins: point the homepage
-            // at firefox's own start page when not under a hypervisor. (satoru)
-            if (!CPUDetect::IsHypervisor()) {
-                const char* hm = "lockPref(\"browser.startup.homepage\", \"about:home\");\n";
-                for (const char* s = hm; *s && o < (int)sizeof(cfgbuf) - 1; s++) cfgbuf[o++] = *s;
+            if (jl >= 3) {   // level 3: + ion; level 4: + wasm and asm.js
+                const char* j3 = "lockPref(\"javascript.options.ion\", true);\n";
+                for (const char* s = j3; *s && o < (int)sizeof(cfgbuf) - 1; s++) cfgbuf[o++] = *s;
+            }
+            if (jl >= 4) {
+                const char* j4 =
+                    "lockPref(\"javascript.options.asmjs\", true);\n"
+                    "lockPref(\"javascript.options.wasm\", true);\n"
+                    "lockPref(\"javascript.options.wasm_baselinejit\", true);\n"
+                    "lockPref(\"javascript.options.wasm_optimizingjit\", true);\n";
+                for (const char* s = j4; *s && o < (int)sizeof(cfgbuf) - 1; s++) cfgbuf[o++] = *s;
+            }
+            if (g_ff_httplog[0]) {
+                // request trace: chrome js in the cfg watches the parent's http observer
+                // topics and dumps one stderr line per stage for every url containing
+                // the boot value: open, headers out, connect, response (status, length)
+                // and stop (ms since open). says where a request stalls without
+                // MOZ_LOG, which goes to /dev/null here.
+                const char* h1 =
+                    "try{var KHF=\"";
+                const char* h2 =
+                    "\";var KOS=Components.classes[\"@mozilla.org/observer-service;1\"].getService(Components.interfaces.nsIObserverService);"
+                    "var KT0=new WeakMap();"
+                    "var kob={observe:function(s,t,d){try{var c=s.QueryInterface(Components.interfaces.nsIChannel);var u=c.URI.spec;"
+                    "if(u.indexOf(KHF)<0)return;var x=\"\";var n=Date.now();if(t==\"http-on-opening-request\")KT0.set(s,n);"
+                    "try{var h=s.QueryInterface(Components.interfaces.nsIHttpChannel);if(t==\"http-on-examine-response\"||t==\"http-on-stop-request\")x=\" st=\"+h.responseStatus+\" len=\"+c.contentLength;}catch(e){}"
+                    "if(KT0.has(s))x+=\" ms=\"+(n-KT0.get(s));"
+                    "dump(\"[khttp] \"+t.replace(\"http-on-\",\"\")+\" \"+u.substring(0,140)+x+\"\\n\");}catch(e){}}};"
+                    "[\"http-on-opening-request\",\"http-on-before-connect\",\"http-on-examine-response\",\"http-on-stop-request\",\"http-on-failed-opening-request\"].forEach(function(t){KOS.addObserver(kob,t,false);});"
+                    "}catch(e){dump(\"[khttp] err \"+e+\"\\n\");}\n";
+                for (const char* s = h1; *s && o < (int)sizeof(cfgbuf) - 1; s++) cfgbuf[o++] = *s;
+                for (const char* s = g_ff_httplog; *s && o < (int)sizeof(cfgbuf) - 1; s++)
+                    if (*s != '"' && *s != '\\') cfgbuf[o++] = *s;
+                for (const char* s = h2; *s && o < (int)sizeof(cfgbuf) - 1; s++) cfgbuf[o++] = *s;
+            }
+            {   // a later lockPref wins
+                auto add = [&](int bit, const char* s) {
+                    if (g_ff_brake & bit) return;
+                    for (; *s && o < (int)sizeof(cfgbuf) - 1; s++) cfgbuf[o++] = *s;
+                };
+                // /tmp is not saved, so the cache does not make KURONO.KFS saves heavy
+                add(1, "lockPref(\"browser.cache.memory.enable\", true);\n"
+                       "lockPref(\"network.http.use-cache\", true);\n"
+                       "lockPref(\"browser.cache.disk.enable\", true);\n"
+                       "lockPref(\"browser.cache.disk.parent_directory\", \"/tmp/ff-cache\");\n"
+                       "lockPref(\"browser.cache.disk.smart_size.enabled\", false);\n"
+                       "lockPref(\"browser.cache.disk.capacity\", 65536);\n");
+                add(2, "lockPref(\"network.http.max-connections\", 900);\n"
+                       "lockPref(\"network.http.max-persistent-connections-per-server\", 6);\n"
+                       "lockPref(\"network.dns.disablePrefetch\", false);\n"
+                       "lockPref(\"network.prefetch-next\", true);\n");
+                add(4, "lockPref(\"javascript.options.mem.gc_generational\", true);\n"
+                       "lockPref(\"javascript.options.mem.gc_incremental\", true);\n"
+                       "lockPref(\"javascript.options.mem.gc_compacting\", true);\n"
+                       "lockPref(\"javascript.options.mem.gc_max_empty_chunk_count\", 30);\n"
+                       "lockPref(\"javascript.options.mem.gc_min_empty_chunk_count\", 1);\n");
+                add(8, "lockPref(\"gfx.webrender.multithreading\", true);\n"
+                       "lockPref(\"gfx.webrender.enable-low-priority-pool\", true);\n");
+                add(16, "lockPref(\"layout.css.stylo-threads\", -1);\n"
+                        "lockPref(\"html5.offmainthread\", true);\n"
+                        "lockPref(\"layout.display-list.retain\", true);\n"
+                        "lockPref(\"layers.async-pan-zoom.enabled\", true);\n"
+                        "lockPref(\"apz.allow_zooming\", true);\n"
+                        "lockPref(\"gfx.webrender.max-partial-present-rects\", 1);\n");
+                if (!(g_ff_brake & 32)) {
+                    int hz = (int)FramePacer::PanelHz(); if (hz < 60) hz = 60;
+                    char num[8]; int n = 0; for (int v = hz; v && n < 7; v /= 10) num[n++] = (char)('0' + v % 10);
+                    char d[8]; for (int i = 0; i < n; i++) d[i] = num[n - 1 - i]; d[n] = 0;
+                    add(32, "lockPref(\"layout.frame_rate\", "); add(32, d);
+                    add(32, ");\nlockPref(\"gfx.display.max-frame-rate\", "); add(32, d); add(32, ");\n");
+                }
+                add(128, "lockPref(\"focusmanager.testmode\", false);\n");
+            }
+            if (g_ff_prefs[0]) {
+                // kurono.ffpref=NAME:VALUE[,NAME:VALUE...]: lockPref experiments from the
+                // boot cmdline. VALUE true/false/an integer goes in bare, anything
+                // else as a string. a later lockPref wins (prefcalls.js).
+                const char* q = g_ff_prefs;
+                while (*q) {
+                    char name[96]; char val[96]; int nn = 0, vn = 0;
+                    while (*q && *q != ':' && *q != ',' && nn < 95) name[nn++] = *q++;
+                    name[nn] = 0;
+                    if (*q == ':') q++;
+                    while (*q && *q != ',' && vn < 95) val[vn++] = *q++;
+                    val[vn] = 0;
+                    if (*q == ',') q++;
+                    if (!nn || !vn) continue;
+                    bool bare = (!__builtin_memcmp(val, "true", 5) || !__builtin_memcmp(val, "false", 6));
+                    if (!bare) { bare = true; for (int i = 0; i < vn; i++) if (!((val[i] >= '0' && val[i] <= '9') || (i == 0 && val[i] == '-'))) bare = false; }
+                    const char* parts[5] = { "lockPref(\"", name, bare ? "\", " : "\", \"", val, bare ? ");\n" : "\");\n" };
+                    for (int k = 0; k < 5; k++)
+                        for (const char* s = parts[k]; *s && o < (int)sizeof(cfgbuf) - 1; s++)
+                            if ((k != 1 && k != 3) || (*s != '"' && *s != '\\')) cfgbuf[o++] = *s;
+                }
+            }
+            if (g_ff_audioipc) {
+                const char* ai = "lockPref(\"media.cubeb.sandbox\", true);\n";
+                for (const char* s = ai; *s && o < (int)sizeof(cfgbuf) - 1; s++) cfgbuf[o++] = *s;
+            }
+            if (!g_ff_inproc_dec) {   // a later lockPref wins (prefcalls.js unlocks first)
+                const char* nd = "lockPref(\"media.allow-audio-non-utility\", false);\n";
+                for (const char* s = nd; *s && o < (int)sizeof(cfgbuf) - 1; s++) cfgbuf[o++] = *s;
+            }
+            {   // files and links opened from kurono arrive here as new tabs (kui_launch.cpp)
+                const char* op =
+                    "try{var KOT=Components.classes[\"@mozilla.org/timer;1\"].createInstance(Components.interfaces.nsITimer);"
+                    "KOT.initWithCallback({notify:async function(){try{var f=\"/tmp/kurono-ff-open\";"
+                    "var w=Services.wm.getMostRecentWindow(\"navigator:browser\");"
+                    "if(!w||!w.gBrowserInit||!w.gBrowserInit.delayedStartupFinished)return;"
+                    "var IOU=w.IOUtils;if(!await IOU.exists(f))return;"   // the autoconfig scope itself has no IOUtils
+                    "var t=await IOU.readUTF8(f);await IOU.remove(f);"
+                    "for(var u of t.split(\"\\n\"))if(u)w.openTrustedLinkIn(u,\"tab\");w.focus();"
+                    "}catch(e){dump(\"[kopen] \"+e+\"\\n\");}}},700,Components.interfaces.nsITimer.TYPE_REPEATING_SLACK);"
+                    "}catch(e){dump(\"[kopen] \"+e+\"\\n\");}\n";
+                for (const char* s = op; *s && o < (int)sizeof(cfgbuf) - 1; s++) cfgbuf[o++] = *s;
             }
             cfgbuf[o] = 0;
             KVFS::WriteFile("/apps/firefox/firefox.cfg", cfgbuf, (uint32_t)o);
@@ -3768,21 +4385,9 @@ int cmd_firefox(KuronoShell* sh, int argc, const char** argv, char* out, int mx)
     Process* proc = Scheduler::CreateUserProcess("firefox", 0, 1);
     if (!proc) { KernelHeap::Free(image); p = sappend(out, p, mx, "firefox: CreateUserProcess failed.\n"); return p; }
 
-    // profile: without an explicit -profile, gecko tries to build a default
-    // profile from ~/.mozilla/firefox/profiles.ini; on kurono that resolution
-    // fails (no lock / no writable default) and firefox paints its "Profile
-    // Missing" error page instead of a browser window. give it a pre-created,
-    // writable profile dir + -profile so it skips the profile manager entirely
-    // and opens a normal window. seed prefs.js so it goes straight to the URL
-    // with no first-run/EULA/what's-new interception. (satoru)
-    // profile via the DEFAULT-profile mechanism (a profiles.ini in the standard
-    // location), NOT -profile: the -profile arg makes gecko realpath() the path
-    // (XRE_GetFileFromPath), and a succeeding realpath on kurono pushes early
-    // startup into a parking_lot deadlock. the default path reads profiles.ini and
-    // selects Profile0 with no realpath. pre-create the app-data + cache dirs (Init
-    // needs both) and the profile dir, seed prefs.js to skip first-run screens, and
-    // write profiles.ini + installs.ini so Profile0 is the auto-selected default.
-    // all owned by the firefox uid. (satoru)
+    // create and seed the profile through the default profile mechanism, not the profile
+    // argument. the argument calls realpath and pushes early startup into a deadlock on
+    // this system. the default path selects Profile0 directly.
     const char* prof_dirs[] = {
         "/home/user/.mozilla",
         "/home/user/.mozilla/firefox",
@@ -3795,7 +4400,7 @@ int cmd_firefox(KuronoShell* sh, int argc, const char** argv, char* out, int mx)
         // / places / storage) enumerate at chrome load. a missing one throws an
         // uncaught "I/O error NotFound" that breaks the awaiting promise chain, so
         // browser.xhtml never finishes and the toplevel paints black. create them all
-        // up front so the chrome init completes. (satoru)
+        // up front so the chrome init completes.
         "/home/user/.mozilla/firefox/kurono.default/thumbnails",
         "/home/user/.mozilla/firefox/kurono.default/sessionstore-backups",
         "/home/user/.mozilla/firefox/kurono.default/bookmarkbackups",
@@ -3816,27 +4421,22 @@ int cmd_firefox(KuronoShell* sh, int argc, const char** argv, char* out, int mx)
         "/home/user/.cache/mozilla/firefox/kurono.default/cache2/entries",
         nullptr
     };
-    for (int i = 0; prof_dirs[i]; i++) { KVFS::Mkdirs(prof_dirs[i]); KVFS::Chown(prof_dirs[i], 1000, 1000); }
+    for (int i = 0; prof_dirs[i]; i++) { KVFS::Mkdirs(ffp(prof_dirs[i])); KVFS::Chown(ffp(prof_dirs[i]), 1000, 1000); }
 
-    // gtk settings: kurono has no xsettings daemon and no dconf, so
-    // gdk_screen_get_resolution() stays at its unset sentinel -1. gecko sizes
-    // every CHROME text run from the gtk ui font as pt * dpi / 72, so the tab
-    // label + urlbar computed to -0.1388px (= 10pt * -1 / 72) and no chrome
-    // text ever painted (content text is css-px sized and was fine). gtk falls
-    // back to this ini when no settings backend exists; gtk-xft-dpi is in
-    // 1024ths (96 dpi * 1024 = 98304) and flows through GtkSettings ->
-    // gdk_screen_set_resolution -> gecko. (satoru)
+    // gtk settings for the browser. with no settings daemon the screen dpi is unset, so
+    // chrome text computed to a negative size and never painted. gtk falls back to this ini.
     {
         const char* gtkini =
             "[Settings]\n"
             "gtk-font-name = Sans 10\n"
             "gtk-xft-dpi = 98304\n"
             "gtk-xft-antialias = 1\n"
-            "gtk-xft-hinting = 1\n";
+            "gtk-xft-hinting = 1\n"
+            "gtk-enable-primary-paste = 1\n";   // middle click pastes the selection
         // every location this bundled gtk could read: user config (HOME=
         // /home/user, no XDG_CONFIG_HOME override) + the sysconfdir candidates
         // (its module paths resolve under /system, and kvfs also carries a
-        // plain /etc). (satoru)
+        // plain /etc).
         const char* gtk_ini_dirs[] = { "/home/user/.config/gtk-3.0",
                                        "/etc/gtk-3.0",
                                        "/system/etc/gtk-3.0", nullptr };
@@ -3851,31 +4451,28 @@ int cmd_firefox(KuronoShell* sh, int argc, const char** argv, char* out, int mx)
             KVFS::WriteFile(pth, gtkini, (uint32_t)__builtin_strlen(gtkini));
         }
         KVFS::Chown("/home/user/.config/gtk-3.0", 1000, 1000);
-        // belt and suspenders: even if this gtk never loads an ini, pin the
-        // chrome font explicitly via userChrome.css - the system-font path
-        // computed a NEGATIVE px size (10pt * dpi -1 / 72 = -0.1388px), which
-        // is why the tab label + urlbar text never painted while content text
-        // (css px sizes) was fine. enabled by the
-        // toolkit.legacyUserProfileCustomizations.stylesheets pref below. (satoru)
-        KVFS::Mkdirs("/home/user/.mozilla/firefox/kurono.default/chrome");
+        // also pin the chrome font through userChrome.css, in case gtk does not load the ini.
+        // the system font path computed a negative pixel size and chrome text never painted.
+        KVFS::Mkdirs(ffp("/home/user/.mozilla/firefox/kurono.default/chrome"));
         const char* uchrome =
             "* {\n"
             "  font-size: 13px !important;\n"
             "  font-family: \"DejaVu Sans\" !important;\n"
             "}\n"
             // kurono's wm titlebar provides the window controls; firefox's own
-            // caption buttons would be a duplicate set. (satoru)
+            // caption buttons would be a duplicate set.
             ".titlebar-buttonbox-container, .titlebar-spacer {\n"
             "  display: none !important;\n"
             "}\n";
-        KVFS::WriteFile("/home/user/.mozilla/firefox/kurono.default/chrome/userChrome.css",
+        KVFS::WriteFile(ffp("/home/user/.mozilla/firefox/kurono.default/chrome/userChrome.css"),
                         uchrome, (uint32_t)__builtin_strlen(uchrome));
-        KVFS::Chown("/home/user/.mozilla/firefox/kurono.default/chrome", 1000, 1000);
+        KVFS::Chown(ffp("/home/user/.mozilla/firefox/kurono.default/chrome"), 1000, 1000);
     }
     {
         const char* prefs =
             "user_pref(\"browser.shell.checkDefaultBrowser\", false);\n"
-            // load the profile's chrome/userChrome.css (the chrome font-size pin). (satoru)
+            "user_pref(\"middlemouse.paste\", true);\n"      // the selection pastes with the middle button
+            // load the profile's chrome/userChrome.css (the chrome font-size pin).
             "user_pref(\"toolkit.legacyUserProfileCustomizations.stylesheets\", true);\n"
             "user_pref(\"browser.startup.homepage_override.mstone\", \"ignore\");\n"
             "user_pref(\"startup.homepage_welcome_url\", \"\");\n"
@@ -3889,7 +4486,7 @@ int cmd_firefox(KuronoShell* sh, int argc, const char** argv, char* out, int mx)
             // stall the chrome paint: a11y needs a dbus proxy (org.a11y.Bus, absent),
             // login-manager pulls in crypto-SDR/NSS softoken (ServiceManager::GetService
             // failure), places/thumbnails maintenance hammers IOUtils. disabling them
-            // lets browser.xhtml finish loading and paint. (satoru)
+            // lets browser.xhtml finish loading and paint.
             "user_pref(\"accessibility.force_disabled\", 1);\n"
             "user_pref(\"signon.rememberSignons\", false);\n"
             "user_pref(\"signon.autofillForms\", false);\n"
@@ -3897,10 +4494,9 @@ int cmd_firefox(KuronoShell* sh, int argc, const char** argv, char* out, int mx)
             "user_pref(\"browser.newtabpage.enabled\", false);\n"
             "user_pref(\"browser.newtabpage.activity-stream.feeds.telemetry\", false);\n"
             "user_pref(\"browser.newtabpage.activity-stream.telemetry\", false);\n"
-            // page=1 => open the homepage (the kurono mirror) on startup so firefox
-            // NAVIGATES instead of sitting on about:blank; this was 0, which could
-            // win over the autoconfig lockPref. also kill session-restore + the
-            // crash-resume path so neither hijacks the first window. (satoru)
+            // page=1 opens the homepage on startup so firefox navigates instead of sitting on
+            // about:blank. session restore and the crash-resume path are off so neither hijacks the
+            // first window.
             "user_pref(\"browser.startup.page\", 1);\n"
             "user_pref(\"browser.sessionstore.resume_from_crash\", false);\n"
             "user_pref(\"browser.sessionstore.max_resumed_crashes\", 0);\n"
@@ -3908,11 +4504,11 @@ int cmd_firefox(KuronoShell* sh, int argc, const char** argv, char* out, int mx)
             "user_pref(\"toolkit.telemetry.enabled\", false);\n"
             "user_pref(\"toolkit.telemetry.unified\", false);\n"
             "user_pref(\"datareporting.healthreport.uploadEnabled\", false);\n"
-            "user_pref(\"places.database.lastMaintenance\", 2000000000);\n";  // int32-safe (satoru)
-        KVFS::WriteFile("/home/user/.mozilla/firefox/kurono.default/prefs.js",
+            "user_pref(\"places.database.lastMaintenance\", 2000000000);\n";  // int32-safe
+        KVFS::WriteFile(ffp("/home/user/.mozilla/firefox/kurono.default/prefs.js"),
                         prefs, (uint32_t)__builtin_strlen(prefs));
-        KVFS::Chown("/home/user/.mozilla/firefox/kurono.default/prefs.js", 1000, 1000);
-        // profiles.ini: Profile0 is the relative, default profile. (satoru)
+        KVFS::Chown(ffp("/home/user/.mozilla/firefox/kurono.default/prefs.js"), 1000, 1000);
+        // profiles.ini: Profile0 is the relative, default profile.
         const char* pini =
             "[Install4F96D1932A9F858E]\n"
             "Default=kurono.default\n"
@@ -3928,76 +4524,55 @@ int cmd_firefox(KuronoShell* sh, int argc, const char** argv, char* out, int mx)
             "StartWithLastProfile=1\n"
             "Version=2\n";
         KVFS::WriteFile("/home/user/.mozilla/firefox/profiles.ini",
-                        pini, (uint32_t)__builtin_strlen(pini));
+                        ffp(pini), (uint32_t)__builtin_strlen(ffp(pini)));
         KVFS::Chown("/home/user/.mozilla/firefox/profiles.ini", 1000, 1000);
         // installs.ini: pin the install's default profile so gecko does not try to
-        // create a fresh dedicated one. (satoru)
+        // create a fresh dedicated one.
         const char* iini =
             "[4F96D1932A9F858E]\n"
             "Default=kurono.default\n"
             "Locked=1\n";
         KVFS::WriteFile("/home/user/.mozilla/firefox/installs.ini",
-                        iini, (uint32_t)__builtin_strlen(iini));
+                        ffp(iini), (uint32_t)__builtin_strlen(ffp(iini)));
         KVFS::Chown("/home/user/.mozilla/firefox/installs.ini", 1000, 1000);
     }
-    // default to the kurono page when launched with no url, so firefox opens a real
-    // (blank) browser window that proves the full chrome + content paint path. (satoru)
-    // 10.0.2.2 is the qemu host; on bare metal open firefox's own start page. (satoru)
-    const char* real_url = url ? url : (CPUDetect::IsHypervisor() ? "http://10.0.2.2/kurono/" : "about:home");
+    // no url given: open firefox's own start page, in a vm or on bare metal.
+    const char* real_url = url ? url : "about:home";
 
     const char* av[] = { "/apps/firefox/firefox", "-no-remote",
                          real_url, nullptr };
     const char* envp[] = {
         "HOME=/home/user", "USER=user",
         // /apps/firefox first: gecko's dependent libs (libxul.so etc.) live next
-        // to the binary at the gre dir, system lib closure under lib/. (satoru)
+        // to the binary at the gre dir, system lib closure under lib/.
         "LD_LIBRARY_PATH=/apps/firefox:/apps/firefox/lib:/system/lib:/system/lib/kurono:/apps/lib",
         "XDG_RUNTIME_DIR=/system/run/user/1000",
         // gio finds the mime database written above under <dir>/mime.
         "XDG_DATA_DIRS=/apps/firefox/share",
         "WAYLAND_DISPLAY=wayland-0",
+        // wayland session (webrtc screen capture through the portal)
+        "XDG_SESSION_TYPE=wayland",
         // xkbcommon data root: we unpacked the xkeyboard-config tree here above,
-        // so gdk builds its default keymap instead of aborting at seat init. (satoru)
+        // so gdk builds its default keymap instead of aborting at seat init.
         "XKB_CONFIG_ROOT=/apps/firefox/xkb",
         // point gecko at kurono's in-kernel d-bus (dbus_server binds this path)
         // so it connects directly instead of fork+exec'ing dbus-launch, which
-        // isn't installed and otherwise stalls startup. (satoru)
+        // isn't installed and otherwise stalls startup.
         "DBUS_SESSION_BUS_ADDRESS=unix:path=/system/run/user/1000/bus",
         "MOZ_ENABLE_WAYLAND=1", "GDK_BACKEND=wayland",
         "LIBGL_ALWAYS_SOFTWARE=1", "DISPLAY=:0",
         "FONTCONFIG_PATH=/system/fonts",
-        // (satoru) force ALL gecko MOZ_LOG modules OFF. gdb on the 140.11 build (with
-        // matching symbols) showed the main thread Ready-but-crawling, its entire
-        // stack in LogModuleManager::Print -> SprintfAppend during CompMgrInit: many
-        // default modules (LookAndFeel/ObserverService/nsThread/nsZipArchive...) were
-        // logging at Debug and the per-line format+write to the 115200-baud serial on
-        // the cooperative scheduler throttled firefox to a near-halt (looked like a
-        // CompMgrInit hang). all:0 generates zero log lines -> no throttle. the KX:/
-        // KX2: printf_stderr markers are NOT MOZ_LOG-gated so they still print. also
-        // dropped FC_DEBUG=1408 (stale fontconfig spew, fonts long since fixed). (satoru)
+        // force all gecko log modules off. default modules logged at debug level on the
+        // cooperative scheduler, throttling startup near a halt. the phase markers are not
+        // log-gated and still print.
         "MOZ_LOG=all:0",
-        // redirect MOZ_LOG output to /dev/null via the ENV (read at logging init,
-        // BEFORE the firefox.cfg logging.config.LOG_FILE pref which applies too late
-        // - the CompMgrInit flood happens pre-profile). default MOZ_LOG output is
-        // stderr->serial, and each line is an ~8.7ms ring-0 UART busy-wait at 115200
-        // baud (timer preempt only fires on ring-3, so the busy-wait monopolizes the
-        // cpu); the component-registration log flood thus throttled firefox to a
-        // near-halt at CompMgrInit. /dev/null writes are ~free so it progresses. the
-        // KX:/KX2: printf_stderr markers still reach the serial (few, not MOZ_LOG). (satoru)
+        // send log output to /dev/null through the environment, because the environment is
+        // read before the pref that applies too late. serial output costs milliseconds per
+        // line and stalls startup.
         "MOZ_LOG_FILE=/dev/null",
-        // gecko was built --with-system-icu against alpine's STUB libicudata.so
-        // (9KB, no tables); the real unicode data is a separate icudt78l.dat that we
-        // bundled into the package at /apps/firefox/. point ICU at that dir so
-        // u_init() finds it -- without it u_init fails and JS_InitWithFailureDiagnostic
-        // returns "ICU4CLibrary::Initialize() failed", MOZ_CRASH'ing the chrome main
-        // thread inside InitializeJS during NS_InitXPCOM. (satoru)
+        // point icu at the bundled data; the system library has no tables and startup aborts.
         "ICU_DATA=/apps/firefox",
-        // GDK loads a cursor theme NAMED "default" at display init; with no theme
-        // present `wl_cursor_theme_load` fails, GDK leaves display->cursor_theme_name
-        // NULL and later G_ASSERTs (gdkdisplay-wayland.c
-        // _gdk_wayland_display_get_scaled_cursor_theme) -> abort -> SIGSEGV. we
-        // bundle Adwaita's cursors as theme "default" under /apps/firefox/icons/;
-        // point libXcursor/libwayland-cursor at it. (satoru)
+        // point the cursor library at the bundled theme, or gdk fails an assertion at display init.
         "XCURSOR_PATH=/apps/firefox/icons",
         "XCURSOR_THEME=default",
         "XCURSOR_SIZE=24",
@@ -4006,47 +4581,66 @@ int cmd_firefox(KuronoShell* sh, int argc, const char** argv, char* out, int mx)
         // kurono runs the browser as the system uid (0) while $HOME is owned by
         // uid 1000; gecko's nsAppRunner refuses that mismatch ("Running ... as
         // root in a regular user's session is not supported") and exits 1. this
-        // is gecko's official override for exactly that case. (satoru)
+        // is gecko's official override for exactly that case.
         "MOZ_ALLOW_ROOT=1",
-        // kurono's compositor only blits wl_shm (no dmabuf/egl). firefox 140 is
-        // webrender-only, so we can't avoid WR - instead force its SOFTWARE backend
-        // (cpu rasterizer, MOZ_ACCELERATED=0 + WEBRENDER_SOFTWARE=1), which commits
-        // plain shm buffers and needs no GL. MOZ_WEBRENDER=1 force-enables WR past
-        // the gfxInfo blocklist that the (disabled) glxtest leaves marking the GPU
-        // unusable; =0 would force WR OFF and leave no compositor at all -> #PF.
-        // (the firefox.env file carries the same set but this inline envp is the
-        // one actually handed to the user stack here.) (satoru)
+        // the compositor only presents shared memory buffers, so force firefox's software
+        // webrender backend. forcing webrender on overrides the gpu blocklist, while forcing
+        // it off leaves no compositor at all.
         "MOZ_WEBRENDER=1", "WEBRENDER_SOFTWARE=1", "MOZ_ACCELERATED=0",
         "MOZ_X11_EGL=0", "MOZ_DISABLE_GPU_SANDBOX=1",
         "GALLIUM_DRIVER=llvmpipe",
         // disable the fork server: content procs then spawn via plain fork+exec
         // (covered by the socketpair refcount fix) instead of the fork-server
-        // SCM_RIGHTS+fork hop that the launch handshake deadlocks on. (satoru)
+        // SCM_RIGHTS+fork hop that the launch handshake deadlocks on.
         "MOZ_ENABLE_FORKSERVER=0",
-        // (satoru) force the socket(network) process OFF. it's the only child proc
-        // firefox still tries to spawn at startup; nsIOService::UseSocketProcess()
-        // honours this env BEFORE its cached pref check (the cfg lockPref loads too
-        // late - sUseSocketProcessChecked caches true first). its launch task parks
-        // the IPC i/o thread (kurono can't cleanly fork+exec a child) and wedges the
-        // chrome main at GeckoChildProcessHost::AsyncLaunch. (satoru)
+        // force the socket process off. it is the only child process firefox still tries to
+        // launch at startup, and its launch wedges the main thread.
         "MOZ_DISABLE_SOCKET_PROCESS=1",
-        // THE e10s kill switch. fx140 IGNORES browser.tabs.remote.autostart=false
-        // (it forces e10s on), so the first browser tab's BrowsingContext tried to
-        // launch a CONTENT process via vfork+execve and the chrome main wedged in
-        // ContentParent::WaitForLaunchSync / GeckoChildProcessHost::
-        // WaitForProcessHandle forever (kurono can't complete the content-process
-        // ipc handshake - the original content-launch deadlock). BrowserTabsRemote-
-        // Autostart() honours MOZ_FORCE_DISABLE_E10S=="1" on a non-official build
-        // (allowDisablingE10s=true) and turns e10s OFF, so tabs render IN the parent
-        // process and no content process is ever launched -> the window paints. (satoru)
+        // the multi-process kill switch. firefox ignores the remote autostart pref and forces
+        // a content process, which wedges startup. this variable turns it off so tabs render
+        // in the parent.
         "MOZ_FORCE_DISABLE_E10S=1",
         // use the profiles.ini Profile0 (kurono.default, with our first-run-
         // suppressing prefs.js) directly instead of gecko's per-install
         // "dedicated" profile, which is a fresh random dir each boot that ignores
-        // our seeded prefs. (satoru)
+        // our seeded prefs.
         "MOZ_LEGACY_PROFILES=1",
         nullptr
     };
+    // kurono.ffe10s=1: MOZ_FORCE_DISABLE_E10S=0, so firefox 140 starts its content process
+    // (vfork + execve of itself, unix socketpair ipc, SCM_RIGHTS fd passing). off by default:
+    // the kill switch above keeps every tab in the parent. test knob for the e10s ipc layer.
+    if (g_ff_e10s) {
+        for (int i = 0; envp[i]; i++)
+            if (envp[i][0] == 'M' && envp[i][1] == 'O' && envp[i][2] == 'Z' && envp[i][3] == '_' &&
+                envp[i][4] == 'F' && envp[i][5] == 'O' && envp[i][6] == 'R' && envp[i][7] == 'C' &&
+                envp[i][8] == 'E' && envp[i][9] == '_' && envp[i][10] == 'D')   // MOZ_FORCE_DISABLE_E10S=1
+                envp[i] = "MOZ_FORCE_DISABLE_E10S=0";
+        SerialLogger::Log("[fftl] e10s ON (kurono.ffe10s=1)\r\n");
+    }
+    // kurono.fflog=SPEC (MOZ_LOG syntax, e.g. MediaSource:3,MediaDecoder:3): only
+    // those modules, to stderr (the serial). the default all:0 + /dev/null stays
+    // otherwise: each serial line is a ~8.7 ms uart wait, so keep SPEC narrow.
+    if (g_ff_log[0]) {
+        static char logenv[80];
+        int lp = 0;
+        for (const char* s = "MOZ_LOG="; *s; s++) logenv[lp++] = *s;
+        for (const char* s = g_ff_log; *s && lp < (int)sizeof(logenv) - 1; s++) logenv[lp++] = *s;
+        logenv[lp] = 0;
+        auto same = [](const char* x, const char* y) { while (*x && *x == *y) { x++; y++; } return *x == *y; };
+        for (int i = 0; envp[i]; i++) {
+            if (same(envp[i], "MOZ_LOG=all:0")) envp[i] = logenv;
+            else if (same(envp[i], "MOZ_LOG_FILE=/dev/null")) envp[i] = "KURONO_FFLOG=1";
+        }
+        SerialLogger::Log("[fftl] fflog: ");
+        SerialLogger::Log(logenv);
+        SerialLogger::Log("\r\n");
+    }
+
+    // the browser runs as an unprivileged uid, but the runtime directory is still owned by
+    // root for the old root guard. libpulse refuses it, so sound never starts. give it to
+    // the browser's uid; kurono.ffrunowner=0 keeps root.
+    if (g_ff_run_owner) KVFS::Chown("/system/run/user/1000", 1000, 1000);
 
     uint64_t entry = 0, rsp = 0;
     SerialLogger::Log("[fftl] exec start (ExecPIE)\r\n");
@@ -4062,11 +4656,11 @@ int cmd_firefox(KuronoShell* sh, int argc, const char** argv, char* out, int mx)
     proc->rip = entry; proc->rsp = rsp;
     proc->user_frame.rip = entry; proc->user_frame.rsp = rsp;
     proc->flags |= PROCESS_FLAG_STACK_READY;
-    {   // kurono.envwatch=1 (corruptor hunt): the top page of firefox's main stack
+    {   // kurono.envwatch=1 is about the top page of firefox's main stack.
         // (its env strings) is found overwritten when ICU_DATA goes missing. arm
         // the hardware write watch on the HOME= string's tail twice: by user va
         // (any process, any cr3) and by the identity address of the frame behind
-        // it (a kernel write through the identity map). (satoru)
+        // it (a kernel write through the identity map).
         if (::g_envwatch) {
             uint64_t ph = KernelVMM::QueryMappingInAddressSpace(proc->address_space, 0x401FF000ULL) & 0x000FFFFFFFFFF000ULL;
             SerialLogger::Log("[envwatch] stack top frame phys=");
@@ -4077,24 +4671,22 @@ int cmd_firefox(KuronoShell* sh, int argc, const char** argv, char* out, int mx)
     }
 
     LinuxSyscall::ClearConsoleOutput();
-    {   // test rig: arm the one-shot crash (kurono.ffcrash=S) (satoru)
+    {   // test rig: arm the one-shot crash (kurono.ffcrash=S)
         if (g_ffcrash_secs) {
             g_ffcrash_at = Scheduler::NowMs() + (uint64_t)g_ffcrash_secs * 1000;
             g_ffcrash_as = proc->address_space;
             g_ffcrash_secs = 0;
         }
     }
-    int rc = Userspace::RunProcessWithArgs(proc, av, envp, 1000, 1000);   // browser runs as the user (satoru)
+    int rc = Userspace::RunProcessWithArgs(proc, av, envp, 1000, 1000);   // browser runs as the user
     int q = LinuxSyscall::ReadConsoleOutput(out + p, mx - 1 - p);
     if (q > 0) p += q;
     out[p] = 0;
     p = sappend(out, p, mx, "\nfirefox: process returned (code ");
     p = sappend_int(out, p, mx, rc);
     p = sappend(out, p, mx, ") - see serial for ld-kurono module bases + any fault.\n");
-    // a crash only marks the faulting thread: kill + reap the rest of the group
-    // before the owner goes, or it keeps running in the old address space and that
-    // space is leaked. the dead leader is already off ready_queue, so find a live
-    // member by address space. a no-op if none is left. (satoru)
+    // a crash only marks the faulting thread: the dead leader is already off ready_queue, so find a
+    // live member by address space. a no-op if none is left.
     {
         uint32_t live = Scheduler::FindLivePidInAddressSpace(proc->address_space);
         if (live) {
@@ -4107,37 +4699,46 @@ int cmd_firefox(KuronoShell* sh, int argc, const char** argv, char* out, int mx)
         }
     }
     Scheduler::DestroyProcess(proc);
-    LinuxSyscall::ResetFirefoxCache();   // the next launch is a new address space (satoru)
-    // firefox is gone: drop the lazily restored /apps tree and the kfs metadata
-    // caches it needed, so an idle desktop is back at the boot baseline. the
-    // next launch restores /apps from the volume again. (satoru)
-    if (KVFS::Exists("/apps/firefox")) {
-        KVFS::RmTree("/apps/firefox");
+    LinuxSyscall::ResetFirefoxCache();   // the next launch is a new address space
+    // when firefox is gone, drop the lazily restored apps tree and its caches so the
+    // desktop returns to boot baseline. skip this when apps lives on a data volume,
+    // because it is the persistent install there.
+    bool ff_unload = !VfsWalk::OnMount("/apps/firefox") && KVFS::Exists("/apps/firefox");
+    if (ff_unload && g_ff_unload_keep) ff_unload = !PowerManager::Ending() && PersistStore::UnloadFirefox();
+    else if (ff_unload) VfsWalk::RmTree("/apps/firefox");
+    if (ff_unload) {
         SerialLogger::Log("[ffexit] dropped the restored /apps/firefox tree\r\n");
         // the icu and pixbuf files borrowed the on-demand asset buffers; the
-        // nodes are gone, so hand those pmm blocks back too. (satoru)
+        // nodes are gone, so hand those pmm blocks back too.
         KAsset::Release("ICUDT   DAT");
         KAsset::Release("PIXBUF  SO ");
     }
-    // mozilla's startup/script cache is regenerable and was ~66 mb of kvfs heap
-    // after one browse; drop it too so an idle desktop really is back at the
-    // boot baseline. the profile (.mozilla) is kept. (satoru)
-    if (KVFS::Exists("/home/user/.cache/mozilla")) {
-        KVFS::RmTree("/home/user/.cache/mozilla");
+    // drop the browser's regenerable startup and script cache so an idle desktop returns
+    // to boot baseline. the profile is kept, and on a data volume the cache is on disk so
+    // it stays.
+    if ((g_ff_brake & 64) && !VfsWalk::OnMount("/home/user/.cache/mozilla") &&
+        KVFS::Exists("/home/user/.cache/mozilla")) {
+        VfsWalk::RmTree("/home/user/.cache/mozilla");
         SerialLogger::Log("[ffexit] dropped the mozilla startup cache\r\n");
     }
-    if (KFS::IsMounted()) KFS::Unmount();
+    PersistStore::DropCaches();
     return p;
 }
 
 // open the user-imported video in the native player window. plays the
-// embedded ssstik.kvid (transcoded from the imported mp4). (satoru)
+// embedded ssstik.kvid (transcoded from the imported mp4).
 int cmd_playvideo(KuronoShell* sh, int argc, const char** argv, char* out, int mx) {
     (void)sh; (void)argc; (void)argv;
     if (!EmbeddedMedia::HasSsstikKVID()) {
         return sappend(out, 0, mx, "playvideo: no imported video in this build\n");
     }
-    DenjiApp::OpenSample(1);   // loads SSSTIK.KVD on demand and plays it (satoru)
+    // the ring-3 player takes a path, not the on-demand sample: expose SSSTIK.KVD as a vfs file and
+    // open that (the in-kernel player, when ring 3 is off, still takes the sample).
+    if (KAsset::EnsureVfsFile("/home/user/Videos/ssstik.kvid", "SSSTIK  KVD",
+                              _binary_ssstik_kvid_start, _binary_ssstik_kvid_end) &&
+        kui::Launch::Open("/home/user/Videos/ssstik.kvid"))
+        return sappend(out, 0, mx, "playvideo: opening imported video (ssstik.kvid)...\n");
+    DenjiApp::OpenSample(1);   // loads SSSTIK.KVD on demand and plays it
     return sappend(out, 0, mx, "playvideo: opening imported video (ssstik.mp4)...\n");
 }
 
@@ -4167,7 +4768,6 @@ int cmd_pwsh_setup(KuronoShell* sh, int argc, const char** argv, char* out, int 
         return p;
     }
 
-    // step 1: check alpine vm
     if (!Hypervisor::IsAlpineBooted()) {
         p = sappend(out, p, maxo, "\033[33m[pwsh-setup]\033[0m Booting Alpine VM...\n");
         Hypervisor::BootAlpineWithExtraction(50000);
@@ -4180,12 +4780,10 @@ int cmd_pwsh_setup(KuronoShell* sh, int argc, const char** argv, char* out, int 
         p = sappend(out, p, maxo, "\033[32m[pwsh-setup]\033[0m Alpine VM already running.\n");
     }
 
-    // step 2: update repos and install powershell
     p = sappend(out, p, maxo, "\033[33m[pwsh-setup]\033[0m Installing PowerShell via apk...\n");
     p = sappend(out, p, maxo, "  Adding edge/community repository...\n");
 
     char result[2048];
-    // add edge community repo
     Hypervisor::AlpineExec(
         "echo 'http://dl-cdn.alpinelinux.org/alpine/edge/community' >> /etc/apk/repositories",
         result, (int)sizeof(result) - 1);
@@ -4193,7 +4791,6 @@ int cmd_pwsh_setup(KuronoShell* sh, int argc, const char** argv, char* out, int 
         "echo 'http://dl-cdn.alpinelinux.org/alpine/edge/testing' >> /etc/apk/repositories",
         result, (int)sizeof(result) - 1);
 
-    // update and install
     p = sappend(out, p, maxo, "  Running apk update...\n");
     int n = Hypervisor::AlpineExec("apk update 2>&1", result, (int)sizeof(result) - 1);
     if (n > 0) { result[n] = 0; p = sappend(out, p, maxo, "  "); p = sappend(out, p, maxo, result); }
@@ -4204,7 +4801,6 @@ int cmd_pwsh_setup(KuronoShell* sh, int argc, const char** argv, char* out, int 
         result, (int)sizeof(result) - 1);
     if (n > 0) { result[n] = 0; p = sappend(out, p, maxo, "  "); p = sappend(out, p, maxo, result); }
 
-    // step 3: verify
     p = sappend(out, p, maxo, "  Verifying installation...\n");
     n = Hypervisor::AlpineExec("pwsh --version 2>/dev/null", result, (int)sizeof(result) - 1);
     if (n > 0 && result[0] == 'P') {
@@ -4283,9 +4879,7 @@ int cmd_alpine(KuronoShell* sh, int argc, const char** argv, char* out, int maxo
     return KuronoShell::RunViaAlpine(cmd_buf, out, maxo);
 }
 
-//  ffmpeg - video encode/decode via alpine's ffmpeg
-// (legacy alpine-vm ffmpeg stub removed - replaced by the real embedded
-//  musl-static ffmpeg in cmd_ffmpeg above. (satoru))
+// video encode and decode use the embedded musl-static ffmpeg (see cmd_ffmpeg above).
 
 //  ffprobe - media file info via alpine's ffprobe
 int cmd_ffprobe(KuronoShell* sh, int argc, const char** argv, char* out, int maxo) {
@@ -4344,46 +4938,40 @@ int cmd_apk(KuronoShell* sh, int argc, const char** argv, char* out, int maxo) {
 int cmd_codecs(KuronoShell* sh, int argc, const char** argv, char* out, int maxo) {
     (void)sh; (void)argc; (void)argv;
     int p = 0;
-    p = sappend(out, p, maxo, "╔═══════════════════════════════════════════════════╗\n");
-    p = sappend(out, p, maxo, "║          Kurono OS Codec Registry                ║\n");
-    p = sappend(out, p, maxo, "╠═══════════════════════════════════════════════════╣\n");
-
-    int total = CodecRegistry::GetRegisteredCount();
+    p = Cli::Title(out, p, maxo, "Codecs");
+    if (!CodecRegistry::GetRegisteredCount()) CodecRegistry::Init();   // nothing else fills the table
+    int total = CodecRegistry::GetRegisteredCount(), loaded = 0;
     for (int i = 0; i < total; i++) {
         const CodecInfo* ci = CodecRegistry::GetCodecByIndex(i);
         if (!ci) continue;
+        if (ci->available) loaded++;
 
-        p = sappend(out, p, maxo, "║ ");
-        // status indicator
-        if (ci->available) {
-            p = sappend(out, p, maxo, "\033[32m●\033[0m ");
-        } else {
-            p = sappend(out, p, maxo, "\033[31m○\033[0m ");
-        }
+        char does[64]; int d = 0; does[0] = 0;
+        auto add = [&](uint32_t cap, const char* word) {
+            if (!(ci->caps & cap)) return;
+            if (d) d = Cli::Put(does, d, (int)sizeof(does), ", ");
+            d = Cli::Put(does, d, (int)sizeof(does), word);
+        };
+        add(CAP_DECODE_AUDIO, "plays audio");
+        add(CAP_DECODE_VIDEO, "plays video");
+        add(CAP_ENCODE_AUDIO, "saves audio");
+        add(CAP_ENCODE_VIDEO, "saves video");
+        add(CAP_CONTAINER, "container");
+        add(CAP_HARDWARE_ACCEL, "gpu");
 
-        // name (padded to 16 chars)
-        p = sappend(out, p, maxo, ci->name);
-        int nl = 0; const char* s = ci->name; while (*s++) nl++;
-        for (int j = nl; j < 16; j++) p = sappend_char(out, p, maxo, ' ');
-
-        // capabilities
-        if (ci->caps & CAP_DECODE_AUDIO)  p = sappend(out, p, maxo, "DA ");
-        if (ci->caps & CAP_DECODE_VIDEO)  p = sappend(out, p, maxo, "DV ");
-        if (ci->caps & CAP_ENCODE_AUDIO)  p = sappend(out, p, maxo, "EA ");
-        if (ci->caps & CAP_ENCODE_VIDEO)  p = sappend(out, p, maxo, "EV ");
-        if (ci->caps & CAP_CONTAINER)     p = sappend(out, p, maxo, "CT ");
-        if (ci->caps & CAP_HARDWARE_ACCEL)p = sappend(out, p, maxo, "HW ");
-
-        // extensions
-        p = sappend(out, p, maxo, " [");
-        p = sappend(out, p, maxo, ci->file_extensions);
-        p = sappend(out, p, maxo, "]\n");
+        p = sappend(out, p, maxo, "  ");
+        p = Cli::Dot(out, p, maxo, ci->available ? Cli::GOOD : Cli::OFF);
+        p = sappend_char(out, p, maxo, ' ');
+        p = Cli::Col(out, p, maxo, ci->name, 18);
+        p = Cli::Col(out, p, maxo, does, 28);
+        p = Cli::Dim(out, p, maxo, ci->file_extensions);
+        p = sappend_char(out, p, maxo, '\n');
     }
-
-    p = sappend(out, p, maxo, "╚═══════════════════════════════════════════════════╝\n");
-    p = sappend(out, p, maxo, " DA=Decode Audio DV=Decode Video EA=Encode Audio\n");
-    p = sappend(out, p, maxo, " EV=Encode Video CT=Container   HW=Hardware Accel\n");
-    p = sappend(out, p, maxo, " \033[32m●\033[0m=Available  \033[31m○\033[0m=Not loaded\n");
+    p = sappend(out, p, maxo, "\n  ");
+    p = sappend_int(out, p, maxo, loaded);
+    p = sappend(out, p, maxo, " of ");
+    p = sappend_int(out, p, maxo, total);
+    p = sappend(out, p, maxo, " ready\n\n");
     return p;
 }
 
@@ -4394,7 +4982,7 @@ int cmd_codecs(KuronoShell* sh, int argc, const char** argv, char* out, int maxo
 //
 int cmd_memboot(KuronoShell*, int argc, const char** argv, char* out, int maxo) {
     (void)argc; (void)argv;
-    int n = MemBoot::Report(out, maxo - 1, true);   // mirror to serial for remote tests (satoru)
+    int n = MemBoot::Report(out, maxo - 1, true);   // mirror to serial for remote tests
     if (n < maxo - 1) { out[n++] = '\n'; out[n] = 0; }
     return n;
 }
@@ -4414,6 +5002,12 @@ int cmd_kurono(KuronoShell*, int argc, const char** argv, char* out, int maxo) {
     const char* sub = argv[1];
 
     if (seq(sub, "reload")) {
+        if (!UIConfig::Reload()) {
+            KuronoShell::SetExitStatus(1);
+            p = sappend(out, p, maxo, "reload failed: could not read ");
+            p = sappend(out, p, maxo, UIConfig::Path());
+            return sappend(out, p, maxo, "\n");
+        }
         DesktopEnvironment::ReloadFromConfig();
         p = sappend(out, p, maxo, "UI configuration reloaded from ");
         p = sappend(out, p, maxo, UIConfig::Path());
@@ -4422,7 +5016,7 @@ int cmd_kurono(KuronoShell*, int argc, const char** argv, char* out, int maxo) {
     }
 
     if (seq(sub, "info")) {
-        p = sappend(out, p, maxo, "Kurono OS v1.0.0  (kurono-kernel 1.0)\n");
+        p = sappend(out, p, maxo, "Kurono OS 0.7.9\n");
         p = sappend(out, p, maxo, "Architecture: x86_64\n");
         p = sappend(out, p, maxo, "Filesystem:   KVFS\n");
         p = sappend(out, p, maxo, "Shell:        KuronoShell + KCL\n");
@@ -4452,12 +5046,12 @@ int cmd_kurono(KuronoShell*, int argc, const char** argv, char* out, int maxo) {
     return p;
 }
 
-// argv flag helpers for `ken`. (satoru)
+// argv flag helpers for `ken`.
 static bool ken_has_flag(int argc, const char** argv, const char* flag) {
     for (int i = 1; i < argc; i++) if (seq(argv[i], flag)) return true;
     return false;
 }
-// match "--auth=VALUE" → returns VALUE or nullptr. (satoru)
+// match "--auth=VALUE" and return VALUE, or nullptr when there is none.
 static const char* ken_auth_value(int argc, const char** argv) {
     for (int i = 1; i < argc; i++) {
         const char* a = argv[i];
@@ -4468,17 +5062,9 @@ static const char* ken_auth_value(int argc, const char** argv) {
     return nullptr;
 }
 
-//  ken - kurono privilege / auth policy control.
-//    ken policy                     show current policy + ksa status
-//    ken policy --auth=passwd|kvault|both [--sovereign-override]
-//    ken policy kvault disable --force --acknowledge-risk [--sovereign-override]
-//    ken policy kvault enable
-//    ken policy ksa on|off          (off from the shell: amdo ken policy ksa off)
-//    ken policy --auth=kvault --disable-passwd --acknowledge-risk
-//    ken policy passwd enable
-//    ken passwd                     change password (no ksa; normal flow)
-//    ken selftest                   run the ksa isolation self-test (logs to serial)
-//  every policy mutation is audited (even when ksa is disabled). (satoru)
+// the shell command for privilege and authentication policy. it can show or change
+// the policy, password and ksa settings, and run the ksa self-test. every policy
+// change is audited.
 int cmd_ken(KuronoShell* sh, int argc, const char** argv, char* out, int maxo) {
     (void)sh;
     int p = 0;
@@ -4500,9 +5086,10 @@ int cmd_ken(KuronoShell* sh, int argc, const char** argv, char* out, int maxo) {
     }
 
     if (seq(sub, "passwd")) {
-        // normal password-change flow - NO ksa involvement, per spec. (satoru)
-        p = sappend(out, p, maxo, "amdo passwd: interactive password change is GUI/login-driven.\n");
-        p = sappend(out, p, maxo, "(no ksa involved; uses the standard password flow)\n");
+        // the normal password-change flow, with no ksa involvement.
+        KuronoShell::SetExitStatus(1);
+        p = sappend(out, p, maxo, "amdo passwd: not available in the shell, no password was changed.\n");
+        p = sappend(out, p, maxo, "change it in Settings (security page).\n");
         return p;
     }
 
@@ -4513,7 +5100,7 @@ int cmd_ken(KuronoShell* sh, int argc, const char** argv, char* out, int maxo) {
         char err[160]; err[0] = 0;
 
         // the ksa on/off switch (same policy call Settings uses). off needs an amdo
-        // approval from the shell: `amdo ken policy ksa off`. (satoru)
+        // approval from the shell: `amdo ken policy ksa off`.
         if (argc >= 3 && seq(argv[2], "ksa")) {
             if (argc >= 4 && (seq(argv[3], "off") || seq(argv[3], "on"))) {
                 bool want = seq(argv[3], "on");
@@ -4531,7 +5118,7 @@ int cmd_ken(KuronoShell* sh, int argc, const char** argv, char* out, int maxo) {
             return p;
         }
 
-        // kvault enable/disable subforms. (satoru)
+        // kvault enable/disable subforms.
         if (argc >= 3 && seq(argv[2], "kvault")) {
             if (argc >= 4 && seq(argv[3], "disable")) {
                 bool ok = KEN::DisableKvault(sid, force, ack, sov, err, sizeof(err));
@@ -4557,7 +5144,7 @@ int cmd_ken(KuronoShell* sh, int argc, const char** argv, char* out, int maxo) {
             }
         }
 
-        // --disable-passwd (requires ksa active). (satoru)
+        // --disable-passwd (requires ksa active).
         if (ken_has_flag(argc, argv, "--disable-passwd")) {
             bool ok = KEN::DisablePasswd(sid, ack, sov, err, sizeof(err));
             // also apply any --auth= mode given alongside (e.g. --auth=kvault).
@@ -4570,7 +5157,7 @@ int cmd_ken(KuronoShell* sh, int argc, const char** argv, char* out, int maxo) {
             return p;
         }
 
-        // --auth=mode. (satoru)
+        // --auth=mode.
         const char* mode = ken_auth_value(argc, argv);
         if (mode) {
             KENAuthMode m;
@@ -4586,7 +5173,7 @@ int cmd_ken(KuronoShell* sh, int argc, const char** argv, char* out, int maxo) {
             return p;
         }
 
-        // no mutation → show status. (satoru)
+        // when no change is asked for, show the status.
         p = sappend(out, p, maxo, "KSA / KEN auth policy\n");
         p = sappend(out, p, maxo, "  ksa switch     : ");
         p = sappend(out, p, maxo, KEN::IsKsaEnabled() ? "on\n" : "OFF (amdo is password-only)\n");
@@ -4609,7 +5196,7 @@ int cmd_ken(KuronoShell* sh, int argc, const char** argv, char* out, int maxo) {
         return p;
     }
 
-    // sudo-style reroute: `ken <cmd> [args]` runs <cmd> elevated. (satoru)
+    // sudo-style reroute: `ken <cmd> [args]` runs <cmd> elevated.
     // shell builtins can't meaningfully run elevated (they mutate shell state),
     // and whoami is informational; everything else goes through the auth gate.
     if (seq(sub, "cd") || seq(sub, "clear") || seq(sub, "history") ||
@@ -4619,17 +5206,12 @@ int cmd_ken(KuronoShell* sh, int argc, const char** argv, char* out, int maxo) {
         p = sappend(out, p, maxo, "' is a shell builtin - run it directly (elevation doesn't apply).\n");
         return p;
     }
-    if (seq(sub, "whoami")) {
-        // ken whoami reports the elevated identity. (satoru)
-        p = sappend(out, p, maxo, "root\n");
-        return p;
-    }
-    // a guest may not escalate. (satoru)
+    // a guest may not escalate.
     if (KEN::GetLevel(sid) <= KEN_GUEST) {
         p = sappend(out, p, maxo, "amdo: permission denied - your role may not escalate.\n");
         return p;
     }
-    // the target must exist before we bother prompting. (satoru)
+    // the target must exist before we bother prompting.
     ShellCommand* target = KuronoShell::FindCommand(sub);
     if (!target || !target->handler) {
         p = sappend(out, p, maxo, "amdo: command not found: ");
@@ -4638,11 +5220,22 @@ int cmd_ken(KuronoShell* sh, int argc, const char** argv, char* out, int maxo) {
         return p;
     }
     // authenticate (the interactive modal collects the credential/approval per the
-    // active policy), run the command as root, then drop back. (satoru)
-    char reason[80]; int rp = 0;
-    rp = sappend(reason, rp, (int)sizeof(reason), "run '");
-    rp = sappend(reason, rp, (int)sizeof(reason), sub);
-    rp = sappend(reason, rp, (int)sizeof(reason), "' as root");
+    // active policy), run the command as root, then drop back.
+    const char* rpre = "run '"; const char* rsuf = "' as root";
+    int need = slen(rpre) + slen(rsuf);
+    for (int i = 1; i < argc; i++) need += (i > 1 ? 1 : 0) + slen(argv[i]);
+    char reason[SHELL_MAX_CMD + 64];
+    if (need >= (int)sizeof(reason)) {   // never show a cut approval text
+        p = sappend(out, p, maxo, "amdo: the command line is too long to approve, not running it.\n");
+        return p;
+    }
+    int rp = 0;
+    rp = sappend(reason, rp, (int)sizeof(reason), rpre);
+    for (int i = 1; i < argc; i++) {
+        if (i > 1) rp = sappend(reason, rp, (int)sizeof(reason), " ");
+        rp = sappend(reason, rp, (int)sizeof(reason), argv[i]);
+    }
+    rp = sappend(reason, rp, (int)sizeof(reason), rsuf);
     int saved_user = -1;
     if (!KEN::SudoBegin(sid, reason, &saved_user)) {
         p = sappend(out, p, maxo, "amdo: authentication failed - not running '");
@@ -4650,7 +5243,9 @@ int cmd_ken(KuronoShell* sh, int argc, const char** argv, char* out, int maxo) {
         p = sappend(out, p, maxo, "'.\n");
         return p;
     }
-    int wrote = target->handler(sh, argc - 1, argv + 1, out + p, maxo - p);
+    // whoami answers for the elevated identity, only once elevation worked
+    int wrote = seq(sub, "whoami") ? sappend(out + p, 0, maxo - p, "root\n")
+                                   : target->handler(sh, argc - 1, argv + 1, out + p, maxo - p);
     KEN::SudoEnd(sid, saved_user);
     if (wrote > 0) p += wrote;
     return p;

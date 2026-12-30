@@ -1,13 +1,19 @@
 #include "runtime_layout.h"
-#include "../kernel/memacct.h"   // real meminfo (satoru)
+#include "../kernel/memacct.h"   // real meminfo
 #include "../fs/kvfs.h"
 #include "../drivers/serial.h"
-#include "../drivers/cpu_detect.h"   // real /system/proc/cpuinfo (satoru)
+#include "../drivers/cpu_detect.h"   // real /system/proc/cpuinfo
 #include "../kernel/buddy.h"
 #include "../kernel/slab.h"
 #include "../kernel/hrtimer.h"
 #include "../net/network.h"
 #include "../proc/scheduler.h"
+#include "../kernel/time.h"      // the clock's zone files
+#include "../system/ui_config.h"
+#include "../drivers/timer.h"
+#include "../proc/smp.h"
+#include "../linux/linux_syscall.h"   // GetRandomBytes
+#include "claude_host.h"              // the CA bundle
 
 namespace {
 
@@ -29,6 +35,30 @@ void wr(const char* path, const char* contents) {
     KVFS::WriteString(path, contents);
 }
 
+// one random id per install, made on the first boot and kept in the saved /etc.
+// programs use it to tell machines apart.
+char g_machine_id[33] = "";
+bool id_ok(const char* s) {
+    for (int i = 0; i < 32; i++)
+        if (!((s[i] >= '0' && s[i] <= '9') || (s[i] >= 'a' && s[i] <= 'f'))) return false;
+    return true;
+}
+void load_machine_id() {
+    if (KVFS::ReadFile("/etc/machine-id", g_machine_id, 32) == 32 && id_ok(g_machine_id)) return;
+    uint8_t r[16] = {0};
+    LinuxSyscall::GetRandomBytes(r, sizeof(r));
+    r[6] = (uint8_t)((r[6] & 0x0F) | 0x40); r[8] = (uint8_t)((r[8] & 0x3F) | 0x80);   // a v4 id, as systemd makes them
+    for (int i = 0; i < 16; i++) {
+        g_machine_id[i * 2]     = "0123456789abcdef"[r[i] >> 4];
+        g_machine_id[i * 2 + 1] = "0123456789abcdef"[r[i] & 15];
+    }
+    char line[34];
+    for (int i = 0; i < 32; i++) line[i] = g_machine_id[i];
+    line[32] = '\n'; line[33] = 0;
+    KVFS::Mkdirs("/etc");
+    KVFS::WriteString("/etc/machine-id", line);
+}
+
 int rl_put(char* b, int p, int mx, const char* s) {
     while (*s && p < mx - 1) b[p++] = *s++;
     b[p] = 0;
@@ -43,8 +73,8 @@ int rl_dec(char* b, int p, int mx, int v) {
     return p;
 }
 
-// /system/proc/cpuinfo used to be a hardcoded modern-intel snapshot, so an
-// app reading the sysroot saw sse4/avx on a core2. render the detected cpu. (satoru)
+// render the detected cpu, so an app reading /system/proc/cpuinfo does not see a
+// hardcoded modern-intel snapshot on a core2.
 int format_cpuinfo(char* b, int mx) {
     CpuInfo cpu = CPUDetect::GetInfo();
     const char* vendor = cpu.vendor_string[0] ? cpu.vendor_string : "unknown";
@@ -75,9 +105,29 @@ int format_cpuinfo(char* b, int mx) {
     return p;
 }
 
+// "0" or "0-19": the cpus that came up. a fixed "0" told every program that sizes its
+// thread pool from it that the machine has one cpu.
+bool link_up() {
+    NetworkInterface* ni = Network::GetInterfaces();
+    for (int i = 0; i < Network::GetInterfaceCount(); i++)
+        if (ni[i].name[0] == 'e' && ni[i].state == NIC_UP) return true;
+    return false;
+}
+void write_cpu_lists() {
+    int n = (int)SMP::CpuCount();
+    char b[24]; int p = rl_put(b, 0, sizeof(b), "0");
+    if (n > 1) { p = rl_put(b, p, sizeof(b), "-"); p = rl_dec(b, p, sizeof(b), n - 1); }
+    rl_put(b, p, sizeof(b), "\n");
+    wr("/system/sys/devices/system/cpu/online", b);
+    wr("/system/sys/devices/system/cpu/possible", b);
+    wr("/system/sys/devices/system/cpu/present", b);
+}
+
 }  // namespace
 
 namespace RuntimeLayout {
+
+const char* MachineId() { return g_machine_id; }
 
 void Init() {
     SerialLogger::Log("[RuntimeLayout] Seeding kurono fs layout...\r\n");
@@ -202,7 +252,9 @@ void Init() {
     KVFS::Chown("/home/user", 1000, 1000);
 
     // /system/etc
-    wr("/system/etc/hostname", "kurono\n");
+    char host[80]; int hn = rl_put(host, 0, 78, UIConfig::Str("system.hostname", "kurono"));
+    rl_put(host, hn, 80, "\n");
+    wr("/system/etc/hostname", host);
     wr("/system/etc/hosts",
        "127.0.0.1   localhost kurono\n"
        "::1         localhost ip6-localhost ip6-loopback\n"
@@ -213,7 +265,7 @@ void Init() {
     // single nameserver: musl's resolver fires its queries at EVERY listed
     // server in parallel on one socket - three servers would triple the udp
     // datagrams through the 16-slot stack for no gain. 8.8.8.8 routes out the
-    // tap0 masquerade with zero host-side services. (satoru)
+    // tap0 masquerade with zero host-side services.
     wr("/system/etc/resolv.conf",
        "# Populated by Kurono NetworkManager\n"
        "nameserver 8.8.8.8\n");
@@ -227,17 +279,24 @@ void Init() {
        "services:   files\n"
        "ethers:     files\n"
        "rpc:        files\n");
-    wr("/system/etc/machine-id", "5a4b3c2d1e0f9876543210abcdef0123\n");
-    wr("/system/etc/localtime", "TZif2\0\0\0\0\0\0\0\0\0\0");   // minimal UTC
-    wr("/system/etc/timezone", "UTC\n");
-    wr("/system/etc/os-release",
+    load_machine_id();
+    char idline[34]; rl_put(idline, rl_put(idline, 0, 34, g_machine_id), 34, "\n");
+    wr("/system/etc/machine-id", idline);
+    wr("/run/machine-id", idline);
+    // the clock's zone files (/etc/localtime as a TZif, /etc/timezone, and
+    // /usr/share/zoneinfo/<zone>) belong to TimeManager; a hardcoded UTC here would
+    // clobber the zone set at boot.
+    TimeManager::SyncKlsZone();
+    static const char os_release[] =
        "PRETTY_NAME=\"Kurono OS\"\n"
        "NAME=\"Kurono\"\n"
-       "VERSION_ID=\"1.0\"\n"
-       "VERSION=\"1.0\"\n"
+       "VERSION_ID=\"0.7.9\"\n"
+       "VERSION=\"0.7.9\"\n"
        "ID=kurono\n"
        "ID_LIKE=linux\n"
-       "HOME_URL=\"https://kurono-os.dev\"\n");
+       "HOME_URL=\"https://kurono.satorut.com\"\n";
+    wr("/system/etc/os-release", os_release);
+    wr("/etc/os-release", os_release);
     wr("/system/etc/shells",
        "/system/bin/sh\n/system/bin/bash\n/system/bin/ksh\n");
 
@@ -263,7 +322,7 @@ void Init() {
        // without an actual text font here fontconfig enumerates zero usable
        // families and gecko's gfxPlatformFontList::GetDefaultFontLocked MOZ_CRASHes
        // at startup. search the bundle dir so the DejaVu Sans/Serif/Mono aliases
-       // below resolve. (satoru)
+       // below resolve.
        "  <dir>/apps/firefox/fonts</dir>\n"
        "  <dir prefix=\"xdg\">fonts</dir>\n"
        "  <dir>~/.fonts</dir>\n"
@@ -276,29 +335,25 @@ void Init() {
        "<prefer><family>DejaVu Sans</family></prefer></alias>\n"
        "  <alias><family>monospace</family>"
        "<prefer><family>DejaVu Sans Mono</family></prefer></alias>\n"
+       "  <alias><family>emoji</family>"
+       "<prefer><family>Noto Color Emoji</family></prefer></alias>\n"
        "</fontconfig>\n");
     wr("/system/etc/fonts/fonts.conf",
        "<?xml version=\"1.0\"?><fontconfig>"
        "<include>/system/fonts/fonts.conf</include></fontconfig>\n");
-    // Register at least one TTF placeholder so fc-cache succeeds.
-    wr("/system/fonts/truetype/DejaVuSans.ttf.placeholder",
-       "TTF placeholder - install real font via kpkg dejavu-fonts\n");
 
-    // SSL CA bundle placeholder
-    wr("/system/ssl/certs/ca-certificates.crt",
-       "# Kurono CA bundle - install via kpkg ca-certificates\n"
-       "# Until then HTTPS will fall back to system trust store.\n");
+    // SSL_CERT_FILE points programs here: this must be a certificate bundle, because
+    // a comment or missing file makes every tls client that honours the variable refuse every site.
+    ClaudeHost::EnsureCaBundle();
     KVFS::Mkdirs("/system/ssl/certs/source");
 
     // /system/proc skeleton
-    wr("/system/proc/sys/kernel/hostname", "kurono\n");
+    wr("/system/proc/sys/kernel/hostname", host);
     wr("/system/proc/sys/kernel/ostype", "Linux\n");          // Firefox
     wr("/system/proc/sys/kernel/osrelease", "5.15.0-kurono\n"); // sniffs both
     wr("/system/proc/sys/kernel/version", "#1 SMP Kurono\n");
-    wr("/system/proc/sys/kernel/random/uuid",
-       "5a4b3c2d-1e0f-9876-5432-10abcdef0123\n");
-    wr("/system/proc/sys/kernel/random/boot_id",
-       "1a2b3c4d-5e6f-7890-abcd-ef0123456789\n");
+    wr("/system/proc/sys/kernel/random/uuid", "");      // generated on read (linux_syscall.cpp)
+    wr("/system/proc/sys/kernel/random/boot_id", "");
     wr("/system/proc/sys/kernel/pid_max", "32768\n");
     wr("/system/proc/sys/kernel/threads-max", "16384\n");
     wr("/system/proc/sys/kernel/yama/ptrace_scope", "1\n");
@@ -338,7 +393,7 @@ void Init() {
        "procs_running 1\n"
        "procs_blocked 0\n"
        "softirq 0\n");
-    {   // boot-time snapshot of the real pmm numbers; the linux abi regenerates /proc/meminfo live on every read (this was a fixed 2 gb literal). (satoru)
+    {   // boot-time snapshot of pmm numbers. /proc/meminfo is built live.
         static char mi[512];
         MemAcct::FormatMeminfo(mi, (int)sizeof(mi));
         wr("/system/proc/meminfo", mi);
@@ -349,7 +404,6 @@ void Init() {
         wr("/system/proc/cpuinfo", ci);
     }
     wr("/system/proc/mounts",
-       "/dev/root / ext4 rw,relatime 0 0\n"
        "kvfs /system kvfs rw,relatime 0 0\n"
        "proc /system/proc proc rw,nosuid,nodev,noexec,relatime 0 0\n"
        "sysfs /system/sys sysfs rw,nosuid,nodev,noexec,relatime 0 0\n"
@@ -371,10 +425,7 @@ void Init() {
        "  1 mem\n  4 /dev/vc/0\n  5 /dev/tty\n 13 input\n"
        "Block devices:\n"
        "  8 sd\n");
-    wr("/system/proc/partitions",
-       "major minor  #blocks  name\n"
-       "    8        0  16777216 sda\n"
-       "    8        1  16775168 sda1\n");
+    wr("/system/proc/partitions", "major minor  #blocks  name\n");   // generated on read
     wr("/system/proc/net/dev",
        "Inter-|   Receive                                                |  Transmit\n"
        " face |bytes    packets errs drop fifo frame compressed multicast|"
@@ -391,7 +442,7 @@ void Init() {
        "Num       RefCount Protocol Flags    Type St Inode Path\n");
     wr("/system/proc/net/route",
        "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n"
-       "eth0\t00000000\t0100A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0\n");
+       "");
     wr("/system/proc/net/arp",
        "IP address       HW type     Flags       HW address            Mask     Device\n");
     wr("/system/proc/self/exe", "/system/bin/init");
@@ -403,20 +454,15 @@ void Init() {
        "00500000-00510000 r--p 00100000 08:01 1 /system/bin/init\n"
        "00510000-00520000 rw-p 00110000 08:01 1 /system/bin/init\n"
        "00520000-00540000 rw-p 00000000 00:00 0 [heap]\n"
-       // [stack] MUST cover kurono's real user stack so musl's pthread_getattr_np
-       // (main thread) finds the line containing its SP and skips the per-page
-       // mremap stack-extent probe. all user procs share USER_STACK_TOP=0x40200000
-       // (scheduler.cpp), stack = [top-8MB, top) = 0x3fa00000-0x40200000. the old
-       // hardcoded 0x7ffffffde000 never matched -> firefox wedged doing a ~2048-page
-       // mremap walk per pthread_getattr_np, dominating startup cpu. (satoru)
+       // the [stack] line must cover kurono's real user stack so musl's
+       // pthread_getattr_np finds its SP. all processes share USER_STACK_TOP 0x40200000,
+       // so the line is 0x3fa00000 to 0x40200000.
        "3fa00000-40200000 rw-p 00000000 00:00 0 [stack]\n");
 
-    // /system/sys placeholders
-    wr("/system/sys/class/net/eth0/operstate", "up\n");
+    // the /system/sys files programs read, such as the eth0 link state.
+    wr("/system/sys/class/net/eth0/operstate", link_up() ? "up\n" : "down\n");
     wr("/system/sys/class/net/lo/operstate", "unknown\n");
-    wr("/system/sys/devices/system/cpu/online", "0\n");
-    wr("/system/sys/devices/system/cpu/possible", "0\n");
-    wr("/system/sys/devices/system/cpu/present", "0\n");
+    write_cpu_lists();
 
     // Library deps manifest
     wr("/system/lib/firefox-deps.manifest",
@@ -513,20 +559,20 @@ void Init() {
        // kurono's compositor blits wl_shm only (no dmabuf/egl). firefox 140 is
        // webrender-only, so force its SOFTWARE backend (cpu rasterizer, no GL) which
        // commits plain shm buffers; MOZ_WEBRENDER=1 force-enables WR past the gfxInfo
-       // blocklist (=0 would leave no compositor -> #PF). (satoru)
+       // blocklist (=0 would leave no compositor -> #PF).
        "MOZ_WEBRENDER=1\n"
        "WEBRENDER_SOFTWARE=1\n"
        "MOZ_ACCELERATED=0\n"
        "MOZ_X11_EGL=0\n"
        "MOZ_DISABLE_GPU_SANDBOX=1\n"
        "MOZ_DISABLE_CONTENT_SANDBOX=1\n"
-       // (satoru) force the socket(network) process off - the one child proc firefox
+       // force the socket(network) process off - the one child proc firefox
        // still spawns at startup; its launch parks the ipc i/o thread + wedges the
        // chrome main at AsyncLaunch (kurono can't cleanly fork+exec a child). honoured
-       // before the cached pref check in nsIOService::UseSocketProcess. (satoru)
+       // before the cached pref check in nsIOService::UseSocketProcess.
        "MOZ_DISABLE_SOCKET_PROCESS=1\n"
        // gecko runs as the system uid (0) with $HOME owned by uid 1000; this is
-       // its official override for the "running as root" startup refusal. (satoru)
+       // its official override for the "running as root" startup refusal.
        "MOZ_ALLOW_ROOT=1\n"
        "GALLIUM_DRIVER=llvmpipe\n"
        "WAYLAND_DISPLAY=wayland-0\n"
@@ -549,9 +595,9 @@ void Init() {
        "PULSE_SERVER=unix:/system/run/user/1000/pulse/native\n");
 
     // DBus machine-id (matches /system/etc/machine-id)
-    wr("/system/var/lib/dbus/machine-id", "5a4b3c2d1e0f9876543210abcdef0123\n");
+    wr("/system/var/lib/dbus/machine-id", idline);
 
-    // Phase 14: real buddy + slab snapshots
+    // the real buddy and slab snapshots.
     {
         char buf[4096];
         if (Buddy::IsReady()) {
@@ -605,8 +651,13 @@ void EnsureUserRuntime(const char* user, uint32_t uid) {
 void RefreshProc() {
     // Refresh time-sensitive nodes.  uptime/loadavg are the cheap ones.
     // The scheduler should call us once a second from low-prio context.
-    static uint64_t s_uptime_secs = 0;
-    s_uptime_secs++;
+    const uint64_t s_uptime_secs = Timer::GetRealMs64() / 1000;
+    static uint32_t s_cpus = 0, s_link = 2;
+    if (SMP::CpuCount() != s_cpus) { s_cpus = SMP::CpuCount(); write_cpu_lists(); }
+    if ((link_up() ? 1u : 0u) != s_link) {
+        s_link = link_up() ? 1u : 0u;
+        wr("/system/sys/class/net/eth0/operstate", s_link ? "up\n" : "down\n");
+    }
     char buf[64];
     int  i = 0;
     uint64_t v = s_uptime_secs;

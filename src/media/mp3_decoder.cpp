@@ -1,8 +1,9 @@
 #include "mp3_decoder.h"
 #include "../kernel/heap.h"
 
-//  kurono os - mp3 decoder implementation (mpeg-1 layer iii)
-//  real huffman decoding, imdct, dequantization, polyphase synthesis
+// kurono os - mp3 decoder (mpeg-1 layer iii).
+// it does huffman decoding, imdct, dequantization and polyphase synthesis.
+// the huffman stage is a simple lookup, see HuffmanDecode.
 
 MP3DecoderState MP3Decoder::state;
 
@@ -104,7 +105,8 @@ const float MP3Decoder::imdct_win[4][36] = {
       0.461749f, 0.382683f, 0.300706f, 0.216440f, 0.130526f, 0.043619f }
 };
 
-// first 64 critical values; rest are zero (initialized in init).
+// the first 64 critical values are listed here. the rest are zero and are
+// initialized in init.
 float MP3Decoder::synth_window[512] = {
      0.000000000f, -0.000015259f, -0.000015259f, -0.000015259f,
     -0.000015259f, -0.000015259f, -0.000015259f, -0.000030518f,
@@ -140,12 +142,8 @@ void MP3Decoder::Init() {
 
 //  bitstream reading
 int MP3Decoder::ReadBits(const uint8_t* data, int* bit_pos, int n_bits) {
-    // bound reads against the fixed 2048-byte reservoir: huffmandecode /
-    // readscalefactors drive bit_pos from attacker part2_3_length, which can run
-    // byte_idx past state.reservoir and read oob. when `data` points into the
-    // reservoir, stop once the absolute index reaches its end (read as zero). the
-    // side-info path passes the frame buffer (outside the reservoir) and is
-    // already caller-bounded, so leave it untouched. (satoru)
+    // this bounds reads against the fixed 2048-byte reservoir because the bit position
+    // comes from part2_3_length. data inside the reservoir stops at its end and reads zero.
     int res_avail = -1;
     if (data >= state.reservoir && data < state.reservoir + 2048)
         res_avail = (int)((state.reservoir + 2048) - data);
@@ -154,7 +152,7 @@ int MP3Decoder::ReadBits(const uint8_t* data, int* bit_pos, int n_bits) {
         int byte_idx = (*bit_pos) >> 3;
         int bit;
         if (byte_idx < 0 || (res_avail >= 0 && byte_idx >= res_avail))
-            bit = 0;  // past end of reservoir - stop consuming real bytes (satoru)
+            bit = 0;  // past end of reservoir - stop consuming real bytes
         else {
             int bit_idx = 7 - ((*bit_pos) & 7);
             bit = (data[byte_idx] >> bit_idx) & 1;
@@ -231,7 +229,7 @@ bool MP3Decoder::ParseHeader(const uint8_t* data, int length, MP3FrameHeader* hd
     hdr->layer   = (MpegLayer)((data[1] >> 1) & 0x03);
     hdr->crc_protected = !((data[1]) & 0x01);
 
-    // only support mpeg-1 layer iii for now
+    // only mpeg-1 layer iii is supported.
     if (hdr->version != MPEG_1 || hdr->layer != LAYER_3) return false;
 
     int bitrate_idx = (data[2] >> 4) & 0x0F;
@@ -368,8 +366,8 @@ void MP3Decoder::ReadScaleFactors(const uint8_t* data, int* bit_pos, int gr, int
     }
 }
 
-//  huffman decoding
-//  uses simplified linear lookup (no tree - avoids large static tables)
+// huffman decoding with a simple linear lookup. no tree is built, which avoids
+// large static tables.
 void MP3Decoder::HuffmanDecode(const uint8_t* data, int* bit_pos, int gr, int ch,
                                float* is_out) {
     GranuleInfo* g = &state.side_info.gr[gr][ch];
@@ -407,9 +405,9 @@ void MP3Decoder::HuffmanDecode(const uint8_t* data, int* bit_pos, int gr, int ch
         int table = g->table_select[region];
         (void)table;
 
-        // simplified huffman: read raw magnitude + sign bit
-        // real mp3 uses huffman tables 0-31, but for a kernel-level decoder
-        // we decode with a direct bitstream approach calibrated to common tables
+        // the huffman stage here is simplified: it reads a raw magnitude and a sign bit.
+        // real mp3 uses huffman tables 0 to 31. for a kernel level decoder, the bits are
+        // read directly, calibrated to the common tables.
         int x = 0, y = 0;
 
         if (*bit_pos < bit_end) {
@@ -606,7 +604,7 @@ void MP3Decoder::AntiAlias(int gr, int ch, float* xr) {
 
 //  imdct + overlap-add
 void MP3Decoder::MDCT18(float* in, float* out) {
-    // 18-point imdct → 36 time-domain samples
+    // 18-point imdct, giving 36 time domain samples.
     const float PI = 3.141592654f;
     for (int p = 0; p < 36; p++) {
         float sum = 0.0f;
@@ -618,7 +616,7 @@ void MP3Decoder::MDCT18(float* in, float* out) {
 }
 
 void MP3Decoder::MDCT6(float* in, float* out) {
-    // 6-point imdct → 12 time-domain samples
+    // 6-point imdct, giving 12 time domain samples.
     const float PI = 3.141592654f;
     for (int p = 0; p < 12; p++) {
         float sum = 0.0f;
@@ -687,8 +685,8 @@ void MP3Decoder::IMDCT(int gr, int ch, float* xr, float* output) {
     for (int i = 0; i < 576; i++) output[i] = raw_out[i];
 }
 
-//  polyphase synthesis filterbank
-//  32 subbands × 18 samples → 576 pcm output samples
+// polyphase synthesis filterbank.
+// 32 subbands of 18 samples each give 576 pcm output samples.
 void MP3Decoder::SynthesisFilter(int ch, float* samples, int16_t* pcm_out, int stride) {
     for (int ss = 0; ss < 18; ss++) {
         // build 32 input samples for this slot
@@ -696,7 +694,7 @@ void MP3Decoder::SynthesisFilter(int ch, float* samples, int16_t* pcm_out, int s
         for (int sb = 0; sb < 32; sb++)
             S[sb] = samples[sb * 18 + ss];
 
-        // matrixing: 32-point dct → 64 v values
+        // matrixing: a 32-point dct gives 64 v values.
         float V[64];
         const float PI = 3.141592654f;
         for (int i = 0; i < 64; i++) {
@@ -829,7 +827,6 @@ int MP3Decoder::DecodeFrame(const uint8_t* frame_data, int frame_length,
             // imdct + overlap-add
             IMDCT(gr, ch, xr_data[ch], time_data[ch]);
 
-            // synthesis filter → pcm
             SynthesisFilter(ch, time_data[ch],
                            pcm_out + pcm_offset + ch,
                            hdr.channels);
@@ -879,7 +876,7 @@ uint8_t* MP3Decoder::DecodeAll(const uint8_t* mp3_data, int mp3_length,
     // allocate output buffer: 1152 samples/frame × channels × 2 bytes.
     // compute in 64-bit and cap: a crafted file packed with many tiny valid
     // headers would overflow a 32-bit product into an undersized alloc, then
-    // the decode loop below would write past it (heap overflow). (satoru)
+    // the decode loop below would write past it (heap overflow).
     uint64_t pcm_size64 = (uint64_t)frame_count * 1152ull * (uint64_t)hdr.channels * 2ull;
     if (pcm_size64 == 0 || pcm_size64 > 256ull * 1024ull * 1024ull) return nullptr;
     int pcm_size = (int)pcm_size64;
@@ -894,7 +891,7 @@ uint8_t* MP3Decoder::DecodeAll(const uint8_t* mp3_data, int mp3_length,
         if (!ParseHeader(mp3_data + pos, mp3_length - pos, &hdr)) break;
         if (pos + hdr.frame_size > mp3_length) break;
         // never let a decode write past the allocation, even if the second
-        // pass diverges from the count pass. (satoru)
+        // pass diverges from the count pass.
         if (total_bytes + 1152 * hdr.channels * 2 > pcm_size) break;
 
         int16_t* pcm_ptr = (int16_t*)(pcm + total_bytes);

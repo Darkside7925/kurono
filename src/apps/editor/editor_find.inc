@@ -1,5 +1,5 @@
 // editor_find.inc: literal and regex search across the document, find next/previous,
-// replace current and replace all. included by text_editor.cpp only. (satoru)
+// replace current and replace all. included by text_editor.cpp only.
 
 static int find_in_line(const ed::Regex* re, bool use_re, bool icase, const char* pat, int pn,
                         const char* line, int len, int from, int* a, int* b) {
@@ -125,6 +125,7 @@ bool TextEditorApp::FindNext(bool backward, bool select) {
     FindCompile();
     if (!find_valid) { SetStatus(find_err[0] ? find_err : "Invalid pattern", kui::NowMs()); return false; }
     int start;
+    if (have_match && match_tab != active) have_match = false;
     if (have_match) start = backward ? match_a : match_b;
     else if (ed::edx_has_sel(d)) { int a, b; ed::edx_sel(d, &a, &b); start = backward ? a : b; }
     else start = d->cur;
@@ -150,6 +151,7 @@ bool TextEditorApp::FindNext(bool backward, bool select) {
         return false;
     }
     have_match = true;
+    match_tab = active;
     match_a = a;
     match_b = b;
     if (select) {
@@ -163,6 +165,7 @@ bool TextEditorApp::FindNext(bool backward, bool select) {
 
 void TextEditorApp::ReplaceCurrent() {
     ed::Doc* d = D();
+    if (have_match && match_tab != active) have_match = false;   // a match from another tab is not this one
     if (!find_open || !have_match) { FindNext(false, false); return; }
     if (match_b < match_a || match_a < 0 || match_b > ed::edx_len(d)) return;
     ed::edx_replace(d, match_a, match_b - match_a, find_repl.text, find_repl.len, false);
@@ -177,15 +180,41 @@ void TextEditorApp::ReplaceAll() {
     if (!find_open || find_q.len <= 0) return;
     FindCompile();
     if (!find_valid) { SetStatus(find_err[0] ? find_err : "Invalid pattern", kui::NowMs()); return; }
-    int pos = 0, count = 0;
-    int a, b;
-    while (count < 50000 && doc_find_forward(d, &re, find_regex, !find_case, find_q.text, find_q.len, pos, &a, &b)) {
+    // the new text is put together first and goes in as one step: undo took the replacements back one by one
+    const int len = ed::edx_len(d), was = d->cur;
+    int pos = 0, count = 0, a, b, last = 0, n = 0, cap = len + 4096;
+    char* out = (char*)kui::Alloc((size_t)cap);
+    if (!out) return;
+    auto put = [&](int from, int k, const char* s) {
+        if (n + k > cap) {
+            const int nc = (n + k) * 2;
+            char* nb = (char*)kui::Alloc((size_t)nc);
+            if (!nb) return false;
+            memcpy(nb, out, (size_t)n);
+            kui::Free(out);
+            out = nb; cap = nc;
+        }
+        if (s) memcpy(out + n, s, (size_t)k); else ed::edx_copy(d, from, k, out + n);
+        n += k;
+        return true;
+    };
+    bool ok = true;
+    while (ok && count < 50000 && doc_find_forward(d, &re, find_regex, !find_case, find_q.text, find_q.len, pos, &a, &b)) {
         if (b < a) break;
-        ed::edx_replace(d, a, b - a, find_repl.text, find_repl.len, false);
-        pos = a + find_repl.len;
-        if (b == a) pos = a + 1;
+        ok = put(last, a - last, nullptr) && put(0, find_repl.len, find_repl.text);
+        last = b;
+        pos = b == a ? a + 1 : b;
         count++;
     }
+    ok = ok && put(last, len - last, nullptr);
+    if (ok && count) {
+        ed::edx_replace(d, 0, len, out, n, false);
+        d->cur = d->anchor = clampi(was, 0, ed::edx_len(d));
+        while (d->cur > 0 && ((unsigned char)ed::edx_at(d, d->cur) & 0xC0) == 0x80) d->anchor = --d->cur;
+        EnsureCaretVisible();
+    }
+    kui::Free(out);
+    if (!ok) { SetStatus("Not enough memory", kui::NowMs()); return; }
     char m[64]; scpy(m, "Replaced ", sizeof(m));
     char nb[16]; int_to_str(count, nb, sizeof(nb)); sapp(m, nb, sizeof(m));
     sapp(m, " matches", sizeof(m));
@@ -194,4 +223,4 @@ void TextEditorApp::ReplaceAll() {
     if (win) SyncTitle(*win);
 }
 
-// end (satoru)
+// end of file.

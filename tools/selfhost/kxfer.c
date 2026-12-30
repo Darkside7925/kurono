@@ -1,4 +1,4 @@
-// kxfer - copy files between a Linux guest and the Kurono host it runs on (satoru)
+// kxfer - copy files between a Linux guest and the Kurono host it runs on
 //
 //   kxfer put <guest file> <name>   guest -> host /home/user/vmshare/<name>
 //   kxfer get <name> <guest file>   host /home/user/vmshare/<name> -> guest
@@ -7,7 +7,7 @@
 // uses Kurono's v9fs hypercall (vmcall 0x20): 4 KB per call through one
 // locked page whose guest-physical address comes from /proc/self/pagemap, so
 // it needs root in the guest and nothing else (no network, no guest driver).
-// build in the guest: gcc -O2 -static -o kxfer kxfer.c (satoru)
+// build in the guest: gcc -O2 -static -o kxfer kxfer.c
 #define _GNU_SOURCE
 #include <fcntl.h>
 #include <stdint.h>
@@ -55,7 +55,7 @@ static uint32_t name_call(uint32_t op, uint64_t a0, uint64_t a1, uint64_t a2, co
 static int put(const char* local, const char* name) {
     FILE* f = fopen(local, "rb");
     if (!f) { perror(local); return 1; }
-    if (name_call(V_WALK, 0, 2, 0, name) == 0) vcall(V_REMOVE, 2, 0, 0, 0, 0);   // replace (satoru)
+    if (name_call(V_WALK, 0, 2, 0, name) == 0) vcall(V_REMOVE, 2, 0, 0, 0, 0);   // replace
     if (name_call(V_CREATE, 0, 1, 0, name) != 0) { fprintf(stderr, "kxfer: create %s failed\n", name); return 1; }
     uint64_t off = 0, got;
     size_t n;
@@ -94,7 +94,7 @@ static int ls(void) {
     uint64_t cnt = 0;
     for (uint32_t i = 0;; i++) {
         if (vcall(V_READDIR, 0, i, 1, g_phys, &cnt) != 0 || !cnt) break;
-        uint32_t* st = (uint32_t*)g_page;   // type, size, mode, mtime, name[64] (satoru)
+        uint32_t* st = (uint32_t*)g_page;   // type, size, mode, mtime, name[64]
         printf("%10u %s%s\n", st[1], (const char*)(st + 4), st[0] == 1 ? "/" : "");
     }
     return 0;
@@ -109,4 +109,4 @@ int main(int argc, char** argv) {
     fprintf(stderr, "usage: kxfer put <file> <name> | get <name> <file> | ls\n");
     return 2;
 }
-// end (satoru)
+// end of file.

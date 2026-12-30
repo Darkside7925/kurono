@@ -146,7 +146,7 @@ public:
     static void TickAlarms(uint32_t now_ms);
 
     // table is allocated on first use; public so the free helpers in the .cpp
-    // can reach it (satoru)
+    // can reach it
     static ProcessSignalState* states;
     static bool EnsureStateTable();
 

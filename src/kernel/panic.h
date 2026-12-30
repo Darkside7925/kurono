@@ -1,7 +1,8 @@
 #pragma once
-//  kurono os - kernel panic / bugcheck subsystem
-//  direct framebuffer rendering - zero dependencies on graphics/font/heap.
-//  scales to any monitor resolution (640x480 → 4k).
+// kurono os, kernel panic and bugcheck subsystem.
+//
+// It draws straight to the framebuffer, with no dependency on the graphics, font or heap code. It
+// scales to any monitor resolution, from 640x480 up to 4k.
 #include "types.h"
 
 struct multiboot_info_t;
@@ -41,7 +42,7 @@ namespace StopCode {
     constexpr uint32_t SCHEDULER_FAULT        = 0x00010008;
     constexpr uint32_t VFS_CORRUPTION         = 0x00010009;
     constexpr uint32_t VMM_FAULT              = 0x0001000A;
-    constexpr uint32_t KMEMX_CORRUPTION       = 0x0001000B;  // crc mismatch decompressing a kmemx page (satoru)
+    constexpr uint32_t KMEMX_CORRUPTION       = 0x0001000B;  // crc mismatch decompressing a kmemx page
     // fatal / unrecoverable
     constexpr uint32_t KERNEL_FATAL           = 0xDEAD0001;
     constexpr uint32_t MANUAL_CRASH           = 0xDEAD0002;
@@ -52,55 +53,55 @@ namespace StopCode {
 // persistent crash minidump written to a fixed physical page on panic, then
 // recovered into kvfs on the next boot. laid out as a flat pod so it can be
 // memcpy'd byte-for-byte through a volatile pointer at the reserved physical
-// address - no heap, no constructors. (satoru)
+// address - no heap, no constructors.
 namespace MiniDump {
-    constexpr uint32_t MAGIC        = 0x4B44554Du;  // 'KDUM' (satoru)
+    constexpr uint32_t MAGIC        = 0x4B44554Du;  // 'KDUM'
     // the kernel image is loaded low now, so the dump cannot sit at 16 mb any
     // more. below 2 gb the image starts at 16 mb and the slot is 15 mb; from
-    // 2 gb up it is the top of the fixed user image window (320 mb), which no
-    // process may map. the pmm picks and reserves the slot; ask it. (satoru)
+    // 2 gb up it is the top of the fixed user image window (448 mb), which no
+    // process may map. the pmm picks and reserves the slot; ask it.
     uint64_t PhysAddr();
-    constexpr uint32_t MAX_BYTES    = 512u * 1024u;  // hard cap on the dump region (satoru)
-    constexpr uint32_t MSG_LEN      = 256u;          // panic message field width (satoru)
-    constexpr uint32_t STACK_FRAMES = 32u;           // rbp-chain frames captured (satoru)
-    constexpr uint32_t SERIAL_BYTES = 4096u;         // recent serial-log tail captured (satoru)
+    constexpr uint32_t MAX_BYTES    = 512u * 1024u;  // hard cap on the dump region
+    constexpr uint32_t MSG_LEN      = 256u;          // panic message field width
+    constexpr uint32_t STACK_FRAMES = 32u;           // rbp-chain frames captured
+    constexpr uint32_t SERIAL_BYTES = 4096u;         // recent serial-log tail captured
 }
 
 struct KuronoMiniDump {
-    uint32_t magic;            // MiniDump::MAGIC when a dump is present (satoru)
-    uint32_t version;          // layout version for forward compat (satoru)
-    uint32_t size;             // total meaningful bytes in this struct (satoru)
-    uint32_t stop_code;        // bugcheck stop code (satoru)
+    uint32_t magic;            // MiniDump::MAGIC when a dump is present
+    uint32_t version;          // layout version for forward compat
+    uint32_t size;             // total meaningful bytes in this struct
+    uint32_t stop_code;        // bugcheck stop code
 
-    // wall-clock from the rtc at panic time (satoru)
-    uint32_t unix_time;        // seconds since 1970 derived from rtc (satoru)
+    // wall-clock from the rtc at panic time
+    uint32_t unix_time;        // seconds since 1970 derived from rtc
     uint16_t year;
     uint8_t  month;
     uint8_t  day;
     uint8_t  hour;
     uint8_t  minute;
     uint8_t  second;
-    uint8_t  time_valid;       // 1 if the rtc read succeeded (satoru)
+    uint8_t  time_valid;       // 1 if the rtc read succeeded
 
-    // panic message, truncated/zero-padded to MSG_LEN (satoru)
+    // panic message, truncated/zero-padded to MSG_LEN
     char     message[256];
 
-    // all 16 general-purpose registers (satoru)
+    // all 16 general-purpose registers
     uint64_t rax, rbx, rcx, rdx, rsi, rdi, rbp, rsp;
     uint64_t r8, r9, r10, r11, r12, r13, r14, r15;
     uint64_t rip, rflags;
 
-    // control registers (satoru)
+    // control registers
     uint64_t cr0, cr2, cr3, cr4;
 
-    // rbp-chain stack trace; frame_count valid entries (satoru)
+    // rbp-chain stack trace; frame_count valid entries
     uint32_t frame_count;
     uint32_t _pad0;
     uint64_t stack_trace[32];
 
-    // tail of the recent serial/runtime log; serial_len valid bytes (satoru)
+    // tail of the recent serial/runtime log; serial_len valid bytes
     uint32_t serial_len;
-    uint8_t  serial_truncated;  // 1 if older log lines were dropped (satoru)
+    uint8_t  serial_truncated;  // 1 if older log lines were dropped
     uint8_t  _pad1[3];
     char     serial_tail[4096];
 };
@@ -128,34 +129,35 @@ namespace KernelPanic {
     // panic renderer touches the framebuffer. a driver that redirected the
     // display engine to another surface registers here so the original scanout
     // is back before the panic screen is drawn. must be mmio only: no locks,
-    // no allocation, no logging. pass nullptr to clear. (satoru)
+    // no allocation, no logging. pass nullptr to clear.
     typedef void (*DisplayRestoreHook)();
     void SetDisplayRestoreHook(DisplayRestoreHook fn);
+    void RestoreDisplay();   // run it once, now: a kernel hot swap hands the screen over
 
     // called from isr for cpu exceptions.
     [[noreturn]] void BugCheckFromInterrupt(InterruptFrame* frame,
                                             const char* exception_name);
 
-    // boot-time crash recovery. checks the reserved physical dump slot for a
-    // valid KuronoMiniDump; if found, copies it to a timestamped kvfs file
-    // under /var/log, clears the magic so it is recovered exactly once, and
-    // returns true so the caller can surface a "recovered from crash" notice.
-    // returns false when no dump is present. safe to call early in boot once
-    // KVFS::Init has run. (satoru)
+    // this recovers a valid KuronoMiniDump into a timestamped file under /var/log and
+    // clears the magic so it happens once. it is safe once KVFS::Init has run.
     bool ScanCrashDumpAtBoot();
 
     // recovery R9: the red ":(" screen (kscreen) is the default; the old
-    // panic screen comes back with kurono.panic.classic=1. (satoru)
+    // panic screen comes back with kurono.panic.classic=1.
     void SetClassicScreen(bool on);
-    // true once a bugcheck started (an nmi then is the halt request). (satoru)
+    // true once a bugcheck started (an nmi then is the halt request).
     bool Panicking();
-    uint32_t PanicCpu();   // cpu index that started it (satoru)
+    uint32_t PanicCpu();   // cpu index that started it
     // the stop code (panic.h StopCode) of the dump ScanCrashDumpAtBoot just
-    // recovered, 0xFFFFFFFF when there was none. (satoru)
+    // recovered, 0xFFFFFFFF when there was none.
     uint32_t LastRecoveredStopCode();
     // the framebuffer the panic and error screens draw into. false when none
-    // is known. (satoru)
+    // is known.
     bool GetFramebuffer(uint64_t* addr, uint32_t* pitch, uint32_t* width, uint32_t* height, uint8_t* bpp);
+    // the text-mode panic screen with sample values (shell `kscreen red
+    // [pct]`): a page fault in the calling process, the dump counter at pct.
+    // draws only; nothing is written, nothing restarts.
+    void DrawPreview(int pct);
 }
 
 // convenience macros

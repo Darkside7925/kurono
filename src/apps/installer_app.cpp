@@ -1,7 +1,7 @@
 // installer_app.cpp: the graphical Kurono installer. one source builds as the
 // ring-3 app /system/apps/installer and as the in-kernel fallback. the drawing
 // and the flow are shared; disk work goes through installer_service (kernel) or
-// its unix socket (ring 3). (satoru)
+// its unix socket (ring 3).
 #include "installer_app.h"
 #include "../kui/kui.h"
 #include "../system/installer_proto.h"
@@ -50,7 +50,7 @@ void fmt_size(uint64_t bytes, char* out, int mx) {
     out[p] = 0;
 }
 
-// copy a disk model without the padding spaces ata/nvme identify leaves (satoru)
+// copy a disk model without the padding spaces ata/nvme identify leaves
 void model_cpy(char* d, const char* s, int mx) {
     scpy(d, s, mx);
     int n = sl(d);
@@ -194,10 +194,10 @@ bool svc_start(int disk, uint32_t conv_ack, uint32_t keep_ack, uint32_t os_ack, 
 
 #endif
 
-// motion (satoru)
+// motion
 // springs are integrated in small fixed steps and sin is a polynomial, so no
 // libm is needed on either backend. tweens take an explicit start time and
-// honour reduced motion. (satoru)
+// honour reduced motion.
 
 bool g_reduced = false;
 
@@ -227,7 +227,7 @@ float fsqrt(float x) {
 float fabsf_(float v) { return v < 0.0f ? -v : v; }
 int iround(float v) { return v < 0.0f ? (int)(v - 0.5f) : (int)(v + 0.5f); }
 
-// sin on any angle: reduce to [-pi, pi], then a 7th order odd polynomial (satoru)
+// sin on any angle: reduce to [-pi, pi], then a 7th order odd polynomial
 float fsin(float x) {
     const float PI = 3.14159265f, TAU = 6.28318531f;
     int k = (int)(x / TAU);
@@ -245,7 +245,7 @@ struct Spr { float x, v, t; };
 
 void spr_set(Spr& s, float v) { s.x = v; s.v = 0.0f; s.t = v; }
 
-// response: seconds per undamped swing; damping 1 = critical (satoru)
+// response: seconds per undamped swing; damping 1 = critical
 void spr_step(Spr& s, float response, float damping, float dt) {
     if (g_reduced) { s.x = s.t; s.v = 0.0f; return; }
     if (dt > 0.05f) dt = 0.05f;
@@ -265,7 +265,7 @@ bool spr_busy(const Spr& s) { return s.x != s.t || s.v != 0.0f; }
 
 uint32_t argb_mix(uint32_t a, uint32_t b, float t) { return kui::Mix(a, b, iround(clamp01(t) * 255.0f)); }
 
-// screens and controls (satoru)
+// screens and controls
 
 enum Screen {
     S_WELCOME = 0,
@@ -282,7 +282,7 @@ const char* const kScreenName[S_COUNT] = {
     "welcome", "disks", "layout", "confirm", "progress", "done", "error",
 };
 
-// how long a page's own entrance runs; the whole content redraws until then (satoru)
+// how long a page's own entrance runs; the whole content redraws until then
 const int kEntryMs[S_COUNT] = { 1500, 700, 700, 700, 900, 1600, 800 };
 
 enum CtlId {
@@ -304,7 +304,7 @@ struct Ctl {
 
 // friendly status lines keyed by the service's real percentage marks
 // (installer_disk.cpp: table 4, partition 12, format 18, loaders 22..50, data
-// files 50..94, verify 97, complete 100). (satoru)
+// files 50..94, verify 97, complete 100).
 const char* status_for(uint32_t pct, bool done) {
     if (done) return "Finishing up";
     if (pct < 12) return "Preparing the disk";
@@ -316,7 +316,7 @@ const char* status_for(uint32_t pct, bool done) {
 
 struct Colors {
     uint32_t text, text2, text3, accent, accent_hi, ok, warn, danger, gold, gold2, white;
-    uint32_t glass, glass_hi, line;    // translucent white or black, used with alpha (satoru)
+    uint32_t glass, glass_hi, line;    // translucent white or black, used with alpha
     int glass_a, glass_hi_a, line_a;
     uint32_t track;
     int track_a;
@@ -338,28 +338,28 @@ struct InstallerApp : kui::AppHandler {
     uint32_t t_poll = 0;
     bool conv_ack = false;
     bool keep_ack = false;
-    bool os_ack = false;   // second confirmation for a disk that holds another os (satoru)
+    bool os_ack = false;   // second confirmation for a disk that holds another os
     bool auto_mode = false;
     uint32_t auto_t = 0;
     int auto_step = 0;
 
-    // page flow (satoru)
+    // page flow
     int screen = S_WELCOME;
     int from = S_WELCOME;
     int dir = 1;
     bool out_phase = false;
     uint32_t t_out = 0;
     uint32_t page_t0 = 0;
-    Spr pgx;          // incoming page x offset (satoru)
-    Spr dots;         // step dots position (satoru)
-    Spr dotv;         // step dots visibility (satoru)
-    Spr sely;         // disk selection highlight row (satoru)
-    Spr grow;         // the new KURONO segment, 0..1 (satoru)
-    Spr pv;           // displayed install percentage (satoru)
-    Spr shake;        // error badge shake (satoru)
+    Spr pgx;          // incoming page x offset
+    Spr dots;         // step dots position
+    Spr dotv;         // step dots visibility
+    Spr sely;         // disk selection highlight row
+    Spr grow;         // the new KURONO segment, 0..1
+    Spr pv;           // displayed install percentage
+    Spr shake;        // error badge shake
     uint32_t last_tick = 0;
 
-    // install state (satoru)
+    // install state
     bool pending_start = false;
     bool started = false;
     bool done_seen = false;
@@ -370,7 +370,7 @@ struct InstallerApp : kui::AppHandler {
     uint32_t stat_t = 0;
     float eta_s = -1.0f;
 
-    // input (satoru)
+    // input
     Ctl ctl[C_COUNT];
     int hover = -1;
     int press = -1;
@@ -380,19 +380,19 @@ struct InstallerApp : kui::AppHandler {
     int order[C_COUNT];
     int order_n = 0;
 
-    // pre-rendered pixels: the backdrop and two glow sprites (satoru)
+    // pre-rendered pixels: the backdrop and two glow sprites
     uint32_t* bg = nullptr;
     int bg_w = 0, bg_h = 0;
     uint32_t bg_key = 0;
-    uint32_t* bg_blur = nullptr;  // the backdrop blurred, what glass refracts (satoru)
+    uint32_t* bg_blur = nullptr;  // the backdrop blurred, what glass refracts
     struct Glass { uint32_t* px; int cap; uint32_t key; };
     Glass gl[C_COUNT];
-    uint32_t* glow_a = nullptr;   // accent glow, premultiplied (satoru)
-    uint32_t* glow_g = nullptr;   // success glow, premultiplied (satoru)
+    uint32_t* glow_a = nullptr;   // accent glow, premultiplied
+    uint32_t* glow_g = nullptr;   // success glow, premultiplied
     int glow_n = 0;
     uint32_t glow_key = 0;
 
-    // frame state used by the draw helpers (satoru)
+    // frame state used by the draw helpers
     kui::Canvas* cv = nullptr;
     Colors K;
     uint32_t flat_bg = 0;
@@ -411,7 +411,7 @@ struct InstallerApp : kui::AppHandler {
         if (glow_g) kui::Free(glow_g);
     }
 
-    // colours (satoru)
+    // colours
 
     void resolve_colors() {
         const kui::Theme& T = kui::CurrentTheme();
@@ -444,10 +444,10 @@ struct InstallerApp : kui::AppHandler {
         flat_bg = P.panel;
     }
 
-    // pre-rendered pixels (satoru)
+    // pre-rendered pixels
 
     // the window backdrop: a soft vertical gradient lit by three wide colour
-    // blooms, computed per pixel once (no banding), with a little dither (satoru)
+    // blooms, computed per pixel once (no banding), with a little dither
     void build_backdrop(int w, int h) {
         uint32_t key = (uint32_t)w * 7919u + (uint32_t)h * 31u + (K.dark ? 1u : 2u) + (K.accent << 3) + (modern ? 0u : 5u);
         if (bg && key == bg_key && bg_w == w && bg_h == h) return;
@@ -487,7 +487,7 @@ struct InstallerApp : kui::AppHandler {
                     c[1] += ((float)((bl[b].c >> 8) & 255) - c[1]) * f;
                     c[2] += ((float)(bl[b].c & 255) - c[2]) * f;
                 }
-                // ordered dither, a quarter step, hides 8-bit steps in the dark gradient (satoru)
+                // ordered dither, a quarter step, hides 8-bit steps in the dark gradient
                 float dth = (float)(((x & 1) ^ ((y & 1) << 1)) - 1) * 0.35f;
                 int r = iround(c[0] + dth), g = iround(c[1] + dth), bb = iround(c[2] + dth);
                 r = r < 0 ? 0 : (r > 255 ? 255 : r);
@@ -500,7 +500,7 @@ struct InstallerApp : kui::AppHandler {
         for (int i = 0; i < C_COUNT; i++) gl[i].key = 0;
     }
 
-    // two separable box passes of radius 14 over the backdrop (close to a gaussian) (satoru)
+    // two separable box passes of radius 14 over the backdrop (close to a gaussian)
     void build_blur() {
         int w = bg_w, h = bg_h;
         if (bg_blur) kui::Free(bg_blur);
@@ -550,7 +550,7 @@ struct InstallerApp : kui::AppHandler {
     // liquid glass: a rounded slab showing the blurred backdrop behind it, pulled
     // in toward the edges like a lens, tinted, with a bright rim along the top,
     // a fainter one along the bottom and a soft inner glow. the pixels are cached
-    // per control and rebuilt only when its rect, tint or press state changes. (satoru)
+    // per control and rebuilt only when its rect, tint or press state changes.
     void glass(int id, int x, int y, int w, int h, int r, uint32_t tint, float tint_amt, float press, float hover) {
         if (w <= 4 || h <= 4 || A(255) <= 0) return;
         int X = x + fx, Y = y + fy;
@@ -583,7 +583,7 @@ struct InstallerApp : kui::AppHandler {
                     float d = fsqrt(ox * ox + oy * oy) + (inside < 0.0f ? inside : 0.0f) - rf;
                     float cov = clamp01(0.5f - d);
                     if (cov <= 0.0f) { g.px[(size_t)py * w + px] = 0; continue; }
-                    // e: 0 at the rim, 1 a radius in (satoru)
+                    // e: 0 at the rim, 1 a radius in
                     float e = clamp01(-d / (rf > 1.0f ? rf : 1.0f));
                     float lens = (1.0f - e) * (1.0f - e) * 0.30f;
                     int sx = X + iround((float)px - cx * lens), sy = Y + iround((float)py - cy * lens);
@@ -595,7 +595,7 @@ struct InstallerApp : kui::AppHandler {
                     float vy = (float)py / (float)h;
                     float edge = (1.0f - e);
                     float e2 = edge * edge;
-                    float e6 = e2 * e2 * e2 * e2 * edge * edge;   // a thin rim (satoru)
+                    float e6 = e2 * e2 * e2 * e2 * edge * edge;   // a thin rim
                     float top = clamp01(1.0f - (vy + rim_shift) * 2.2f);
                     float bot = clamp01((vy - 0.55f) * 2.2f);
                     float glowv = e2 * e2 * (K.dark ? 0.10f : 0.07f);
@@ -609,7 +609,7 @@ struct InstallerApp : kui::AppHandler {
                 }
             }
         }
-        // a faint outer shadow, then the slab, then the hover sheen (satoru)
+        // a faint outer shadow, then the slab, then the hover sheen
         cv->SoftShadow((float)X, (float)Y + 3.0f, (float)w, (float)h, (float)r, 10.0f, 3.0f, A(K.dark ? 70 : 34));
         cv->BlitPremul(X, Y, g.px, w, h, w, A(255));
         if (hover > 0.01f) {
@@ -627,7 +627,7 @@ struct InstallerApp : kui::AppHandler {
         return bg[(size_t)y * bg_w + x];
     }
 
-    // a radial glow sprite, premultiplied, smooth to the edge (satoru)
+    // a radial glow sprite, premultiplied, smooth to the edge
     void build_glow(uint32_t*& buf, uint32_t c) {
         int n = glow_n;
         if (!buf) buf = (uint32_t*)kui::Alloc((size_t)n * (size_t)n * 4);
@@ -660,7 +660,7 @@ struct InstallerApp : kui::AppHandler {
         cv->BlitPremul(cx + fx - glow_n / 2, cy + fy - glow_n / 2, spr, glow_n, glow_n, glow_n, A(a));
     }
 
-    // draw helpers: shapes fade by alpha, text fades toward the backdrop under it (satoru)
+    // draw helpers: shapes fade by alpha, text fades toward the backdrop under it
 
     int Rd(int r, int w, int h) const {
         if (modern || 2 * r >= w || 2 * r >= h) return r;
@@ -711,7 +711,7 @@ struct InstallerApp : kui::AppHandler {
         return w;
     }
 
-    // a stroke of anti-aliased dots along a polyline, drawn up to `frac` of its length (satoru)
+    // a stroke of anti-aliased dots along a polyline, drawn up to `frac` of its length
     void stroke(const int* xs, const int* ys, int n, float frac, int r, uint32_t c, int a) {
         if (n < 2 || frac <= 0.0f || A(a) <= 0) return;
         float total = 0.0f;
@@ -744,7 +744,7 @@ struct InstallerApp : kui::AppHandler {
         stroke(xs, ys, 3, t, r, c, 255);
     }
 
-    // controls (satoru)
+    // controls
 
     Ctl& reg(int id, int x, int y, int w, int h, bool enabled) {
         Ctl& k = ctl[id];
@@ -763,11 +763,11 @@ struct InstallerApp : kui::AppHandler {
         ro(x - 3, y - 3, w + 6, h + 6, r + 3, K.accent, 220);
     }
 
-    // pill buttons: the primary is the accent, the secondary is frosted glass (satoru)
+    // pill buttons: the primary is the accent, the secondary is frosted glass
     void button(int id, int x, int y, int w, int h, const char* label, bool primary, bool enabled) {
         Ctl& k = reg(id, x, y, w, h, enabled);
         float hv = k.hov.x, pr = k.prs.x, en = clamp01(k.en.x);
-        // press squishes the pill to about 0.96 on a spring (satoru)
+        // press squishes the pill to about 0.96 on a spring
         float sc = 1.0f - pr * 0.04f;
         int bw = iround((float)w * sc), bh = iround((float)h * sc);
         int bx = x + (w - bw) / 2, by = y + (h - bh) / 2;
@@ -786,7 +786,7 @@ struct InstallerApp : kui::AppHandler {
         focus_ring(id, x, y, w, h, h / 2);
     }
 
-    // a rounded toggle row: the circle fills and the check draws on a bouncy spring (satoru)
+    // a rounded toggle row: the circle fills and the check draws on a bouncy spring
     void checkbox(int id, int x, int y, int w, const char* text, bool on) {
         int h = 46;
         Ctl& k = reg(id, x, y, w, h, true);
@@ -804,7 +804,7 @@ struct InstallerApp : kui::AppHandler {
         focus_ring(id, x, y, w, h, 16);
     }
 
-    // glyphs (satoru)
+    // glyphs
 
     void drive_glyph(int x, int y, int s) {
         uint32_t top = K.dark ? 0xFFA9B0C0u : 0xFFD3D7E0u;
@@ -815,7 +815,7 @@ struct InstallerApp : kui::AppHandler {
         circ(x + s - 9, yy + h / 2, 3, K.ok);
     }
 
-    // the kurono mark: a dark disc mended with a gold seam (kintsugi) (satoru)
+    // the kurono mark: a dark disc mended with a gold seam (kintsugi)
     void logo(int cx, int cy, int R, float seam, float glint, int a) {
         if (R < 4) return;
         int sfd = fd;
@@ -851,7 +851,7 @@ struct InstallerApp : kui::AppHandler {
         fd = sfd;
     }
 
-    // the proportional disk bar (satoru)
+    // the proportional disk bar
 
     uint64_t disk_sectors() {
         const KinDisk& d = list.disks[sel];
@@ -879,7 +879,7 @@ struct InstallerApp : kui::AppHandler {
         return x + (int)((lba * (uint64_t)w) / total);
     }
 
-    // segments are soft pills inside a rounded track; the new one grows from its start (satoru)
+    // segments are soft pills inside a rounded track; the new one grows from its start
     void diskbar(int x, int y, int w, int h, float g) {
         uint64_t total = disk_sectors();
         int r = h / 2;
@@ -910,7 +910,7 @@ struct InstallerApp : kui::AppHandler {
         }
     }
 
-    // a centred row of legend chips: a dot, a name and a size (satoru)
+    // a centred row of legend chips: a dot, a name and a size
     void legend(int cx, int y) {
         struct Item { uint32_t c; char t[48]; bool strong; uint64_t lba; };
         Item it[KIN_MAX_PARTS + 1];
@@ -942,7 +942,7 @@ struct InstallerApp : kui::AppHandler {
             }
             add(part_color(p), nm, p.bytes, false, p.start_lba);
         }
-        // same order as the bar: by where each partition starts on the disk (satoru)
+        // same order as the bar: by where each partition starts on the disk
         for (int i = 1; i < n; i++) {
             Item t = it[i];
             int j = i - 1;
@@ -964,7 +964,7 @@ struct InstallerApp : kui::AppHandler {
         }
     }
 
-    // service state (satoru)
+    // service state
 
     void set_error(const char* why) {
         scpy(err, why ? why : "the installer could not continue", sizeof(err));
@@ -1009,7 +1009,7 @@ struct InstallerApp : kui::AppHandler {
                (!plan.need_os_ack || os_ack);
     }
 
-    // page flow (satoru)
+    // page flow
 
     void go(kui::Window& w, int s, int d) {
         uint32_t now = kui::NowMs();
@@ -1068,7 +1068,7 @@ struct InstallerApp : kui::AppHandler {
         go(w, S_PROGRESS, 1);
     }
 
-    // the blocking part: the service asks for administrator approval here (satoru)
+    // the blocking part: the service asks for administrator approval here
     void start_install(kui::Window& w) {
         if (!plan_ok || !ready()) { go(w, S_CONFIRM, -1); return; }
         char why[160];
@@ -1118,7 +1118,7 @@ struct InstallerApp : kui::AppHandler {
             else if (id == C_ACK3) os_ack = !os_ack;
             else if (id == C_BACK) go(w, S_LAYOUT, -1);
             // a double click on continue must not land on install: the button
-            // only answers once the page has settled (satoru)
+            // only answers once the page has settled
             else if (id == C_PRIMARY && ready() && (int32_t)(kui::NowMs() - page_t0) >= 700) begin_install(w);
             break;
         case S_DONE:
@@ -1132,7 +1132,7 @@ struct InstallerApp : kui::AppHandler {
         }
     }
 
-    // invalidation: ring 3 repaints only what moved, paced by a timer (satoru)
+    // invalidation: ring 3 repaints only what moved, paced by a timer
 
     int anim_timer = 0;
     int anim_iv = 0;
@@ -1165,9 +1165,9 @@ struct InstallerApp : kui::AppHandler {
         inv(w, ctl[id].x - 6, ctl[id].y - 6, ctl[id].w + 12, ctl[id].h + 16);
     }
 
-    // the pages (satoru)
+    // the pages
 
-    // a staggered entrance for one element: fade and a short rise (satoru)
+    // a staggered entrance for one element: fade and a short rise
     void el(int delay, int dur = 460) {
         if (out_phase) { fd = page_fd; fy = 0; return; }
         float e = ease_out(tween(now_f, page_t0, delay, dur));
@@ -1183,7 +1183,7 @@ struct InstallerApp : kui::AppHandler {
         if (sub) { el(60); txc(cx, y + 40, kui::Face::Sans, 14.0f, sub, K.text2); }
     }
 
-    // footer: a frosted Back and the accent action, centred as a pair (satoru)
+    // footer: a frosted Back and the accent action, centred as a pair
     void footer(const char* primary, bool enabled, bool back = true, const char* back_label = "Back") {
         el(140);
         int bh = 40, pw = 150, bw = 110, gap = 12;
@@ -1235,7 +1235,7 @@ struct InstallerApp : kui::AppHandler {
         scpy(sub, sz, sizeof(sub));
         int n = sl(sub);
         const char* sch = d.scheme == KIN_SCHEME_NONE ? ", empty" : (d.scheme == KIN_SCHEME_MBR ? ", MBR" : (d.scheme == KIN_SCHEME_GPT ? ", GPT" : ", damaged table"));
-        // a short tag for the system already on the disk, or the one in use (satoru)
+        // a short tag for the system already on the disk, or the one in use
         if (d.flags & KIN_DISK_RUNNING) sch = ", in use";
         else if (d.flags & KIN_DISK_WINDOWS) sch = ", has Windows";
         else if (d.flags & KIN_DISK_MAC) sch = ", has Mac";
@@ -1244,7 +1244,7 @@ struct InstallerApp : kui::AppHandler {
         sub[n] = 0;
         txf(bx + 66, by + bh / 2 - 19, kui::Face::SansBold, 15.0f, name, K.text, bw - 130);
         txf(bx + 66, by + bh / 2 + 2, kui::Face::Sans, 13.0f, sub, K.text2, bw - 130);
-        // the selection mark: an empty ring, or an accent disc with a check (satoru)
+        // the selection mark: an empty ring, or an accent disc with a check
         int cx = bx + bw - 30, cy = by + bh / 2;
         circ(cx, cy, 11, K.line, iround((1.0f - tint) * 90.0f));
         if (tint > 0.02f) {
@@ -1273,7 +1273,7 @@ struct InstallerApp : kui::AppHandler {
             int maxn = (lh - 100 - y) / (rh + gap);
             if (maxn < 1) maxn = 1;
             if (n > maxn) n = maxn;
-            // the selection ring slides between rows (satoru)
+            // the selection ring slides between rows
             el(100);
             int sy = y + iround(sely.x * (float)(rh + gap));
             ro(x - 2, sy - 2, w + 4, rh + 4, 20, K.accent, 230);
@@ -1385,7 +1385,7 @@ struct InstallerApp : kui::AppHandler {
     }
 
     // the waiting screen: the mark breathes in a slow glow, a spark orbits it,
-    // one thin bar eases toward the real percentage, the status cross-fades (satoru)
+    // one thin bar eases toward the real percentage, the status cross-fades
     void page_progress() {
         int cx = lw / 2, cy = 206;
         float tsec = (float)(now_f % 600000u) / 1000.0f;
@@ -1394,7 +1394,7 @@ struct InstallerApp : kui::AppHandler {
         glow(glow_a, cx, cy, 70 + iround(breath * 110.0f));
         int R = 50 + iround(breath * 1.5f);
         logo(cx, cy, R, 1.0f, 0.0f, 255);
-        // the orbit: a bright head with a fading trail (satoru)
+        // the orbit: a bright head with a fading trail
         if (modern) {
             float a0 = tsec * 6.2831853f / 2.6f;
             float orb = (float)R + 16.0f;
@@ -1407,7 +1407,7 @@ struct InstallerApp : kui::AppHandler {
         }
         el(120);
         txc(cx, 296, kui::Face::SansBold, 24.0f, "Installing Kurono", K.text);
-        // status line: the old one slides up and out while the new one comes in (satoru)
+        // status line: the old one slides up and out while the new one comes in
         el(200);
         int sy = 336;
         float ct = stat_t ? ease_out(tween(now_f, stat_t, 0, 420)) : 1.0f;
@@ -1428,7 +1428,7 @@ struct InstallerApp : kui::AppHandler {
             fy = sfy;
         }
         fd = sfd;
-        // the bar (satoru)
+        // the bar
         el(260);
         int bw = 300, bx = cx - bw / 2, by = 376, bh = 6;
         rr(bx, by, bw, bh, 3, K.track, K.track_a);
@@ -1438,12 +1438,12 @@ struct InstallerApp : kui::AppHandler {
             if (fw < bh) fw = bh;
             rrg(bx, by, fw, bh, 3, K.accent_hi, K.accent);
         } else if (!started && fd > 0) {
-            // indeterminate: a short pill gliding back and forth (satoru)
+            // indeterminate: a short pill gliding back and forth
             float s = 0.5f + 0.5f * fsin(tsec * 6.2831853f / 1.8f);
             int pw = 70;
             rr(bx + iround(s * (float)(bw - pw)), by, pw, bh, 3, K.accent, 220);
         }
-        // the time estimate (satoru)
+        // the time estimate
         el(320);
         char eta[48];
         eta[0] = 0;
@@ -1483,7 +1483,7 @@ struct InstallerApp : kui::AppHandler {
             int a = iround((1.0f - ring) * 140.0f);
             ro(cx - rr_, cy - rr_, 2 * rr_, 2 * rr_, rr_, K.ok, a);
         }
-        // a few gold sparks drifting outward (satoru)
+        // a few gold sparks drifting outward
         float pt = out_phase ? 1.0f : tween(now_f, t0, 300, 1300);
         if (pt > 0.0f && pt < 1.0f && modern) {
             for (int i = 0; i < 12; i++) {
@@ -1533,7 +1533,7 @@ struct InstallerApp : kui::AppHandler {
         footer("Close", true, true, "Start over");
     }
 
-    // tiny step dots: the current one stretches into a pill (satoru)
+    // tiny step dots: the current one stretches into a pill
     void step_dots() {
         float vis = clamp01(dotv.x);
         if (vis <= 0.01f) return;
@@ -1557,7 +1557,7 @@ struct InstallerApp : kui::AppHandler {
         fd = 255;
     }
 
-    // kui callbacks (satoru)
+    // kui callbacks
 
     void OnCreate(kui::Window& w) override {
         (void)w;
@@ -1595,7 +1595,7 @@ struct InstallerApp : kui::AppHandler {
         for (int i = 0; i < C_COUNT; i++) ctl[i].used = false;
         fx = 0; fy = 0; fd = 255;
         step_dots();
-        // one page at a time: the old one leaves, then the new one springs in (satoru)
+        // one page at a time: the old one leaves, then the new one springs in
         int pg = screen;
         if (out_phase) {
             float k = ease_in(tween(now, t_out, 0, 160));
@@ -1658,7 +1658,7 @@ struct InstallerApp : kui::AppHandler {
                 inv_ctl(w, h);
                 hover = h;
             }
-            // only a real move hides the keyboard focus ring (the wm repeats moves) (satoru)
+            // only a real move hides the keyboard focus ring (the wm repeats moves)
             bool moved = e.x != last_px || e.y != last_py;
             last_px = e.x;
             last_py = e.y;
@@ -1680,7 +1680,7 @@ struct InstallerApp : kui::AppHandler {
             return false;
         }
         if (e.type == kui::EventType::Click) {
-            // a click with no press seen before it (the kernel wm can send one alone) (satoru)
+            // a click with no press seen before it (the kernel wm can send one alone)
             if (press < 0 && !busy) {
                 int h = hit(e.x, e.y);
                 if (h >= 0) { activate(w, h); inv_all(w); }
@@ -1710,7 +1710,7 @@ struct InstallerApp : kui::AppHandler {
                 return false;
             }
             if (k == kui::K_ENTER || k == kui::K_SPACE) {
-                // on the disk page enter on a row continues; elsewhere it presses the focused control (satoru)
+                // on the disk page enter on a row continues; elsewhere it presses the focused control
                 if (screen == S_DISKS && focus >= C_DISK0 && k == kui::K_ENTER) activate(w, C_PRIMARY);
                 else activate(w, focus);
                 inv_all(w);
@@ -1750,7 +1750,7 @@ struct InstallerApp : kui::AppHandler {
             }
         }
 
-        // page flow (satoru)
+        // page flow
         if (out_phase && (int32_t)(now - t_out) >= 160) {
             out_phase = false;
             page_t0 = now;
@@ -1760,7 +1760,7 @@ struct InstallerApp : kui::AppHandler {
             inv_all(w);
         }
 
-        // the test driver walks the same screens a person would (satoru)
+        // the test driver walks the same screens a person would
         if (auto_mode && plan_ok && !out_phase && screen != S_PROGRESS && screen != S_DONE &&
             screen != S_ERROR && (int32_t)(now - auto_t) >= 0) {
             switch (auto_step) {
@@ -1796,7 +1796,7 @@ struct InstallerApp : kui::AppHandler {
             }
         }
 
-        // the install: start once the page is up, then poll the real status (satoru)
+        // the install: start once the page is up, then poll the real status
         if (screen == S_PROGRESS && !out_phase) {
             if (pending_start && (int32_t)(now - page_t0) >= kEntryMs[S_PROGRESS] + 60) {
                 pending_start = false;
@@ -1811,7 +1811,7 @@ struct InstallerApp : kui::AppHandler {
                 pv.t = (float)pc;
                 const char* s = status_for(pc, st.done != 0);
                 if (s != stat_cur) { stat_prev = stat_cur; stat_cur = s; stat_t = now; }
-                // remaining time from the measured rate, smoothed (satoru)
+                // remaining time from the observed rate, smoothed.
                 float el_s = (float)(int32_t)(now - t_started) / 1000.0f;
                 if (pc >= 6 && pc < 100 && el_s > 1.0f) {
                     float est = el_s * (float)(100 - pc) / (float)pc;
@@ -1836,7 +1836,7 @@ struct InstallerApp : kui::AppHandler {
             return;
         }
 
-        // springs (satoru)
+        // springs
         bool dots_busy = spr_busy(dots) || spr_busy(dotv);
         spr_step(dots, 0.45f, 0.72f, dt);
         spr_step(dotv, 0.4f, 1.0f, dt);
@@ -1866,7 +1866,7 @@ struct InstallerApp : kui::AppHandler {
         }
 
         // repaint only what is moving, paced by a timer so the app sleeps between
-        // frames: a ring-3 app that never blocks starves the old-mode kernel procs (satoru)
+        // frames: a ring-3 app that never blocks starves the old-mode kernel procs
         bool entering = !out_phase && screen >= 0 && screen < S_COUNT &&
                         (int32_t)(now - page_t0) < kEntryMs[screen];
         bool full = out_phase || entering || spr_busy(pgx);
@@ -1886,7 +1886,7 @@ struct InstallerApp : kui::AppHandler {
         if (sel_busy && screen == S_DISKS) inv(w, lw / 2 - 250, 120, 500, lh - 220);
         if (grow_busy && screen == S_LAYOUT) inv(w, lw / 2 - 270, 160, 540, 64);
         if (shake_busy && screen == S_ERROR) inv(w, lw / 2 - 80, 120, 160, 120);
-        // the waiting screen: the logo, its glow and orbit, the status, bar and estimate (satoru)
+        // the waiting screen: the logo, its glow and orbit, the status, bar and estimate
         if (screen == S_PROGRESS) inv(w, lw / 2 - 160, 70, 320, 350);
         if (screen == S_DISKS && !list_ok) inv(w, lw / 2 - 30, 160, 60, 60);
     }
@@ -1915,4 +1915,4 @@ kui::WindowSpec installer_spec() {
 
 KUI_APP(installer, installer_spec(), make_installer)
 
-// end (satoru)
+// end of file.

@@ -1,13 +1,14 @@
 #include "blockdev.h"
+#include "../system/limits.h"
 #include "serial.h"
 #include "../kernel/heap.h"
 
-// generic block-device registry - see blockdev.h for why this exists. (satoru)
+// generic block-device registry - see blockdev.h for why this exists.
 
 BlockDevice BlockDev::s_devs[BLOCKDEV_MAX] = {};
 int         BlockDev::s_count = 0;
 uint32_t    BlockDev::s_gen = 1;
-// statistics side table (BlockDevice layout is unchanged). (satoru)
+// statistics side table (BlockDevice layout is unchanged).
 static uint64_t s_reads[BLOCKDEV_MAX], s_sectors_read[BLOCKDEV_MAX];
 static uint64_t s_writes[BLOCKDEV_MAX], s_sectors_written[BLOCKDEV_MAX];
 
@@ -28,7 +29,7 @@ bool bd_eq(const char* a, const char* b) {
     return *a == *b;
 }
 
-// append a decimal number to out at *pos, bounded. (satoru)
+// append a decimal number to out at *pos, bounded.
 void bd_num(char* out, int* pos, int max, uint64_t v) {
     char tmp[24];
     int n = 0;
@@ -67,9 +68,10 @@ void BlockDev::Unregister(const char* name) {
 
 int BlockDev::Register(const BlockDevice& dev) {
     // reject entries that would fault or divide-by-zero later. a driver that
-    // half-initialised a port must not land in the table. (satoru)
+    // half-initialised a port must not land in the table.
     if (!dev.read || dev.sector_size == 0) return -1;
     if (s_count >= BLOCKDEV_MAX) {
+        Limits::Full(Limits::BLOCKDEV);
         SerialLogger::Log("[blockdev] table full, dropping ");
         SerialLogger::Log(dev.name);
         SerialLogger::Log("\r\n");
@@ -88,7 +90,7 @@ int BlockDev::Register(const BlockDevice& dev) {
     SerialLogger::Log(dev.driver);
     SerialLogger::Log(" sectors=");
     // capacity_lba is 64-bit; printing it through int() wrapped large disks to
-    // a negative count in the boot log. (satoru)
+    // a negative count in the boot log.
     {
         char capbuf[24];
         int cp = 0;
@@ -121,7 +123,7 @@ bool BlockDev::Read(int idx, uint64_t lba, uint32_t count, void* buf) {
     if (!d || !buf || count == 0) return false;
     // a gpt scanner walking a truncated/garbage table will run off the end of
     // the disk; return a clean false rather than letting the controller decide.
-    // (satoru)
+    //
     if (lba >= d->capacity_lba) return false;
     if (lba + count > d->capacity_lba) return false;
     bool ok = d->read(d->ctx, lba, count, buf);
@@ -135,7 +137,7 @@ bool BlockDev::Read(int idx, uint64_t lba, uint32_t count, void* buf) {
 bool BlockDev::Write(int idx, uint64_t lba, uint32_t count, const void* buf) {
     BlockDevice* d = Get(idx);
     if (!d || !buf || count == 0) return false;
-    if (!d->write) return false;                  // read-only device (satoru)
+    if (!d->write) return false;                  // read-only device
     if (lba >= d->capacity_lba) return false;
     if (lba + count > d->capacity_lba) return false;
     bool ok = d->write(d->ctx, lba, count, buf);
@@ -149,7 +151,7 @@ bool BlockDev::Write(int idx, uint64_t lba, uint32_t count, const void* buf) {
 bool BlockDev::Flush(int idx) {
     BlockDevice* d = Get(idx);
     if (!d) return false;
-    if (!d->flush) return true;                   // nothing to do (satoru)
+    if (!d->flush) return true;                   // nothing to do
     return d->flush(d->ctx);
 }
 
@@ -163,7 +165,7 @@ bool BlockDev::ReadBytes(int idx, uint64_t byte_off, uint32_t len, void* buf) {
     uint32_t nsec  = (uint32_t)(last - first + 1);
 
     // fast path: already sector aligned and a whole number of sectors, so read
-    // straight into the caller's buffer with no bounce. (satoru)
+    // straight into the caller's buffer with no bounce.
     if ((byte_off % ssz) == 0 && (len % ssz) == 0) {
         return Read(idx, first, len / ssz, buf);
     }
@@ -197,7 +199,7 @@ bool BlockDev::WriteBytes(int idx, uint64_t byte_off, uint32_t len, const void* 
     // unaligned write is read-modify-write: pull the straddled sectors, patch
     // the middle, put them back. skipping the read would zero the bytes either
     // side of the range, which on a partition table or a superblock is exactly
-    // the kind of damage there is no recovering from. (satoru)
+    // the kind of damage there is no recovering from.
     uint8_t* bounce = (uint8_t*)KernelHeap::Alloc((uint64_t)nsec * ssz);
     if (!bounce) return false;
     bool ok = Read(idx, first, nsec, bounce);
@@ -231,7 +233,7 @@ void BlockDev::Describe(int idx, char* out, int max_len) {
     bd_str(out, &p, max_len, d->driver);
     bd_str(out, &p, max_len, "  ");
 
-    // size in MiB - integer only, the kernel is built -mno-sse. (satoru)
+    // size in MiB - integer only, the kernel is built -mno-sse.
     uint64_t mib = (d->capacity_lba * d->sector_size) / (1024ULL * 1024ULL);
     if (mib >= 1024) {
         bd_num(out, &p, max_len, mib / 1024);
@@ -248,9 +250,9 @@ void BlockDev::Describe(int idx, char* out, int max_len) {
 }
 
 // keep bd_cpy reachable for drivers that include this TU pattern later; it is
-// the only helper they need and duplicating it per driver invites drift. (satoru)
+// the only helper they need and duplicating it per driver invites drift.
 extern "C" void blockdev_name_copy(char* dst, const char* src, int cap) {
     bd_cpy(dst, src, cap);
 }
 
-// end (satoru)
+// end of file.

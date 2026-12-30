@@ -1,6 +1,6 @@
 #pragma once
 //  kurono os - settings application (advanced)
-#include "../kernel/types.h"   // uint32_t for the transition timestamps (satoru)
+#include "../kernel/types.h"   // uint32_t for the transition timestamps
 
 enum SettingsTab {
     STAB_DISPLAY      = 0,
@@ -83,7 +83,7 @@ public:
 
     static void Render(void* win, int x, int y, int w, int h);
     static bool Input(void* win, int mx, int my, bool clicked, char key);
-    static void Scroll(int dz);   // mouse-wheel scroll of the content panel (satoru)
+    static void Scroll(int dz);   // mouse-wheel scroll of the content panel
 
     // deferred resolution change - called from main loop between frames
     static void PollDeferredActions();
@@ -100,8 +100,8 @@ public:
 private:
     static SettingsTab current_tab;
     static int scroll_offset;
-    static uint32_t tab_switch_ms;   // ms the active tab last changed; drives the crossfade+rise (satoru)
-    static uint32_t wifi_dialog_ms;  // ms the wifi modal opened; drives backdrop fade + content scale-in (satoru)
+    static uint32_t tab_switch_ms;   // ms the active tab last changed; drives the crossfade+rise
+    static uint32_t wifi_dialog_ms;  // ms the wifi modal opened; drives backdrop fade + content scale-in
 
     static void RenderSidebar(int x, int y, int w, int h);
     static void RenderDisplay(int x, int y, int w, int h);

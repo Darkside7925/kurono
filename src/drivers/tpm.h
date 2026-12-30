@@ -3,28 +3,6 @@
 
 #include "../kernel/types.h"
 
-// TPM 2.0 driver - talks to the TPM via the TIS (TPM Interface
-// Specification) MMIO interface at 0xFED40000.
-//
-// TIS register map (per locality, 0x1000 bytes apart):
-//   0x000  ACCESS         R/W
-//   0x008  INT_ENABLE     R/W
-//   0x010  INT_VECTOR     R
-//   0x014  INT_STATUS     R/W1C
-//   0x018  INTF_CAPS      R
-//   0x024  STS            R/W
-//   0x024-0x028 BURST_COUNT (within STS)
-//   0x024  DATA_FIFO      R/W   (offset 0x80 in 32-bit form)
-//   0xF00  DID_VID        R     (vendor / device id)
-//   0xF04  RID            R
-//
-// We probe at boot, latch the vendor id, and expose:
-//   - PCR read/extend (the bread-and-butter for measured boot)
-//   - GetRandom (well-tested entropy source)
-//   - Capability query (manufacturer, firmware version)
-//
-// All other commands are accepted opaquely via SubmitCommand so that
-// userspace tpm2-tools can drive the chip directly through /dev/tpm0.
 
 namespace TPM {
 
@@ -54,7 +32,7 @@ namespace TPM {
         uint32_t manufacturer;     // ASCII
         uint32_t firmware_v1;
         uint32_t firmware_v2;
-        bool     v2_capable;       // false ⇒ TPM 1.2
+        bool     v2_capable;       // false means TPM 1.2.
     };
 
     // Probe MMIO interface, request locality 0, fill DeviceInfo.  Safe

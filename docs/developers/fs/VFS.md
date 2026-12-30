@@ -30,7 +30,7 @@ VFS::Mkdir(path)
 VFS::Delete(path)
 ```
 
-## Honest status
+## Status
 
 Most of the OS still calls KVFS directly. This layer went in for future expansion, so
 new code should go through VFS and get the mount handling for free.

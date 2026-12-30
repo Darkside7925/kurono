@@ -66,7 +66,7 @@ public:
     static int DumpInfo(char* out, int max_len);
 
     static int CacheCount() { return cache_count; }
-    // live object bytes across all caches (accounting for the boot census). (satoru)
+    // live object bytes across all caches (accounting for the boot census).
     static uint64_t InUseBytes();
 
 private:

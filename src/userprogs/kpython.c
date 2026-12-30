@@ -1,30 +1,3 @@
-/* ═══════════════════════════════════════════════════════════════════════════
- *  kpy - Kurono Python-subset interpreter
- *
- *  This is NOT CPython.  It is a tiny, honestly-named interpreter that
- *  understands enough Python syntax to validate the Kurono userspace
- *  pipeline end to end:
- *    - SysV initial stack (argc/argv/envp/auxv) parsed by _start
- *    - Direct x86_64 SYSCALL fast-path for read/write/open/close/mmap/exit
- *    - brk/mmap-backed heap for the bigint scratch buffers
- *
- *  Supported syntax:
- *    print(<expr>, <expr>, ...)
- *    <name> = <expr>           # simple variables (int or str)
- *    import sys                # no-op
- *    sys.version               # evaluates to a string
- *    int literals, string literals (single OR double quotes)
- *    operators: + - * / ** (power, bigint via decimal doubling)
- *    ; and newline separate statements
- *    # line comments
- *
- *  Run as:
- *    kpython <vfs-path-to-.py>
- *    kpython -c "<inline-source>"
- *
- *  Built with -static -nostdlib; entry is _start which is hand-written.
- * ═══════════════════════════════════════════════════════════════════════════
- */
 
 typedef unsigned long  u64;
 typedef long           i64;

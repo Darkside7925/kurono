@@ -2,36 +2,18 @@
 // works with qemu -vga std, providing direct framebuffer access
 #include "bga.h"
 #include "serial.h"
+#include "../kernel/pci.h"   // locked pci config access
 
 // when booting via multiboot (-kernel), seabios does not enumerate pci.
 // we must program the vga bar0 ourselves so the framebuffer is accessible.
-static inline void pci_outl(uint16_t port, uint32_t val) {
-    __asm__ __volatile__("outl %0, %w1" : : "a"(val), "Nd"(port));
-}
-static inline uint32_t pci_inl(uint16_t port) {
-    uint32_t val;
-    __asm__ __volatile__("inl %w1, %0" : "=a"(val) : "Nd"(port));
-    return val;
-}
-
 static uint32_t pci_cfg_read(uint8_t bus, uint8_t dev, uint8_t func, uint8_t reg) {
-    uint32_t addr = 0x80000000u
-                  | ((uint32_t)bus  << 16)
-                  | ((uint32_t)dev  << 11)
-                  | ((uint32_t)func <<  8)
-                  | ((uint32_t)(reg & 0xFC));
-    pci_outl(0xCF8, addr);
-    return pci_inl(0xCFC);
+    return PCI::Read32Raw(0x80000000u | ((uint32_t)bus << 16) | ((uint32_t)dev << 11) |
+                          ((uint32_t)func << 8) | ((uint32_t)(reg & 0xFC)));
 }
 
 static void pci_cfg_write(uint8_t bus, uint8_t dev, uint8_t func, uint8_t reg, uint32_t val) {
-    uint32_t addr = 0x80000000u
-                  | ((uint32_t)bus  << 16)
-                  | ((uint32_t)dev  << 11)
-                  | ((uint32_t)func <<  8)
-                  | ((uint32_t)(reg & 0xFC));
-    pci_outl(0xCF8, addr);
-    pci_outl(0xCFC, val);
+    PCI::Write32Raw(0x80000000u | ((uint32_t)bus << 16) | ((uint32_t)dev << 11) |
+                    ((uint32_t)func << 8) | ((uint32_t)(reg & 0xFC)), val);
 }
 
 // program bar0 for pci device at (bus, dev, func) and enable memory access

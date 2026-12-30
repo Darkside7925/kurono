@@ -1,28 +1,22 @@
 #pragma once
 #include "../kernel/types.h"
 
-//  the damage oracle (kurono.gfx.oracle=1, default off). a scripted desktop
-//  scenario (menus, right-click menus, a window with changing content, a drag
-//  over it, the control center, a toast, a ui scale change) is played through
-//  the real input path. at checkpoints, once the scene is still, the whole
-//  frame is rendered again with the default renderer and compared pixel for
-//  pixel with
-//    back   the compositor back buffer as the partial (scissor) frames left it
-//    front  what the present path put on the screen (cpu copy, or the page
-//           flip stand-in of kurono.igpu.fliptest=1)
-//  the back buffer is put back afterwards, so the check does not clean up the
-//  state it is looking at. also counts the bytes copied to the front buffer,
-//  the damage rects and the full-frame fallbacks per phase (idle desktop,
-//  moving cursor, dragged window). it never touches a display register. (satoru)
+// the damage oracle, enabled by kurono.gfx.oracle=1. it plays a scripted desktop
+// scenario, then re-renders a frame and compares pixels with the back buffer and
+// the screen (or kurono.igpu.fliptest=1). it never writes to the display.
 namespace GfxOracle {
 
-void Configure(bool on, bool shots, int soak_secs);
+void Configure(bool on, bool shots, int soak_secs, bool quick, bool firefox);
+void SetKillTest(bool on);   // kurono.gfx.oracle.killtest=1
+void SetToneTest(bool on);   // kurono.gfx.oracle.tone=1: night light while programs end
+void SetWlTest(bool on);     // kurono.gfx.oracle.wl=1: wayland windows under, over and as the dragged one
+void SetDrawTest(bool on);   // kurono.gfx.oracle.draw=1: icons, windows over them, full screen
 bool Running();
-// gui loop, top of each iteration: scripted pointer, clicks and ui actions. (satoru)
+// gui loop, top of each iteration: scripted pointer, clicks and ui actions.
 void Tick();
-// gui loop, after the frame was presented, framebuffer lock held. (satoru)
+// gui loop, after the frame was presented, framebuffer lock held.
 void AfterPresent();
 
 }  // namespace GfxOracle
 
-// end (satoru)
+// end of file.

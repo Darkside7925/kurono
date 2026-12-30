@@ -1,42 +1,30 @@
-// intel display stage 0: read-only probe of the firmware-programmed display
-// state on display version 14 (meteor lake / arrow lake). see the header for
-// the contract. (satoru)
-//
-// safety rules this file follows (satoru):
-//  - mmio is only ever read. there is no write helper in this file at all.
-//  - no gtt, no forcewake (display registers do not need it, linux reads
-//    gmd_id_display with a bare ioread32), no power well requests.
-//  - pci config space is only read (no bar sizing, no command register edit).
-//  - registers inside a power well are only read when that well's state bit
-//    says it is on; otherwise the block is reported as skipped.
-//  - mmio is skipped entirely unless the device is in d0 with memory decode on.
-//
-// every offset below comes from the linux kernel tree, torvalds/linux master,
-// drivers/gpu/drm/i915/display/<file> (cited per block). (satoru)
+// stage 0 is a read-only probe of the display state firmware left behind on
+// display version 14. it never writes mmio or touches the gtt, forcewake or a power well.
 #include "intel_display_probe.h"
 #include "serial.h"
 #include "../kernel/vmm.h"
-#include "../kernel/kld_auto.h"   // KldAuto::TakesDevice: a device taken for a kld container is left alone (satoru)
+#include "../kernel/kld_auto.h"   // KldAuto::TakesDevice: a device taken for a kld container is left alone
+#include "../kernel/pci.h"   // locked pci config reads
 
 namespace {
 
-// intel_display_regs.h: gmd_id_display, arch 31:22, release 21:14, step 5:0 (satoru)
+// intel_display_regs.h:
 constexpr uint32_t R_GMD_ID_DISPLAY = 0x510a0;
 
 // intel_display_regs.h: hsw_pwr_well_ctl1 (bios) / ctl2 (driver), req bit
 // 2*idx+1, state bit 2*idx. idx: pw_1=0, pw_2=1, pw_a=5, pw_b=6, pw_c=7,
-// pw_d=8 (icl_pw_ctl_idx_* / xelpd_pw_ctl_idx_*). (satoru)
+// pw_d=8 (icl_pw_ctl_idx_* / xelpd_pw_ctl_idx_*).
 constexpr uint32_t R_PWR_WELL_CTL1 = 0x45400;
 constexpr uint32_t R_PWR_WELL_CTL2 = 0x45404;
 constexpr int PW_1 = 0, PW_2 = 1, PW_A = 5, PW_B = 6, PW_C = 7, PW_D = 8;
-// intel_display_regs.h: dc_state_en, bits 1:0 = 0 off, 1 dc5, 2 dc6, 3 dc3co (satoru)
+// intel_display_regs.h: dc_state_en, bits 1:0 = 0 off, 1 dc5, 2 dc6, 3 dc3co
 constexpr uint32_t R_DC_STATE_EN = 0x45504;
 
 // intel_display_regs.h: transcoder timing block at 0x60000 + n*0x1000
 // (transcoder_*_offset in intel_display_device.c). htotal 0x00, hblank 0x04,
 // hsync 0x08, vtotal 0x0c, vblank 0x10, vsync 0x14, pipesrc 0x1c, each field
 // stored minus one. data_m1 0x30, data_n1 0x34, link_m1 0x40, link_n1 0x44
-// (_pipea_*_m1/n1, m/n in bits 23:0). trans_ddi_func_ctl 0x400. (satoru)
+// (_pipea_*_m1/n1, m/n in bits 23:0). trans_ddi_func_ctl 0x400.
 constexpr uint32_t TRANS_BASE = 0x60000, TRANS_STRIDE = 0x1000;
 constexpr uint32_t T_HTOTAL = 0x00, T_HBLANK = 0x04, T_HSYNC = 0x08;
 constexpr uint32_t T_VTOTAL = 0x0c, T_VBLANK = 0x10, T_VSYNC = 0x14;
@@ -47,9 +35,9 @@ constexpr uint32_t T_DDI_FUNC_CTL = 0x400;
 
 // intel_display_regs.h: pipe block at 0x70000 + n*0x1000 (pipe_*_offset in
 // intel_display_device.c). pipedsl 0x00 (line 19:0), transconf 0x08 (bit 31
-// enable, bit 30 state). (satoru)
+// enable, bit 30 state).
 // skl_universal_plane_regs.h: plane 1 of the pipe: plane_ctl 0x180, stride
-// 0x188, pos 0x18c, size 0x190, surf 0x19c, offset 0x1a4, surflive 0x1ac. (satoru)
+// 0x188, pos 0x18c, size 0x190, surf 0x19c, offset 0x1a4, surflive 0x1ac.
 constexpr uint32_t PIPE_BASE = 0x70000, PIPE_STRIDE = 0x1000;
 constexpr uint32_t P_PIPEDSL = 0x00, P_TRANSCONF = 0x08;
 constexpr uint32_t P_PLANE_CTL = 0x180, P_PLANE_STRIDE = 0x188, P_PLANE_POS = 0x18c;
@@ -58,45 +46,38 @@ constexpr uint32_t P_PLANE_SURFLIVE = 0x1ac;
 
 // intel_display_regs.h: trans_clk_sel 0x46140 + 4*trans, tgl+ field 31:28 =
 // phy + 1 (intel_ddi_enable_transcoder_clock in intel_ddi.c; phy a=0, b=1,
-// tc1..4 = phy_f.. per intel_port_to_phy in intel_display.c). (satoru)
+// tc1..4 = phy_f.. per intel_port_to_phy in intel_display.c).
 constexpr uint32_t R_TRANS_CLK_SEL = 0x46140;
 
-// intel_display_regs.h: ddi_buf_ctl 0x64000 + port*0x100 (_mmio_port, port
-// a=0, b=1, tc1=3 .. tc4=6 per intel_display_limits.h). (satoru)
-// intel_cx0_phy_regs.h: ddi_clk_valfreq 0x64030 + port*0x100 (link symbol
-// clock in khz, see intel_ddi_link_symbol_clock), xelpdp_port_buf_ctl1
-// a 0x64004 b 0x64104 usbc1 0x16f200 (+0x200 per tc), xelpdp_port_clock_ctl
-// a 0x640e0 b 0x641e0 usbc1 0x16f260 (+0x200 per tc). (satoru)
-// intel_dp_aux_regs.h: dp_aux_ch_ctl a 0x64010 b 0x64110, xelpdp usbc1
-// 0x16f210 (+0x200 per tc), bit 18 power status, bit 19 power request. (satoru)
+// ddi_buf_ctl 0x64000 + port*0x100 (a 0, b 1, tc1 3..6), ddi_clk_valfreq 0x64030 + port*0x100.
+// xelpdp_port_buf_ctl1 a 0x64004 b 0x64104 usbc1 0x16f200 (+0x200 per tc),
+// xelpdp_port_clock_ctl a 0x640e0 b 0x641e0 usbc1 0x16f260 (+0x200 per tc).
+// dp_aux_ch_ctl 0x64010 a, 0x64110 b, usbc1 0x16f210, +0x200 per tc, bit 18 status, 19 request.
 constexpr uint32_t R_DDI_BUF_CTL = 0x64000, R_DDI_CLK_VALFREQ = 0x64030, DDI_STRIDE = 0x100;
 
-// intel_display_regs.h: sdeisr 0xc4000 (ddi hpd bit 16+pin, tc legacy bit
-// 24+pin, hpd_mtp table in intel_hotplug_irq.c), shotplug_ctl_ddi 0xc4030 and
-// shotplug_ctl_tc 0xc4034 (enable 0x8 << 4*pin, status 0x3 << 4*pin),
-// picainterrupt_isr 0x16fe50 (tbt bit pin, dp-alt bit 16+pin, hpd_xelpdp),
-// xelpdp_port_hotplug_ctl 0x16f270 + 0x200*pin (bit 6 tbt en, bit 2 dp-alt
-// en, bits 5:4 tbt long/short, bits 1:0 dp-alt long/short). (satoru)
+// intel display registers: sdeisr 0xc4000, shotplug_ctl_ddi 0xc4030, shotplug_ctl_tc 0xc4034.
+// enable 0x8 << 4*pin, status 0x3 << 4*pin; picainterrupt_isr 0x16fe50 holds tbt and dp-alt.
+// xelpdp_port_hotplug_ctl is 0x16f270 + 0x200*pin, with bit 6 tbt enable and bit 2 dp-alt enable.
 constexpr uint32_t R_SDEISR = 0xc4000, R_SHOTPLUG_CTL_DDI = 0xc4030, R_SHOTPLUG_CTL_TC = 0xc4034;
 constexpr uint32_t R_PICA_ISR = 0x16fe50, R_XELPDP_PORT_HOTPLUG_CTL = 0x16f270;
 
 // intel_pps_regs.h + intel_pps.c: pch_pps_base 0xc7200, pp_status +0,
-// pp_control +4, pp_on_delays +8, second pps instance at +0x100. (satoru)
+// pp_control +4, pp_on_delays +8, second pps instance at +0x100.
 constexpr uint32_t R_PCH_PPS_BASE = 0xc7200;
 
 // only the first 2 mb of bar0 is mapped; the highest register read above is
-// 0x16fe50. (satoru)
+// 0x16fe50.
 constexpr uint64_t MMIO_WINDOW = 0x200000;
 
 struct PortDesc {
     const char* name;
-    int idx;          // linux enum port value (a=0, b=1, tc1=3 ..) (satoru)
-    int tc;           // 0 for combo ports, 1..4 for type-c ports (satoru)
+    int idx;          // linux enum port value (a=0, b=1, tc1=3 ..)
+    int tc;           // 0 for combo ports, 1..4 for type-c ports
     uint32_t buf1, clk, aux;
 };
 
 // display version 14 port_mask: a, b, tc1..tc4 (xe_lpdp_features in
-// intel_display_device.c). (satoru)
+// intel_display_device.c).
 const PortDesc PORTS[] = {
     { "A",   0, 0, 0x64004,  0x640e0,  0x64010  },
     { "B",   1, 0, 0x64104,  0x641e0,  0x64110  },
@@ -108,7 +89,7 @@ const PortDesc PORTS[] = {
 constexpr int NPORTS = (int)(sizeof(PORTS) / sizeof(PORTS[0]));
 
 volatile uint8_t* g_mmio = nullptr;
-bool g_mmio_ok = false;   // last Run reached ver 14 with pw_1 up, see Mmio() (satoru)
+bool g_mmio_ok = false;   // last Run reached ver 14 with pw_1 up, see Mmio()
 uint64_t g_mapped_base = 0;
 char* g_out = nullptr;
 int g_out_max = 0;
@@ -118,7 +99,7 @@ inline uint32_t rd(uint32_t off) {
     return *(volatile uint32_t*)(g_mmio + off);
 }
 
-// one output line. emits to serial, and to the shell buffer if any. (satoru)
+// one output line. emits to serial, and to the shell buffer if any.
 struct Ln {
     char b[256];
     int n;
@@ -156,18 +137,11 @@ struct Ln {
 
 void say(const char* t) { Ln l; l.s(t); l.emit(); }
 
-// pci config reads through 0xcf8/0xcfc with interrupts held off so another
-// path on this cpu can not interleave an address write. read only. (satoru)
+// pci config reads through the one locked helper. read only.
 uint32_t cfg_rd(uint8_t bus, uint8_t dev, uint8_t fn, uint8_t off) {
     uint32_t addr = (1u << 31) | ((uint32_t)bus << 16) | ((uint32_t)dev << 11)
                   | ((uint32_t)fn << 8) | (off & 0xFC);
-    uint64_t fl;
-    __asm__ __volatile__("pushfq; pop %0; cli" : "=r"(fl) : : "memory");
-    __asm__ __volatile__("outl %0, %w1" : : "a"(addr), "Nd"((uint16_t)0xCF8));
-    uint32_t v;
-    __asm__ __volatile__("inl %w1, %0" : "=a"(v) : "Nd"((uint16_t)0xCFC));
-    if (fl & 0x200) __asm__ __volatile__("sti" : : : "memory");
-    return v;
+    return PCI::Read32Raw(addr);
 }
 
 const char* mode_name(uint32_t m) {
@@ -191,7 +165,7 @@ const char* bpc_name(uint32_t b) {
     }
 }
 
-// trans_ddi_func_ctl tgl+ port select, bits 30:27 = port + 1 (satoru)
+// trans_ddi_func_ctl tgl+ port select, bits 30:27 = port + 1
 const char* port_from_sel(uint32_t sel) {
     for (int i = 0; i < NPORTS; i++) if ((uint32_t)PORTS[i].idx + 1 == sel) return PORTS[i].name;
     return sel ? "?" : "none";
@@ -202,7 +176,7 @@ int port_index_from_sel(uint32_t sel) {
     return -1;
 }
 
-// trans_clk_sel value = phy + 1; phy a=0, b=1, tc1..tc4 = 5..8 (satoru)
+// trans_clk_sel value = phy + 1; phy a=0, b=1, tc1..tc4 = 5..8
 const char* phy_from_clksel(uint32_t v) {
     switch (v) {
         case 0: return "disabled";
@@ -216,7 +190,7 @@ const char* phy_from_clksel(uint32_t v) {
     }
 }
 
-// xelpdp_port_clock_ctl ddi clock select, bits 15:12 (intel_cx0_phy_regs.h) (satoru)
+// xelpdp_port_clock_ctl ddi clock select, bits 15:12 (intel_cx0_phy_regs.h)
 const char* clksel_name(uint32_t v) {
     switch (v) {
         case 0x0: return "none";
@@ -230,7 +204,7 @@ const char* clksel_name(uint32_t v) {
     }
 }
 
-// skl_universal_plane_regs.h plane_ctl format, icl+ field 27:23 (satoru)
+// skl_universal_plane_regs.h plane_ctl format, icl+ field 27:23
 const char* fmt_name(uint32_t f) {
     switch (f) {
         case 0x4: return "xrgb2101010";
@@ -252,20 +226,20 @@ const char* tiling_name(uint32_t t) {
     }
 }
 
-// ddi_port_width_decode: field 4 means 3 lanes, else field + 1 (satoru)
+// ddi_port_width_decode: field 4 means 3 lanes, else field + 1
 uint32_t ddi_lanes(uint32_t field) { return field == 4 ? 3 : field + 1; }
 
 struct PipeState {
-    bool active;          // transconf enable and state (satoru)
-    int port;             // index into PORTS or -1 (satoru)
+    bool active;          // transconf enable and state
+    int port;             // index into PORTS or -1
     uint32_t mode;
     uint32_t hact, vact, htot, vtot;
     uint32_t link_m, link_n;
-    uint32_t mhz;         // refresh in millihertz from the timings, 0 = unknown (satoru)
+    uint32_t mhz;         // refresh in millihertz from the timings, 0 = unknown
 };
 
 // the last run's live pipes, kept for RefreshMilliHz (values only, no
-// register is read again). (satoru)
+// register is read again).
 struct PipeRefresh { uint32_t hact, vact, mhz; };
 PipeRefresh g_refresh[4];
 int g_refresh_n = 0;
@@ -274,7 +248,7 @@ int g_refresh_n = 0;
 
 uint32_t IntelDisplayProbe::RefreshMilliHz(uint32_t w, uint32_t h) {
     // the pipe scanning out a w x h mode first, else the first live pipe
-    // with a computed refresh. (satoru)
+    // with a computed refresh.
     for (int i = 0; i < g_refresh_n; i++)
         if (g_refresh[i].mhz && g_refresh[i].hact == w && g_refresh[i].vact == h) return g_refresh[i].mhz;
     for (int i = 0; i < g_refresh_n; i++)
@@ -294,7 +268,7 @@ int IntelDisplayProbe::Run(char* out, int maxo) {
     if (out && maxo > 0) out[0] = 0;
 
     // find the intel display function on bus 0 (the igpu is always 00:02.0,
-    // but scan the whole bus rather than assume). (satoru)
+    // but scan the whole bus rather than assume).
     int fdev = -1, ffn = -1;
     for (int dev = 0; dev < 32 && fdev < 0; dev++) {
         uint32_t id0 = cfg_rd(0, (uint8_t)dev, 0, 0x00);
@@ -315,7 +289,7 @@ int IntelDisplayProbe::Run(char* out, int maxo) {
     uint8_t dv = (uint8_t)fdev, fn = (uint8_t)ffn;
     uint32_t id   = cfg_rd(0, dv, fn, 0x00);
     if (KldAuto::TakesDevice(0, dv, fn, (uint16_t)(id & 0xFFFF), (uint16_t)(id >> 16))) {
-        say("[igpu] taken by kld (kurono.kld.take), not touched");   // aux/modeset/accel stay off: g_mmio_ok=false (satoru)
+        say("[igpu] taken by kld (kurono.kld.take), not touched");   // aux/modeset/accel stay off: g_mmio_ok=false
         return g_out_pos;
     }
     uint32_t cls  = cfg_rd(0, dv, fn, 0x08);
@@ -325,7 +299,7 @@ int IntelDisplayProbe::Run(char* out, int maxo) {
     uint64_t bar0 = (uint64_t)(b0lo & ~0xFu) | (((b0lo >> 1) & 3) == 2 ? ((uint64_t)b0hi << 32) : 0);
     uint64_t bar2 = (uint64_t)(b2lo & ~0xFu) | (((b2lo >> 1) & 3) == 2 ? ((uint64_t)b2hi << 32) : 0);
 
-    // power management capability: pmcsr bits 1:0 give the d-state (satoru)
+    // power management capability: pmcsr bits 1:0 give the d-state
     int dstate = -1;
     if ((cmd >> 16) & 0x10) {
         uint8_t ptr = (uint8_t)(cfg_rd(0, dv, fn, 0x34) & 0xFC);
@@ -355,7 +329,7 @@ int IntelDisplayProbe::Run(char* out, int maxo) {
 
     // identity-map the register window uncached, same flags as gpu_probe.cpp
     // and intel_gpu.cpp use for this bar, so it never changes their mapping.
-    // done once per bar address. (satoru)
+    // done once per bar address.
     if (g_mapped_base != bar0) {
         for (uint64_t p = bar0; p < bar0 + MMIO_WINDOW; p += 0x1000) {
             if (!KernelVMM::MapPage(p, p, PTE_PRESENT | PTE_WRITABLE | PTE_PCD)) {
@@ -383,7 +357,7 @@ int IntelDisplayProbe::Run(char* out, int maxo) {
         return g_out_pos;
     }
 
-    // power wells: only read a block when its well state bit is set (satoru)
+    // power wells: only read a block when its well state bit is set
     uint32_t pw_bios = rd(R_PWR_WELL_CTL1), pw_drv = rd(R_PWR_WELL_CTL2);
     auto pw_on = [&](int idx) -> bool { return (pw_drv >> (idx * 2)) & 1; };
     uint32_t dc = rd(R_DC_STATE_EN);
@@ -403,7 +377,7 @@ int IntelDisplayProbe::Run(char* out, int maxo) {
     }
     g_mmio_ok = true;
 
-    // ports first, so pipe lines can quote the port clock (satoru)
+    // ports first, so pipe lines can quote the port clock
     uint32_t sdeisr = rd(R_SDEISR);
     uint32_t shp_ddi = rd(R_SHOTPLUG_CTL_DDI), shp_tc = rd(R_SHOTPLUG_CTL_TC);
     uint32_t pica_isr = rd(R_PICA_ISR);
@@ -415,12 +389,12 @@ int IntelDisplayProbe::Run(char* out, int maxo) {
 
     uint32_t valfreq[NPORTS] = {};
     uint32_t clkctl[NPORTS] = {};
-    int hpd_state[NPORTS] = {};   // 1 live, 0 not live, -1 unknown (detect off) (satoru)
+    int hpd_state[NPORTS] = {};   // 1 live, 0 not live, -1 unknown (detect off)
     for (int i = 0; i < NPORTS; i++) {
         const PortDesc& pd = PORTS[i];
         // tc ddi lanes sit in pw_2 (xelpdp_pw_2_power_domains); the pica
         // registers (buf_ctl1, clock_ctl, aux, hotplug) are always on for
-        // usbc1-4 per the mtl note in intel_display_power_map.c. (satoru)
+        // usbc1-4 per the mtl note in intel_display_power_map.c.
         bool ddi_pw = pd.tc ? pw_on(PW_2) : true;
         uint32_t buf = 0;
         if (ddi_pw) {
@@ -460,7 +434,7 @@ int IntelDisplayProbe::Run(char* out, int maxo) {
 
         Ln h; h.s("  "); h.s(pd.name); h.s(" hpd");
         if (!pd.tc) {
-            int pin = pd.idx;  // hpd_port_a/b map to ddi pins 0/1 (xelpd_hpd_pin) (satoru)
+            int pin = pd.idx;  // hpd_port_a/b map to ddi pins 0/1 (xelpd_hpd_pin)
             bool en = (shp_ddi >> (pin * 4)) & 0x8;
             bool live = (sdeisr >> (16 + pin)) & 1;
             h.s(" detect_en="); h.b01(en); h.s(" live="); h.b01(live);
@@ -486,7 +460,7 @@ int IntelDisplayProbe::Run(char* out, int maxo) {
         h.emit();
     }
 
-    // panel power sequencer (edp) (satoru)
+    // panel power sequencer (edp)
     for (int pps = 0; pps < 2; pps++) {
         uint32_t base = R_PCH_PPS_BASE + (uint32_t)pps * 0x100;
         uint32_t st = rd(base + 0), ctl = rd(base + 4), on = rd(base + 8);
@@ -499,19 +473,19 @@ int IntelDisplayProbe::Run(char* out, int maxo) {
         l.emit();
     }
 
-    // transcoders / pipes a-d (satoru)
+    // transcoders / pipes a-d
     PipeState ps[4] = {};
     static const char PN[4] = { 'A', 'B', 'C', 'D' };
     // transcoder a sits in pw_1. linux also lists pipe a under pw_a, but the
     // firmware-lit pipe a is the one we must see, so pipe a is read whenever
     // pw_1 is up (pw_1 is the dmc-managed always-on well). a pw_a-gated
-    // register reads back 0 rather than faulting. (satoru)
-    static const int TW[4] = { PW_1, PW_B, PW_C, PW_D };   // transcoder well (satoru)
-    static const int PW[4] = { PW_1, PW_B, PW_C, PW_D };   // pipe + plane well (satoru)
+    // register reads back 0 rather than faulting.
+    static const int TW[4] = { PW_1, PW_B, PW_C, PW_D };   // transcoder well
+    static const int PW[4] = { PW_1, PW_B, PW_C, PW_D };   // pipe + plane well
     for (int i = 0; i < 4; i++) {
         ps[i].port = -1;
         bool tw = pw_on(TW[i]), pw = pw_on(PW[i]);
-        if (i > 0 && !pw_on(PW_2)) { tw = false; pw = false; }  // pw_b..d hang off pw_2 (satoru)
+        if (i > 0 && !pw_on(PW_2)) { tw = false; pw = false; }  // pw_b..d hang off pw_2
         if (!tw && !pw) {
             Ln l; l.s("pipe "); l.c(PN[i]); l.s(": power well off, not read"); l.emit();
             continue;
@@ -584,12 +558,12 @@ int IntelDisplayProbe::Run(char* out, int maxo) {
             int pi = ps[i].port;
             if (pi >= 0 && valfreq[pi] && ps[i].link_n && ps[i].mode >= 2 && ps[i].mode <= 4) {
                 // dotclock = link_m * link symbol clock / link_n
-                // (intel_dotclock_calculate in intel_display.c) (satoru)
+                // (intel_dotclock_calculate in intel_display.c)
                 uint64_t dot = (uint64_t)ps[i].link_m * valfreq[pi] / ps[i].link_n;
                 l.s(" -> pixclk "); l.d(dot); l.s("khz");
                 uint64_t frame = (uint64_t)ps[i].htot * ps[i].vtot;
                 if (frame) {
-                    uint64_t mhz = dot * 1000000ull / frame;  // millihertz (satoru)
+                    uint64_t mhz = dot * 1000000ull / frame;  // millihertz
                     if (ps[i].active && mhz <= 1000000ull) ps[i].mhz = (uint32_t)mhz;
                     l.s(" refresh "); l.d(mhz / 1000); l.c('.');
                     uint64_t fr = mhz % 1000;
@@ -613,7 +587,7 @@ int IntelDisplayProbe::Run(char* out, int maxo) {
             l.emit();
             Ln m; m.s("  plane1 surf "); m.x(surf); m.s(" (ggtt) surflive "); m.x(live);
             m.s(" pos "); m.x(pos); m.s(" offset "); m.x(off);
-            // pipedsl: sample the scanline counter to prove the pipe runs (satoru)
+            // pipedsl: sample the scanline counter to prove the pipe runs
             uint32_t d0 = rd(pb + P_PIPEDSL) & 0xFFFFF, d1 = d0;
             for (int k = 0; k < 20000 && d1 == d0; k++) d1 = rd(pb + P_PIPEDSL) & 0xFFFFF;
             m.s(" | pipedsl "); m.d(d0); m.s("->"); m.d(d1); m.s(d1 != d0 ? " (scanning)" : " (frozen)");
@@ -621,7 +595,7 @@ int IntelDisplayProbe::Run(char* out, int maxo) {
         }
     }
 
-    // summary (satoru)
+    // summary
     g_refresh_n = 0;
     for (int i = 0; i < 4; i++) {
         if (!ps[i].active) continue;
@@ -662,10 +636,10 @@ int IntelDisplayProbe::Run(char* out, int maxo) {
     }
     say("---- end of intel display probe ----");
     if (out && g_out_pos >= maxo - 2) {
-        // the terminal buffer filled up; the serial log always has it all (satoru)
+        // the terminal buffer filled up; the serial log always has it all
         SerialLogger::Log("[igpu] terminal output truncated, full report is in the serial log\r\n");
     }
     return g_out_pos;
 }
 
-// end (satoru)
+// end of file.

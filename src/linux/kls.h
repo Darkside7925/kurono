@@ -3,26 +3,14 @@
 //  the master integration layer that lets linux run inside kurono os.
 //
 //  architecture:
-//  ┌──────────────────────────────────────────────────────────────────┐
-//  │                     kurono os kernel                             │
-//  │  ┌──────────┐  ┌──────────┐  ┌──────────┐  ┌──────────────────┐│
-//  │  │  kvfs    │  │ graphics │  │  ken    │  │  window manager  ││
-//  │  │(shared)  │  │  (host)  │  │(shared)  │  │   (host)         ││
-//  │  └────┬─────┘  └──────────┘  └────┬─────┘  └──────────────────┘│
-//  │       │                            │                             │
-//  │  ┌────┴────────────────────────────┴─────────────────────┐      │
-//  │  │            kurono linux subsystem (kls)               │      │
-//  │  │  ┌───────────┐ ┌────────────┐ ┌──────────────────┐   │      │
-//  │  │  │ elf loader│ │ syscall abi│ │ shared fs mount  │   │      │
-//  │  │  └───────────┘ └────────────┘ └──────────────────┘   │      │
-//  │  │  ┌───────────┐ ┌────────────┐ ┌──────────────────┐   │      │
-//  │  │  │ ext4 drv  │ │ user bridge│ │ linux rootfs     │   │      │
-//  │  │  └───────────┘ └────────────┘ └──────────────────┘   │      │
-//  │  └───────────────────────────────────────────────────────┘      │
-//  │                                                                  │
-//  │  linux elf binaries run through kls syscall translation          │
-//  │  same users, same files, same permissions                        │
-//  └──────────────────────────────────────────────────────────────────┘
+// kurono os kernel
+// kvfs graphics ken window manager
+// (shared) (host) (shared) (host)
+// kurono linux subsystem (kls)
+// elf loader syscall abi shared fs mount
+// ext4 drv user bridge linux rootfs
+// linux elf binaries run through kls syscall translation
+// same users, same files, same permissions
 //
 //  key design principles:
 //  1. same users: ken users === linux /etc/passwd entries
@@ -132,8 +120,8 @@ public:
     static void SyncFilesystems();
 
     // user synchronization
-    static void SyncUsersToLinux();     // ken → /etc/passwd,shadow
-    static void SyncUsersFromLinux();   // /etc/passwd → ken
+    static void SyncUsersToLinux();     // copies ken users to /etc/passwd and /etc/shadow
+    static void SyncUsersFromLinux();   // copies /etc/passwd users into ken
     static void SyncSingleUser(const char* username);
 
     // linux rootfs management
@@ -172,8 +160,6 @@ private:
     static int package_count;
 
     // elf loading internals
-    static int  LoadELFSegments(const void* elf_data, uint32_t size);
-    static uint32_t FindEntryPoint(const void* elf_data);
 
     // /etc/passwd generation
     static void GeneratePasswd(char* buf, int max_len);

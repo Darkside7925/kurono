@@ -1,17 +1,15 @@
-// kshtest - headless gate for /dev/kshell, the rescue-agent command channel.
-// run with kurono.kshtest=1; prints [kshtest] lines to com1. (satoru)
+// kshtest - headless gate for /dev/kshell, the rescue agent command channel.
+// Run it with kurono.kshtest=1. It prints [kshtest] lines to com1.
 //
-// this exists because the ai recovery client (dsai.c) depends on /dev/kshell
-// for its entire tool loop - musl's popen() execve's /bin/sh and kurono has
-// none - and that dependency was previously untestable without dragging the
-// whole tls + network stack into the boot. this isolates the device.
+// dsai.c depends on /dev/kshell for its whole tool loop. musl's popen() execs /bin/sh,
+// and kurono has none, so the device is tested on its own without the tls and network
+// stack in the boot. The test checks two things:
+//   1. an allowed diagnostic runs and its output comes back
+//   2. a destructive command is refused by the kernel side whitelist
 //
-// it checks BOTH halves that matter:
-//   1. an allowed diagnostic actually runs and its output comes back
-//   2. a destructive command is REFUSED by the kernel-side whitelist
-// (2) is the one that must never regress. the ring-3 gate in dsai protects
-// nothing on its own - any process can open this device - so the kernel is
-// where the policy has to hold. (satoru)
+// The second check must never regress. The ring-3 gate in dsai protects nothing on its
+// own, since any process can open this device, so the kernel is where the policy has
+// to hold.
 
 #include <stdio.h>
 #include <string.h>
@@ -71,7 +69,7 @@ int main(void)
     }
 
     // 3. a metacharacter smuggle must be refused even though it starts with an
-    //    allowed token - this is the "lsblk; mkfs" bypass (satoru)
+    //    allowed token - this is the "lsblk; mkfs" bypass
     n = run("lsblk; mkfs.ext4 /dev/sda1", out, sizeof out);
     if (n > 0 && strstr(out, "refused")) {
         printf("[kshtest] PASS refused metachar smuggle\n");
@@ -81,7 +79,7 @@ int main(void)
         fail++;
     }
 
-    // 4. a path-qualified binary must be refused (satoru)
+    // 4. a path-qualified binary must be refused
     n = run("/sbin/mkfs.ext4 /dev/sda1", out, sizeof out);
     if (n > 0 && strstr(out, "refused")) {
         printf("[kshtest] PASS refused path-qualified binary\n");
@@ -92,7 +90,7 @@ int main(void)
     }
 
     // 5. sessions must be reclaimed on close, or the 2-slot table runs dry.
-    //    the loop is deliberately longer than the table. (satoru)
+    //    the loop is deliberately longer than the table.
     int leaked = 0;
     for (int i = 0; i < 8; i++) {
         int fd = open("/dev/kshell", O_RDWR);
@@ -113,4 +111,4 @@ int main(void)
     return fail ? 1 : 0;
 }
 
-// end (satoru)
+// end of file.

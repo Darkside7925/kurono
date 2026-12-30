@@ -82,17 +82,32 @@ int Buddy::OrderForBytes(uint64_t bytes) {
 
 // init
 
+static bool g_buddy_pool = false;
+static volatile bool g_pool_pending = false;   // lazy: build the pool on the first AllocPages
+void Buddy::SetPool(bool on) { g_buddy_pool = on; }
+
 bool Buddy::Init() {
-    // a small fixed pool: the only client is slab, whose whole live set is a
-    // few pages at boot. the old 256 mb (1/32 of ram) reservation was pure
-    // idle cost; any run the pool cannot serve falls through to the pmm in
-    // AllocPages, and FreePages already returns those to the pmm. (satoru)
+    if (!g_buddy_pool) {
+        // no pool reserved at boot: nothing allocates through slab on a normal
+        // boot. the first AllocPages builds it (slab relies on naturally
+        // aligned blocks, which plain pmm runs are not).
+        pool_base = 0; pool_bytes = 0;
+        ready = true;
+        g_pool_pending = true;
+        SerialLogger::Log("[Buddy] pool deferred to first use\r\n");
+        return true;
+    }
+    // a small fixed pool: the only client is slab, whose whole live set is a few pages at
+    // boot. any run the pool cannot serve falls through to the pmm in AllocPages, and
+    // FreePages already returns those to the pmm.
     uint64_t want_bytes = BUDDY_POOL_BYTES;
     if (want_bytes < BUDDY_POOL_MIN_BYTES) want_bytes = BUDDY_POOL_MIN_BYTES;
     uint64_t want_pages = want_bytes / BUDDY_PAGE_SIZE;
     uint64_t base = 0;
     while (want_pages > 1024) {
-        base = PMM::AllocContiguous(want_pages);
+        // pool blocks are used through their identity address: keep them out
+        // of the released image window / overlay frames.
+        base = PMM::AllocContiguousIdentity(want_pages);
         if (base) break;
         want_pages /= 2;                       // back off
     }
@@ -142,6 +157,10 @@ bool Buddy::Init() {
 
 void* Buddy::AllocPages(int order) {
     if (!ready)            return nullptr;
+    if (g_pool_pending && __atomic_exchange_n(&g_pool_pending, false, __ATOMIC_ACQ_REL)) {
+        g_buddy_pool = true;
+        if (!Init()) ready = true;   // no pool after all: stay on the pmm path
+    }
     if (order < 0)         order = 0;
     // overflow guard: order beyond what fits in uint64_t pages
     if (order >= 52)       return nullptr;
@@ -149,8 +168,9 @@ void* Buddy::AllocPages(int order) {
         // larger than our pool's max block - fall through to PMM contiguous.
         uint64_t pages = 1ull << order;
         uint64_t addr  = PMM::AllocContiguous(pages);
-        if (addr) used_bytes += pages * BUDDY_PAGE_SIZE;
-        return (void*)(uintptr_t)addr;
+        if (!addr) return nullptr;
+        used_bytes += pages * BUDDY_PAGE_SIZE;
+        return PMM::PhysToVirt(addr);   // direct map: the frame may be in the released image window
     }
 
     int o = order;
@@ -158,11 +178,12 @@ void* Buddy::AllocPages(int order) {
     if (o > BUDDY_ORDER_MAX) {
         // pool exhausted (or order beyond it): take the run straight from the
         // pmm through the same out-of-pool path the over-order case always
-        // used. FreePages detects !InPool and hands it back to the pmm. (satoru)
+        // used. FreePages detects !InPool and hands it back to the pmm.
         uint64_t pages = 1ull << order;
         uint64_t addr  = PMM::AllocContiguous(pages);
-        if (addr) used_bytes += pages * BUDDY_PAGE_SIZE;
-        return (void*)(uintptr_t)addr;
+        if (!addr) return nullptr;
+        used_bytes += pages * BUDDY_PAGE_SIZE;
+        return PMM::PhysToVirt(addr);   // direct map: the frame may be in the released image window
     }
 
     BuddyBlock* b = PopFree(o);

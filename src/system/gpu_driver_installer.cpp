@@ -5,7 +5,7 @@
 #include "../drivers/intel_gpu.h"
 #include "../drivers/serial.h"
 #include "../virt/hypervisor.h"
-#include "../virt/vm_host.h"   // the background alpine vm (satoru)
+#include "../virt/vm_host.h"   // the background alpine vm
 #include "../net/network.h"
 #include "../fs/kvfs.h"
 
@@ -81,7 +81,8 @@ bool GpuDriverInstaller::RunAlpineNvidia(char* log, int max) {
     int p = 0;
     char res[2048];
 
-    // the background vm with its guest agent replaced the synchronous boot (satoru)
+    // if the guest agent is not ready, a background vm starts in place of the
+    // synchronous boot.
     if (!VMHost::AgentReady()) {
         SetStatus(DRV_RUNNING, 5, "Booting Alpine guest...");
         VMHost::Start(VMHost::DISTRO_ALPINE, 0);
@@ -129,7 +130,8 @@ bool GpuDriverInstaller::RunAlpineAmd(char* log, int max) {
     int p = 0;
     char res[2048];
 
-    // the background vm with its guest agent replaced the synchronous boot (satoru)
+    // while the guest agent is not ready, a background vm takes the place of the
+    // synchronous boot.
     if (!VMHost::AgentReady()) {
         SetStatus(DRV_RUNNING, 5, "Booting Alpine guest...");
         VMHost::Start(VMHost::DISTRO_ALPINE, 0);

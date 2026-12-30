@@ -108,5 +108,5 @@ and Kurono modes share a PS1-style expansion path using user, host and working d
 
 ## Mental model
 
-Think of the shell as a router with a terminal attached, not a command parser. That one idea
-explains most of its design.
+The shell is best thought of as a router with a terminal attached, not as a command parser. Most of
+its design follows from that.

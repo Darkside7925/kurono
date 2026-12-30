@@ -86,6 +86,7 @@ public:
     static void     ClearFault();              // clear sampled fault latch
 
     static bool     PrepareForPassthrough();   // detach host driver, prepare for iommu
+    static void     HandOver();                // the driver container has the card now
     static bool     IsPassthroughReady();
 
     static void     DumpInfo(char* out, int maxo);

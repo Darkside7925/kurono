@@ -4,7 +4,7 @@
 //  gradient squircle icons) or "classic" (the original 8x16 pixel font and flat
 //  taskbar). chosen by ui.style in /etc/kurono/ui.conf, switchable live from
 //  settings; Apply() pushes the choice into every subsystem that draws
-//  differently. (satoru)
+//  differently.
 
 namespace UIStyle {
 
@@ -17,7 +17,7 @@ void Apply();
 void Set(bool modern);
 
 // modern icon set: colourful gradients, or minimal monochrome line icons.
-// ui.icons = "colorful" / "minimal". (satoru)
+// ui.icons = "colorful" / "minimal".
 bool MinimalIcons();
 void SetMinimalIcons(bool minimal);
 

@@ -1,0 +1,14 @@
+# nouveau family (linux 6.18.71), read by tools/gen_match_table.sh. see
+# kld/NVIDIA.md.
+name nouveau
+# it asks for plain msi, the table page stays with the broker.
+needs_msix_table_page 0
+legacy_vga 0
+display 1
+# granted only with an active vt-d domain: this driver hands the card's own
+# processor addresses in system memory.
+bar_policy 1
+# the driver's table is "every nvidia display function". only the chip this was
+# built and checked for is listed.
+pci_ids 0x10de:0x2f58
+# end

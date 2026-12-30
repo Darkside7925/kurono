@@ -1,17 +1,6 @@
-// audiod - Kurono's ring-3 audio daemon (kurono.r3audio=1).
-//
-// Phase 3 of "separate everything": the pulseaudio-compatible server and the
-// per-client mixing used to live in the kernel (drivers/pulse_server.cpp +
-// the per-stream part of audio_mixer.cpp). Here they run as an ordinary musl
-// process. Linux clients (Firefox, GTK apps) connect to the same unix socket
-// as before; audiod converts + resamples each client stream to 48 kHz s16
-// stereo, sums them, and hands the result to the kernel as ONE stream of the
-// kernel mixer through SYS_KAUD_CALL. The kernel keeps the hardware (HDA/AC97/
-// USB backend, DMA ring) plus master volume / EQ / limiter, so those and the
-// in-kernel clients (Media Player, beeps) are untouched.
-//
-// Protocol: PulseAudio native, negotiated version 12, same command subset and
-// reply layouts as the in-kernel server it replaces.
+// audiod - the ring 3 audio daemon (kurono.r3audio=1). the pulseaudio compatible server and the per
+// client mixing run here, as an ordinary musl process, not in the kernel. linux clients (Firefox, GTK
+// apps) connect to the same unix socket.
 
 #define _GNU_SOURCE
 #include <stdint.h>
@@ -566,6 +555,9 @@ static void* selftest(void* arg) {
 // blocking wait really parks the core. The first thread just joins.
 int main(int argc, char** argv) {
     pthread_t th, tt;
+    // `audiod client RATE SECS HZ [drain|flush]`: the test client alone, against whatever
+    // server is running
+    if (argc > 1 && strcmp(argv[1], "client") == 0) return pulsetest_main(argc - 1, argv + 1);
     if (argc > 1 && strcmp(argv[1], "selftest") == 0) pthread_create(&tt, NULL, selftest, NULL);
     if (pthread_create(&th, NULL, serve, NULL) != 0) { logs("audiod: pthread_create failed\r\n"); return 1; }
     if (getenv("AUDIOD_JOIN")) { pthread_join(th, NULL); return 0; }

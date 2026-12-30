@@ -1,4 +1,4 @@
-// tiny musl-static hello used to prove the real elf loader path (satoru)
+// tiny musl-static hello used to prove the real elf loader path
 #include <stdio.h>
 
 int main(void) {

@@ -8,7 +8,7 @@ int TestSuite::passed = 0;
 int TestSuite::failed = 0;
 
 void TestSuite::Run() {
-    SerialLogger::Log("=== Starting System Test Suite ===\r\n");
+    SerialLogger::Log("Starting System Test Suite\r\n");
     passed = 0; failed = 0;
     
     TestMemory();
@@ -16,8 +16,7 @@ void TestSuite::Run() {
     TestVFS();
     TestInput();
     
-    SerialLogger::Log("=== Test Suite Completed ===\r\n");
-    // char buf[32]; snprintf... manual print needed
+    SerialLogger::Log("Test Suite Completed\r\n");
     if (failed == 0) {
         SerialLogger::Log("ALL TESTS PASSED\r\n");
     } else {
@@ -65,7 +64,6 @@ void TestSuite::TestInput() {
     // ensure inputmanager is ready (re-init is safe)
     InputManager::Init();
     
-    // 1. register virtual device
     int dev2 = InputManager::RegisterDevice("Virtual Test Keyboard", DeviceType::Virtual);
     Assert(dev2 >= 0, "Registered Virtual Device");
     

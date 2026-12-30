@@ -17,7 +17,7 @@ size_t   GUI::buffer_size = 0;
 extern "C" void* memset(void* dst, int v, size_t n);
 
 #include "../drivers/serial.h"
-#include "../kernel/taskmem.h"   // kurono.taskmem=1 frame charges (satoru)
+#include "../kernel/taskmem.h"   // kurono.taskmem=1 frame charges
 
 // fast 32-bit dword copy. handles non-aligned tails. n is dword count.
 static inline void dword_copy(uint32_t* __restrict dst, const uint32_t* __restrict src, size_t n) {
@@ -52,10 +52,10 @@ void GUI::UpdateBackbuffer() {
 
     size_t sz = (size_t)h * (size_t)pitch;
 
-    // resolution changed: the existing buffers are sized for the old mode, so
-    // free them and reallocate at the new size. otherwise the compositor draws
-    // an old-size image into the larger framebuffer and the unwritten remainder
-    // shows uninitialized vram -- the "colors everywhere" corruption. (satoru)
+    // resolution changed: the existing buffers are sized for the old mode, so free them and
+    // reallocate at the new size. otherwise the compositor draws an old size image into the larger
+    // framebuffer, and the unwritten remainder shows uninitialized vram. that is the "colors
+    // everywhere" corruption.
     if (backbuffer && buffer_size != sz) {
         TaskMem::UnchargeFrames(backbuffer); PMM::FreeBytes(backbuffer, buffer_size);
         backbuffer = nullptr;
@@ -83,9 +83,9 @@ void GUI::UpdateBackbuffer() {
             const int RAMP_N = 64;
             uint32_t ramp[RAMP_N];
             // colours (B,G,R packed in 0xAARRGGBB)
-            //   t=0.0 → (13, 27, 42)
-            //   t=0.4 → (30, 25, 50)
-            //   t=1.0 → (27, 40, 56)
+            //   t=0.0 is (13, 27, 42)
+            //   t=0.4 is (30, 25, 50)
+            //   t=1.0 is (27, 40, 56)
             for (int i = 0; i < RAMP_N; i++) {
                 int t256 = (i * 256) / (RAMP_N - 1);   // 0..256
                 int r, g, b;
@@ -149,7 +149,7 @@ void GUI::SetWallpaper(const MediaDecoder::Image& img) {
     // path; the desktop renders through Graphics' own back buffer. drop them
     // here and let the next legacy draw rebuild them, so an autologin boot
     // keeps 2 * h * pitch of ram (6 mb at 1024x768) for the desktop instead.
-    // (satoru)
+    //
     if (backbuffer)       { TaskMem::UnchargeFrames(backbuffer); PMM::FreeBytes(backbuffer, buffer_size); backbuffer = nullptr; }
     if (wallpaper_buffer) { TaskMem::UnchargeFrames(wallpaper_buffer); PMM::FreeBytes(wallpaper_buffer, buffer_size); wallpaper_buffer = nullptr; }
     buffer_size = 0;
@@ -191,7 +191,7 @@ void GUI::DrawTaskbar() {
 }
 
 void GUI::BlurWallpaper() {
-    if (!wallpaper_buffer) UpdateBackbuffer();   // lazy legacy buffers (satoru)
+    if (!wallpaper_buffer) UpdateBackbuffer();   // lazy legacy buffers
     if (!wallpaper_buffer) return;
     int w = Graphics::GetWidth();
     int h = Graphics::GetHeight();
@@ -221,7 +221,7 @@ void GUI::DrawDesktop() {
 }
 
 void GUI::DrawRegion(int x, int y, int w, int h) {
-    if (!backbuffer) UpdateBackbuffer();   // lazy legacy buffers (satoru)
+    if (!backbuffer) UpdateBackbuffer();   // lazy legacy buffers
     if (!backbuffer) return;
     int sw = Graphics::GetWidth();
     int sh = Graphics::GetHeight();

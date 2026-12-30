@@ -1,22 +1,7 @@
 #pragma once
-//  kurono os - linux kernel emulation layer
-//  a virtual linux kernel running inside kurono os, providing full linux
-//  abi compatibility. this is not a real linux kernel - it translates
-//  linux kernel interfaces to kurono's native subsystems while presenting
-//  itself as a real linux 6.8 kernel to userspace programs.
-//
-//  design:
-//  ┌─────────────────────────────────────────────────────────────────────┐
-//  │  linux elf binaries (bash, ls, gcc, python, etc.)                  │
-//  ├─────────────────────────────────────────────────────────────────────┤
-//  │  linux kernel emulation layer  ←  you are here                     │
-//  │   ┌──────────┬──────────┬──────────┬──────────┬──────────────────┐ │
-//  │   │ signals  │ threads  │ tty/pty  │ /proc    │ /sys             │ │
-//  │   │ layer    │ manager  │ driver   │ virtual  │ virtual          │ │
-//  │   └──────────┴──────────┴──────────┴──────────┴──────────────────┘ │
-//  ├─────────────────────────────────────────────────────────────────────┤
-//  │  kurono native kernel (scheduler, kvfs, ken, hal, drivers)       │
-//  └─────────────────────────────────────────────────────────────────────┘
+// kurono os - linux kernel emulation layer a virtual linux kernel that runs inside kurono os and gives
+// linux programs their abi. It translates linux kernel interfaces to kurono's native subsystems, and
+// it presents itself to userspace as a linux 6.8 kernel. design:
 
 #include "../kernel/types.h"
 

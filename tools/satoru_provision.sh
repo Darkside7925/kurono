@@ -1,6 +1,6 @@
 #!/bin/bash
-# Provision Satoru as a Kurono package repository over plain HTTP.
-# Uploads python + basic deps.  Idempotent.
+# Provision a Kurono package repository over plain HTTP.
+# Uploads python and basic deps. Running it again is safe.
 set -e
 
 REPO=/var/www/html/kurono
@@ -35,7 +35,7 @@ pkg() {
     if [ -n "$payload_path" ] && [ -e "$payload_path" ]; then
         sudo cp "$payload_path" "$dir/$fn"
     else
-        # placeholder: empty tarball with just a README
+        # a tarball that holds only a README
         local tmp; tmp=$(mktemp -d)
         echo "Kurono package: $name $version" > "$tmp/README"
         tar -cf "/tmp/${name}.tar" -C "$tmp" README
@@ -54,7 +54,7 @@ pkg() {
 EOF
 }
 
-# Python (stub for now: real cpython.elf would go here once cross-built)
+# Python, with a stand-in payload until cpython.elf is cross-built.
 pkg python      "3.12.3"   "Python 3 interpreter"                ""
 pkg python-pip  "24.0"     "Python package installer"            ""
 pkg python-numpy "1.26.4"  "Numerical computing library"          ""

@@ -8,8 +8,8 @@
 enum InstallerDiskType : uint8_t {
     INST_DISK_NONE = 0,
     INST_DISK_NVME = 1,
-    INST_DISK_SATA = 2,   // ahci-attached; enumerated via BlockDev (satoru)
-    INST_DISK_USB  = 3,   // usb mass storage; enumerated via BlockDev (satoru)
+    INST_DISK_SATA = 2,   // ahci-attached; enumerated via BlockDev
+    INST_DISK_USB  = 3,   // usb mass storage; enumerated via BlockDev
 };
 
 enum InstallerPartScheme : uint8_t {
@@ -65,16 +65,16 @@ public:
     static InstallerPartitionInfo* GetPartition(int idx);
     static int  FindESPPartition();
     static int  FindFirstExt4Partition();
-    static int  FindFirstExt4PartitionOnDisk(int disk_index);   // (satoru)
+    static int  FindFirstExt4PartitionOnDisk(int disk_index);
 
     // boot-time persistence: bring up the nvme data disk and mount its raw ext4
     // (whole-disk, offset 0) so kvfs.img save/restore works on a normal boot, not
     // just after an install. returns true if an ext4 data disk is now mounted.
-    // safe to call when none is present - it just returns false. (satoru)
+    // safe to call when none is present - it just returns false.
     static bool MountDataDisk();
 
     static void RegisterShellCommands(void* shell);
-    // confirm must be true when the disk holds another os; see InstallerDisk::Safety (satoru)
+    // confirm must be true when the disk holds another os; see InstallerDisk::Safety
     static int  InstallToPartition(int partition_index, char* out, int max_out, bool confirm = false);
     static void DescribeInstallPlan(int partition_index, char* out, int max_out);
     static void DumpDisks(char* out, int max_out);

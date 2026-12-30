@@ -1,7 +1,7 @@
 // editor_regex.h: a compact backtracking regular expression engine for find and replace.
 // supports ., ^, $, literals, escapes (\d \w \s \b and friends), classes, groups,
 // alternation and the *, +, ?, {n}, {n,}, {n,m} quantifiers. matching is per line,
-// which is what the editor's find bar needs, and every step is bounded. (satoru)
+// which is what the editor's find bar needs, and every step is bounded.
 #pragma once
 
 #include "editor_text.h"
@@ -223,7 +223,7 @@ static inline int re_parse_repeat(Regex* re) {
     n->a = a;
     n->lo = lo;
     n->hi = hi;
-    // '?' after a quantifier makes it lazy; treated as greedy like most simple engines. (satoru)
+    // '?' after a quantifier makes it lazy; treated as greedy like most simple engines.
     if (re->ppos < re->plen && re->pat[re->ppos] == '?') re->ppos++;
     return ni;
 }
@@ -476,4 +476,4 @@ static inline int lit_find(const char* hay, int n, const char* pat, int pn, bool
 
 }  // namespace ed
 
-// end (satoru)
+// end of file.

@@ -50,9 +50,8 @@ constexpr int BytesPerSample(SampleFormat fmt) {
            (fmt == FMT_F32_LE) ? 4 : 2;
 }
 
-// Number of *frames* per second is `sample_rate`.  Number of *samples*
-// per second is `sample_rate * channels`.  These helpers keep the math
-// honest at call sites that mix the two.
+// the frame rate is sample_rate. The number of samples per second is sample_rate * channels.
+// These helpers keep the two apart at call sites that mix them.
 constexpr uint32_t FrameSize(SampleFormat fmt, int channels) {
     return static_cast<uint32_t>(BytesPerSample(fmt)) * static_cast<uint32_t>(channels);
 }

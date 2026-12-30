@@ -8,7 +8,7 @@
 
 // 256 * ~1.8 kb of per-process signal state. most boots never take a signal
 // through this table; allocate it on first use rather than carrying 464 kb of
-// bss. (satoru)
+// bss.
 ProcessSignalState* LinuxSignals::states = nullptr;
 
 static const size_t LSIG_STATES_BYTES = sizeof(ProcessSignalState) * 256;
@@ -96,7 +96,6 @@ int LinuxSignals::Kill(int sender_pid, int target_pid, int signo) {
 }
 
 int LinuxSignals::TKill(int tid, int signo) {
-    // thread-specific kill - for now, same as process kill
     return Kill(0, tid, signo);
 }
 
@@ -234,7 +233,7 @@ int LinuxSignals::SigSuspend(int pid_idx, const LinuxSigset* mask) {
     ClearBit(&s->blocked, LSIG_KILL);
     ClearBit(&s->blocked, LSIG_STOP);
 
-    // in a real kernel, this would block. we just restore and return.
+    // a real kernel would block here. This one restores the mask and returns.
     s->blocked = old;
     return -1;  // always returns -1 with errno = eintr
 }
@@ -282,8 +281,8 @@ int LinuxSignals::DeliverPending(int pid_idx) {
                 break;
         }
     } else if (handler != LSIG_IGN) {
-        // user handler - would set up signal frame on stack
-        // for now, mark that we're in a handler
+        // the user handler is not run yet, and no signal frame is built on the stack. This only marks
+        // the thread as being in a handler.
         s->in_handler = true;
         s->current_signal = signo;
 
@@ -308,8 +307,8 @@ void LinuxSignals::Sigreturn(int pid_idx) {
     if (!s) return;
     s->in_handler = false;
     s->current_signal = 0;
-    // restore any blocked signals that were temporarily added
-    // (simplified - real kernel saves/restores the mask)
+    // restores the signals that were blocked only for the handler. This is a simpler version of
+    // saving and restoring the whole mask.
 }
 
 //  alarm

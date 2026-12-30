@@ -1,11 +1,7 @@
-// drmcirrus family init order and the D1.2 probe report.
-//
-// the container links the unmodified drm core, the kms/shmem helpers and the
-// tiny cirrus driver. a real kernel runs drm_core_init() at module_init before
-// the pci driver's probe; the container has no initcall sections, so the
-// harness runs the two module entries in that order. (satoru)
-//
-// end (satoru)
+// drmcirrus family init order.
+// The container links the unmodified drm core, the kms and shmem helpers and the small cirrus driver.
+// A real kernel runs drm_core_init() at module_init, before the pci driver's probe. The container
+// has no initcall sections, so the harness runs the two module entries in that order.
 
 #include <linux/kernel.h>
 #include <linux/pci.h>
@@ -132,4 +128,4 @@ void kld_family_after_probe(void)
     }
 }
 
-// end (satoru)
+// end of file.

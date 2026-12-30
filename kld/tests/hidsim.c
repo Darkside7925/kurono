@@ -3,7 +3,7 @@
 //
 // the i2c adapter and the i2c-hid transport driver are test code; every driver
 // above them is the unmodified pinned tree. QEMU has no LPSS and no Intel GPIO
-// community, so this proves everything except the two hardware ends. (satoru)
+// community, so this proves everything except the two hardware ends.
 
 #include <linux/kernel.h>
 #include <linux/string.h>
@@ -21,7 +21,6 @@
 
 #include "kimpl/lx_kshim.h"
 #include "kimpl/lx_broker.h"
-#include "../input/tp_logic.h"
 #include "elan06fa_model.h"
 #include "elan06fa_report_descriptor.h"
 
@@ -39,7 +38,6 @@ static unsigned int g_soft_irq;
 static int g_gpio_irq = -1;
 static int g_gpio_line = 1;
 static int g_hold_low;
-static struct tp_state g_tp;
 static unsigned int g_tp_ms;
 static struct hid_device *g_hdev;
 static struct input_dev *g_touch;
@@ -61,7 +59,7 @@ static void tp_irq_raise(struct elan06fa_model *m)
     (void)m;
     if (g_gpio_irq < 0)
         return;
-    g_gpio_line = 0;   // level-low asserted while the model has data. (satoru)
+    g_gpio_line = 0;   // level-low asserted while the model has data.
     irq_set_irqchip_state((unsigned int)g_gpio_irq, IRQCHIP_STATE_PENDING, true);
 }
 
@@ -550,33 +548,6 @@ static int frame_match(void)
     return 1;
 }
 
-static void tp_emit(const int contacts[][2], unsigned int ncontacts,
-                    unsigned int lift, int button)
-{
-    struct tp_frame f;
-    struct tp_event ev[16];
-    int ne;
-
-    (void)lift;
-    memset(&f, 0, sizeof(f));
-    f.n = (int)ncontacts;
-    f.buttons = button;
-    f.now_ms = g_tp_ms += 20;
-    for (unsigned int i = 0; i < ncontacts && i < TP_MAX_CONTACTS; i++) {
-        f.c[i].active = 1;
-        f.c[i].x = contacts[i][0];
-        f.c[i].y = contacts[i][1];
-        f.c[i].size = 10;
-    }
-    ne = tp_logic_frame(&g_tp, &f, ev, 16);
-    for (int i = 0; i < ne; i++)
-        (void)lx_broker_call(LX_KLD_OP_INPUT_POINTER,
-                             (unsigned long)(long)ev[i].dx,
-                             (unsigned long)(long)ev[i].dy,
-                             (unsigned long)ev[i].buttons,
-                             (unsigned long)(long)ev[i].wheel);
-}
-
 static int feed_touch(const int contacts[][2], unsigned int ncontacts,
                       unsigned int lift, int button, unsigned int timeout_ms)
 {
@@ -605,7 +576,6 @@ static int feed_touch(const int contacts[][2], unsigned int ncontacts,
     }
     if (!frame_match())
         return -1;
-    tp_emit(contacts, ncontacts, lift, button);
     lx_log("[hidsim] frame events=");
     lx_log_u(g_evn);
     lx_log(":");
@@ -623,7 +593,6 @@ static int feed_touch(const int contacts[][2], unsigned int ncontacts,
     return 0;
 }
 
-// checks
 static int expect_abs(int min, int max, int res)
 {
     (void)min; (void)max; (void)res;
@@ -826,7 +795,7 @@ static void test_level_low(void)
     char detail[128];
 
     // hold the line low across the first two reports: the handler must run
-    // again for the second one even though the first read did not deassert it. (satoru)
+    // again for the second one even though the first read did not deassert it.
     g_hold_low = 1;
     if (feed_frame((const int (*)[2])contacts, 1, 0))
         ok = 0;
@@ -837,7 +806,7 @@ static void test_level_low(void)
         ok = 0;
 
     // release the level and fire once more: with no input pending the line is
-    // high, so the handler must not consume a report. (satoru)
+    // high, so the handler must not consume a report.
     g_hold_low = 0;
     tp_irq_deassert(&g_model);
     idle_before = g_model.input_reads;
@@ -860,7 +829,6 @@ int kld_test_main(int argc, char **argv)
     (void)argc; (void)argv;
     lx_log("[hidsim] HID-over-I2C simulation starting\n");
     init_completion(&g_frame);
-    tp_logic_init(&g_tp, NULL);
 
     rc = kld_init_input();
     lx_log("[hidsim] input init rc="); lx_log_u((unsigned long)(rc < 0 ? -rc : rc)); lx_log("\n");
@@ -887,6 +855,8 @@ int kld_test_main(int argc, char **argv)
     if (rc < 0)
         return 1;
 
+    // the family's own pointer bridge runs on the same input device
+    { extern int lx_tp_bridge_start(void); lx_tp_bridge_start(); }
     rc = input_register_handler(&hidsim_handler);
     lx_log("[hidsim] input_register_handler rc="); lx_log_u((unsigned long)(rc < 0 ? -rc : rc)); lx_log("\n");
 
@@ -915,6 +885,13 @@ int kld_test_main(int argc, char **argv)
     test_scenario_two();
     test_scenario_click();
     test_scenario_three();
+    {
+        extern unsigned long lx_tp_stat[4];
+        char l[96];
+        snprintf(l, sizeof(l), "[hidsim] bridge posted move=%lu wheel=%lu left=%lu right=%lu\n",
+                 lx_tp_stat[0], lx_tp_stat[1], lx_tp_stat[2], lx_tp_stat[3]);
+        lx_log(l);
+    }
     test_level_low();
 
     lx_log("[hidsim] ");
@@ -925,4 +902,4 @@ int kld_test_main(int argc, char **argv)
     return g_pass == g_total ? 0 : 1;
 }
 
-// end (satoru)
+// end of file.

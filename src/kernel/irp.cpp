@@ -5,7 +5,7 @@
 //  routine, and (if the routine returned IRP_PENDING) cooperatively waits for
 //  completion. a routine forwards DOWN the stack via Forward (re-dispatch to the
 //  next device); Complete bubbles the result back UP, firing callbacks /
-//  unblocking the sync waiter. (satoru)
+//  unblocking the sync waiter.
 
 #include "irp.h"
 #include "../drivers/serial.h"
@@ -48,7 +48,7 @@ Irp    g_irp[IRP_MAX_INFLIGHT];
 int    g_next_id = 1;
 bool   g_inited = false;
 
-constexpr int IRP_MAX_STACK = 8;   // forward-depth loop guard (satoru)
+constexpr int IRP_MAX_STACK = 8;   // forward-depth loop guard
 
 Irp* alloc_irp() {
     for (int i = 0; i < IRP_MAX_INFLIGHT; i++) {
@@ -70,7 +70,7 @@ Irp* find_irp(int id) {
     return nullptr;
 }
 
-// dispatch an irp to its current target device's routine. (satoru)
+// dispatch an irp to its current target device's routine.
 int32_t dispatch_to_device(Irp* irp) {
     if (irp->device < 0 || irp->device >= g_dev_count) { irp->status = IRP_ENODEV; return IRP_ENODEV; }
     Device* d = &g_dev[irp->device];
@@ -128,14 +128,14 @@ int32_t PostSync(int device, IrpMajor major, uint64_t lba, uint32_t count, void*
 
     int32_t st = dispatch_to_device(irp);
     if (st != IRP_PENDING) {
-        // the routine completed synchronously. (satoru)
+        // the routine completed synchronously.
         if (irp->status == IRP_PENDING) irp->status = st;
         int32_t result = irp->status;
         irp->in_use = false;
         return result;
     }
     // pending: cooperatively wait for Complete() to set the status. bounded so a
-    // stuck driver can never wedge the caller forever. (satoru)
+    // stuck driver can never wedge the caller forever.
     for (int i = 0; i < 50000 && irp->status == IRP_PENDING; i++)
         Scheduler::SleepMs(1);
     int32_t result = (irp->status == IRP_PENDING) ? IRP_EIO : irp->status;
@@ -160,7 +160,7 @@ int PostAsync(int device, IrpMajor major, uint64_t lba, uint32_t count, void* bu
 
     int32_t st = dispatch_to_device(irp);
     if (st != IRP_PENDING && irp->status == IRP_PENDING) {
-        // completed synchronously inside dispatch: fire the callback now. (satoru)
+        // completed synchronously inside dispatch: fire the callback now.
         Complete(irp, st, irp->info);
     }
     return id;
@@ -181,14 +181,14 @@ void Complete(Irp* irp, int32_t status, uint32_t info) {
     if (irp->async && irp->completion) {
         irp->completion(irp, irp->completion_ctx);
         // async completed irps stay in_use until Release() so the poster can read
-        // status/info by id; the callback may also Release it. (satoru)
+        // status/info by id; the callback may also Release it.
     }
-    // a sync waiter sees irp->status flip out of IRP_PENDING and returns. (satoru)
+    // a sync waiter sees irp->status flip out of IRP_PENDING and returns.
 }
 
 bool Completed(int irp_id) {
     Irp* p = find_irp(irp_id);
-    return p ? (p->status != IRP_PENDING) : true;   // unknown id = treat as done (satoru)
+    return p ? (p->status != IRP_PENDING) : true;   // unknown id = treat as done
 }
 int32_t StatusOf(int irp_id) {
     Irp* p = find_irp(irp_id);
@@ -227,4 +227,4 @@ int Status(char* out, int mx) {
 
 }  // namespace IRP
 
-// end (satoru)
+// end of file.

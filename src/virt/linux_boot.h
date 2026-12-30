@@ -1,18 +1,6 @@
-//  kurono os - linux boot protocol implementation
-//  implements the x86 linux boot protocol for loading a bzimage/vmlinuz
-//  into a virtual machine.
-//
-//  reference: linux kernel documentation/x86/boot.rst
-//             (formerly documentation/x86/boot.txt)
-//  protocol version: 2.15 (kernel ≥ 5.0)
-//
-//  boot process:
-//    1. parse real-mode setup header from bzimage offset 0x01f1
-//    2. load real-mode code to 0x10000 (or below 0xa0000)
-//    3. load protected-mode kernel to 0x100000 (1 mb)
-//    4. fill in boot parameters (struct boot_params at 0x10000)
-//    5. set up e820, command line, initrd (if applicable)
-//    6. enter protected-mode kernel at 0x100000
+// kurono os - linux boot protocol implementation implements the x86 linux boot protocol for loading a
+// bzimage or vmlinuz into a virtual machine. reference: 2.15 (kernel >= 5.0) the kernel is loaded at
+// 0x100000 (1 mb), and boot_params (4 kb) sits at 0x10000.
 #pragma once
 #include <stdint.h>
 #include <stddef.h>

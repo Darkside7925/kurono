@@ -4,6 +4,7 @@
 class Mouse {
 public:
     static void Init();
+    static void SetNoPs2(bool on);
     static void Poll();
     static bool LeftClicked();
     static bool RightClicked();
@@ -11,27 +12,60 @@ public:
     static bool IsOperational();
     static void ForceRedraw();
     enum DeviceType { DevUnknown=0, DevMouse=1, DevTouchpad=2 };
-    struct Event { uint8_t type; int x; int y; int dx; int dy; int dz; uint8_t button; uint8_t buttons; uint8_t fingers; uint8_t pressure; uint8_t width; uint8_t gesture; uint64_t time_us; };
+    // type 3 = wheel: dz is in notches, positive = wheel UP (usb hid sign) for every device
+    struct Event { uint8_t type; int x; int y; int dx; int dy; int dz; uint8_t button; uint8_t buttons; uint8_t fingers; uint8_t pressure; uint8_t width; uint8_t gesture; uint64_t time_us; uint32_t ms; };
+    // every left press is queued with where and when the driver saw it. a single "was clicked" flag made one
+    // click out of two that fell into one slow frame, so a good double click selected an icon and did no more.
+    // LeftClicked() hands them out one at a time; ClickAt and PressMs speak of the one last handed out.
+    static void NotePress(int x, int y);
+    static bool ClickAt(int& x, int& y);
+    static uint32_t PressMs();
+    static void DropClicks();
     static bool HasEvent();
+    // an unconsumed press/release edge not visible in the event ring
+    // (the synthetic gfx-bench button keeps its click here).
+    static bool HasButtonEdge();
     static Event GetEvent();
+    // two fingers on a touchpad: 1/120 of a wheel notch, positive = up. summed until the gui loop takes it, so
+    // steps that share a frame add up and none is lost. ended = the fingers lifted.
+    static void FingerScroll(int v120, bool ended);
+    static bool HasFinger();
+    static int  TakeFinger(bool* ended);
+    static void PushWheel(int notches);
     static void Show();
     static void Hide();
     static void SetSpeed(uint16_t mul);
     static void SetInvertScroll(bool inv);
     static void GetPosition(int& x, int& y);
     static void DrawAt(int x, int y);
+    // draw the arrow into an explicit 32bpp picture (the magnifier present's
+    // final buffer) with no damage bookkeeping; a hardware cursor plane wins.
+    static void SetCursorColors(uint32_t line, uint32_t fill);   // a theme's arrow
+    static void DrawAtDirect(uint8_t* dst, uint32_t pitch, int x, int y);
     // software cursor footprint damage: the damage-gated compositor must repaint
     // what the arrow uncovered before the new position is drawn. the hardware
-    // cursor path never needs this. (satoru)
+    // cursor path never needs this.
     static void DamageCursor(int x, int y);
+    // where to draw the pointer at now_ns for frames of frame_ns, between the
+    // reports of a slow pointer (ui/pointer_smooth.h). true = not at the newest
+    // report yet, draw another frame. kurono.pointer.smooth=0: mx, my.
+    static bool DrawPos(uint64_t now_ns, uint64_t frame_ns, int* x, int* y);
+    static void SetSmooth(bool on);
     static void DamageLastSoftware();
-    // where the software arrow was last drawn; false when none is drawn. (satoru)
+    // where the software arrow was last drawn; false when none is drawn.
     static bool LastSoftwarePos(int& x, int& y);
-    static void SetRawMode(bool enable);  // 1:1 pointer, no accel (satoru)
+    // count of software arrow position changes; a frame that saw no change can
+    // read the back buffer as it is (the compositor's morph keep).
+    static unsigned int SoftwareMoveSeq();
+    static bool CursorVisible() { return cursor_visible; }
+    static void SetRawMode(bool enable);  // 1:1 pointer, no accel
+    static void SnapshotUserConfig();    // keep tuning across a resume re-init
+    static void RestoreUserConfig();
+    static bool DevSelfTest();           // kurono.devself=1
     // gfx bench only: on = the left button state comes from `left` and a
-    // pending press edge from `click`, not from the device. (satoru)
+    // pending press edge from `click`, not from the device.
     static void BenchButton(bool on, bool left, bool click);
-    static void BenchRightClick();   // one injected right click, for the gfx oracle (satoru)
+    static void BenchRightClick();   // one injected right click, for the gfx oracle
     static int mx, my;
     
     // touchpad/scroll configuration
@@ -82,16 +116,31 @@ public:
     };
     static const PerformanceStats& GetPerformanceStats();
     
-    // missing method used in implementation
     static DeviceType GetDeviceType();
     static void SetAutoDraw(bool enable);
 
     // usb hid: decode a boot-protocol mouse report and inject motion/button
-    // events through the same ring as the ps/2 path (satoru).
+    // events through the same ring as the ps/2 path.
     static void ProcessUSBReport(const uint8_t* report, int len);
-    static void ProcessUSBReport(const uint8_t* report, int len, bool injected);   // (satoru)
-    static void ProcessInjectedReport(const uint8_t* report, int len);   // kld pointer bridge (satoru)
-    static void ProcessUSBAbsReport(const uint8_t* report, int len);  // usb tablet (absolute) (satoru)
+    static void ProcessUSBReport(const uint8_t* report, int len, bool injected);
+    static void ProcessUSBReport(const uint8_t* report, int len, bool injected, const int* pad_px);
+    static void ProcessInjectedReport(const uint8_t* report, int len);   // kld pointer bridge
+    // the touchpad (kld_touch.cpp): pixels and buttons as they are, without the mouse's
+    // speed settings; scrolling in 1/120 notch, + = right and down
+    static void PadMove(int dx, int dy);
+    static void PadButtons(uint8_t mask);
+    static void PadScroll(int h, int v);
+    static void PadScrollEnd(int vh, int vv);
+    static void PadTouch();                  // a finger came down: momentum stops
+    static bool TakePadTouch();
+    static void TakePadScrollSpeed(int* vh, int* vv);
+    static int  TakeFingerH();
+    static void PokePump();                  // something for the gui's finger pump
+    static void KeepPump();                  // pump again with the next frame, without waking
+    static bool RealMouseSeen();             // a usb mouse that has moved is plugged in
+    static void ForgetRealMouse();
+    static bool ScrollInverted() { return invert_scroll; }
+    static void ProcessUSBAbsReport(const uint8_t* report, int len);  // usb tablet (absolute)
 private:
     static void Out(uint16_t p, uint8_t v);
     static uint8_t In(uint16_t p);
@@ -117,13 +166,12 @@ private:
     static bool PollVMwareAbsolute();
     static void EmitHostAbsoluteSample(int new_x, int new_y, uint8_t hw_buttons, int wheel_delta);
     static void RingPush(const Event& e);
-    static void FlushPendingMotion();   // deliver coalesced motion/wheel to the ring (satoru)
+    static void FlushPendingMotion();   // deliver coalesced motion/wheel to the ring
     
     static int lastx, lasty;
     static uint8_t pkt[8];
     static uint8_t pkt_i;
     static bool left_down;
-    static bool left_clicked;
     static bool right_clicked;
     static uint8_t buttons;
     static uint8_t prev_buttons;

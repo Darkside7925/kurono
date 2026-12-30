@@ -1,0 +1,19 @@
+<!doctype html><meta charset=utf-8><title>ktabs start</title>
+<body style="margin:0;height:100vh;background:#123;color:#eee;font:24px sans-serif">click to open a tab<div id=s>loading</div>
+<script>
+// N tabs of this page count each other over a broadcast channel; a click opens one more.
+const q = new URLSearchParams(location.search);
+const MB = q.get('mb') !== null ? +q.get('mb') : 16;
+const ver = (navigator.userAgent.match(/Firefox\/(\d+)/) || [])[1];
+let keep = null;
+if (MB) { keep = new Uint8Array(MB << 20); for (let i = 0; i < keep.length; i += 4096) keep[i] = i & 255; }
+const ch = new BroadcastChannel('ktabs'), ready = new Set(), my = Math.random().toString(36).slice(2);
+ready.add(my);
+const show = () => { const t = 'ktabs ver=' + ver + ' ready=' + ready.size + ' id=' + my; document.title = t; document.getElementById('s').textContent = t; };
+ch.onmessage = e => { const d = e.data; if (d && d.id) { ready.add(d.id); show(); } };
+show();
+ch.postMessage({id: my});
+setInterval(() => ch.postMessage({id: my}), 500);
+if (keep) setInterval(() => { for (let i = 0; i < keep.length; i += 65536) keep[i] = (keep[i] + 1) & 255; }, 1000);
+document.onclick = () => { window.open('tabs.html?mb=' + MB, '_blank'); };
+</script>

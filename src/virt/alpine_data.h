@@ -8,16 +8,15 @@
 //  build: see the alpine_* rules in src/makefile.
 #pragma once
 #include <stdint.h>
-#include "../system/kasset.h"   // guest images load on demand (satoru)
+#include "../system/kasset.h"   // guest images load on demand
 
+// objcopy names the symbols after the input file, with non-identifier characters replaced
+// by underscores:
+//   vmlinuz-virt     _binary_vmlinuz_virt_{start,end,size}
+//   initramfs-virt   _binary_initramfs_virt_{start,end,size}
 //
-// objcopy names them after the input filename with non-identifier chars
-// replaced by underscores:
-//   vmlinuz-virt  → _binary_vmlinuz_virt_{start,end,size}
-//   initramfs-virt→ _binary_initramfs_virt_{start,end,size}
-//
-// we use 'extern "c"' to prevent c++ name mangling so the linker can
-// resolve them against the objcopy-generated symbols.
+// The declarations use extern "C" so that C++ name mangling does not stop the linker from
+// matching them against the objcopy symbols.
 
 extern "C" {
     // alpine linux 6.x virt kernel - bzimage
@@ -31,22 +30,22 @@ extern "C" {
 }
 
 static inline uint32_t alpine_kernel_size() {
-    return KAsset::Size("ALPKERN BIN", _binary_vmlinuz_virt_start, _binary_vmlinuz_virt_end);   // (satoru)
+    return KAsset::Size("ALPKERN BIN", _binary_vmlinuz_virt_start, _binary_vmlinuz_virt_end);
 }
 
 static inline uint32_t alpine_initramfs_size() {
-    return KAsset::Size("ALPINIT BIN", _binary_initramfs_virt_start, _binary_initramfs_virt_end);   // (satoru)
+    return KAsset::Size("ALPINIT BIN", _binary_initramfs_virt_start, _binary_initramfs_virt_end);
 }
 
 static inline const uint8_t* alpine_kernel_data() {
-    return KAsset::Data("ALPKERN BIN", _binary_vmlinuz_virt_start, _binary_vmlinuz_virt_end);   // (satoru)
+    return KAsset::Data("ALPKERN BIN", _binary_vmlinuz_virt_start, _binary_vmlinuz_virt_end);
 }
 
 static inline const uint8_t* alpine_initramfs_data() {
-    return KAsset::Data("ALPINIT BIN", _binary_initramfs_virt_start, _binary_initramfs_virt_end);   // (satoru)
+    return KAsset::Data("ALPINIT BIN", _binary_initramfs_virt_start, _binary_initramfs_virt_end);
 }
 
 static inline bool alpine_data_available() {
     return KAsset::Has("ALPKERN BIN", _binary_vmlinuz_virt_start, _binary_vmlinuz_virt_end) &&
-           KAsset::Has("ALPINIT BIN", _binary_initramfs_virt_start, _binary_initramfs_virt_end);   // (satoru)
+           KAsset::Has("ALPINIT BIN", _binary_initramfs_virt_start, _binary_initramfs_virt_end);
 }

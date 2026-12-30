@@ -1,21 +1,3 @@
-//  kurono os: kdf, the kernel driver framework implementation.
-//
-//  see kdf.h for the design. the load-bearing pieces here:
-//
-//   * a per-driver virtual window (KDF_VA_BASE + id*stride) that kdf hands out
-//     guard-fenced regions from. the payload is backed by real pmm frames mapped
-//     into that window; one unmapped page sits before and after every region, so
-//     an out-of-bounds dereference walks into an unmapped page -> #pf. the
-//     physical frames are ALSO identity-mapped (pmm hands them out that way) so
-//     the device's dma sees a normal contiguous physical buffer; kdf programming
-//     hands the device PhysOf(va), not the guard-va. (satoru)
-//
-//   * a crash sandbox built on __builtin_setjmp/__builtin_longjmp (freestanding,
-//     no libc). RunGuarded() saves a jmp context on a per-cpu stack of armed
-//     frames; the #pf hook (HandleGuardFault, called from hal.cpp) longjmps back
-//     to the innermost armed frame after quarantining the faulting region and
-//     reporting the crash. mirrors how userspace.cpp uses UserspaceEnter/Resume
-//     to unwind a faulting ring-3 process without panicking. (satoru)
 
 #include "kdf.h"
 #include "udf.h"
@@ -34,7 +16,7 @@ namespace KDF {
 
 namespace {
 
-// freestanding helpers (satoru)
+// freestanding helpers
 int kd_len(const char* s) { int n = 0; while (s && s[n]) n++; return n; }
 bool kd_eq(const char* a, const char* b) {
     while (*a && *b) { if (*a != *b) return false; a++; b++; }
@@ -65,14 +47,14 @@ int kd_cat_hex(char* o, int p, int mx, uint64_t v) {
     return p;
 }
 
-// driver table (satoru)
+// driver table
 struct KDFDriver {
     bool       in_use;
     char       name[KDF_NAME_LEN];
     KDFInitFn  init;
     KDFState   state;
-    uint64_t   va_base;       // this driver's window base (satoru)
-    uint64_t   va_cursor;     // next free va within the window (satoru)
+    uint64_t   va_base;       // this driver's window base
+    uint64_t   va_cursor;     // next free va within the window
     KDFRegion  regions[KDF_MAX_REGIONS];
     int        region_count;
     uint32_t   crash_count;
@@ -83,18 +65,18 @@ struct KDFDriver {
 KDFDriver g_drv[KDF_MAX_DRIVERS];
 int       g_drv_count = 0;
 bool      g_inited = false;
-bool      g_log_to_fs = false;   // set true once kvfs is confirmed up (satoru)
+bool      g_log_to_fs = false;   // set true once kvfs is confirmed up
 
 // kinit's crash-notify hook (registered via SetCrashNotifier so kdf.cpp does not
-// hard-depend on kinit, avoiding an init-order/link cycle). (satoru)
+// hard-depend on kinit, avoiding an init-order/link cycle).
 void (*g_crash_notify)(const char* driver, const char* reason) = nullptr;
 
-// crash sandbox: per-cpu stack of armed setjmp frames (satoru)
+// crash sandbox: per-cpu stack of armed setjmp frames
 // __builtin_setjmp needs a buffer of at least 5 words on x86_64. each armed
 // RunGuarded() pushes one; HandleGuardFault longjmps to the top of this cpu's
-// stack. a small fixed depth covers reasonable driver-call nesting. (satoru)
-constexpr int KDF_JMP_WORDS  = 8;     // generous; gcc x86_64 uses 5 (satoru)
-constexpr int KDF_ARM_DEPTH  = 8;     // max nested RunGuarded per cpu (satoru)
+// stack. a small fixed depth covers reasonable driver-call nesting.
+constexpr int KDF_JMP_WORDS  = 8;     // generous; gcc x86_64 uses 5
+constexpr int KDF_ARM_DEPTH  = 8;     // max nested RunGuarded per cpu
 
 struct ArmedFrame {
     void*    jb[KDF_JMP_WORDS];
@@ -122,7 +104,7 @@ bool is_kdf_va(uint64_t va) {
 // map a kdf payload range into the higher-half window. frames come from pmm
 // (identity-mapped already); we ADD the higher-half alias so the driver sees a
 // guard-fenced va while the device still dma's the identity phys. writable,
-// no-user, present. (satoru)
+// no-user, present.
 bool map_payload(uint64_t va, uint64_t phys, uint64_t pages) {
     for (uint64_t i = 0; i < pages; i++) {
         if (!KernelVMM::MapPage(va + i * KDF_PAGE_SIZE,
@@ -135,18 +117,18 @@ bool map_payload(uint64_t va, uint64_t phys, uint64_t pages) {
 
 // allocate `pages` of guard-fenced va in driver d: [guard][payload..][guard].
 // returns the user_va (first payload byte) and fills *out_region_va / *out_total.
-// the payload is backed by `phys` (contiguous). (satoru)
+// the payload is backed by `phys` (contiguous).
 uint64_t carve_region(KDFDriver* d, uint64_t phys, uint64_t pages,
                       uint64_t* out_region_va, uint64_t* out_total_pages) {
-    uint64_t total = pages + 2;                 // lead + trail guard (satoru)
+    uint64_t total = pages + 2;                 // lead + trail guard
     uint64_t region_va = d->va_cursor;
-    // keep regions inside the driver's 1 GiB slice (satoru)
+    // keep regions inside the driver's 1 GiB slice
     if (region_va + total * KDF_PAGE_SIZE >
         d->va_base + KDF_DRIVER_VA_STRIDE) return 0;
-    uint64_t user_va = region_va + KDF_PAGE_SIZE;   // skip the lead guard (satoru)
+    uint64_t user_va = region_va + KDF_PAGE_SIZE;   // skip the lead guard
     if (!map_payload(user_va, phys, pages)) return 0;
     // advance cursor past the trailing guard, plus a one-page gap so adjacent
-    // regions never share a guard slot. (satoru)
+    // regions never share a guard slot.
     d->va_cursor = region_va + (total + 1) * KDF_PAGE_SIZE;
     *out_region_va   = region_va;
     *out_total_pages = total;
@@ -154,7 +136,7 @@ uint64_t carve_region(KDFDriver* d, uint64_t phys, uint64_t pages,
 }
 
 // find which driver + region a kdf va belongs to. matches the whole slice
-// (guards included) so a guard-page fault resolves to its region. (satoru)
+// (guards included) so a guard-page fault resolves to its region.
 KDFRegion* region_for_va(uint64_t va, KDFDriver** out_drv) {
     for (int i = 0; i < g_drv_count; i++) {
         KDFDriver* d = &g_drv[i];
@@ -168,7 +150,7 @@ KDFRegion* region_for_va(uint64_t va, KDFDriver** out_drv) {
             if (va >= lo && va < hi) { if (out_drv) *out_drv = d; return rg; }
         }
         // inside the driver's window but not in a known region: still kdf, blame
-        // this driver. (satoru)
+        // this driver.
         if (out_drv) *out_drv = d;
         return nullptr;
     }
@@ -176,17 +158,17 @@ KDFRegion* region_for_va(uint64_t va, KDFDriver** out_drv) {
 }
 
 // the driver kdf is CURRENTLY allocating resources for (set during Start /
-// RunGuarded). resource apis attribute their regions to it. (satoru)
+// RunGuarded). resource apis attribute their regions to it.
 int g_active_driver = -1;
 
 }  // namespace
 
-// public: install kinit's crash notifier (satoru)
+// public: install kinit's crash notifier
 void SetCrashNotifier(void (*fn)(const char*, const char*)) { g_crash_notify = fn; }
 
 // enable mirroring driver-log lines into /kurono/var/log/drivers.log. called
 // once kvfs is confirmed up (kernel_main, right after KVFS::Init). before this,
-// LogDriver only hits serial. (satoru)
+// LogDriver only hits serial.
 void EnableFileLog() { g_log_to_fs = true; }
 
 // lifecycle
@@ -199,14 +181,9 @@ void Init() {
     g_drv_count = 0;
     g_active_driver = -1;
 
-    // reserve the kdf higher-half pml4 sub-tree NOW (before any user address
-    // space is cloned) by touching one page in each driver slice's range with a
-    // map+unmap. this forces KernelVMM to allocate the pdpt/pd for the kdf pml4
-    // entry in the kernel root, so the entry exists and is copied into every
-    // user address space created later (CreateAddressSpace copies all 512 pml4
-    // entries). without this, a driver registered after a user process spawned
-    // could map into a pml4 slot the user space never saw - harmless for kernel-
-    // cr3 driver code, but this keeps the window globally coherent. (satoru)
+    // reserve the kdf pml4 subtree before any user address space exists by mapping and unmapping one
+    // page in each driver slice. the entry then exists in the kernel root and is copied into every
+    // later user space. without it a later driver could map into a slot user space never saw.
     uint64_t probe = KDF_VA_BASE;
     uint64_t probe_phys = PMM::AllocFrame();
     if (probe_phys) {
@@ -219,7 +196,7 @@ void Init() {
     // NB: file logging stays OFF until EnableFileLog() is called (right after
     // KVFS::Init in kernel_main). kdf init runs BEFORE kvfs (so nvme, the first
     // migrated driver, can use kdf during the kvfs mount), so a LogDriver here
-    // must only hit serial. (satoru)
+    // must only hit serial.
     SerialLogger::Log("[KDF] kernel driver framework initialized (guard-page "
                       "isolation, higher-half window @ 0xFFFFC000_00000000)\r\n");
     LogDriver("kdf", "framework initialized");
@@ -228,7 +205,7 @@ void Init() {
 int RegisterDriver(const char* name, KDFInitFn init) {
     if (!g_inited) Init();
     if (!name || !name[0]) return -1;
-    if (FindDriver(name) >= 0) return FindDriver(name);  // idempotent (satoru)
+    if (FindDriver(name) >= 0) return FindDriver(name);  // idempotent
     if (g_drv_count >= KDF_MAX_DRIVERS) return -1;
     int id = g_drv_count++;
     KDFDriver* d = &g_drv[id];
@@ -239,7 +216,7 @@ int RegisterDriver(const char* name, KDFInitFn init) {
     d->state    = KDF_INIT;
     d->va_base  = KDF_VA_BASE + (uint64_t)id * KDF_DRIVER_VA_STRIDE;
     // leave the very first page of the slice as a permanent unmapped sentinel so
-    // a null-ish low offset never lands on real memory. (satoru)
+    // a null-ish low offset never lands on real memory.
     d->va_cursor = d->va_base + KDF_PAGE_SIZE;
     d->region_count = 0;
     char m[64]; int p = 0;
@@ -257,7 +234,7 @@ int FindDriver(const char* name) {
     return -1;
 }
 
-// trampoline so Start() can run a driver's init() inside RunGuarded. (satoru)
+// trampoline so Start() can run a driver's init() inside RunGuarded.
 namespace {
 struct InitCtx { KDFInitFn fn; bool ok; };
 void init_trampoline(void* arg) {
@@ -279,7 +256,7 @@ bool Start(int driver_id) {
         return true;
     }
     if (!ran) {
-        // a fault during init already moved us to CRASHED + reported. (satoru)
+        // a fault during init already moved us to CRASHED + reported.
         LogDriver(d->name, "init FAULTED (quarantined)");
         return false;
     }
@@ -296,7 +273,7 @@ bool RunGuarded(int driver_id, KDFGuardedOp op, void* arg) {
     PerCpuArm& a = this_cpu_arm();
     if (a.depth >= KDF_ARM_DEPTH) {
         // too deep: run unguarded rather than overflow (logged). a fault here
-        // would panic, but this only triggers on pathological re-entry. (satoru)
+        // would panic, but this only triggers on pathological re-entry.
         LogDriver(g_drv[driver_id].name, "RunGuarded nesting overflow (unguarded)");
         int prev = g_active_driver; g_active_driver = driver_id;
         op(arg);
@@ -313,21 +290,18 @@ bool RunGuarded(int driver_id, KDFGuardedOp op, void* arg) {
     a.depth++;
 
     // __builtin_setjmp returns 0 on the initial call, non-zero when longjmp'd
-    // back from HandleGuardFault. (satoru)
+    // back from HandleGuardFault.
     if (__builtin_setjmp(f->jb) == 0) {
         op(arg);
-        // clean completion: pop the frame. (satoru)
+        // clean completion: pop the frame.
         a.depth--;
         g_active_driver = prev_active;
         return true;
     }
 
-    // we got here via longjmp from HandleGuardFault: the op faulted. the fault
-    // was a cpu exception (#pf), which entered with interrupts DISABLED, and
-    // __builtin_longjmp does NOT restore rflags - so IF is still 0 here. driver
-    // code (and the scheduler it returns into) runs with interrupts enabled, so
-    // re-enable them before unwinding. mirrors how the userspace resume path
-    // lands back on an irqs-enabled kernel stack. (satoru)
+    // we arrived here by longjmp from HandleGuardFault, and the fault came from a cpu exception with
+    // interrupts disabled. longjmp does not restore rflags, so IF is clear. re-enable them before
+    // returning to driver code or the scheduler.
     a.depth--;
     g_active_driver = prev_active;
     HAL::EnableInterrupts();
@@ -343,7 +317,7 @@ uint64_t pages_for(uint64_t size) {
 
 // claim a region-record slot in the active driver: reuse the lowest freed
 // (KDF_REGION_NONE) slot before growing, so a driver that cycles scratch buffers
-// (FreeDMA) does not exhaust KDF_MAX_REGIONS. returns the slot index or -1. (satoru)
+// (FreeDMA) does not exhaust KDF_MAX_REGIONS. returns the slot index or -1.
 int claim_region_slot(KDFDriver* d) {
     for (int r = 0; r < d->region_count; r++)
         if (d->regions[r].kind == KDF_REGION_NONE) return r;
@@ -353,7 +327,7 @@ int claim_region_slot(KDFDriver* d) {
 
 // add a region record to the active driver. returns the user_va or nullptr. the
 // payload phys must already be allocated; this maps it guard-fenced + records it.
-// (satoru)
+//
 void* register_region(KDFRegionKind kind, uint64_t phys, uint64_t pages,
                       uint64_t usable_bytes) {
     if (g_active_driver < 0 || g_active_driver >= g_drv_count) return nullptr;
@@ -388,7 +362,7 @@ void FreeDMA(void* user_va) {
             KernelVMM::UnmapPage(rg->user_va + i * KDF_PAGE_SIZE, false);
         if (rg->phys && payload) PMM::FreeContiguous(rg->phys, payload);
     }
-    // free the slot for reuse (leave the va window fenced/unmapped). (satoru)
+    // free the slot for reuse (leave the va window fenced/unmapped).
     rg->kind        = KDF_REGION_NONE;
     rg->quarantined = false;
     rg->phys        = 0;
@@ -400,10 +374,10 @@ void FreeDMA(void* user_va) {
 
 void* AllocDMA(uint64_t size) {
     uint64_t pages = pages_for(size);
-    // contiguous physical frames so a single buffer is one dma target. (satoru)
+    // contiguous physical frames so a single buffer is one dma target.
     uint64_t phys = PMM::AllocContiguous(pages);
     if (!phys) return nullptr;
-    // zero the payload via its identity alias (phys==identity-va below 16gb). (satoru)
+    // zero the payload via its identity alias (phys==identity-va below 16gb).
     for (uint64_t i = 0; i < pages * KDF_PAGE_SIZE; i++)
         ((volatile uint8_t*)PMM::PhysToVirt(phys))[i] = 0;
     void* va = register_region(KDF_REGION_DMA, phys, pages, pages * KDF_PAGE_SIZE);
@@ -424,7 +398,7 @@ void* AllocContiguous(uint64_t size) {
 
 void* MapMMIO(uint64_t paddr, uint64_t size) {
     // page-align the base down and round the span up so the whole bar window is
-    // covered; preserve the in-page offset in the returned pointer. (satoru)
+    // covered; preserve the in-page offset in the returned pointer.
     uint64_t base = paddr & ~(KDF_PAGE_SIZE - 1);
     uint64_t off  = paddr - base;
     uint64_t pages = pages_for(off + size);
@@ -434,7 +408,7 @@ void* MapMMIO(uint64_t paddr, uint64_t size) {
 
     // map the device bar into a guard-fenced higher-half window as uncached mmio.
     // we map the bar's PHYSICAL pages (not pmm-allocated) at a fresh kdf va, so
-    // the driver touches a fenced alias; an oob access trips a guard page. (satoru)
+    // the driver touches a fenced alias; an oob access trips a guard page.
     uint64_t total = pages + 2;
     uint64_t region_va = d->va_cursor;
     if (region_va + total * KDF_PAGE_SIZE > d->va_base + KDF_DRIVER_VA_STRIDE) return nullptr;
@@ -473,10 +447,10 @@ uint64_t PhysOf(void* user_va) {
     return rg->phys + (va - rg->user_va);
 }
 
-// crash-isolated irq (satoru)
+// crash-isolated irq
 namespace {
 // one trampoline slot per pic irq line; each remembers the owning driver + the
-// real handler so the hal irq dispatch can route through RunGuarded. (satoru)
+// real handler so the hal irq dispatch can route through RunGuarded.
 struct IrqSlot { int driver_id; KDFIrqHandler handler; };
 IrqSlot g_irq[16] = {};
 
@@ -487,7 +461,7 @@ void irq_op(void* arg) {
 
 // the hal-facing thunks: a fixed thunk per line (HAL::IRQHandler takes an
 // InterruptFrame*, which is a global struct). each runs its line's handler
-// inside the crash sandbox. (satoru)
+// inside the crash sandbox.
 #define KDF_IRQ_THUNK(n) \
     void kdf_irq_thunk_##n(InterruptFrame*) { \
         if (g_irq[n].handler) RunGuarded(g_irq[n].driver_id, irq_op, &g_irq[n]); \
@@ -533,11 +507,11 @@ void LogDriver(const char* name, const char* msg) {
     // mirror to /kurono/var/log/drivers.log. KVFS is brought up early in boot
     // (before drivers) and Exists/Mkdirs/CreateFile are safe to call; this
     // mirrors kinit's LogEvent. g_log_to_fs gates out the pre-kvfs Init() call.
-    // (satoru)
+    //
     if (g_log_to_fs) {
         const char* path = KP_LOG_DIR "/drivers.log";
         if (!KVFS::Exists(path)) { KVFS::Mkdirs(KP_LOG_DIR); KVFS::CreateFile(path); }
-        // file form without the \r and the [kdf] serial prefix duplication. (satoru)
+        // file form without the \r and the [kdf] serial prefix duplication.
         char fline[200]; int q = 0;
         q = kd_cat(fline, q, sizeof(fline), name ? name : "-");
         q = kd_cat(fline, q, sizeof(fline), ": ");
@@ -557,7 +531,7 @@ void ReportCrash(const char* name, const char* reason) {
     p = kd_cat(m, p, sizeof(m), "CRASH: ");
     p = kd_cat(m, p, sizeof(m), reason ? reason : "(unspecified)");
     LogDriver(name, m);
-    // notify kinit so it can run its restart/backoff policy. (satoru)
+    // notify kinit so it can run its restart/backoff policy.
     if (g_crash_notify) g_crash_notify(name, reason);
 }
 
@@ -579,11 +553,11 @@ void dump_regdump(const char* drv, uint64_t cr2, uint64_t rip) {
 
 // unmap every payload+guard page of a region so a re-fault can't loop and the
 // stale buffer is gone. dma frames are freed back to pmm; mmio is just unmapped
-// (we don't own the device bar). (satoru)
+// (we don't own the device bar).
 void quarantine_region(KDFDriver* d, KDFRegion* rg) {
     if (!rg || rg->quarantined) return;
     uint64_t pages_payload = rg->total_pages >= 2 ? rg->total_pages - 2 : 0;
-    // unmap the payload pages (and the lead/trail guards are already unmapped). (satoru)
+    // unmap the payload pages (and the lead/trail guards are already unmapped).
     for (uint64_t i = 0; i < pages_payload; i++)
         KernelVMM::UnmapPage(rg->user_va + i * KDF_PAGE_SIZE, false);
     if (rg->kind == KDF_REGION_DMA || rg->kind == KDF_REGION_CONTIGUOUS) {
@@ -602,7 +576,7 @@ void quarantine_region(KDFDriver* d, KDFRegion* rg) {
 
 bool HandleGuardFault(uint64_t cr2, uint64_t rip) {
     if (!g_inited) return false;
-    if (!is_kdf_va(cr2)) return false;   // not ours: let the kernel fault path run (satoru)
+    if (!is_kdf_va(cr2)) return false;   // not ours: let the kernel fault path run
 
     KDFDriver* d = nullptr;
     KDFRegion* rg = region_for_va(cr2, &d);
@@ -613,19 +587,19 @@ bool HandleGuardFault(uint64_t cr2, uint64_t rip) {
     if (rg) quarantine_region(d, rg);
 
     // record + report the crash (sets state CRASHED, bumps count, notifies kinit).
-    // (satoru)
+    //
     char reason[96]; int p = 0;
     p = kd_cat(reason, p, sizeof(reason), "guard-page fault at ");
     p = kd_cat_hex(reason, p, sizeof(reason), cr2);
     ReportCrash(drv_name, reason);
 
-    // unwind to the innermost armed RunGuarded on THIS cpu, if any. (satoru)
+    // unwind to the innermost armed RunGuarded on THIS cpu, if any.
     PerCpuArm& a = this_cpu_arm();
     if (a.depth > 0) {
         ArmedFrame* f = &a.stack[a.depth - 1];
         f->faulted = true;
         // longjmp re-enters RunGuarded's setjmp with a non-zero value; it pops
-        // the frame + returns false. DOES NOT RETURN here. (satoru)
+        // the frame + returns false. DOES NOT RETURN here.
         __builtin_longjmp(f->jb, 1);
     }
 
@@ -633,7 +607,7 @@ bool HandleGuardFault(uint64_t cr2, uint64_t rip) {
     // any RunGuarded). we have already quarantined + logged + reported; tell the
     // caller we handled it so the kernel does not panic. the offending code path
     // will simply continue/return; the region is gone so it cannot re-fault into
-    // freed memory. (satoru)
+    // freed memory.
     return true;
 }
 
@@ -722,7 +696,7 @@ int Status(char* out, int mx) {
     return p;
 }
 
-// shell: `hwfw` prints the whole hybrid-kernel framework status (satoru)
+// shell: `hwfw` prints the whole hybrid-kernel framework status
 namespace {
 int cmd_hwfw(void* /*sh*/, int /*argc*/, const char** /*argv*/, char* out, int mx) {
     int p = 0;
@@ -745,4 +719,4 @@ void RegisterShellCommands(void* shell) {
 
 }  // namespace KDF
 
-// end (satoru)
+// end of file.

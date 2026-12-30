@@ -1,5 +1,5 @@
 #include "memcensus.h"
-#include "../drivers/timer.h"   // lowmem sampling cadence (satoru)
+#include "../drivers/timer.h"   // lowmem sampling cadence
 #include "pmm.h"
 #include "vmm.h"
 #include "heap.h"
@@ -12,7 +12,7 @@
 // see memcensus.h. one report walks every frame once (2M frames at 8 gb), so
 // it runs from its own low-priority kernel process, never from a hot path. the
 // walk is unlocked and racy by design: numbers can be off by the handful of
-// frames that change during the walk. (satoru)
+// frames that change during the walk.
 namespace MemCensus {
 namespace {
 
@@ -35,7 +35,8 @@ uint64_t g_prev_free = 0, g_prev_heap = 0, g_prev_tables = 0, g_prev_leaves = 0;
 SchedulerProcessSnapshot g_snap[512];
 
 void log_u(uint64_t v);
-// kernel heap rows: live bytes and allocation count per caller site. (satoru)
+extern "C" void sched_freelater_blocked(int* out);   // proc/scheduler.cpp
+// kernel heap rows: live bytes and allocation count per caller site.
 struct HeapRow { uint32_t site; uint32_t n; uint64_t bytes; uint64_t prev; bool used; };
 constexpr int HROW_CAP = 1024;
 HeapRow g_hrows[HROW_CAP];
@@ -60,19 +61,19 @@ void print_hrow(const HeapRow* r) {
     SerialLogger::Log("\r\n");
 }
 // item 10: the user region table of the process that uses the most slots.
-// regions live on the thread-group leader; a racy read of a live table. (satoru)
+// regions live on the thread-group leader; a racy read of a live table.
 uint64_t g_rstart[PROCESS_MAX_USER_REGIONS];
 uint32_t g_ridx[PROCESS_MAX_USER_REGIONS];
 void region_profile(Process* best, int best_n);
 void region_report() {
     Process* best = nullptr; int best_n = 0;
     // walk the linux process records: the scheduler snapshot does not list
-    // tasks queued on the application processors. (satoru)
+    // tasks queued on the application processors.
     for (int i = 0; i < LINUX_MAX_PROCS; i++) {
         LinuxProcess* lp = LinuxSyscall::GetProcess(i);
         Process* p = lp ? lp->task : nullptr;
         if (!p || p->is_thread() || p == best) continue;
-        int n = LinuxSyscall::ActiveRegionCount(p);   // inline + extension (satoru)
+        int n = LinuxSyscall::ActiveRegionCount(p);   // inline + extension
         if (n > best_n) { best_n = n; best = p; }
     }
     if (!best) return;
@@ -94,7 +95,7 @@ void region_profile(Process* best, int best_n) {
         else if (sz <= (16ull << 20)) s16m++; else big++;
         g_rstart[m] = r.start; g_ridx[m] = (uint32_t)k; m++;
     }
-    // sort by start (insertion sort over indices; m <= 4096, census only). (satoru)
+    // sort by start (insertion sort over indices; m <= 4096, census only).
     for (int i = 1; i < m; i++) {
         uint64_t ks = g_rstart[i]; uint32_t ki = g_ridx[i]; int j = i - 1;
         while (j >= 0 && g_rstart[j] > ks) { g_rstart[j + 1] = g_rstart[j]; g_ridx[j + 1] = g_ridx[j]; j--; }
@@ -202,7 +203,7 @@ void print_row(const SiteRow* r) {
 // take ONE extra report when it first drops under the floor (kurono.memcensus.lowmb=N,
 // default 24 MB) - a transient spike that drains the pmm between two periodic reports
 // (the 512 mb churn oom) is otherwise never seen, and a report from the fault path
-// itself is not safe. re-arms once free memory is back above twice the floor. (satoru)
+// itself is not safe. re-arms once free memory is back above twice the floor.
 uint32_t g_low_mb = 24;
 volatile uint32_t g_low_armed = 1;
 [[noreturn]] void periodic_entry() {
@@ -230,7 +231,7 @@ void RegionTableFull(Process* owner) {
 
 void Init() {
     if (g_on || !PMM::CensusOn()) return;
-    g_nframes = PMM::GetTotalFrames();   // usable range; GetPhysTop spans the pci hole (satoru)
+    g_nframes = PMM::GetTotalFrames();   // usable range; GetPhysTop spans the pci hole
     g_bits = (uint8_t*)PMM::AllocBytes((size_t)((g_nframes + 7) / 8));
     if (!g_bits) { SerialLogger::Log("[memcensus] no mark bitmap, census off\r\n"); return; }
     g_on = true;
@@ -242,7 +243,7 @@ void Init() {
 
 void Report(const char* why) {
     if (!g_on) return;
-    if (__atomic_exchange_n(&g_busy, 1u, __ATOMIC_ACQUIRE)) return;   // one report at a time (satoru)
+    if (__atomic_exchange_n(&g_busy, 1u, __ATOMIC_ACQUIRE)) return;   // one report at a time
     g_reports++;
 
     uint64_t nb = (g_nframes + 7) / 8;
@@ -297,6 +298,22 @@ void Report(const char* why) {
     SerialLogger::Log(") total_kb="); log_u((uint64_t)KernelHeap::GetTotal() >> 10);
     SerialLogger::Log(" kmemx_pool_kb="); log_u(KMemXPool::TotalBytes() >> 10);
     SerialLogger::Log("\r\n");
+    {   // the free-later ring: exited Process structs waiting to be freed, and what holds them
+        int fb[11] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+        sched_freelater_blocked(fb);
+        SerialLogger::Log("[memcensus]   free-later n="); log_u((uint64_t)fb[0]);
+        SerialLogger::Log(" old="); log_u((uint64_t)fb[1]);
+        SerialLogger::Log(" notquiet="); log_u((uint64_t)fb[2]);
+        SerialLogger::Log(" asretry="); log_u((uint64_t)fb[3]);
+        SerialLogger::Log(" linuxref="); log_u((uint64_t)fb[4]);
+        SerialLogger::Log(" | held by on_cpu="); log_u((uint64_t)fb[5]);
+        SerialLogger::Log(" current="); log_u((uint64_t)fb[6]);
+        SerialLogger::Log(" relslot="); log_u((uint64_t)fb[7]);
+        SerialLogger::Log(" cpucur="); log_u((uint64_t)fb[8]);
+        SerialLogger::Log(" cpursp="); log_u((uint64_t)fb[9]);
+        SerialLogger::Log(" other="); log_u((uint64_t)fb[10]);
+        SerialLogger::Log("\r\n");
+    }
     SerialLogger::Log("[memcensus]   user as live="); log_u(live_as);
     SerialLogger::Log(" created="); log_u(created);
     SerialLogger::Log(" destroyed="); log_u(destroyed);
@@ -330,7 +347,7 @@ void Report(const char* why) {
     LinuxSyscall::MmapReuseDump();
     LinuxSyscall::MmapAuditDump();
 
-    // top sites by live frames, then the biggest growers not already shown. (satoru)
+    // top sites by live frames, then the biggest growers not already shown.
     bool shown[SITE_CAP];
     for (int i = 0; i < SITE_CAP; i++) shown[i] = false;
     for (int k = 0; k < 20; k++) {
@@ -361,6 +378,7 @@ void Report(const char* why) {
         g_rows[i].prev_unmapped = g_rows[i].unmapped;
     }
     heap_report();
+    KernelHeap::LogLayout("census");
     region_report();
     g_prev_free = free_f; g_prev_heap = heap_used;
     g_prev_tables = tables; g_prev_leaves = leaves;
@@ -372,7 +390,7 @@ void Report(const char* why) {
 void SetLowMemFloor(uint32_t mb) { g_low_mb = mb; }
 // called from the census loop AND from the x64 syscall entry (process context, the same
 // context a syscall body runs in): in default mode a user program that owns the bsp starves
-// the census kernel process, so the syscall-side check is the one that catches a spike. (satoru)
+// the census kernel process, so the syscall-side check is the one that catches a spike.
 void CheckLow() {
     if (!g_on || !g_low_mb) return;
     uint64_t free_mb = PMM::GetFreeMemory() >> 20;
@@ -390,4 +408,4 @@ void StartPeriodic(uint32_t secs) {
 
 }  // namespace MemCensus
 
-// end (satoru)
+// end of file.

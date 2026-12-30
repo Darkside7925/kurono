@@ -1,5 +1,4 @@
 // kurono os - native video player
-// =================================================================
 // video player engine with two playback paths:
 //
 //   1. KVID native - mjpeg + s16 pcm.  the player decodes one jpeg frame
@@ -49,7 +48,7 @@ struct State {
     int              mp4_audio_track;
 
     // transport.  the clock is origin based: position = now - clock_origin_ms
-    // while running, pos_ms while paused / stopped / ended. (satoru)
+    // while running, pos_ms while paused / stopped / ended.
     bool     playing;                  // clock started (stays true while paused)
     bool     paused;
     bool     ended;                    // reached the end; Play() restarts
@@ -64,12 +63,12 @@ struct State {
 
     // persistent decode scratch: one owned rgba buffer reused across frames
     // so we don't malloc/free w*h*4 every frame. grows only when a larger
-    // frame appears, freed in Close. (satoru)
+    // frame appears, freed in Close.
     uint8_t* decode_buf;
     uint32_t decode_cap;                // capacity in bytes
 
     // decode-ahead: while the displayed frame is current we decode the NEXT
-    // frame into this second buffer, so advancing is a pointer swap. (satoru)
+    // frame into this second buffer, so advancing is a pointer swap.
     uint8_t* decode_buf2;
     uint32_t decode_cap2;
     int      prefetch_frame;            // frame index held in decode_buf2, -1 = none
@@ -77,7 +76,7 @@ struct State {
     int      prefetch_h;
 
     // scaled-output cache: the letterboxed bgra result for the current
-    // (frame,dst) so a static frame re-blits with row memcpy. (satoru)
+    // (frame,dst) so a static frame re-blits with row memcpy.
     uint8_t* scaled_buf;                // owned, cap == scaled_cap bytes
     uint32_t scaled_cap;
     int      scaled_w;                  // pixel dims of cached scaled image
@@ -86,10 +85,24 @@ struct State {
     int      scaled_key_dw;             // dst_w the cache was built for
     int      scaled_key_dh;             // dst_h the cache was built for
     bool     scaled_valid;
+    // per-column source position and weight for the scaler, worked out once per (source width,
+    // output width) instead of per pixel per row.
+    uint32_t* xmap;
+    uint32_t  xmap_cap;                 // entries
+    int       xmap_sw;                  // output width the map was built for
+    int       xmap_src_w;               // source width the map was built for
+
+    // parallel decode (ring 3 only, see video_player.cpp): worker threads decode and scale upcoming
+    // frames of a kvid clip ahead of the clock; the draw thread only blits the finished picture. null
+    // in the kernel build, with one cpu, or with kurono.vplay=0.
+    void*    mt;
+    int      mt_cur;                    // pool slot being displayed, -1 = the rgba_frame path
+    int      rgba_idx;                  // kvid frame held in rgba_frame, -1 = unknown
+    uint32_t mt_last_change_ms;         // when the displayed frame last changed (stall guard)
 
     // audio (kvid only).  audio_cursor is the next frame whose pcm has not
     // been handed to the mixer; audio_part is how many sample frames of that
-    // chunk the ring already accepted. (satoru)
+    // chunk the ring already accepted.
     int      audio_stream_id;
     uint32_t audio_cursor;
     uint32_t audio_part;
@@ -97,7 +110,7 @@ struct State {
     uint64_t audio_last_resync_ms;
     uint32_t audio_resyncs;
     uint32_t audio_base_ms;             // media time of the first sample written to the current stream
-    uint64_t audio_written;             // frames handed to the current stream, for the heard position (satoru)
+    uint64_t audio_written;             // frames handed to the current stream, for the heard position
     int      volume;                    // 0..100 stream volume
     bool     muted;
 };
@@ -131,12 +144,12 @@ void SetVolume(State& st, int vol);
 void SetMuted(State& st, bool muted);
 
 // feed the mixer from the audio cursor.  cheap; safe to call every loop
-// iteration whether or not the window is being painted. (satoru)
+// iteration whether or not the window is being painted.
 void PumpAudio(State& st);
 
 // advance to the frame due at "now" and decode it, without drawing.
 // returns true if the displayed frame changed.  works while paused too, so
-// a seek on a paused video shows the new frame. (satoru)
+// a seek on a paused video shows the new frame.
 bool PumpDecode(State& st);
 
 // legacy forwarder

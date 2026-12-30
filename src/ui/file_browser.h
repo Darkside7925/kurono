@@ -3,7 +3,7 @@
 #include "../drivers/graphics.h"
 #include "../drivers/mouse.h"
 
-// simple virtual file system for demo
+// a simple virtual file system for the demo.
 struct VirtualFile {
     char name[64];
     bool is_dir;

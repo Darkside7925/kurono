@@ -1,11 +1,5 @@
-// acpi_survey: C6.0 measurement of the laptop's ACPI event side, blob mode.
-// run on the host as `kld-i2chidsim --acpi-survey`: ACPICA comes up on the
-// build-time table blob (the saved laptop tables), a recording EmbeddedControl
-// handler is installed on the EC device (which runs its _REG), a notify handler
-// sits on the root, and the methods of interest are evaluated one by one. for
-// each one the opregion accesses it made and the Notify() calls it issued are
-// printed. nothing here touches hardware: every access lands in a simulated
-// page or in a 256 byte EC array. (satoru)
+// acpi_survey measures the laptop's acpi event side in blob mode. acpica uses the
+// saved tables and each method's accesses are printed, with no hardware touched.
 
 #include <linux/kernel.h>
 #include <linux/string.h>
@@ -17,7 +11,7 @@
 #include "kimpl/lx_kshim.h"
 #include "kimpl/lx_acpi.h"
 
-void *lx_acpi_provider_map(u64 where, unsigned long len);   // lx_acpi_osl.c (satoru)
+void *lx_acpi_provider_map(u64 where, unsigned long len);   // lx_acpi_osl.c
 
 #define SV_MAXACC 160
 #define EC0_PATH "\\_SB.PC00.LPCB.EC0"
@@ -36,7 +30,7 @@ static int g_nacc;
 static int g_acc_overflow;
 static const char *g_label = "";
 static u8 g_ec[256];
-static unsigned int g_espi;     // value the LPC config dword 0xDC reads as (satoru)
+static unsigned int g_espi;     // value the LPC config dword 0xDC reads as
 static unsigned int g_notifies;
 
 static void sv_line(const char *fmt, ...) __printf(1, 2);
@@ -103,7 +97,7 @@ static void sv_flush(const char *what)
 }
 
 // the recording EC space: a plain array, every access traced and every write
-// also counted by the write census. (satoru)
+// also counted by the write census.
 static acpi_status sv_ec_handler(u32 function, acpi_physical_address address,
                                  u32 bit_width, u64 *value, void *hctx,
                                  void *rctx)
@@ -145,7 +139,7 @@ static void sv_notify(acpi_handle h, u32 value, void *ctx)
 }
 
 // the LPC function's config dword 0xDC bit 2 is the eSPI flag the EC's _GPE
-// tests; everything else reads zero. (satoru)
+// tests; everything else reads zero.
 static long sv_pci_read(unsigned int seg, unsigned int bus, unsigned int dev,
                         unsigned int fn, unsigned int reg, unsigned int width)
 {
@@ -213,7 +207,7 @@ static acpi_status sv_eval(const char *path, const char *label)
     return st;
 }
 
-// state injection into the simulated opregion pages: bits of one byte. (satoru)
+// state injection into the simulated opregion pages: bits of one byte.
 static void sv_poke(u64 addr, u8 mask, u8 val)
 {
     u8 *p = lx_acpi_provider_map(addr, 1);
@@ -266,7 +260,7 @@ static acpi_status sv_crs_cb(struct acpi_resource *r, void *ctx)
     return AE_OK;
 }
 
-// every _Qxx under the EC, in namespace order. (satoru)
+// every _Qxx under the EC, in namespace order.
 #define SV_MAXQ 64
 static char g_q[SV_MAXQ][5];
 static int g_nq;
@@ -388,7 +382,7 @@ int lx_acpi_survey(void)
     st = acpi_install_notify_handler(ACPI_ROOT_OBJECT, ACPI_ALL_NOTIFY, sv_notify, NULL);
     sv_line("[survey] notify handler: %s", acpi_format_exception(st));
 
-    // installing the EC space handler runs the EC's _REG(3, 1). (satoru)
+    // installing the EC space handler runs the EC's _REG(3, 1).
     g_label = "EC0._REG";
     g_nacc = 0;
     st = acpi_install_address_space_handler(ec, ACPI_ADR_SPACE_EC, sv_ec_handler, NULL, NULL);
@@ -414,7 +408,7 @@ int lx_acpi_survey(void)
     // pass B: battery present and charging on AC, lid open, performance mode, so
     // the branches that write more show up. SPMO=3, SPAC=1, CDSB=1, B1DC=0x1770,
     // B1ST=2 (charging), B1RC=0x400, B1FC=0x800, B1FV=15000, B1AC=900, ADPT=1,
-    // LSTE=1, BA1P=1. (satoru)
+    // LSTE=1, BA1P=1.
     sv_poke(0xFE500420, 0x0f, 3);
     sv_poke(0xFE5002A7, 0x01, 1);
     sv_poke(0xFE50056D, 0x01, 1);
@@ -444,4 +438,4 @@ int lx_acpi_survey(void)
     return 0;
 }
 
-// end (satoru)
+// end of file.

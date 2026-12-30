@@ -1,15 +1,12 @@
 #!/bin/bash
-# S3c probe-path census: every thin-shim stub referenced by an object on the
-# intel-lpss -> mfd -> i2c-designware -> pinctrl/gpio -> i2c-hid -> hid ->
-# input path is classified real or cannot-occur. The no-device QEMU run is the
-# runtime half: it must reach [kld] container done with no [kld-stub].
-#
-#   ./kld/tools/probe_path_census.sh [build-dir]
-# end (satoru)
+# probe-path census: classifies every thin-shim stub that an object on the intel-lpss, mfd,
+# i2c-designware, pinctrl/gpio, i2c-hid, hid and input path references, as real or cannot-occur. The
+# QEMU run without a device is the runtime half: it must reach "[kld] container done" with no
+# "[kld-stub]" lines. ./kld/tools/probe_path_census.sh [build-dir]
 set -u
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 KVER=$(cat "$ROOT/kld/KLD_KERNEL_VERSION")
-LINUX=${LINUX:-/mnt/windows/Users/ibrah/kw/scratch/kld/linux-$KVER}
+LINUX=${LINUX:-$HOME/kw/scratch/kld/linux-$KVER}
 BUILD=${1:-$ROOT/kld/build/i2chid}
 make -C "$ROOT/kld" driver=i2chid LINUX="$LINUX" -j"$(nproc)" >/dev/null 2>&1 || {
     echo "census: i2chid build failed" >&2; exit 1; }

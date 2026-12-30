@@ -9,16 +9,16 @@
 #   REGRESS two_nic: PASS|FAIL <reason>
 #
 # env: LINUX, KLD_SCRATCH, KLD_REG_TIMEOUT (240), KLD_NOBUILD=1.
-# end (satoru)
+# end
 set -u
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
-SCRATCH_ROOT=${KLD_SCRATCH:-/mnt/windows/Users/ibrah/kw/scratch/kld}
+SCRATCH_ROOT=${KLD_SCRATCH:-$HOME/kw/scratch/kld}
 STAMP=$(date -u +%Y%m%d_%H%M%S)_$$
 SCRATCH="$SCRATCH_ROOT/regress_two_nic_$STAMP"
 LOG="$SCRATCH/serial.log"
 ISO="$SCRATCH/twonic.iso"
 TIMEOUT=${KLD_REG_TIMEOUT:-240}
-LINUX=${LINUX:-/mnt/windows/Users/ibrah/kw/scratch/kld/linux-6.12.99}
+LINUX=${LINUX:-$HOME/kw/scratch/kld/linux-6.12.99}
 NEED_KB=$((2048 * 1024 + 6 * 1024 * 1024))
 QP=
 mkdir -p "$SCRATCH"
@@ -35,7 +35,7 @@ if [ "${KLD_NOBUILD:-0}" != 1 ]; then
     cp "$ROOT/kld/build/e1000e/kld-e1000e.elf" "$ROOT/src/userprogs/kld_e1000e.elf" || fail "copy container"
 fi
 make -C "$ROOT/src" iso -j"$(nproc)" KURONO_KERNEL_BASE=0x14000000 KURONO_KLD_EMBED=1 \
-    KURONO_EXTRA_CMDLINE="kurono.kld=auto kurono.kld.take=8086:10d3 kurono.sched=2" \
+    KURONO_EXTRA_CMDLINE="kurono.kld.iommu=0 kurono.kld=auto kurono.kld.take=8086:10d3 kurono.sched=2" \
     > "$SCRATCH/build_iso.log" 2>&1 || fail "iso build"
 cp "$ROOT/build/kurono.iso" "$ISO" || fail "copy iso"
 while :; do a=$(awk '/^MemAvailable:/{print $2}' /proc/meminfo); [ "$a" -ge "$NEED_KB" ] && break; sleep 10; done
@@ -62,4 +62,4 @@ echo "[regress] starts=$starts granted_0:4.0=$g4 granted_0:5.0=$g5 unclaimed_0:5
 [ "$starts" = 1 ] && [ "$g4" -ge 1 ] && [ "$g5" = 0 ] && [ "$unclaimed" = 1 ] && [ "$lease" -ge 1 ] \
     || fail "starts=$starts g4=$g4 g5=$g5 unclaimed=$unclaimed lease=$lease"
 echo "REGRESS two_nic: PASS"
-# end (satoru)
+# end

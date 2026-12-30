@@ -8,13 +8,16 @@
 //   iwlwifi's iwl_drv_init
 //   iwlmvm's iwl_mvm_init (registers the opmode before probe requests it)
 // link order is the Makefile's DRVSRCS order; the level order is explicit here
-// because the container has no initcall sections. (satoru)
+// because the container has no initcall sections.
 //
-// end (satoru)
+// end
 
 #include <linux/kernel.h>
 
 #include "kimpl/lx_kshim.h"
+
+// the cards of this family take 36 or 64 bit addresses: no need for memory below 4 gb
+int lx_dma_wide = 1;
 
 extern int kld_init_core(void);
 extern int kld_init_main(void);
@@ -42,8 +45,8 @@ int kld_family_init(void)
     rc = run_one("mac80211", kld_init_main);
     if (rc < 0)
         return rc;
-    // register the pci driver without probing yet: the opmode must exist
-    // first (in a real kernel the pci bus probes after the initcalls). (satoru)
+    // register the pci driver without probing yet, because the opmode must exist first. In a real
+    // kernel the pci bus probes after the initcalls.
     extern void lx_pci_defer_probe(bool on);
     extern void lx_pci_probe_deferred(void);
     lx_pci_defer_probe(true);
@@ -57,9 +60,10 @@ int kld_family_init(void)
     return 0;
 }
 
-// after the probe: report the wiphy/bands from the shim side. (satoru)
+// after the probe: report the wiphy/bands from the shim side.
 void lx_wifi_scan_start(void);
 void lx_wifi_connect_start(void);
+void lx_wifi_service_start(const char *ifname, int bridge);
 
 static bool lx_arg_is(const char *want)
 {
@@ -78,8 +82,12 @@ void kld_family_after_probe(void)
         lx_wifi_connect_start();
     else if (lx_arg_is("scan"))
         lx_wifi_scan_start();
-    else
+    else {
+        // with no test argument a desktop boot (kurono.kld=iwlwifi or auto) starts the
+        // wi-fi service. with bridge, wlan0 attaches to the KLD bridge.
         lx_net_wiphy_report();
+        lx_wifi_service_start(NULL, lx_arg_is("bridge") ? 1 : 0);
+    }
 }
 
-// end (satoru)
+// end of file.

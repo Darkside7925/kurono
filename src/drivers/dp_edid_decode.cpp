@@ -1,10 +1,10 @@
 // displayport dpcd and edid decoders, see the header. freestanding: no libc,
-// no kernel headers, builds unchanged on the host for the unit test. (satoru)
+// no kernel headers, builds unchanged on the host for the unit test.
 #include "dp_edid_decode.h"
 
 namespace DpEdid {
 
-// text helpers (satoru)
+// text helpers
 
 Txt& Txt::s(const char* t) {
     while (t && *t && n < max - 1) b[n++] = *t++;
@@ -37,10 +37,10 @@ Txt& Txt::hz(uint32_t mhz) {
     return *this;
 }
 
-// dpcd (satoru)
+// dpcd
 
 const char* LinkRateName(uint8_t code) {
-    // drm_dp.h: dp_link_bw_1_62 0x06, 2_7 0x0a, 5_4 0x14, 8_1 0x1e (satoru)
+    // drm_dp.h: dp_link_bw_1_62 0x06, 2_7 0x0a, 5_4 0x14, 8_1 0x1e
     switch (code) {
         case 0x06: return "rbr";
         case 0x0a: return "hbr";
@@ -51,7 +51,7 @@ const char* LinkRateName(uint8_t code) {
 }
 
 int SinkCount(uint8_t v) {
-    // drm_dp.h: dp_get_sink_count(x) ((((x) & 0x80) >> 1) | ((x) & 0x3f)) (satoru)
+    // drm_dp.h: dp_get_sink_count(x) ((((x) & 0x80) >> 1) | ((x) & 0x3f))
     return ((v & 0x80) >> 1) | (v & 0x3f);
 }
 
@@ -59,14 +59,10 @@ void DecodeDpcd(const uint8_t* r, int n, Dpcd* d) {
     *d = Dpcd();
     d->n = n;
     if (n < 15) return;
-    // drm_dp.h offsets: 0x000 dp_dpcd_rev, 0x001 dp_max_link_rate, 0x002
-    // dp_max_lane_count (4:0, bit 5 post_lt_adj_req, bit 6 tps3, bit 7
-    // enhanced frame), 0x003 dp_max_downspread (bit 0 0.5%, bit 6 no aux
-    // handshake, bit 7 tps4), 0x005 dp_downstreamport_present (bit 0, type
-    // 2:1), 0x006 dp_main_link_channel_coding (bit 0 8b10b, bit 1 128b132b),
-    // 0x007 dp_down_stream_port_count (3:0, bit 6 msa ignored, bit 7 oui),
-    // 0x00d dp_edp_configuration_cap, 0x00e dp_training_aux_rd_interval
-    // (6:0, bit 7 extended receiver cap present). (satoru)
+    // 0x000 dp_dpcd_rev, 0x001 dp_max_link_rate, 0x002 dp_max_lane_count(4:0), 0x003
+    // dp_max_downspread(0 0.5%, 7 tps4), 0x005 dp_downstreamport_present(0, type 2:1), 0x006
+    // dp_main_link_channel_coding(0 8b10b, 1 128b132b), 0x007 dp_down_stream_port_count(3:0), 0x00d
+    // dp_edp_configuration_cap, 0x00e dp_training_aux_rd_interval(6:0)
     d->rev_major = r[0] >> 4;
     d->rev_minor = r[0] & 0xF;
     d->link_rate_code = r[1];
@@ -119,12 +115,12 @@ void FormatDpcd(const Dpcd& d, LineFn fn, void* ctx) {
     }
 }
 
-// edid (satoru)
+// edid
 
 namespace {
 
 void copy_text(const uint8_t* p, char* out) {
-    // monitor descriptor text: 13 bytes, ends at 0x0a, padded with 0x20 (satoru)
+    // monitor descriptor text: 13 bytes, ends at 0x0a, padded with 0x20
     int k = 0;
     for (int i = 0; i < 13; i++) {
         uint8_t ch = p[i];
@@ -147,7 +143,7 @@ void add_timing(Edid* e, const Timing& t) {
 }
 
 // drm_edid.c drm_mode_detailed / struct detailed_pixel_timing: 18 byte
-// detailed timing descriptor, pixel clock in 10 khz units. (satoru)
+// detailed timing descriptor, pixel clock in 10 khz units.
 bool decode_dtd(const uint8_t* b, Timing* t) {
     uint32_t pc = (uint32_t)b[0] | ((uint32_t)b[1] << 8);
     if (pc == 0) return false;
@@ -165,21 +161,21 @@ bool decode_dtd(const uint8_t* b, Timing* t) {
     t->vmm    = (uint16_t)(b[13] | ((b[14] & 0x0F) << 8));
     t->interlaced = (b[17] >> 7) & 1;
     // flags bits 4:3 = 3 is digital separate sync: bit 2 vsync +, bit 1
-    // hsync + (drm_mode_detailed) (satoru)
+    // hsync + (drm_mode_detailed)
     if (((b[17] >> 3) & 3) == 3) { t->vpos = (b[17] >> 2) & 1; t->hpos = (b[17] >> 1) & 1; }
     t->refresh_mhz = refresh_of(t->pixclk_khz, (uint32_t)t->hact + t->hblank, (uint32_t)t->vact + t->vblank);
     return true;
 }
 
 void decode_descriptor(const uint8_t* b, Edid* e) {
-    // display descriptor: bytes 0-1 zero, byte 3 tag (satoru)
+    // display descriptor: bytes 0-1 zero, byte 3 tag
     uint8_t tag = b[3];
     if (tag == 0xFC) copy_text(b + 5, e->name);
     else if (tag == 0xFF) copy_text(b + 5, e->serial_str);
     else if (tag == 0xFD) {
         // range limits (drm_edid.c edid_detail_monitor_range): byte 4
         // offset flags, bit 0 vmax +255, bit 1 vmin +255, bit 2 hmax +255,
-        // bit 3 hmin +255 (edid 1.4) (satoru)
+        // bit 3 hmin +255 (edid 1.4)
         uint8_t f = b[4];
         e->has_range = true;
         e->vmin_hz = (uint16_t)(b[5] + ((f & 2) ? 255 : 0));
@@ -193,7 +189,7 @@ void decode_descriptor(const uint8_t* b, Edid* e) {
 void decode_cta(const uint8_t* b, int blk, Edid* e) {
     // cta-861 extension: byte 1 rev, byte 2 dtd offset, byte 3 flags, data
     // block collection from byte 4 up to the dtd offset (drm_edid.c
-    // cea_db_iter, cea_db_tag / cea_db_payload_len) (satoru)
+    // cea_db_iter, cea_db_tag / cea_db_payload_len)
     bool first = !e->cta;
     e->cta = true;
     uint8_t d = b[2];
@@ -208,8 +204,8 @@ void decode_cta(const uint8_t* b, int blk, Edid* e) {
                 for (int i = 0; i < len && e->nvic < 32; i++) e->vic[e->nvic++] = p[i];
             } else if (tag == 3 && len >= 3) {
                 uint32_t oui = (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16);
-                if (oui == 0x000C03) e->hdmi_vsdb = true;   // hdmi_ieee_oui (satoru)
-                if (oui == 0xC45DD8) e->hf_vsdb = true;     // hdmi_forum_ieee_oui (satoru)
+                if (oui == 0x000C03) e->hdmi_vsdb = true;   // hdmi_ieee_oui
+                if (oui == 0xC45DD8) e->hf_vsdb = true;     // hdmi_forum_ieee_oui
             }
             o += 1 + len;
         }
@@ -229,7 +225,7 @@ void decode_cta(const uint8_t* b, int blk, Edid* e) {
 // (0x22) descriptor. pixel clock 24 bit little endian + 1, in 10 khz units
 // for type i and 1 khz for type vii. byte 3 bit 7 preferred, bit 4
 // interlaced. each 16 bit field is value + 1; bit 15 of hsync offset and
-// vsync offset is the positive polarity flag. (satoru)
+// vsync offset is the positive polarity flag.
 void decode_did_timing(const uint8_t* p, bool type7, int blk, Edid* e) {
     Timing t = Timing();
     uint32_t pc = ((uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16)) + 1;
@@ -258,7 +254,7 @@ void decode_displayid(const uint8_t* b, int blk, Edid* e) {
     // edid extension tag 0x70: byte 1 version, byte 2 bytes in section,
     // byte 3 product type, byte 4 extension count, data blocks from byte 5
     // (drm_displayid.c displayid_iter_block: tag, rev, num_bytes, payload)
-    // (satoru)
+    //
     e->did = true;
     e->did_ver = b[1];
     int len = b[2];
@@ -267,13 +263,13 @@ void decode_displayid(const uint8_t* b, int blk, Edid* e) {
     int o = 5;
     while (o + 3 <= end) {
         uint8_t tag = b[o], rev = b[o + 1], nb = b[o + 2];
-        if (tag == 0 && nb == 0) break;    // padding (satoru)
+        if (tag == 0 && nb == 0) break;    // padding
         if (o + 3 + nb > end) break;
         const uint8_t* p = b + o + 3;
         if (tag == 0x03 || tag == 0x22) {
             bool t7 = tag == 0x22;
             // type vii descriptor size is 20 plus rev bits 6:4 (displayid
-            // 2.0); type i is always 20 (satoru)
+            // 2.0); type i is always 20
             int ds = 20 + (t7 ? ((rev >> 4) & 7) : 0);
             for (int k = 0; k + ds <= nb; k += ds) decode_did_timing(p + k, t7, blk, e);
         }
@@ -306,7 +302,7 @@ bool DecodeEdid(const uint8_t* data, int len, Edid* e) {
     // prod_code 10-11 and serial 12-15 little endian, mfg_week 16, mfg_year
     // 17 (+1990), version 18, revision 19, input 20, width_cm 21, height_cm
     // 22, established 35-37, standard timings 38-53, detailed 54-125,
-    // extensions 126, checksum 127. (satoru)
+    // extensions 126, checksum 127.
     uint16_t m = (uint16_t)((b[8] << 8) | b[9]);
     e->mfg[0] = (char)('@' + ((m >> 10) & 31));
     e->mfg[1] = (char)('@' + ((m >> 5) & 31));
@@ -321,7 +317,7 @@ bool DecodeEdid(const uint8_t* data, int len, Edid* e) {
     e->digital = (b[20] >> 7) & 1;
     if (e->digital && e->rev >= 4) {
         // drm_edid.h drm_edid_digital_depth_mask 6:4 (1=6 .. 6=16 bpc) and
-        // drm_edid_digital_type_mask 3:0 (satoru)
+        // drm_edid_digital_type_mask 3:0
         static const uint8_t bpc[8] = { 0, 6, 8, 10, 12, 14, 16, 0 };
         e->bpc = bpc[(b[20] >> 4) & 7];
         e->iface = b[20] & 0xF;
@@ -335,7 +331,7 @@ bool DecodeEdid(const uint8_t* data, int len, Edid* e) {
         if ((s1 == 0x01 && s2 == 0x01) || s1 == 0) continue;
         StdTiming st;
         st.w = (uint16_t)((s1 + 31) * 8);
-        // aspect bits 7:6: 0 16:10 (edid 1.3+), 1 4:3, 2 5:4, 3 16:9 (satoru)
+        // aspect bits 7:6: 0 16:10 (edid 1.3+), 1 4:3, 2 5:4, 3 16:9
         uint8_t a = s2 >> 6;
         uint32_t h = a == 0 ? st.w * 10u / 16u : a == 1 ? st.w * 3u / 4u : a == 2 ? st.w * 4u / 5u : st.w * 9u / 16u;
         st.h = (uint16_t)h;
@@ -350,7 +346,7 @@ bool DecodeEdid(const uint8_t* data, int len, Edid* e) {
             t.source = SRC_BASE_DTD;
             t.block = 0;
             // edid 1.4: the first detailed timing is always the preferred
-            // mode (drm_edid.c, "preferred" for the first detailed) (satoru)
+            // mode (drm_edid.c, "preferred" for the first detailed)
             if (i == 0) t.preferred = true;
             add_timing(e, t);
         } else {
@@ -493,7 +489,7 @@ void FormatEdid(const Edid& e, LineFn fn, void* ctx) {
         t.s(" vics");
         for (int i = 0; i < e.nvic; i++) {
             t.c(' ');
-            // vic 1-64 may carry the native flag in bit 7 (satoru)
+            // vic 1-64 may carry the native flag in bit 7
             uint8_t v = e.vic[i];
             if (v >= 129 && v <= 192) { t.d(v & 0x7F); t.c('*'); } else t.d(v);
         }
@@ -516,4 +512,4 @@ void FormatEdid(const Edid& e, LineFn fn, void* ctx) {
 
 }
 
-// end (satoru)
+// end of file.

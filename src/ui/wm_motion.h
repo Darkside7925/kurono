@@ -5,7 +5,7 @@
 //  blitter the window manager uses for open/close/minimize/restore. the
 //  springs are precomputed damped-spring step responses (no libm in the
 //  kernel), so motion is physical rather than a stock ease curve. progress is
-//  Q12: 4096 = at rest, and springs may briefly exceed it (overshoot). (satoru)
+//  Q12: 4096 = at rest, and springs may briefly exceed it (overshoot).
 
 namespace WMMotion {
 
@@ -43,60 +43,64 @@ void Blit(const Snapshot& s, int sx, int sy, int sw, int sh,
 // rounded-rect fill blended at alpha 0..255. clipped to the screen.
 void FillRoundAlpha(int x, int y, int w, int h, int r, uint32_t color, int alpha);
 
-// physical springs (satoru)
-// a damped harmonic oscillator pulled toward t. SpringStep solves it in closed form
-// for the elapsed time, so 60, 144 and 240 hz all land on the same curve and a
-// retarget mid-flight keeps position and velocity (interruptible motion).
-// response: seconds per undamped oscillation; damping: 1 = critical, below
-// overshoots once a little. (satoru)
+// this is a damped spring pulled toward t, solved in closed form for the elapsed
+// time. all refresh rates follow the same curve.
 struct Spring1 { float x, v, t; };
 
 static inline void SpringSet(Spring1& s, float v) { s.x = v; s.v = 0.0f; s.t = v; }
 void SpringStep(Spring1& s, float response, float damping, float dt_s);
-// at rest within eps of the target (velocity scaled by the same eps per second). (satoru)
+// at rest within eps of the target (velocity scaled by the same eps per second).
 bool SpringRest(const Spring1& s, float eps);
 
-// small float helpers (no libm). (satoru)
-float Exp(float x);      // accurate for x <= 0 (satoru)
+// small float helpers (no libm).
+float Exp(float x);      // accurate for x <= 0
 float Sin(float x);
 float Cos(float x);
 float Sqrt(float x);
 
-// premultiplied snapshots (satoru)
+// premultiplied snapshots
 // a capture whose pixels carry real coverage in the alpha byte (colour
 // premultiplied), so rounded corners stay anti-aliased when the snapshot is
 // scaled or moved. CapturePremul draws nothing itself: the caller has already
-// drawn the window over black inside the rect. (satoru)
+// drawn the window over black inside the rect.
 bool CapturePremul(Snapshot& s, int x, int y, int w, int h, int radius);
+bool CapturePremulRows(Snapshot& s, int x, int y, int w, int h, int radius, int r0, int r1);   // a band of it
+// kurono.wm.snapcache: frees kept snapshot buffers 1.5 s after their last use. call every gui iteration.
+void SnapCacheTick(uint32_t now_ms);
+// a large buffer through the same cache (the alt-tab scene copy).
+void* BigAlloc(size_t bytes);
+void BigFree(void* p);
 
 // save / restore what is under a rect of the frame being composed, so a window
 // can be drawn, captured and taken away again within one frame. one shared
-// buffer, so calls must not nest. (satoru)
+// buffer, so calls must not nest.
 bool SaveUnder(int x, int y, int w, int h);
+// the same minus a kept inside (kx,ky,kw,kh) that the caller overwrites opaquely right after.
+bool SaveUnderExcept(int x, int y, int w, int h, int kx, int ky, int kw, int kh);
 void RestoreUnder();
 
 // bilinear scaled composite of a premultiplied snapshot into the float rect
 // (dx, dy, dw, dh), at opacity 0..256. subpixel positions are honoured, so
-// slow motion does not step. (satoru)
+// slow motion does not step.
 void BlitSmooth(const Snapshot& s, float dx, float dy, float dw, float dh, int alpha256);
 
 // the genie: the snapshot of a window at (wx, wy, ww, wh) drains into the
 // target rect (tx, ty, tw, th) below it along a curved tube. p 0 = window,
-// 1 = inside the target. (satoru)
+// 1 = inside the target.
 void Genie(const Snapshot& s, int wx, int wy, int ww, int wh,
            float tx, float ty, float tw, float th, float p);
 
 // soft drop shadow of a rounded rect: falloff `blur` px wide, offset down by
 // dy, peak darkness alpha 0..255. hole skips the inside of the caster (only
-// valid when the caster is opaque). (satoru)
+// valid when the caster is opaque).
 void SoftShadow(float x, float y, float w, float h, float r, float blur, float dy, int alpha, bool hole);
 
-// cycles spent since the last take: 0 shadows, 1 scaled blits, 2 genie. (satoru)
+// cycles spent since the last take: 0 shadows, 1 scaled blits, 2 genie.
 unsigned long long ProfTake(int i);
 
-// bounds of what Genie touched last call (for damage). (satoru)
+// bounds of what Genie touched last call (for damage).
 void LastGenieBounds(int& x0, int& y0, int& x1, int& y1);
 
 }
 
-// end (satoru)
+// end of file.

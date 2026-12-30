@@ -1,8 +1,7 @@
-// pulsetest - minimal PulseAudio-native client used to gate the ring-3 audiod
-// (kurono.r3audiotest=1). It speaks the same v12 subset libpulse does: AUTH,
-// SET_CLIENT_NAME, CREATE_PLAYBACK_STREAM, then writes a sine tone in response
-// to the server's REQUESTs, and reports how many bytes were requested/written.
-// PASS means the whole path worked: unix socket -> audiod -> kernel mixer.
+// pulsetest - minimal PulseAudio-native client that tests the ring-3 audiod (kurono.r3audiotest=1). It
+// speaks the same v12 subset libpulse does: AUTH, SET_CLIENT_NAME, CREATE_PLAYBACK_STREAM, then writes
+// a sine tone in response to the server's REQUESTs, and reports how many bytes were requested and
+// written. PASS means the whole path works: unix socket, audiod, kernel mixer.
 
 #define _GNU_SOURCE
 #include <stdint.h>
@@ -134,6 +133,16 @@ int main(int argc, char** argv) {
     long ms = (t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000;
     logf2("[pulsetest] sent=%ld bytes in %ld ms\r\n", (long)sent, ms);
     logf2("[pulsetest] requests=%ld expect_ms=%ld\r\n", (long)reqs, (long)secs * 1000);
+    // drain: the reply should come when the last sample has played. flush first: it should
+    // come sooner, the queued sound is gone
+    if (argc > 4) {
+        if (strcmp(argv[4], "flush") == 0) { cl = 0; u32(42); u32(4); u32(chan); send_cmd(0xFFFFFFFFu); expect_reply(4); }
+        struct timespec a, b; clock_gettime(CLOCK_MONOTONIC, &a);
+        cl = 0; u32(12); u32(5); u32(chan); send_cmd(0xFFFFFFFFu);
+        int r = expect_reply(5);
+        clock_gettime(CLOCK_MONOTONIC, &b);
+        logf2("[pulsetest] drain reply after %ld ms rc=%ld\r\n", (b.tv_sec - a.tv_sec) * 1000 + (b.tv_nsec - a.tv_nsec) / 1000000, r);
+    }
     sleep(1);
     close(fd);
     // pacing proof: the server must have throttled us to ~realtime (hardware rate)

@@ -1,0 +1,5 @@
+{"name":"git","version":"2.47.3","description":"Git version control: git and git-remote-http (static musl build)","category":"dev",
+ "license":"GPL-2.0-only","source":"https://mirrors.edge.kernel.org/pub/software/scm/git/git-2.47.3.tar.xz",
+ "files":[{"src":"${REPO}/src/userprogs/git.elf","dest":"system/bin/git","mode":"0755"},
+          {"src":"${REPO}/src/userprogs/githttp.elf","dest":"system/bin/git-remote-http","mode":"0755"}],
+ "installs":["/system/bin/git","/system/bin/git-remote-http"],"notice":true}

@@ -19,14 +19,13 @@
 #include "guest_mem.h"
 #include "../kernel/types.h"
 #include "../kernel/heap.h"
+#include "../kernel/pmm.h"
 #include "../drivers/serial.h"
 #include "../kernel/kexec.h"
 
-// guest ram must be page aligned and physically contiguous: ept maps guest
-// pages to (host & ~0xfff) + n*4k (sdm 29.3.2 leaf entries hold a 4 kb frame
-// address), so a heap block that starts mid-page shifted every guest byte and
-// the cpu executed the kernel image off by the heap header. use identity-mapped
-// contiguous pages, falling back to an aligned heap block (satoru)
+// guest ram must be page aligned and physically contiguous: ept maps guest pages
+// to (host & ~0xfff) + n*4k (sdm 29.3.2 leaf entries hold a 4 kb frame address),
+// so a mid-page block shifts every byte. use identity-mapped pages or an aligned block.
 struct GMBlock { void* raw; uint64_t pages; };
 static GMBlock g_gm_low, g_gm_vga, g_gm_rom;
 
@@ -51,18 +50,38 @@ static void GMFree(uint8_t* p, GMBlock& blk) {
 }
 
 
-// high ram chunk table, see AllocateGuestRAM (satoru)
-static uint8_t*  g_hi_chunk[GUEST_MAX_HI_CHUNKS];
-static uint32_t  g_hi_pages[GUEST_MAX_HI_CHUNKS];
-static uint32_t  g_hi_count = 0;
-static uint32_t  g_hi_chunk_sz = GUEST_HI_CHUNK;   // 4 mb fixed, 2 mb lazy (satoru)
-static bool      g_hi_lazy = false;
-static bool      g_hi_lazy_req = false;
-static uint32_t  g_hi_resident = 0;
-static uint64_t  g_hi_resident_bytes = 0;
+// guest ram above 1 mb: a table of chunks, see AllocateGuestRAM
+//
+// lazy (the default): 2 mb pieces indexed by gpa >> 21, below the pci hole and, for a guest with more
+// than about 3 gb, from 4 gb up. a piece gets host frames when the guest or a device first touches it
+// and loses them again when the guest reports it free. normally that is one 2 mb run of frames, which
+// the ept maps with a single entry; without such a run, or once the balloon took single pages out of
+// it, a piece is a table of 512 pages that come and go on their own.
+// fixed: 4 mb pieces from 1 mb, all backed at the start, never given back.
+// any cpu may back a piece (page faults, disk workers), so publishing one is done under g_hi_lk; the
+// frames are allocated and zeroed outside of it.
+static uint8_t**  g_hi_chunk = nullptr;            // contiguous backing
+static uint8_t*** g_hi_split = nullptr;            // or 512 pages
+static uint32_t   g_hi_cap = 0;                    // entries in both tables
+static uint32_t   g_hi_count = 0;
+static uint32_t   g_hi_chunk_sz = GUEST_HI_CHUNK;  // 4 mb fixed, 2 mb lazy
+static bool       g_hi_lazy = false;
+static bool       g_hi_lazy_req = false;
+static uint64_t   g_above = 0;                     // bytes of guest ram from 4 gb up
+static volatile uint32_t g_hi_lk = 0;
+static volatile uint32_t g_hi_resident = 0;
+static volatile uint64_t g_hi_resident_bytes = 0;
+static volatile bool     g_starved = false;        // a touch was refused: the host is short of memory
+static int       g_force_split = 0;
+static volatile uint32_t g_split_chunks = 0;
+constexpr uint64_t FOUR_GB = 0x100000000ULL;
 
-// chunk geometry. fixed: 4 mb pieces from 1 mb. lazy: pieces aligned to 2 mb (the first
-// one is 1 mb..2 mb), so a free page report (2 mb aligned blocks) is whole chunks (satoru)
+struct HiLock {
+    uint64_t f;
+    HiLock() { __asm__ volatile("pushfq; pop %0; cli" : "=r"(f) :: "memory"); while (__atomic_exchange_n(&g_hi_lk, 1u, __ATOMIC_ACQUIRE)) while (g_hi_lk) __asm__ volatile("pause"); }
+    ~HiLock() { __atomic_store_n(&g_hi_lk, 0u, __ATOMIC_RELEASE); if (f & 0x200) __asm__ volatile("sti" ::: "memory"); }
+};
+
 static inline uint32_t hi_index(uint64_t gpa) {
     return g_hi_lazy ? (uint32_t)(gpa >> 21) : (uint32_t)((gpa - GUEST_HIGH_RAM_START) / g_hi_chunk_sz);
 }
@@ -71,55 +90,60 @@ static inline uint64_t hi_base(uint32_t i) {
     return GUEST_HIGH_RAM_START + (uint64_t)i * g_hi_chunk_sz;
 }
 static inline uint32_t hi_count(uint32_t ram_size) {
-    uint64_t end = GUEST_HIGH_RAM_START + ram_size;
+    uint64_t end = g_above ? FOUR_GB + g_above : GUEST_HIGH_RAM_START + ram_size;
     return hi_index(end - 1) + 1;
 }
+// 0 = inside the hole between the two halves
 static inline uint32_t hi_size(uint32_t i, uint32_t ram_size) {
-    uint64_t end = GUEST_HIGH_RAM_START + ram_size, b = hi_base(i), nb = hi_base(i + 1);
+    uint64_t b = hi_base(i), nb = hi_base(i + 1);
+    uint64_t end = b >= FOUR_GB ? FOUR_GB + g_above : GUEST_HIGH_RAM_START + ram_size;
+    if (b >= end) return 0;
     if (nb > end) nb = end;
     return (uint32_t)(nb - b);
 }
 
+bool GuestMemoryManager::IsRam(uint64_t gpa) {
+    return (gpa >= GUEST_HIGH_RAM_START && gpa < GUEST_HIGH_RAM_START + high_ram_size) || (gpa >= FOUR_GB && gpa < FOUR_GB + g_above);
+}
+uint64_t GuestMemoryManager::TotalBytes() { return (uint64_t)total_ram_bytes + g_above; }
 uint32_t GuestMemoryManager::ChunkIndex(uint64_t gpa) { return hi_index(gpa); }
-uint64_t GuestMemoryManager::ResidentBytes() { return g_hi_resident_bytes; }
+uint64_t GuestMemoryManager::ResidentBytes() { return __atomic_load_n(&g_hi_resident_bytes, __ATOMIC_RELAXED); }
+bool GuestMemoryManager::TakeStarved() { return __atomic_exchange_n(&g_starved, false, __ATOMIC_ACQ_REL); }
 
 void GuestMemoryManager::SetLazy(bool on) { g_hi_lazy_req = on; }
 bool GuestMemoryManager::IsLazy() { return g_hi_lazy; }
 uint32_t GuestMemoryManager::ResidentChunks() { return g_hi_resident; }
 uint32_t GuestMemoryManager::ChunkBytes() { return g_hi_chunk_sz; }
 
-// fallback when no 2 mb host-contiguous block exists: the chunk is 512 separate 4 kb host
-// pages. GuestPhysToHost / ContigBytes follow the page table; adjacent pages still read as one
-// run. kurono.vm.splitmem=1 forces it for every lazy chunk, =2 for odd chunks only (test). (satoru)
-static uint8_t** g_hi_split[GUEST_MAX_HI_CHUNKS];
-static int       g_force_split = 0;
-static uint32_t  g_split_chunks = 0;
+// kurono.vm.splitmem=1 forces single pages for every lazy chunk, =2 for odd chunks only (test).
 void GuestMemoryManager::SetForceSplit(int mode) { g_force_split = mode; }
 uint32_t GuestMemoryManager::SplitChunks() { return g_split_chunks; }
-bool GuestMemoryManager::IsSplit(uint32_t i) { return i < GUEST_MAX_HI_CHUNKS && g_hi_split[i]; }
+bool GuestMemoryManager::IsSplit(uint32_t i) { return i < g_hi_cap && __atomic_load_n(&g_hi_split[i], __ATOMIC_ACQUIRE); }
 bool GuestMemoryManager::SplitPage(uint32_t i, uint32_t pg, uint8_t** host) {
     if (!IsSplit(i) || pg >= 512) return false;
     if (host) *host = g_hi_split[i][pg];
     return true;
 }
 
-static void FreeSplit(uint32_t i) {
-    if (!g_hi_split[i]) return;
-    for (int k = 0; k < 512; k++) if (g_hi_split[i][k]) KExec::Memory::FreePages(g_hi_split[i][k], 1);
-    KernelHeap::Free(g_hi_split[i]);
-    g_hi_split[i] = nullptr;
-    g_split_chunks--;
-}
+static void resident(int64_t bytes) { __atomic_add_fetch(&g_hi_resident_bytes, (uint64_t)bytes, __ATOMIC_RELAXED); }
 
-static void FreeHighChunks() {
+static void FreeHighChunks(uint32_t ram_size) {
     for (uint32_t i = 0; i < g_hi_count; i++) {
-        if (g_hi_chunk[i]) KExec::Memory::FreePages(g_hi_chunk[i], g_hi_pages[i]);
-        FreeSplit(i);
-        g_hi_chunk[i] = nullptr; g_hi_pages[i] = 0;
+        if (g_hi_chunk[i]) KExec::Memory::FreePages(g_hi_chunk[i], (hi_size(i, ram_size) + 0xFFFu) >> 12);
+        if (g_hi_split[i]) {
+            for (int k = 0; k < 512; k++) if (g_hi_split[i][k]) KExec::Memory::FreePages(g_hi_split[i][k], 1);
+            KernelHeap::Free(g_hi_split[i]);
+        }
+        g_hi_chunk[i] = nullptr; g_hi_split[i] = nullptr;
     }
+    if (g_hi_chunk) PMM::FreeBytes(g_hi_chunk, (size_t)g_hi_cap * 8);
+    if (g_hi_split) PMM::FreeBytes(g_hi_split, (size_t)g_hi_cap * 8);
+    g_hi_chunk = nullptr; g_hi_split = nullptr; g_hi_cap = 0;
     g_hi_count = 0;
     g_hi_resident = 0;
     g_hi_resident_bytes = 0;
+    g_split_chunks = 0;
+    g_above = 0;
 }
 
 uint32_t GuestMemoryManager::GetHighChunkCount() { return g_hi_count; }
@@ -127,91 +151,162 @@ uint32_t GuestMemoryManager::GetHighChunkCount() { return g_hi_count; }
 bool GuestMemoryManager::GetHighChunk(uint32_t i, uint64_t* gpa, uint8_t** host, uint32_t* size) {
     if (i >= g_hi_count) return false;
     uint32_t sz = hi_size(i, high_ram_size);
+    if (!sz) return false;
     if (gpa) *gpa = hi_base(i);
     if (host) *host = g_hi_chunk[i];
     if (size) *size = sz;
     return true;
 }
 
-// back one high ram chunk with host frames (zeroed). vm thread only (satoru)
-static uint8_t* AllocHiChunk(uint32_t i) {
-    uint32_t sz = 0;
-    if (!GuestMemoryManager::GetHighChunk(i, nullptr, nullptr, &sz) || !sz) return nullptr;
-    uint64_t pages = (sz + 0xFFFu) >> 12;
-    bool force = g_hi_lazy && i > 0 && (g_force_split == 1 || (g_force_split == 2 && (i & 1)));
-    void* c = force ? nullptr : KExec::Memory::AllocPages(pages);
-    if (!c) {
-        if (!g_hi_lazy || i == 0) return nullptr;
-        // no contiguous block: back the range page by page (satoru)
-        uint8_t** t = (uint8_t**)KernelHeap::Alloc(512 * sizeof(uint8_t*));
-        if (!t) return nullptr;
-        for (int k = 0; k < 512; k++) t[k] = nullptr;
-        for (uint64_t k = 0; k < pages; k++) {
-            void* pg = KExec::Memory::AllocPages(1);
-            if (!pg) {
-                for (int j = 0; j < 512; j++) if (t[j]) KExec::Memory::FreePages(t[j], 1);
-                KernelHeap::Free(t);
-                return nullptr;
+// 2 mb of zeroed frames, on a 2 mb boundary when that is to be had without much ado: only then can
+// the ept use one large entry for it
+static uint8_t* alloc_run(uint64_t pages) {
+    uint8_t* p = (uint8_t*)KExec::Memory::AllocPages(pages);
+    if (!p || pages != 512 || !(KExec::Memory::PhysOf(p) & 0x1FFFFF)) return p;
+    uint8_t* w = (uint8_t*)KExec::Memory::AllocPages(1023);
+    if (!w) return p;
+    KExec::Memory::FreePages(p, 512);
+    const uint64_t pa = KExec::Memory::PhysOf(w);
+    const uint64_t head = (((pa + 0x1FFFFF) & ~0x1FFFFFull) - pa) >> 12;
+    if (head) KExec::Memory::FreePages(w, head);
+    if (head < 511) KExec::Memory::FreePages(w + (head + 512) * 4096, 511 - head);
+    return w + head * 4096;
+}
+
+// the guest may use what the host has to spare, not the last of it: below this a touch waits until
+// the balloon brought memory back. a device that must finish a request gets a lower floor
+static bool room(bool device) {
+    const uint64_t freeb = PMM::GetFreeMemory(), total = PMM::GetTotalMemory();
+    uint64_t floor = total / 32;
+    if (floor < (192ull << 20)) floor = 192ull << 20;
+    if (device) floor = 64ull << 20;
+    if (freeb > floor) return true;
+    g_starved = true;
+    return false;
+}
+
+// back the piece holding gpa (all of it, or its one page if the piece is a table of pages)
+static bool Back(uint32_t i, uint64_t gpa, bool device) {
+    if (__atomic_load_n(&g_hi_chunk[i], __ATOMIC_ACQUIRE)) return true;
+    const uint32_t sz = hi_size(i, GuestMemoryManager::GetHighRAMSize());
+    if (!sz) return false;
+    const uint32_t pg = (uint32_t)((gpa - hi_base(i)) >> 12);
+    if (!GuestMemoryManager::IsSplit(i)) {
+        if (g_hi_lazy && i > 0 && !room(device)) return false;
+        const uint64_t pages = (sz + 0xFFFu) >> 12;
+        const bool force = g_hi_lazy && i > 0 && (g_force_split == 1 || (g_force_split == 2 && (i & 1)));
+        uint8_t* c = force ? nullptr : alloc_run(pages);
+        if (c) {
+            bool lost = false;
+            {
+                HiLock l;
+                if (g_hi_chunk[i] || g_hi_split[i]) lost = true;
+                else __atomic_store_n(&g_hi_chunk[i], c, __ATOMIC_RELEASE);
             }
-            memset(pg, 0, 4096);
-            t[k] = (uint8_t*)pg;
+            if (!lost) { __atomic_add_fetch(&g_hi_resident, 1u, __ATOMIC_RELAXED); resident(sz); return true; }
+            KExec::Memory::FreePages(c, pages);
+            if (g_hi_chunk[i]) return true;
+        } else {
+            if (!g_hi_lazy || i == 0) return false;
+            uint8_t** t = (uint8_t**)KernelHeap::Alloc(512 * sizeof(uint8_t*));
+            if (!t) return false;
+            for (int k = 0; k < 512; k++) t[k] = nullptr;
+            bool lost = false;
+            {
+                HiLock l;
+                if (g_hi_chunk[i] || g_hi_split[i]) lost = true;
+                else __atomic_store_n(&g_hi_split[i], t, __ATOMIC_RELEASE);
+            }
+            if (lost) KernelHeap::Free(t);
+            else {
+                __atomic_add_fetch(&g_split_chunks, 1u, __ATOMIC_RELAXED); __atomic_add_fetch(&g_hi_resident, 1u, __ATOMIC_RELAXED);
+                static uint32_t said = 0;
+                if (said++ < 4) { SerialLogger::Log("GuestMem: chunk "); SerialLogger::LogDec((int)i); SerialLogger::Log(" backed by 4 kb pages (no contiguous 2 MB)\r\n"); }
+            }
+            if (g_hi_chunk[i]) return true;
         }
-        g_hi_split[i] = t;
-        g_split_chunks++;
-        g_hi_resident++;
-        g_hi_resident_bytes += sz;
-        static uint32_t said = 0;
-        if (said++ < 4) { SerialLogger::Log("GuestMem: chunk "); SerialLogger::LogDec((int)i); SerialLogger::Log(" backed by 4 kb pages (no contiguous 2 MB)\r\n"); }
-        return t[0];
     }
-    memset(c, 0, sz);
-    g_hi_chunk[i] = (uint8_t*)c;
-    g_hi_pages[i] = (uint32_t)pages;
-    g_hi_resident++;
-    g_hi_resident_bytes += sz;
-    return (uint8_t*)c;
+    if (g_hi_split[i][pg]) return true;
+    if (!room(device)) return false;
+    uint8_t* p = (uint8_t*)KExec::Memory::AllocPages(1);
+    if (!p) { g_starved = true; return false; }
+    memset(p, 0, 4096);
+    bool lost;
+    { HiLock l; lost = g_hi_split[i][pg] != nullptr; if (!lost) __atomic_store_n(&g_hi_split[i][pg], p, __ATOMIC_RELEASE); }
+    if (lost) KExec::Memory::FreePages(p, 1); else resident(4096);
+    return true;
 }
 
 bool GuestMemoryManager::EnsureHighChunk(uint64_t guest_phys, uint64_t* cgpa, uint8_t** host, uint32_t* size) {
-    if (guest_phys < GUEST_HIGH_RAM_START || guest_phys >= GUEST_HIGH_RAM_START + high_ram_size) return false;
+    if (!IsRam(guest_phys)) return false;
     uint32_t i = hi_index(guest_phys);
-    if (i >= g_hi_count) return false;
-    if (!g_hi_chunk[i] && !g_hi_split[i] && !AllocHiChunk(i)) {
-        SerialLogger::Log("GuestMem: no contiguous host memory for a guest chunk (resident ");
-        SerialLogger::LogDec((int)g_hi_resident); SerialLogger::Log(")\r\n");
-        return false;
-    }
+    if (i >= g_hi_count || !Back(i, guest_phys, false)) return false;
     return GetHighChunk(i, cgpa, host, size);
 }
 
-// give a backed lazy chunk back to the host (free page report). the caller unmaps its
-// ept leaves first. chunk 0 (kernel image, boot structures) is never released (satoru)
-bool GuestMemoryManager::ReleaseHighChunk(uint32_t i, uint64_t* cgpa, uint32_t* size) {
-    if (!g_hi_lazy || i == 0 || i >= g_hi_count || (!g_hi_chunk[i] && !g_hi_split[i])) return false;
-    uint32_t sz = hi_size(i, high_ram_size);
-    if (cgpa) *cgpa = hi_base(i);
-    if (size) *size = sz;
-    if (g_hi_chunk[i]) KExec::Memory::FreePages(g_hi_chunk[i], g_hi_pages[i]);
-    FreeSplit(i);
-    g_hi_chunk[i] = nullptr; g_hi_pages[i] = 0;
-    g_hi_resident--;
-    g_hi_resident_bytes -= sz;
+// take a whole piece away from the guest. the caller removed it from the ept; the frames may only be
+// freed once no cpu can still reach them through a cached translation, so they are handed out
+bool GuestMemoryManager::DetachChunk(uint32_t i, uint8_t** run, uint8_t*** pages) {
+    *run = nullptr; *pages = nullptr;
+    if (!g_hi_lazy || i == 0 || i >= g_hi_count) return false;
+    { HiLock l; *run = g_hi_chunk[i]; *pages = g_hi_split[i]; g_hi_chunk[i] = nullptr; g_hi_split[i] = nullptr; }
+    return *run || *pages;
+}
+void GuestMemoryManager::AttachChunk(uint32_t i, uint8_t* run, uint8_t** pages) {
+    if (!g_hi_lazy || i == 0 || i >= g_hi_count) return;
+    HiLock l;
+    if (run) g_hi_chunk[i] = run;
+    if (pages) g_hi_split[i] = pages;
+}
+uint32_t GuestMemoryManager::FreeDetached(uint32_t i, uint8_t* run, uint8_t** pages) {
+    uint32_t n = 0;
+    if (run) { n = hi_size(i, high_ram_size); KExec::Memory::FreePages(run, (n + 0xFFFu) >> 12); }
+    if (pages) {
+        for (int k = 0; k < 512; k++) if (pages[k]) { KExec::Memory::FreePages(pages[k], 1); n += 4096; }
+        KernelHeap::Free(pages);
+        __atomic_sub_fetch(&g_split_chunks, 1u, __ATOMIC_RELAXED);
+    }
+    if (run || pages) __atomic_sub_fetch(&g_hi_resident, 1u, __ATOMIC_RELAXED);
+    resident(-(int64_t)n);
+    return n;
+}
+// single pages out of a piece (the balloon): it becomes a table of pages over the same frames
+bool GuestMemoryManager::MakeSplit(uint32_t i) {
+    if (!g_hi_lazy || i == 0 || i >= g_hi_count) return false;
+    if (IsSplit(i)) return true;
+    uint8_t** t = (uint8_t**)KernelHeap::Alloc(512 * sizeof(uint8_t*));
+    if (!t) return false;
+    HiLock l;
+    uint8_t* c = g_hi_chunk[i];
+    const uint32_t n = hi_size(i, high_ram_size) >> 12;
+    for (uint32_t k = 0; k < 512; k++) t[k] = c && k < n ? c + k * 4096 : nullptr;
+    if (!c) __atomic_add_fetch(&g_hi_resident, 1u, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_hi_split[i], t, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_hi_chunk[i], (uint8_t*)nullptr, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&g_split_chunks, 1u, __ATOMIC_RELAXED);
     return true;
 }
+uint8_t* GuestMemoryManager::DetachPage(uint32_t i, uint32_t pg) {
+    if (!IsSplit(i) || pg >= 512) return nullptr;
+    HiLock l;
+    uint8_t* p = g_hi_split[i][pg];
+    g_hi_split[i][pg] = nullptr;
+    return p;
+}
+void GuestMemoryManager::FreePage(uint8_t* p) { if (p) { KExec::Memory::FreePages(p, 1); resident(-4096); } }
 bool GuestMemoryManager::HighChunkBacked(uint32_t i) { return i < g_hi_count && (g_hi_chunk[i] || g_hi_split[i]); }
 
-// bytes from guest_phys to the end of the host-contiguous piece holding it (satoru)
+// bytes from guest_phys to the end of the host-contiguous piece holding it
 uint32_t GuestMemoryManager::ContigBytes(uint64_t guest_phys) {
-    if (guest_phys >= GUEST_HIGH_RAM_START && guest_phys < GUEST_HIGH_RAM_START + high_ram_size) {
+    if (IsRam(guest_phys)) {
         uint32_t ci = hi_index(guest_phys);
-        uint64_t end = hi_base(ci + 1);
-        if (end > GUEST_HIGH_RAM_START + high_ram_size) end = GUEST_HIGH_RAM_START + high_ram_size;
-        if (ci < GUEST_MAX_HI_CHUNKS && g_hi_split[ci]) {
-            // pages that happen to be adjacent on the host still count as one run (satoru)
+        uint64_t end = hi_base(ci) + hi_size(ci, high_ram_size);
+        if (IsSplit(ci)) {
+            // pages that happen to be adjacent on the host still count as one run
             uint64_t b = hi_base(ci);
             uint32_t pg = (uint32_t)((guest_phys - b) >> 12);
             uint64_t stop = ((guest_phys >> 12) + 1) << 12;
-            while (stop < end && pg + 1 < 512 && g_hi_split[ci][pg + 1] == g_hi_split[ci][pg] + 4096) { pg++; stop += 4096; }
+            while (stop < end && pg + 1 < 512 && g_hi_split[ci][pg] && g_hi_split[ci][pg + 1] == g_hi_split[ci][pg] + 4096) { pg++; stop += 4096; }
             if (stop > end) stop = end;
             return (uint32_t)(stop - guest_phys);
         }
@@ -265,15 +360,18 @@ void GuestMemoryManager::Init(uint32_t ram_mb) {
     SerialLogger::Log("GuestMem: Initialization complete\r\n");
 }
 
-//  allocateguestram - allocate host memory for guest physical address space
 
 bool GuestMemoryManager::AllocateGuestRAM(uint32_t ram_mb) {
     if (ram_mb < GUEST_MIN_RAM_MB) ram_mb = GUEST_MIN_RAM_MB;
+    // what does not fit below the pci window goes from 4 gb up (lazy ram only)
+    if (ram_mb > GUEST_MAX_RAM_MB && !g_hi_lazy) ram_mb = GUEST_MAX_LOW_MB;
     if (ram_mb > GUEST_MAX_RAM_MB) ram_mb = GUEST_MAX_RAM_MB;
+    g_above = 0;
+    if (ram_mb > GUEST_MAX_LOW_MB) { g_above = (uint64_t)(ram_mb - GUEST_MAX_LOW_MB) << 20; ram_mb = GUEST_MAX_LOW_MB; }
 
     // low ram: 640 kb (conventional memory)
     low_ram_size = (uint32_t)GUEST_LOW_RAM_END; // 0xa0000 = 640 kb
-    low_ram = GMAlloc(low_ram_size, g_gm_low); // (satoru)
+    low_ram = GMAlloc(low_ram_size, g_gm_low);
     if (!low_ram) {
         SerialLogger::Log("GuestMem: Failed to alloc low RAM\r\n");
         return false;
@@ -283,26 +381,29 @@ bool GuestMemoryManager::AllocateGuestRAM(uint32_t ram_mb) {
     // high ram: from 1 mb to (ram_mb * 1024 * 1024), as physically contiguous
     // 4 mb chunks. one contiguous block of a gigabyte or more often does not
     // exist once the desktop has run a while; ept maps each chunk on its own
-    // and GuestPhysToHost indexes the chunk table. (satoru)
+    // and GuestPhysToHost indexes the chunk table.
     uint32_t total_bytes = ram_mb * 1024 * 1024;
     high_ram_size = total_bytes - (uint32_t)GUEST_HIGH_RAM_START;
     {
         uint32_t n = hi_count(high_ram_size);
-        bool ok = n <= GUEST_MAX_HI_CHUNKS;
+        g_hi_cap = n;
+        g_hi_chunk = (uint8_t**)PMM::AllocBytes((size_t)n * 8);
+        g_hi_split = (uint8_t***)PMM::AllocBytes((size_t)n * 8);
+        bool ok = g_hi_chunk && g_hi_split;
         g_hi_count = 0;
-        g_hi_resident = 0;
-        if (ok) { for (uint32_t i = 0; i < n; i++) { g_hi_chunk[i] = nullptr; g_hi_pages[i] = 0; } g_hi_count = n; }
+        g_hi_resident = 0; g_hi_resident_bytes = 0; g_starved = false;
+        if (ok) { for (uint32_t i = 0; i < n; i++) { g_hi_chunk[i] = nullptr; g_hi_split[i] = nullptr; } g_hi_count = n; }
         // lazy: only chunk 0 is backed now (high_ram points at it); the rest on first touch.
-        // fixed: every chunk, as before (satoru)
+        // fixed: every chunk, as before
         for (uint32_t i = 0; ok && i < (g_hi_lazy ? 1u : n); i++) {
-            if (!AllocHiChunk(i)) { ok = false; break; }
+            if (!Back(i, hi_base(i), false)) { ok = false; break; }
         }
         if (!ok) {
             SerialLogger::Log("GuestMem: Failed to alloc high RAM (");
             SerialLogger::LogDec(high_ram_size / 1024);
             SerialLogger::Log(" KB in 4 MB chunks)\r\n");
-            FreeHighChunks();
-            GMFree(low_ram, g_gm_low); // (satoru)
+            FreeHighChunks(high_ram_size);
+            GMFree(low_ram, g_gm_low);
             low_ram = nullptr;
             high_ram_size = 0;
             return false;
@@ -314,13 +415,13 @@ bool GuestMemoryManager::AllocateGuestRAM(uint32_t ram_mb) {
     total_ram_bytes = low_ram_size + high_ram_size;
 
     // vga buffer: 128 kb
-    vga_buffer = GMAlloc((uint32_t)GUEST_VGA_SIZE, g_gm_vga); // (satoru)
+    vga_buffer = GMAlloc((uint32_t)GUEST_VGA_SIZE, g_gm_vga);
     if (vga_buffer) {
         memset(vga_buffer, 0, (uint32_t)GUEST_VGA_SIZE);
     }
 
     // rom area: 256 kb (for bios rom, video rom, etc.)
-    rom_area = GMAlloc((uint32_t)GUEST_ROM_SIZE, g_gm_rom); // (satoru)
+    rom_area = GMAlloc((uint32_t)GUEST_ROM_SIZE, g_gm_rom);
     if (rom_area) {
         memset(rom_area, 0xFF, (uint32_t)GUEST_ROM_SIZE); // roms default to 0xff
     }
@@ -341,19 +442,19 @@ bool GuestMemoryManager::AllocateGuestRAM(uint32_t ram_mb) {
     SerialLogger::Log("K high=");
     SerialLogger::LogDec(high_ram_size / 1024);
     SerialLogger::Log("K)\r\n");
-    // ept hands these addresses to the cpu as host physical (satoru)
+    // ept hands these addresses to the cpu as host physical
     SerialLogger::Log("GuestMem: high va=0x");
     SerialLogger::LogHex((uint64_t)(uintptr_t)high_ram);
     SerialLogger::Log(" pa=0x");
     SerialLogger::LogHex(KExec::Memory::PhysOf(high_ram));
-    SerialLogger::Log(" (4 MB chunks: "); SerialLogger::LogDec((int)g_hi_count); SerialLogger::Log(")\r\n"); // (satoru)
+    SerialLogger::Log(" (4 MB chunks: "); SerialLogger::LogDec((int)g_hi_count); SerialLogger::Log(")\r\n");
 
     return true;
 }
 
 void GuestMemoryManager::FreeGuestRAM() {
-    if (low_ram) { GMFree(low_ram, g_gm_low); low_ram = nullptr; } // (satoru)
-    FreeHighChunks(); high_ram = nullptr; // (satoru)
+    if (low_ram) { GMFree(low_ram, g_gm_low); low_ram = nullptr; }
+    FreeHighChunks(high_ram_size); high_ram = nullptr;
     if (vga_buffer) { GMFree(vga_buffer, g_gm_vga); vga_buffer = nullptr; }
     if (rom_area) { GMFree(rom_area, g_gm_rom); rom_area = nullptr; }
     low_ram_size = high_ram_size = total_ram_bytes = 0;
@@ -361,7 +462,7 @@ void GuestMemoryManager::FreeGuestRAM() {
     initialized = false;
 }
 
-//  addphysmap - register a guest physical → host virtual mapping
+// addphysmap: register a guest physical to host virtual mapping
 
 void GuestMemoryManager::AddPhysMap(uint64_t guest, uint8_t* host,
                                      uint32_t size, uint32_t type) {
@@ -377,15 +478,15 @@ void GuestMemoryManager::AddPhysMap(uint64_t guest, uint8_t* host,
 //  guest physical address translation
 
 uint8_t* GuestMemoryManager::GuestPhysToHost(uint64_t guest_phys) {
-    if (guest_phys >= GUEST_HIGH_RAM_START && guest_phys < GUEST_HIGH_RAM_START + high_ram_size) {
-        uint32_t ci = hi_index(guest_phys);
-        uint8_t* c = g_hi_chunk[ci];
-        if (!c && !g_hi_split[ci] && g_hi_lazy) c = AllocHiChunk(ci);       // a device model touched it first (satoru)
-        if (g_hi_split[ci]) {
-            uint64_t o = guest_phys - hi_base(ci);
-            return g_hi_split[ci][o >> 12] + (o & 0xFFF);
+    if (IsRam(guest_phys)) {
+        const uint32_t ci = hi_index(guest_phys);
+        const uint64_t o = guest_phys - hi_base(ci);
+        for (int t = 0; t < 2; t++) {
+            if (uint8_t* c = __atomic_load_n(&g_hi_chunk[ci], __ATOMIC_ACQUIRE)) return c + o;
+            if (IsSplit(ci)) { if (uint8_t* p = g_hi_split[ci][o >> 12]) return p + (o & 0xFFF); }
+            if (!g_hi_lazy || !Back(ci, guest_phys, true)) return nullptr;       // a device model touched it first
         }
-        return c ? c + (guest_phys - hi_base(ci)) : nullptr;
+        return nullptr;
     }
     for (int i = 0; i < phys_map_count; i++) {
         const GuestPhysMap& m = phys_maps[i];
@@ -410,7 +511,7 @@ bool GuestMemoryManager::WriteGuestPhys(uint64_t guest_phys, const void* data,
 
         // find how much contiguous we can write
         uint32_t chunk = size - written;
-        { uint32_t rem = ContigBytes(guest_phys + written); if (chunk > rem) chunk = rem; } // (satoru)
+        { uint32_t rem = ContigBytes(guest_phys + written); if (chunk > rem) chunk = rem; }
 
         memcpy(host, src + written, chunk);
         written += chunk;
@@ -428,7 +529,7 @@ bool GuestMemoryManager::ReadGuestPhys(uint64_t guest_phys, void* buf,
         if (!host) return false;
 
         uint32_t chunk = size - read;
-        { uint32_t rem = ContigBytes(guest_phys + read); if (chunk > rem) chunk = rem; } // (satoru)
+        { uint32_t rem = ContigBytes(guest_phys + read); if (chunk > rem) chunk = rem; }
 
         memcpy(dst + read, host, chunk);
         read += chunk;
@@ -443,7 +544,7 @@ bool GuestMemoryManager::ZeroGuestPhys(uint64_t guest_phys, uint32_t size) {
         if (!host) return false;
 
         uint32_t chunk = size - zeroed;
-        { uint32_t rem = ContigBytes(guest_phys + zeroed); if (chunk > rem) chunk = rem; } // (satoru)
+        { uint32_t rem = ContigBytes(guest_phys + zeroed); if (chunk > rem) chunk = rem; }
 
         memset(host, 0, chunk);
         zeroed += chunk;
@@ -476,6 +577,14 @@ void GuestMemoryManager::BuildE820Table() {
     e820_table[e820_count].type   = E820_TYPE_RAM;
     e820_table[e820_count].acpi_extended = 1;
     e820_count++;
+
+    if (g_above) {                                        // the part from 4 gb up
+        e820_table[e820_count].base   = FOUR_GB;
+        e820_table[e820_count].length = g_above;
+        e820_table[e820_count].type   = E820_TYPE_RAM;
+        e820_table[e820_count].acpi_extended = 1;
+        e820_count++;
+    }
 
     // entry 3: reserved - mmio hole for apic/hpet (0xfec00000 - 0xfef00000)
     e820_table[e820_count].base   = 0xFEC00000ULL;
@@ -580,7 +689,7 @@ void GuestMemoryManager::SetupIVT() {
     // handler at 0x0520: mov ax, [0x0413] ; iret
     low_ram[0x0520] = 0xA1; // mov ax, [addr16]
     low_ram[0x0521] = 0x13; // addr low = 0x13
-    low_ram[0x0522] = 0x04; // addr high = 0x04 → [0x0413]
+    low_ram[0x0522] = 0x04; // addr high = 0x04, stored at [0x0413]
     low_ram[0x0523] = 0xCF; // iret
     ivt[0x12] = 0x00000520;
 
@@ -608,7 +717,7 @@ void GuestMemoryManager::SetupIVT() {
 //  debug
 
 void GuestMemoryManager::DumpMemoryMap() {
-    SerialLogger::Log("=== Guest Memory Map ===\r\n");
+    SerialLogger::Log("Guest Memory Map\r\n");
     for (int i = 0; i < phys_map_count; i++) {
         const GuestPhysMap& m = phys_maps[i];
         SerialLogger::Log("  ");
@@ -628,7 +737,7 @@ void GuestMemoryManager::DumpMemoryMap() {
 }
 
 void GuestMemoryManager::DumpE820() {
-    SerialLogger::Log("=== E820 Memory Map ===\r\n");
+    SerialLogger::Log("E820 Memory Map\r\n");
     for (int i = 0; i < e820_count; i++) {
         const E820Entry& e = e820_table[i];
         SerialLogger::Log("  ");

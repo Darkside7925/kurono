@@ -1,5 +1,7 @@
-// error_screen: see error_screen.h. (satoru)
+// error_screen: see error_screen.h.
 #include "error_screen.h"
+#include "../drivers/intel_flip.h"
+#include "../shell/clistyle.h"
 #include "freeze.h"
 #include "bootcfg.h"
 #include "../kernel/kscreen.h"
@@ -8,6 +10,7 @@
 #include "../drivers/graphics.h"
 #include "../drivers/serial.h"
 #include "../drivers/disklog.h"
+#include "../fs/datafs.h"   // DataFs::SyncAll before a restart.
 #include "../hal/hal.h"
 #include "../proc/scheduler.h"
 #include "../ui/notification.h"
@@ -18,7 +21,7 @@ volatile bool g_kscreen_hold = false;
 namespace ErrorScreen {
 namespace {
 
-// typed chars while the screen is up (keyboard.cpp diverts them here). (satoru)
+// typed chars while the screen is up (keyboard.cpp diverts them here).
 char     g_ring[64];
 volatile uint32_t g_rh = 0, g_rt = 0;
 
@@ -66,7 +69,7 @@ bool notify_tier(const Failure& f) {
         case DC_CAMERA: case DC_USB: case DC_NETWORK:
             return true;
         case DC_DISPLAY: case DC_KEYBOARD:
-            return !f.only_device;   // a second monitor, an extra keyboard (satoru)
+            return !f.only_device;   // a second monitor, an extra keyboard
         default:
             return false;
     }
@@ -85,7 +88,7 @@ void hexn(char* d, int cap, uint32_t v, int digits) {
     sapp(d, cap, t);
 }
 
-// "Wi-Fi" at the start of a sentence, "display" inside one. (satoru)
+// "Wi-Fi" at the start of a sentence, "display" inside one.
 void cap_first(char* d, int cap, const char* s) {
     d[0] = 0;
     sapp(d, cap, s);
@@ -96,7 +99,7 @@ bool get_fb(KScreen::Fb* fb) {
     return KernelPanic::GetFramebuffer(&fb->addr, &fb->pitch, &fb->width, &fb->height, &fb->bpp);
 }
 
-// wait ms while turning the spinner. (satoru)
+// wait ms while turning the spinner.
 void wait_spin(const KScreen::Fb& fb, KScreen::Screen& s, uint32_t ms) {
     for (uint32_t t = 0; t < ms; t += 100) {
         s.progress++;
@@ -106,7 +109,7 @@ void wait_spin(const KScreen::Fb& fb, KScreen::Screen& s, uint32_t ms) {
 }
 
 // the terminal: the kernel shell on a plain console, everything else
-// still paused. "exit" returns to the choices. (satoru)
+// still paused. "exit" returns to the choices.
 const int TL = 120, TW = 132;
 char g_lines[TL][TW];
 const char* g_lp[TL];
@@ -157,6 +160,7 @@ void terminal(const KScreen::Fb& fb, KScreen::Tone tone) {
             if (il) {
                 out[0] = 0;
                 KuronoShell::Execute(in, out, sizeof(out));
+                Cli::Plain(out);   // this console draws text only
                 tty_out(out);
             }
             il = 0; in[0] = 0;
@@ -180,7 +184,7 @@ void resume_desktop() {
 
 bool Active() { return g_active; }
 
-void BeginExclusive() { g_rh = g_rt = 0; g_active = true; g_kscreen_hold = true; }
+void BeginExclusive() { g_rh = g_rt = 0; g_active = true; g_kscreen_hold = true; IntelFlip::YieldScreen(); }
 void EndExclusive() { resume_desktop(); }
 int  PopChar() { return pop_char(); }
 
@@ -196,7 +200,7 @@ Outcome Handle(const Failure& f) {
     char msg[96];
 
     if (notify_tier(f)) {
-        // notify tier: never takes the screen. two quiet retries. (satoru)
+        // notify tier: never takes the screen. two quiet retries.
         msg[0] = 0; sapp(msg, sizeof(msg), name); sapp(msg, sizeof(msg), " stopped working. Kurono is restarting it.");
         NotificationManager::Post(name, msg, NotificationManager::ICON_WARNING, 4000);
         for (int a = 1; a <= 2; a++) {
@@ -219,10 +223,11 @@ Outcome Handle(const Failure& f) {
         return O_NOTIFIED;
     }
 
-    // blue: take the screen and the keyboard, pause everything. (satoru)
+    // blue: take the screen and the keyboard, pause everything.
     g_rh = g_rt = 0;
     g_active = true;
     g_kscreen_hold = true;
+    IntelFlip::YieldScreen();   // the direct flip shows another surface than the one drawn on here
     ProcessFreeze::FreezeAll();
 
     char code[16];
@@ -275,7 +280,7 @@ Outcome Handle(const Failure& f) {
         }
     }
 
-    // both reloads failed: the choices (recovery_PLAN.md 1.4). (satoru)
+    // both reloads failed: the recovery choices.
     head[0] = 0;
     sapp(head, sizeof(head), "Your "); sapp(head, sizeof(head), low); sapp(head, sizeof(head), " driver couldn't be restarted.");
     body[0] = 0;
@@ -301,7 +306,9 @@ Outcome Handle(const Failure& f) {
     KScreen::Draw(fb, s);
     for (;;) {
         bool redraw = false;
-        bool l = Keyboard::IsKeyDown(KEY_LEFT), r = Keyboard::IsKeyDown(KEY_RIGHT);
+        // the choices are a vertical list in text mode: up/down move too.
+        bool l = Keyboard::IsKeyDown(KEY_LEFT) || Keyboard::IsKeyDown(KEY_UP);
+        bool r = Keyboard::IsKeyDown(KEY_RIGHT) || Keyboard::IsKeyDown(KEY_DOWN);
         if (l && !left_was) { s.selected = (s.selected + n - 1) % n; redraw = true; }
         if (r && !right_was) { s.selected = (s.selected + 1) % n; redraw = true; }
         left_was = l; right_was = r;
@@ -341,7 +348,8 @@ Outcome Handle(const Failure& f) {
             SerialLogger::Log(ok ? "[errscreen] recovery requested for the next boot\r\n"
                                  : "[errscreen] KBOOT.CFG missing: hold R at power-on for Recovery\r\n");
         }
-        // restart. the log goes to the KURONO partition first. (satoru)
+        // restart. the log goes to the KURONO partition first.
+        DataFs::SyncAll();
         DiskLog::Flush();
         HAL::Reboot();
         return O_REBOOTING;
@@ -370,7 +378,7 @@ int TestCommand(int argc, const char** argv, char* out, int mx) {
         f.family = "nvme"; f.dev_class = DC_STORAGE; f.kind = K_HANG; f.bdf = (0x01 << 8);
         f.vendor = 0x144d; f.device = 0xa80a; f.detail = "io timeout"; f.basic_label = nullptr;
     } else if (streq(cls, "second")) {
-        f.only_device = false;   // a second monitor: notify tier (satoru)
+        f.only_device = false;   // a second monitor: notify tier
     } else if (streq(cls, "iommu")) {
         f.family = "iwlwifi"; f.dev_class = DC_WIFI; f.kind = K_IOMMU; f.detail = "iommu faults: 40 in 1 s";
         f.only_device = false; f.basic_label = "Use the wired network";
@@ -391,4 +399,4 @@ int TestCommand(int argc, const char** argv, char* out, int mx) {
 
 }  // namespace ErrorScreen
 
-// end (satoru)
+// end of file.

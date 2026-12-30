@@ -48,10 +48,13 @@ namespace LinuxCmds {
     int cmd_date(KuronoShell* sh, int argc, const char** argv, char* out, int mx);
     int cmd_free(KuronoShell* sh, int argc, const char** argv, char* out, int mx);
     int cmd_mount(KuronoShell* sh, int argc, const char** argv, char* out, int mx);
-    // live fat32 volume access (mount fat32 [usb|nvme] / umount / fls / fcat) (satoru)
+    // live fat32 volume access (mount fat32 [usb|nvme] / umount / fls / fcat)
     int cmd_umount(KuronoShell* sh, int argc, const char** argv, char* out, int mx);
     int cmd_fls(KuronoShell* sh, int argc, const char** argv, char* out, int mx);
     int cmd_fcat(KuronoShell* sh, int argc, const char** argv, char* out, int mx);
+    // the ext4 side of mount -t ext4 (the mount text advertises these)
+    int cmd_els(KuronoShell* sh, int argc, const char** argv, char* out, int mx);
+    int cmd_ecat(KuronoShell* sh, int argc, const char** argv, char* out, int mx);
     int cmd_dmesg(KuronoShell* sh, int argc, const char** argv, char* out, int mx);
     int cmd_journal(KuronoShell* sh, int argc, const char** argv, char* out, int mx);
     int cmd_lspci(KuronoShell* sh, int argc, const char** argv, char* out, int mx);
@@ -70,7 +73,6 @@ namespace LinuxCmds {
     int cmd_top(KuronoShell* sh, int argc, const char** argv, char* out, int mx);
     int cmd_ip(KuronoShell* sh, int argc, const char** argv, char* out, int mx);
     int cmd_ss(KuronoShell* sh, int argc, const char** argv, char* out, int mx);
-    int cmd_iotop(KuronoShell* sh, int argc, const char** argv, char* out, int mx);
 
     // network
     int cmd_ifconfig(KuronoShell* sh, int argc, const char** argv, char* out, int mx);
@@ -84,12 +86,10 @@ namespace LinuxCmds {
 
     // hypervisor / vm management
     int cmd_vm(KuronoShell* sh, int argc, const char** argv, char* out, int mx);
-    // kld reload <family> [new elf]: swap a ring-3 driver container, no reboot (satoru)
+    // kld reload <family> [new elf]: swap a ring-3 driver container, no reboot
     int cmd_kld(KuronoShell* sh, int argc, const char** argv, char* out, int mx);
 
     // alpine linux guest vm management
-    int cmd_alpine(KuronoShell* sh, int argc, const char** argv, char* out, int mx);
-    int cmd_apk(KuronoShell* sh, int argc, const char** argv, char* out, int mx);
     int cmd_debian(KuronoShell* sh, int argc, const char** argv, char* out, int mx);
     int cmd_apt(KuronoShell* sh, int argc, const char** argv, char* out, int mx);
 }

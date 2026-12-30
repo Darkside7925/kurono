@@ -1,11 +1,7 @@
-// printk -> Kurono serial, with Linux level mapping.
-//
-// A driver's printk output is the single most valuable diagnostic during
-// bring-up, so this is one of the few things implemented for real in phase 1
-// rather than stubbed. Supports the subset of printf that kernel code actually
-// uses; anything unrecognised is emitted verbatim so nothing is silently lost.
-//
-// end (satoru)
+// printk output goes to the Kurono serial port, with the Linux log levels mapped onto it. A driver's
+// printk output is the most useful diagnostic during bring-up, so this is implemented rather than
+// stubbed. It supports the subset of printf that kernel code actually uses. Anything it does not
+// recognise is printed as written, so nothing is lost silently.
 
 #include "lx_emul.h"
 #include <stdarg.h>
@@ -13,7 +9,7 @@
 #include <unistd.h>
 
 // Linux prefixes a printk format with "\001" + a level digit (KERN_ERR etc).
-// map it to a readable tag so serial logs are scannable. (satoru)
+// map it to a readable tag so serial logs are scannable.
 static const char* level_tag(char d) {
     switch (d) {
         case '0': return "[EMERG] ";
@@ -47,9 +43,21 @@ static void emit_d(long long v) {
     else emit_u((unsigned long long)v, 10, 0);
 }
 
+static void emit_pad(int n, char c) {
+    char b[32];
+    while (n > 0) {
+        int k = n > (int)sizeof(b) ? (int)sizeof(b) : n;
+        for (int i = 0; i < k; i++) b[i] = c;
+        emit(b, (size_t)k);
+        n -= k;
+    }
+}
+
 // the printf subset kernel code uses in practice: %s %d %i %u %x %X %p %lu %ld
-// %llu %lld %zu %c %%. width/precision/flags are parsed and ignored - they only
-// affect cosmetics, never correctness of the message. (satoru)
+// %llu %lld %zu %c %%. flags and widths are parsed and ignored, they are cosmetics.
+// a '*' takes an int from the arguments, and leaving it there made the next %s read a length
+// as a pointer: mt7921 and mt7925 print their firmware's log with "%.*s" and died of it. width,
+// precision and the byte count of %*ph are honoured.
 static int lx_vprintk_body(const char* fmt, va_list ap) {
     if (!fmt) return 0;
     const char* p = fmt;
@@ -62,8 +70,29 @@ static int lx_vprintk_body(const char* fmt, va_list ap) {
         }
         p++;                                   // skip '%'
         if (*p == '%') { emit("%", 1); p++; continue; }
-        // skip flags/width/precision - cosmetic only
-        while (*p && (strchr("-+ #0123456789.*", *p) != 0)) p++;
+        int left = 0, width = 0, prec = -1;
+        while (*p && strchr("-+ #0", *p) != NULL) {
+            if (*p == '-') left = 1;
+            p++;
+        }
+        if (*p == '*') {
+            width = va_arg(ap, int);
+            if (width < 0) { left = 1; width = -width; }
+            p++;
+        } else {
+            while (*p >= '0' && *p <= '9') width = width * 10 + (*p++ - '0');
+        }
+        if (*p == '.') {
+            p++;
+            prec = 0;
+            if (*p == '*') {
+                prec = va_arg(ap, int);
+                if (prec < 0) prec = -1;
+                p++;
+            } else {
+                while (*p >= '0' && *p <= '9') prec = prec * 10 + (*p++ - '0');
+            }
+        }
         // length modifiers
         int lcount = 0, zmod = 0;
         while (*p == 'l') { lcount++; p++; }
@@ -94,7 +123,7 @@ static int lx_vprintk_body(const char* fmt, va_list ap) {
             case 'p': {
                 if (p[1] == 'V') {
                     // %pV: a struct va_format { const char *fmt; va_list *va; }
-                    // iwlwifi wraps every IWL_INFO/IWL_ERR in this. (satoru)
+                    // iwlwifi wraps every IWL_INFO/IWL_ERR in this.
                     struct { const char* fmt; va_list* va; } *vaf = va_arg(ap, void*);
                     if (vaf && vaf->fmt && vaf->va)
                         lx_vprintk_body(vaf->fmt, *vaf->va);
@@ -114,10 +143,23 @@ static int lx_vprintk_body(const char* fmt, va_list ap) {
                     break;
                 }
                 void* v = va_arg(ap, void*);
+                if (p[1] == 'h') {      // bytes in hex: %*ph, %3ph, %*phC/D/N by separator
+                    static const char hexd[] = "0123456789abcdef";
+                    const char *sep = p[2] == 'C' ? ":" : p[2] == 'D' ? "-" : p[2] == 'N' ? "" : " ";
+                    int n = width < 1 ? 1 : width > 64 ? 64 : width;
+                    for (int i = 0; v && i < n; i++) {
+                        unsigned char c = ((const unsigned char*)v)[i];
+                        char b[2] = { hexd[c >> 4], hexd[c & 15] };
+                        if (i && *sep) emit(sep, 1);
+                        emit(b, 2);
+                    }
+                    p += p[2] == 'C' || p[2] == 'D' || p[2] == 'N' ? 2 : 1;
+                    break;
+                }
                 emit("0x", 2);
                 emit_u((unsigned long long)(uintptr_t)v, 16, 0);
                 // %pI4 (ip) etc take a trailing spec char; consume it so it is
-                // not printed as literal text. (satoru)
+                // not printed as literal text.
                 if (p[1] && strchr("I4i6bBhHRrSsFfVaExXdDgGOoNnCcUuTtLl", p[1])) {
                     p++;
                     if (p[1] == '4' || p[1] == '6') p++;
@@ -127,19 +169,24 @@ static int lx_vprintk_body(const char* fmt, va_list ap) {
             case 's': {
                 const char* s = va_arg(ap, const char*);
                 if (!s) s = "(null)";
-                emit(s, strlen(s));
+                size_t len = prec >= 0 ? strnlen(s, (size_t)prec) : strlen(s);
+                if (!left) emit_pad(width - (int)len, ' ');
+                emit(s, len);
+                if (left) emit_pad(width - (int)len, ' ');
                 break;
             }
             case 'c': {
                 char c = (char)va_arg(ap, int);
+                if (!left) emit_pad(width - 1, ' ');
                 emit(&c, 1);
+                if (left) emit_pad(width - 1, ' ');
                 break;
             }
             case 0:
                 return 0;
             default:
                 // unrecognised conversion: show it rather than drop it, so the
-                // gap is visible instead of silently mangling the message. (satoru)
+                // gap is visible instead of silently mangling the message.
                 emit("%", 1);
                 emit(p, 1);
                 break;
@@ -172,7 +219,7 @@ int lx_vprintk(const char* fmt, va_list ap) {
 
 // the symbol the driver actually calls. Linux's printk is a variadic macro in
 // newer kernels but resolves to a real function; providing both names is
-// harmless and covers either expansion. (satoru)
+// harmless and covers either expansion.
 int lx_printk(const char* fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
@@ -189,4 +236,10 @@ int _printk(const char* fmt, ...) {
     return r;
 }
 
-// end (satoru)
+// kernel/printk/printk.c's vprintk is the va_list entry point printk() and
+// imported cores (net/, drivers/) call directly. Same sink as lx_printk.
+int vprintk(const char* fmt, va_list ap) {
+    return lx_vprintk(fmt, ap);
+}
+
+// end of file.

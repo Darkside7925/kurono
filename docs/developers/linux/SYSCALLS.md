@@ -21,11 +21,10 @@ order:
 The legacy `int 0x80` path enters `Dispatch` directly with the i386 number. Both
 paths share the `Dispatch` handler body.
 
-If a number is neither handled directly, nor stub-ok, nor in `kNrMap`, the x64
-path logs `[kls] ENOSYS nr=<n>` (rate-limited) and returns `-38` (`-ENOSYS`). The
-`Dispatch` `default:` arm logs the same way. This is the strace-equivalent audit
-hook: boot a real binary and grep the serial for `ENOSYS` to see exactly which
-numbers it still needs.
+If a number is neither handled directly nor stub-ok, and it is not in `kNrMap`, the x64 path logs
+`[kls] ENOSYS nr=<n>` (rate-limited) and returns `-38` (`-ENOSYS`). The `Dispatch` `default:` arm logs
+the same way. The log works like strace: boot a real binary and grep the serial output for `ENOSYS`
+to see which numbers it still needs.
 
 ## Status legend
 
@@ -66,7 +65,7 @@ mask read-back, and the `ENOSYS` logger firing exactly once per number.
 | 424 | pidfd_send_signal       | real   | resolves the pidfd's pid and posts the signal bit |
 | 438 | pidfd_getfd             | real   | dup of the target fd in this single-table build |
 | 437 | openat2                 | real   | pulls flags+mode out of `struct open_how`, routes to open |
-| 326 | copy_file_range         | real   | answers EINVAL so callers fall back to read/write (`kurono.zcopy=old` restores the copy loop, which advanced both offsets) |
+| 326 | copy_file_range         | real   | bounded read/write copy loop, advances both offsets |
 | 300 | fanotify_init           | stub   | real `LFD_FANOTIFY` fd; no event backend |
 | 301 | fanotify_mark           | stub   | accepted, marks recorded as no-ops |
 | 253 | inotify_init            | real   | routed to inotify_init1(flags=0) |
@@ -80,7 +79,7 @@ mask read-back, and the `ENOSYS` logger firing exactly once per number.
 | 275 | splice                  | stub   | returns 0 (no pipe page-move); callers fall back to read/write |
 | 276 | tee                     | stub   | returns 0 |
 | 278 | vmsplice                | stub   | returns 0 (consumed 0); callers fall back to write |
-| 40  | sendfile                | real   | answers EINVAL so callers fall back to read/write (`kurono.zcopy=old` restores the bounded copy loop with in-offset seek) |
+| 40  | sendfile                | real   | bounded read/write loop with optional in-offset seek |
 | 310 | process_vm_readv        | real   | iovec-to-iovec memcpy (single address space) |
 | 311 | process_vm_writev       | real   | iovec-to-iovec memcpy |
 
@@ -99,8 +98,8 @@ mask read-back, and the `ENOSYS` logger firing exactly once per number.
 | 324 | membarrier        | stub   | no-op success (cooperative + barriers) |
 | 334 | rseq              | stub   | no-op success |
 | 436 | close_range       | real   | closes every open fd in [first,last] |
-| 292 | dup3              | real   | dup2 + the oldfd==newfd → EINVAL rule |
-| 293 | pipe2             | real   | unix-socketpair-backed pipe; a full pipe blocks, a write with no reader raises SIGPIPE (`kurono.pipeblock=0`) |
+| 292 | dup3              | real   | dup2 + the oldfd==newfd -> EINVAL rule |
+| 293 | pipe2             | real   | unix-socketpair-backed pipe |
 | 284 | eventfd           | real   | real `LFD_EVENTFD` with a counter |
 | 290 | eventfd2          | real   | real `LFD_EVENTFD` |
 | 282 | signalfd          | stub   | real fd, never fires (no async signal delivery) |
@@ -129,7 +128,7 @@ mask read-back, and the `ENOSYS` logger firing exactly once per number.
 | 315 | sched_getattr          | real   | fills sched_attr from the task (policy + nice) |
 | 142 | sched_setparam         | stub   | accepted (no realtime priority store) |
 | 143 | sched_getparam         | real   | reports priority 0 |
-| 144 | sched_setscheduler     | real   | maps policy → task sched_class |
+| 144 | sched_setscheduler     | real   | maps policy -> task sched_class |
 | 145 | sched_getscheduler     | real   | reports the task's class |
 | 146 | sched_get_priority_max | real   | 99 for FIFO/RR, 0 otherwise |
 | 147 | sched_get_priority_min | real   | 1 for FIFO/RR, 0 otherwise |
@@ -148,9 +147,9 @@ mask read-back, and the `ENOSYS` logger firing exactly once per number.
 
 | #   | name         | status | notes |
 |-----|--------------|--------|-------|
-| 265 | linkat       | real   | kvfs has no hardlinks → copies source to dest (AT_FDCWD) |
+| 265 | linkat       | real   | kvfs has no hardlinks -> copies source to dest (AT_FDCWD) |
 | 266 | symlinkat    | real   | creates a real kvfs symlink node |
-| 267 | readlinkat   | real   | /proc/self/exe → real exec path (direct case) |
+| 267 | readlinkat   | real   | /proc/self/exe -> real exec path (direct case) |
 | 268 | fchmodat     | real   | resolve + KVFS::Chmod |
 | 269 | faccessat    | real   | routed to the path-based access check |
 | 439 | faccessat2   | real   | as faccessat |
@@ -219,7 +218,7 @@ mask read-back, and the `ENOSYS` logger firing exactly once per number.
 | 129 | rt_sigqueueinfo   | real   | posts the signal bit to the target process |
 | 297 | rt_tgsigqueueinfo | real   | posts the signal bit to the target thread |
 | 131 | sigaltstack       | stub   | accepted (stub-ok) |
-| 62  | kill              | real   | posts the signal bit (pid<=0 → self). A program killed by a signal reports death by that signal (`kurono.exitsig`) |
+| 62  | kill              | real   | posts the signal bit (pid<=0 -> self) |
 | 200 | tkill             | real   | posts the signal bit to the tid |
 | 234 | tgkill            | real   | maps to kill(tid, sig) |
 | 34  | pause             | stub   | yields once, returns `-EINTR` (no async delivery) |
@@ -268,9 +267,9 @@ mask read-back, and the `ENOSYS` logger firing exactly once per number.
 |-----|----------|--------|-------|
 | 63  | uname    | real   | |
 | 99  | sysinfo  | real   | uptime/loads/ram/proc count |
-| 103 | syslog   | stub   | no dmesg ring; SIZE→canned, reads empty |
+| 103 | syslog   | stub   | no dmesg ring; SIZE->canned, reads empty |
 | 163 | acct     | stub   | accepted (accounting off) |
-| 139 | sysfs    | stub   | option 3 (fs-type count) → 1; others accept |
+| 139 | sysfs    | stub   | option 3 (fs-type count) -> 1; others accept |
 | 136 | ustat    | stub   | zeroes the buffer, succeeds |
 | 137 | statfs   | real   | fills struct statfs for the in-RAM kvfs |
 | 138 | fstatfs  | real   | same as statfs |
@@ -291,7 +290,7 @@ mask read-back, and the `ENOSYS` logger firing exactly once per number.
 
 ---
 
-## Hard blockers / honest limits
+## Hard blockers and limits
 
 - **io_uring** is staged: `io_uring_setup` hands back a real fd but the SQ/CQ
   rings are not yet shared-mapped into userspace, so `io_uring_enter` processes
@@ -307,7 +306,7 @@ mask read-back, and the `ENOSYS` logger firing exactly once per number.
   call shape is satisfied with the value a real Linux returns when the feature is
   simply unavailable, which is what well-behaved libc/coreutils tolerate.
 
-## Audit recipe
+## Finding missing syscalls
 
 ```
 # bake the gate into grub.cfg, boot headless, grep the serial:
@@ -317,6 +316,6 @@ qemu-system-x86_64 -cdrom ../build/kurono.iso -m 2G -enable-kvm -cpu host -smp 1
 grep -E '\[klstest\]|ENOSYS' /tmp/s.log
 ```
 
-To audit a real binary's needs, boot it (e.g. `kurono.dyntest`, or
-`KURONO_GUI_RUN=firefox`) and grep the serial for `[kls] ENOSYS nr=`, each
-unimplemented number it hits logs once (rate-limited).
+To find the syscalls a real binary needs, boot it (for example with `kurono.dyntest`, or
+`KURONO_GUI_RUN=firefox`) and grep the serial output for `[kls] ENOSYS nr=`. Each unimplemented
+number the binary hits is logged once, rate-limited.

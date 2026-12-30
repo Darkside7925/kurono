@@ -1,12 +1,12 @@
 // auto-generated raw rgba wallpaper "Mist": original, rendered by tools/wallpapers/gen.py
-// pre-decoded on host to bypass the freestanding image decoder. (satoru)
+// pre-decoded on host to bypass the freestanding image decoder.
 #pragma once
 #include <stdint.h>
 
 extern const unsigned int wallpaper_rgba_w;
 extern const unsigned int wallpaper_rgba_h;
 // one definition for the whole kernel; the headers only declare it, so
-// including this from several files no longer makes a 2 mb copy each. (satoru)
+// including this from several files no longer makes a 2 mb copy each.
 extern const unsigned char wallpaper_rgba_data[];
 #if defined(KURONO_WP_IMPL)
 const unsigned int wallpaper_rgba_w = 960;

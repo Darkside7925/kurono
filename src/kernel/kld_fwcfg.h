@@ -2,7 +2,7 @@
 //
 // The passphrase is never stored in the kernel or a disk image: the rig uses
 // -fw_cfg file=...; this reader copies the blob into a RAM-only KVFS file for
-// the container and logs only the byte count. (satoru)
+// the container and logs only the byte count.
 #ifndef KURONO_KLD_FWCFG_H
 #define KURONO_KLD_FWCFG_H
 

@@ -1,13 +1,13 @@
 #!/bin/sh
-# kloop's build step inside the Alpine guest, pushed in by `vm kloop` (satoru)
+# kloop's build step inside the Alpine guest, pushed in by `vm kloop`
 #   sh kloop_build.sh [clean]
 # the tree lives on the guest disk (/root/kb), so the next kloop only rebuilds
 # what changed. src.tar is unpacked into a staging dir and rsync -c copies only
 # the files whose CONTENT differs; they get a fresh mtime, so make sees them
 # (also a file reverted to an older version, which a plain tar x would hide).
 # the Makefile writes no header dependency files, so a changed header,
-# Makefile, linker script or asm include means a clean build. (satoru)
-R=${KLOOP_ROOT:-/root}   # (a host-side test points this elsewhere) (satoru)
+# Makefile, linker script or asm include means a clean build.
+R=${KLOOP_ROOT:-/root}   # (a host-side test points this elsewhere)
 T=$R/kb
 S=$R/kstage
 mkdir -p $T

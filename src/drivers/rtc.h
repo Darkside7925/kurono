@@ -9,6 +9,7 @@ public:
     static Date ReadDate();
     static bool BatteryOk();
     static bool ReadDateTime(Date& d, Time& t);
+    static Time DecodeTime(uint8_t sec, uint8_t min, uint8_t hour, uint8_t b);   // testable decode
 private:
     static uint8_t Bcd(uint8_t v);
     static void Out(uint16_t p, uint8_t v);

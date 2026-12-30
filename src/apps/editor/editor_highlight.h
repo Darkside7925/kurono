@@ -1,6 +1,6 @@
 // editor_highlight.h: a small per line syntax highlighter for the languages the editor knows.
 // the multi line state (block comments, triple strings, markdown fences) is cached per line start
-// and recomputed lazily from the first edited line, so only visible lines are tokenized per frame. (satoru)
+// and recomputed lazily from the first edited line, so only visible lines are tokenized per frame.
 #pragma once
 
 #include "editor_text.h"
@@ -593,4 +593,4 @@ static inline const char* lang_name(int l) {
 
 }  // namespace ed
 
-// end (satoru)
+// end of file.

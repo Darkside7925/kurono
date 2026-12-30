@@ -1,8 +1,6 @@
-// i915 register model data (d4.1): values the model device presents before
-// the driver writes a register. every entry names its source line in
-// scratch/kld/gfx/survey_regs.md; values marked "model" are chosen so probe
-// proceeds where the real cold value is unknown (the d4.4 read-only run
-// records the real ones). (satoru)
+// i915 register model data: values the model device presents before the driver writes a
+// register. every entry names its source line, and values marked "model" are chosen so
+// probe proceeds where the cold value is unknown.
 
 #include <linux/types.h>
 #include "drm/i915_model_tables.h"
@@ -22,6 +20,10 @@ const struct i915m_init i915m_init_table[] = {
     { 0x009144, 0x0000ffff },   /* COMPUTE_DSS_ENABLE */
     { 0x009114, 0x00000070 },   /* XEHP_FUSE4 */
     { 0x138010, 0x00000038 },   /* MTL_GT_ACTIVITY_FACTOR */
+    { 0x00c050, 0x000e0001 },   /* GUC_WOPCM_SIZE locked, 896 KiB (model) */
+    { 0x00c340, 0x00100001 },   /* DMA_GUC_WOPCM_OFFSET valid, base 1 MiB (model) */
+    { 0x38c050, 0x000e0001 },   /* media GUC_WOPCM_SIZE locked (model) */
+    { 0x38c340, 0x00100001 },   /* media DMA_GUC_WOPCM_OFFSET valid (model) */
     { 0x389140, 0x00010005 },   /* media VEBOX_VDBOX enable: vcs0 vcs2 vecs0 */
     { 0x00911c, 0x0f000000 },   /* HSW_PAVP_FUSE1 sfc enable */
     { 0x120010, 0x00000000 },   /* HSW_EDRAM_CAP none */
@@ -49,4 +51,4 @@ const struct i915m_init i915m_init_table[] = {
 const unsigned int i915m_init_count =
     sizeof(i915m_init_table) / sizeof(i915m_init_table[0]);
 
-// end (satoru)
+// end of file.

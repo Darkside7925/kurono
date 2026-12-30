@@ -1,4 +1,3 @@
-; ═══════════════════════════════════════════════════════════════════════════
 ;  Kurono OS - Cooperative Context Switch (x86_64)
 ;
 ;  void scheduler_switch_to(uint64_t* prev_saved_rsp,
@@ -17,7 +16,6 @@
 ;  primed by Scheduler::SeedKernelStack() such that this `ret`
 ;  pops the entry function's address, switching cleanly to that
 ;  function with a freshly cli/sti'd rflags.
-; ═══════════════════════════════════════════════════════════════════════════
 
 [BITS 64]
 section .text
@@ -59,14 +57,14 @@ scheduler_switch_to:
     ; tightest it can be without a hardware watchpoint. Nothing below 1MB is
     ; kernel text (that range is real-mode/BIOS), so this cannot false-positive.
     ; Falls through to `ret` on the overwhelmingly common good path: one cmp and
-    ; a not-taken branch per switch. (satoru)
+    ; a not-taken branch per switch.
     cmp  qword [rsp], 0x100000
     jb   .ret_corrupt
     ret
 .ret_corrupt:
     ; hand the forensics to C while the evidence is still live. rdi = the bad
     ; value we were about to jump to, rsi = the stack slot it came from. does
-    ; not return. (satoru)
+    ; not return.
     mov  rdi, [rsp]
     mov  rsi, rsp
     extern kp_ret_corrupt_report
@@ -76,13 +74,11 @@ scheduler_switch_to:
     hlt
     jmp  .hang
 
-; ═══════════════════════════════════════════════════════════════════════════
 ;  void scheduler_jump_to(uint64_t saved_rsp);
 ;
 ;  One-way jump used to enter the very first scheduled process from the
 ;  kernel boot stack.  Identical to scheduler_switch_to with rdi = NULL,
 ;  but kept as a separate symbol for clarity at the call site.
-; ═══════════════════════════════════════════════════════════════════════════
 global scheduler_jump_to
 scheduler_jump_to:
     mov  rsp, rdi
@@ -95,7 +91,6 @@ scheduler_jump_to:
     popfq
     ret
 
-; ═══════════════════════════════════════════════════════════════════════════
 ;  void ap_enter_user_frame(InterruptFrame* f)   - never returns
 ;
 ;  smp thread dispatch: an application processor resumes a claimed user
@@ -104,19 +99,22 @@ scheduler_jump_to:
 ;  vector+error, iretq into ring-3. the caller (LoadUserFrame) has already
 ;  set cr3, tss.rsp0/gs:8, fs base and the fpu state. cli first so no irq
 ;  lands between the stack pivot and the iretq; the frame's rflags carries
-;  IF=1 so interrupts resume with the thread. (satoru)
-; ═══════════════════════════════════════════════════════════════════════════
+;  IF=1 so interrupts resume with the thread.
 global ap_enter_user_frame
 ap_enter_user_frame:
-    ; [ubchk] exit trace, hal.cpp (satoru)
+    ; [ubchk] exit trace, hal.cpp
     extern ub_trace_isr_exit
     mov  rbx, rdi
     and  rsp, ~0xF
     call ub_trace_isr_exit
-    mov  rdi, rbx
+    ; the thread's fpu_state into the registers as the last c step (eager
+    ; scheme, proc/scheduler.cpp). rbx survives the call.
     cli
-    mov  rsp, rdi        ; rsp -> InterruptFrame (cr2 first) (satoru)
-    add  rsp, 8          ; skip cr2 (satoru)
+    extern sched_user_fx_exit
+    call sched_user_fx_exit
+    mov  rdi, rbx
+    mov  rsp, rdi        ; rsp -> InterruptFrame (cr2 first)
+    add  rsp, 8          ; skip cr2
     pop  r15
     pop  r14
     pop  r13
@@ -132,6 +130,6 @@ ap_enter_user_frame:
     pop  rcx
     pop  rbx
     pop  rax
-    add  rsp, 16         ; skip vector + error code (satoru)
+    add  rsp, 16         ; skip vector + error code
     iretq
-; end (satoru)
+; end

@@ -14,9 +14,8 @@ Flags are plain tokens. `kurono.foo=1` turns something on, `kurono.foo=0` turns 
 | flag | default | what it does |
 | --- | --- | --- |
 | `kurono.autologin=1` | off (on in the EFI loader line) | skip the login screen |
-| `kurono.sched=2` | on | full-SMP scheduler: user tasks run on all online CPUs. This is the default now. |
-| `kurono.sched=1` (or `=0`) | off | the old scheduler: kernel processes and program leaders on cpu 0, threads pinned |
-| `kurono.maxcpus=N` | no cap | cap on online CPUs. Under `kurono.sched=1` EFI boots cap at 8 |
+| `kurono.sched=2` | off | full-SMP scheduler: user tasks run on all online CPUs. Needed for Firefox to feel right on many cores |
+| `kurono.maxcpus=N` | 8 on EFI boots | cap on online CPUs |
 | `kurono.r3apps=a,b,c` | none | run those kui apps as separate ring-3 programs. Names: `calculator`, `texteditor`, `files`, `taskmgr`, `mediaplayer`, `denji` (video player), `terminal`, `settings`. `1` or `all` means every app. The value is cut at 47 characters |
 | `kurono.uiscale=NNN` | 100 | UI scale in percent, 100 to 300 |
 | `kurono.hz=N` | panel rate | fixed compositor refresh cap, 60 to 360 |
@@ -31,29 +30,10 @@ Apps not listed run as the in-kernel version of the same source.
 | flag | default | what it does |
 | --- | --- | --- |
 | `kurono.memcap=N` | no cap | limit the memory the physical allocator manages, in GB. `kurono.memcap=16` is the old 16 GB cap |
-| `kurono.heapdirect=0` | on | kernel heap allocations of 256 KB and up come from page frames. `0` keeps them in the heap regions, the old way |
-| `kurono.heapreserve=0` | on | background heap growth off |
 | `kurono.diskguard=0` | guard on for EFI boots | turn off the bare-metal disk guard. With the guard on, every disk is read-only except the GPT partition named `KURONO`. Leave it on |
-| `kurono.kmemx=0` | n/a | kill switch for KMemX (the memory compressor). It is in the kernel but does not actually compress pages yet |
-
-## Linux layer
-
-These are the everyday fixes from the part 3 soaks. Each one has a `=0` (or `=old`) switch
-that brings back the behaviour before the fix. Use them only to A/B a bug.
-
-| flag | default | what it does |
-| --- | --- | --- |
-| `kurono.zcopy=old` | new behaviour | `sendfile` and `copy_file_range` answer EINVAL, so `cat` and `cp` fall back to read/write. `old` brings back the in-kernel copy loops, which made `cat` print nothing |
-| `kurono.pipeblock=0` | on | a blocking write into a full pipe waits like Linux, and a write with no reader raises SIGPIPE. `0` returns EAGAIN and no signal |
-| `kurono.symlinks=old` | new behaviour | the old symlink resolution |
-| `kurono.getdents=nodots` | dots listed | leave out the `.` and `..` entries in directory listings |
-| `kurono.sigchld=0` | on | SIGCHLD is not sent to the parent when a child exits |
-| `kurono.sigsusyield=0` | on | `rt_sigsuspend` does not park the task. The old bsp in-place wait |
-| `kurono.exitsig=0` | on | `exit` ignores a pending fatal signal. On (the default) a program killed by a signal reports death by that signal. `0` brings back the bug where `kill` of a sleeping program reported exit 0 |
-| `kurono.futexsig=0` | on | a caught signal does not end a `FUTEX_WAIT`. This turns the Claude Code freeze back on |
-| `kurono.pidmono=0` | on | pids are the table slot plus 100 again, so a new process can get the pid of one just reaped |
-| `kurono.pgrpzombie=0` | on | an exited child leaves its process group at once. This brings back "can't set tty process group" in pipelines |
-| `kurono.vfcopyfix=0` | on | the old vfork stack copy-back, which read past the end of each source page |
+| `kurono.kmemx=1` | off | turns on KMemX (the memory compressor); the Settings switch does the same. Off because it can lose a program's writes in two ways nobody has closed |
+| `kurono.udf=1` | closed | opens the user driver syscall (KUDF), which nobody uses |
+| `kurono.vm.oldcalls=1` | off | the old host calls of a guest for screen, sound, wi-fi name, keyboard and network |
 
 ## Graphics (GPU acceleration is experimental)
 
@@ -69,68 +49,61 @@ the test loader built by `make gpu-efi`, which uses:
 | `kurono.igpu.zerocopy=1` | zero-copy present. Needs `igpu.accel` and `wpdamage`. Renders into a RAM buffer and flushes damage |
 | `kurono.wpdamage=1` | wallpaper is only redrawn where damaged, instead of every frame |
 | `kurono.multimon=0` | disable the multi-monitor path, single framebuffer only |
-| `kurono.igpu.legacytc=1` | keep a type-C port that is wired in legacy mode connected, for an external monitor on that port. Off by default |
 | `kurono.vgsync=1` | go back to the blocking virtio-gpu present (the async one is default) |
 | `kurono.bootanim=0` / `kurono.splash=slow` | old logo and bar instead of the boot animation |
 
 At runtime there's a `gpuaccel` shell command to enable, disable, query and self-test the
 Intel acceleration module.
 
+## Battery, screen off and sleep
+
+More in `laptop-power.md`.
+
+| flag | default | what it does |
+| --- | --- | --- |
+| `kurono.battery=0` | on | do not read the battery, charger and lid |
+| `kurono.hw.battery=0\|1` | Settings > Devices | the start guard's switch for the same reader |
+| `kurono.idleoff=0` | on | the screen never turns off by itself this boot |
+| `kurono.sleep=idle` | off | Sleep also pauses every program until the wake |
+| `kurono.sleep=s3` | off | Sleep to ram and back (laptop-power.md). Tried in QEMU only |
+| `kurono.s3.wake=N` | none | the clock wakes the machine N seconds after it fell asleep |
+| `kurono.powertest=STEPS` | none | drives lid, power button, idle, lock and battery from a script |
+
 ## Security
 
 | flag | default | what it does |
 | --- | --- | --- |
-| `kurono.wp=1` | off | sets CR0.WP on every CPU, so a kernel copy-out breaks copy-on-write instead of writing the parent's pages. Off keeps whatever WP bit each CPU booted with. Off by default |
 | `kurono.ken.enforce=0` | enforcement ON | turn the admin gate off (debugging only) |
 | `kurono.ksa.prompt[=cred\|nocred]` | off | show the KSA approval prompt demo at boot, with or without a password field |
 | `kurono.ksa.test` | off | KSA self-test |
 | `kurono.kentest=1` | off | run the ken deny-case test program |
 
-The KSA on/off switch is not a boot flag. It is a setting in Settings, see `security/KSA.md`.
+### The hypervisor (src/hyper/DESIGN.md)
+
+Off by default, tried in QEMU only. Needs Intel VT-x.
+
+| Flag | Effect |
+| --- | --- |
+| `kurono.hyper=1` | a small program slides under Kurono: seals its code, catches panics, crashes and hangs, starts Kurono again without a reboot, and owns VT-d |
+| `kurono.hyper.seal=0` | without the seals on code, constants and the interrupt table |
+| `kurono.hyper.dma=0` | leaves VT-d to Kurono, so devices are not kept out |
+| `kurono.hyper.hang=4` | tests: 4 seconds of silence count as a hang instead of 20 |
+| `kurono.hypertest=1` | tries what must not work and prints `[hypertest] PASS n/n`, then the cost of single operations (also without `kurono.hyper=1`, to compare) |
+
+Linux guests (`vm start`) and the warm switch do not work together with it and say so.
 
 ## Firefox / Linux layer
 
 | flag | default | what it does |
 | --- | --- | --- |
 | `kurono.fftrace=1` | off | turn the Firefox debug probes back on (very chatty) |
-| `kurono.pincpu=0` | on under `sched=1`, off under `sched=2` | don't hard-pin threads to a CPU. Only matters with `kurono.sched=1`. Debugging only |
+| `kurono.pincpu=0` | pinning on | don't hard-pin threads to a CPU. Debugging only, it is slower and less stable |
 | `kurono.apthreads=0` | on for EFI | turn off running user threads on the secondary CPUs |
 | `kurono.ffjit=1\|2` | off | Firefox JIT experiment |
+| `kurono.faultscreen=0` / `=bend` / `=door` / `=shelter` / `=pool` | the designed screen after a panic, a freeze or starts that failed again and again (on the start after it, and first thing in Recovery). `=0`: the old notice and Recovery pages. a name: this place instead of a random one. pictures: `FBEND.PIC` ... in the KURONO root, from `tools/faultscreen`; without them a plain screen with the same words |
+| `kurono.faultscreen.show=1` | show it on this start without a fault (to look at it) |
 | `kurono.gui.run="..."` | none | launch a GUI app at startup, e.g. `firefox+https://...` |
 | `kurono.cli.run="..."` | none | run a shell command at startup |
-
-## Virtual machines
-
-| flag | default | what it does |
-| --- | --- | --- |
-| `kurono.vm.smp=N` | dynamic | vCPUs for the Alpine guest, 1 to 8. Without it, a machine with 12 or more CPUs runs up to 4 vCPUs in parallel, one host thread each |
-| `kurono.vm.par=1` | on for 12+ CPUs | parallel vCPUs, one kernel thread per vCPU on its own host CPU |
-| `kurono.vm.fixed=1` | off | the old mode: eager guest RAM and one vCPU |
-| `kurono.vm.pt=BB:DD.F[,BB:DD.F]` | none | reserve PCI devices at boot for a Kurono guest. VT-d is required. GPUs, storage controllers, bridges and NVIDIA devices are refused |
-| `kurono.vmram=N` | 1024 | default guest RAM in MB. Settings shows it as a boot option until the next restart |
-| `kurono.vmdisk=N` | 16 | virtual guest disk size in GB, 0 to 64. `0` is just the image |
-| `kurono.kld.sup=1` | off | the KLD supervisor. Restarts a driver container that crashes or hangs, and makes `kld reload <family>` work |
-| `kurono.kld.sup.hang=SECS` | 30 | seconds a KLD container may go quiet before the supervisor restarts it. 5 to 3600 |
-
-Guest RAM is backed on first touch and returned with free page reporting, and the disks
-grow on demand, so these defaults do not need flags.
-
-## Audio
-
-| flag | default | what it does |
-| --- | --- | --- |
-| `kurono.audiosplit=1` | off | run the audio pacing loop in its own kernel process (`audiopace`). Off keeps the single old process |
-
-## Debug probes
-
-These write to serial. Leave them off unless you are chasing the bug they name.
-
-| flag | default | what it does |
-| --- | --- | --- |
-| `kurono.lktrace=1` | off | log advisory locks and `-shm` maps on the opencode and sqlite paths |
-| `kurono.ubtrace=1` | off | check that a thread resumes with the rsp and callee-saved registers it left with, and log a mismatch |
-| `kurono.envwatch=1` | off | watch writes to the Linux environment page. Used to find the corruptor that broke Firefox's environment |
-| `kurono.pflooptest=1` | off | `[pfloop]` self-test for the demand-zero fault loop |
 
 ## Self-tests and test hooks
 

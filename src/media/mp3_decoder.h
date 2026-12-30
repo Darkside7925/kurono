@@ -160,7 +160,7 @@ private:
     // imdct + overlap-add
     static void IMDCT(int gr, int ch, float* xr, float* output);
 
-    // polyphase synthesis filterbank: 576 frequency samples → 576 pcm samples
+    // polyphase synthesis filterbank: 576 frequency samples in, 576 pcm samples out.
     static void SynthesisFilter(int ch, float* samples, int16_t* pcm_out, int stride);
 
     // windowing

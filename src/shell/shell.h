@@ -32,7 +32,8 @@ struct ShellVar {
 // forward
 class KuronoShell;
 
-// command handler: takes (shell*, argc, argv, output_buf, max_output) → bytes written
+// command handler. It takes (shell*, argc, argv, output_buf, max_output) and returns the number
+// of bytes written.
 typedef int (*ShellCmdHandler)(KuronoShell* sh, int argc, const char** argv,
                                 char* output, int max_output);
 
@@ -54,10 +55,14 @@ public:
     static void Init();
     static void ProcessLine(const char* line, char* output, int max_output);
     static int Execute(const char* cmdline, char* output, int max_output);
+    // a command's exit status for callers that report one (/dev/kshell -> kcmd's
+    // exit code). a handler sets it; Take returns it and clears it to 0.
+    static void SetExitStatus(int st);
+    static int TakeExitStatus();
     static void PumpUI();
     // modal variant: runs the same pump while a ksa prompt owns the screen,
     // routing input to the prompt and drawing it over the desktop. used by the
-    // bsp syscall waiter, which cannot run the gui kernel process. (satoru)
+    // bsp syscall waiter, which cannot run the gui kernel process.
     static void PumpModalUI();
 
     // Incremental output (GUI responsiveness): sinks copy bytes from handlers into the terminal.
@@ -74,14 +79,13 @@ public:
     // sched=2 concurrent terminals: each terminal worker kernel proc gets its own
     // cancel flag and incremental-output latch, so ctrl+c in one window and one
     // window's streamed output never touch another window's command. the calls
-    // above act on the calling worker's context once it registered. (satoru)
+    // above act on the calling worker's context once it registered.
     static void RegisterWorkerContext();
     static void RequestCommandCancelFor(void* worker_kproc);
 
-    // firefox jit tier from the boot cmdline (kurono.ffjit=N): 0 = interpreter
-    // only (default, the historical safe mode), 1 = blinterp, 2 = +baseline+
-    // native_regexp. the launch code appends matching lockPref overrides to
-    // firefox.cfg (a later lockPref wins). (satoru)
+    // firefox jit tier from the boot cmdline (kurono.ffjit=N): 0 is interpreter only, 1
+    // blinterp, 2 adds baseline and native_regexp; the launch code appends matching
+    // lockPref overrides to firefox.cfg, where a later lockPref wins.
     static void SetFirefoxJit(int level);
     static int  GetFirefoxJit();
 
@@ -141,6 +145,10 @@ public:
 
     // piping: "cmd1 | cmd2"
     static int ExecutePiped(const char* cmdline, char* output, int max_output);
+    // the piped text for the running command, nullptr when nothing is piped in
+    static const char* PipeInput(int* len);
+    // the running command's output goes into a pipe, not to a terminal
+    static bool PipedOutput();
     // cross-env: "linux:ls | windows:findstr"
     static int ExecuteCrossEnv(const char* cmdline, char* output, int max_output);
 
@@ -162,7 +170,7 @@ public:
     static int history_index;
 
 private:
-    static int ParseArgs(const char* line, const char** argv, int max_args);
+    static int ParseArgs(const char* line, const char** argv, int max_args, char (&arg_buf)[SHELL_MAX_CMD]);
     static void RegisterBuiltins();
 };
 
@@ -205,3 +213,5 @@ namespace ShellBuiltins {
 
 // alias for subsystem module compatibility
 using Shell = KuronoShell;
+
+namespace ShellBuiltins { void FfProfileTestStart(const char* spec); }   // kurono.ffproftest boot self-test

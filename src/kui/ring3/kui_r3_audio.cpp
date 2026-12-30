@@ -1,7 +1,7 @@
-// kui_r3_audio.cpp: kui::Audio for ring 3, a small pulseaudio native-protocol client (satoru)
+// kui_r3_audio.cpp: kui::Audio for ring 3, a small pulseaudio native-protocol client
 // talks to the in-kernel pulse compatible server (drivers/pulse_server.cpp) over the unix socket
 // at /system/run/user/1000/pulse/native. interleaved s16, paced from the sink's own queue depth,
-// CORK for pause, DELETE on close and GET_PLAYBACK_LATENCY for Queued. (satoru)
+// CORK for pause, DELETE on close and GET_PLAYBACK_LATENCY for Queued.
 #include "../kui.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -21,7 +21,7 @@ namespace {
 const char* kSockPath = "/system/run/user/1000/pulse/native";
 constexpr uint32_t PA_VERSION = 12;
 
-// pa command codes (the upstream numbering the kernel server speaks) (satoru)
+// pa command codes (the upstream numbering the kernel server speaks)
 enum {
     CMD_ERROR   = 0,
     CMD_REPLY   = 2,
@@ -34,7 +34,7 @@ enum {
     CMD_REQUEST = 61,
 };
 
-// pa tagstruct tags (satoru)
+// pa tagstruct tags
 constexpr uint8_t T_STRING = 't';
 constexpr uint8_t T_STRING_NULL = 'N';
 constexpr uint8_t T_U32 = 'L';
@@ -50,7 +50,12 @@ constexpr uint8_t T_CVOL = 'v';
 
 constexpr uint8_t PA_SAMPLE_S16LE = 3;
 const int MAX_STREAMS = 8;
-const size_t RING_BYTES = 262144;   // ~2.7 s of 48 khz stereo s16 (satoru)
+const size_t RING_BYTES = 262144;   // ~2.7 s of 48 khz stereo s16
+// what service() keeps in the server. the server has to be told the same number: it takes a
+// stream that asked for less than 150 ms for a call and cuts out what is queued above that
+// ([pulsetrim]), which made every video jump 365 ms ahead every two seconds.
+constexpr uint32_t KEEP_MS = 450;
+constexpr uint32_t PREBUF_MS = 63;  // start early all the same: a short sound never fills KEEP_MS
 
 struct Stream {
     bool     used;
@@ -60,11 +65,11 @@ struct Stream {
     int      frame_bytes;
     uint8_t* ring;
     size_t   cap;
-    size_t   wr;              // bytes queued by the app (satoru)
-    size_t   rd;              // bytes already sent to the server (satoru)
-    int      tlength;         // bytes the server wants kept queued (satoru)
-    uint32_t q_ms;            // when the sink queue was last measured (satoru)
-    uint64_t server_queued;   // source frames the sink has buffered (satoru)
+    size_t   wr;              // bytes queued by the app
+    size_t   rd;              // bytes already sent to the server
+    int      tlength;         // bytes the server wants kept queued
+    uint32_t q_ms;            // when the sink queue was last measured
+    uint64_t server_queued;   // source frames the sink has buffered
     bool     paused;
     int      vol;
 };
@@ -73,12 +78,13 @@ Stream g_st[MAX_STREAMS];
 int    g_fd = -1;
 bool   g_dead = false;
 uint32_t g_next_tag = 1;
+char   g_app[32] = "Kui App";   // SET_CLIENT_NAME: app group for the mixer rows (mixer)
 uint8_t g_rx[65536];
 int     g_rx_len = 0;
 uint8_t g_tx[2048];
 uint8_t g_data[16384];
 
-// synchronous reply capture for one command tag (satoru)
+// synchronous reply capture for one command tag
 uint32_t g_wait_tag = 0;
 bool     g_wait_done = false;
 uint32_t g_wait_cmd = 0;
@@ -146,7 +152,7 @@ bool send_cmd(uint32_t cmd, uint32_t tag, const uint8_t* args, int alen) {
     int plen = 10 + alen;
     if (20 + plen > (int)sizeof(g_tx)) return false;
     wr32(g_tx + 0, (uint32_t)plen);
-    wr32(g_tx + 4, 0xFFFFFFFFu);   // command channel (satoru)
+    wr32(g_tx + 4, 0xFFFFFFFFu);   // command channel
     wr32(g_tx + 8, 0);
     wr32(g_tx + 12, 0);
     wr32(g_tx + 16, 0);
@@ -171,7 +177,7 @@ void service(Stream& s);
 
 // [kuiaudio]: how long this app's own thread sits blocked on the kernel's pulse server. the
 // latency poll below is a synchronous request/reply in the app's render loop, so a slow audio
-// process shows up as late video frames. one line every 10 s while a stream plays. (satoru)
+// process shows up as late video frames. one line every 10 s while a stream plays.
 struct WaitStat { uint64_t t0_us, n, total_us, max_us, timeouts, over5ms; };
 WaitStat g_ws = {};
 inline uint64_t mono_us() {
@@ -197,7 +203,7 @@ void waitstat_note(uint64_t t0, bool ok) {
 }
 
 void handle_command(uint32_t cmd, uint32_t tag, const uint8_t* a, int n) {
-    if (cmd == CMD_REQUEST) return;   // we pace from the sink queue, not the server's requests (satoru)
+    if (cmd == CMD_REQUEST) return;   // we pace from the sink queue, not the server's requests
     if (g_wait_tag && tag == g_wait_tag) {
         g_wait_cmd = cmd;
         int copy = n;
@@ -288,7 +294,7 @@ bool connect_server() {
     if (!send_cmd(CMD_AUTH, tag, arg, n) || !wait_reply(tag, 1000)) goto fail;
 
     tag = g_next_tag++;
-    n = put_string(arg, "kurono-kui");
+    n = put_string(arg, g_app[0] ? g_app : "Kui App");
     if (!send_cmd(CMD_SETNAME, tag, arg, n) || !wait_reply(tag, 1000)) goto fail;
     return true;
 
@@ -318,7 +324,7 @@ void poll_latency(Stream& s) {
     if (got) {
         // the reply's write and read indices are this stream's own client bytes; the
         // sink usec also counts the backend's always-full silence ring, which is not
-        // ours and never drains, so pace from wr - rd instead. (satoru)
+        // ours and never drains, so pace from wr - rd instead.
         if (g_wait_len >= 55 && g_wait_buf[37] == T_S64 && g_wait_buf[46] == T_S64) {
             uint64_t wr = rd64(g_wait_buf + 38);
             uint64_t rd = rd64(g_wait_buf + 47);
@@ -331,17 +337,22 @@ void poll_latency(Stream& s) {
 void service(Stream& s) {
     if (!s.used || g_fd < 0 || g_dead || s.paused) return;
     // keep about tlength bytes in the mixer ring. this does not depend on the server's
-    // pacing pass, which only runs in the audio process. (satoru)
+    // pacing pass, which only runs in the audio process.
     poll_latency(s);
     uint64_t queued_bytes = s.server_queued * (uint64_t)s.frame_bytes;
+    // the server's target length is tiny, about 85 ms, but the app only refills once per
+    // loop pass, and a big video frame takes much longer. keep about 0.45 s in the server
+    // instead so the stream does not run dry.
     uint64_t target = (uint64_t)(s.tlength > 4096 ? s.tlength : 4096);
+    uint64_t deep = (uint64_t)s.rate * (uint64_t)s.frame_bytes * KEEP_MS / 1000u;
+    if (target < deep) target = deep;
     if (queued_bytes >= target) return;
     uint64_t budget = target - queued_bytes;
     while (budget >= (uint64_t)s.frame_bytes && s.wr > s.rd) {
         size_t avail = s.wr - s.rd;
         size_t nb = avail;
         if (nb > budget) nb = (size_t)budget;
-        if (nb > 8192) nb = 8192;   // the server's receive parser drops packets larger than 8 kb (satoru)
+        if (nb > 8192) nb = 8192;   // the server's receive parser drops packets larger than 8 kb
         if (nb > sizeof(g_data)) nb = sizeof(g_data);
         nb -= nb % (size_t)s.frame_bytes;
         if (nb == 0) break;
@@ -395,12 +406,13 @@ int Open(int rate, int channels) {
     int n = 0;
     n += put_sample_spec(a + n, PA_SAMPLE_S16LE, (uint8_t)channels, (uint32_t)rate);
     n += put_chmap(a + n, (uint8_t)channels);
-    n += put_u32(a + n, 0xFFFFFFFFu);   // sink index: default (satoru)
+    n += put_u32(a + n, 0xFFFFFFFFu);   // sink index: default
     n += put_str_null(a + n);           // sink name
     n += put_u32(a + n, 0xFFFFFFFFu);   // maxlength
     n += put_bool(a + n, false);        // corked
-    n += put_u32(a + n, 0xFFFFFFFFu);   // tlength
-    n += put_u32(a + n, 0xFFFFFFFFu);   // prebuf
+    const uint32_t fb = (uint32_t)s.frame_bytes;
+    n += put_u32(a + n, (uint32_t)rate * KEEP_MS / 1000u * fb);     // tlength
+    n += put_u32(a + n, (uint32_t)rate * PREBUF_MS / 1000u * fb);   // prebuf
     n += put_u32(a + n, 0xFFFFFFFFu);   // minreq
     n += put_u32(a + n, 0xFFFFFFFFu);   // syncid
     n += put_cvolume(a + n, (uint8_t)channels);
@@ -422,6 +434,15 @@ int Open(int rate, int channels) {
         return -1;
     }
     return slot + 1;
+}
+
+int OpenNamed(const char* app, int rate, int channels) {
+    if (app && app[0]) {
+        int i = 0;
+        while (i < (int)sizeof(g_app) - 1 && app[i]) { g_app[i] = app[i]; i++; }
+        g_app[i] = '\0';
+    }
+    return Open(rate, channels);
 }
 
 int Write(int id, const int16_t* frames, int nframes) {
@@ -507,4 +528,4 @@ const char* BackendName() {
 }  // namespace Audio
 }  // namespace kui
 
-// end (satoru)
+// end of file.

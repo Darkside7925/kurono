@@ -1,0 +1,13 @@
+# hwsim family: the unmodified cfg80211 + mac80211 + mac80211_hwsim stack on a
+# SIMULATED radio (drivers/net/wireless/virtual/mac80211_hwsim.c). QEMU has no
+# wifi card, so this is the one wifi driver that runs end to end in a container:
+# it needs no PCI, no DMA, no MMIO.
+name hwsim
+# hwsim is a PLATFORM driver, not a pci_driver: it registers soft wiphys with
+# mac80211. one synthetic id is listed only for the auto-start proof: the kernel
+# injects that card with kurono.kld.auto=hwsim, so the normal auto matcher picks
+# this family. no real device has the id.
+usb_driver 1
+pci_ids 0x1a2b:0x0001
+needs_msix_table_page 0
+# end

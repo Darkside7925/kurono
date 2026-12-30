@@ -1,10 +1,10 @@
-//  kurono os - task manager (professional redesign)
+// kurono os - task manager
 #include "task_manager.h"
-#include "../kui/kui.h"           // the toolkit: one source for the kernel and the ring 3 build (satoru)
+#include "../kui/kui.h"           // the toolkit: one source for the kernel and the ring 3 build
 
 // the kernel build reads the scheduler, the page-table accounting, kurono.taskmem and the window
 // manager directly, exactly as before. the ring 3 build compiles the same file and reads /proc and
-// uses kill(2) instead, see the two host sections below. (satoru)
+// uses kill(2) instead, see the two host sections below.
 #if !defined(KUI_BACKEND_WAYLAND)
 #include "terminal.h"
 #include "../drivers/serial.h"
@@ -25,7 +25,7 @@
 #include "../kernel/heap.h"
 #include "../kernel/pmm.h"
 #include "../kernel/memacct.h"
-#include "../kernel/taskmem.h"   // kurono.taskmem=1 per-task kernel heap (satoru)
+#include "../kernel/taskmem.h"   // kurono.taskmem=1 per-task kernel heap
 #include "../proc/scheduler.h"
 #include "../fs/kvfs.h"
 #include "../fs/persist.h"
@@ -50,52 +50,63 @@
 
 // toolkit shims
 // the canvas of the frame being drawn, valid only inside OnFrame. the draw helpers read it so the
-// render code keeps its old shape (x, y, w, h, colour). (satoru)
+// render code keeps its old shape (x, y, w, h, colour).
 static kui::Canvas* g_cv = nullptr;
-static kui::Window* g_tm_win = nullptr;   // the window being drawn, for animation frames (satoru)
+static kui::Window* g_tm_win = nullptr;   // the window being drawn, for animation frames
 
-#define TM_BODY_PX 16   // Graphics::DrawString drew inter at the body size, 16 px at 100 percent (satoru)
+#define TM_BODY_PX 16   // Graphics::DrawString drew inter at the body size, 16 px at 100 percent
 
 // task_manager.o is built without sse (a kernel process runs Refresh on a stack that is not
 // 16-byte aligned), so text goes through the toolkit's whole-pixel TextI. ui_scale carries the
-// 1440p and font scale factor. (satoru)
+// 1440p and font scale factor.
 static int tm_ds(int x,int y,const char* s,uint32_t c){
     return g_cv->TextI(x,y,kui::Face::Sans,TM_BODY_PX * kui::CurrentTheme().ui_scale / 100,s,c);
 }
 
-static const unsigned int TM_BG       = 0xFF1B1B1D;
-static const unsigned int TM_PANEL    = 0xFF26262A;
-static const unsigned int TM_TAB_BG   = 0xFF1B1B1D;
-static const unsigned int TM_TAB_SEL  = 0xFF34343A;
-static const unsigned int TM_TAB_TXT  = 0xFF9A9AA2;
-static const unsigned int TM_TAB_ACT  = 0xFFF0F0F2;
-static const unsigned int TM_HEAD_BG  = 0xFF202023;
-static const unsigned int TM_ROW_ALT  = 0xFF1F1F22;
-static const unsigned int TM_SEL_BG   = 0xFF2C3E5C;
-static const unsigned int TM_TEXT     = 0xFFE6E6EA;
-static const unsigned int TM_DIM      = 0xFF8E8E96;
-static const unsigned int TM_BLUE     = 0xFF3B82F6;
-static const unsigned int TM_GREEN    = 0xFF22C55E;
-static const unsigned int TM_RED      = 0xFFEF4444;
-static const unsigned int TM_YELLOW   = 0xFFEAB308;
-static const unsigned int TM_ORANGE   = 0xFFF97316;
-static const unsigned int TM_PURPLE   = 0xFF8B5CF6;
-static const unsigned int TM_CYAN     = 0xFF06B6D4;
-static const unsigned int TM_GRAPH_BG = 0xFF17171A;
-static const unsigned int TM_GRAPH_GD = 0xFF2A2A2F;
-static const unsigned int TM_BORDER   = 0xFF34343A;
-static const unsigned int TM_WHITE    = 0xFFFFFFFF;
-static const unsigned int TM_STATUS   = 0xFF202023;
+static unsigned int TM_BG       = 0xFF1B1B1D;
+static unsigned int TM_PANEL    = 0xFF26262A;
+static unsigned int TM_TAB_BG   = 0xFF1B1B1D;
+static unsigned int TM_TAB_SEL  = 0xFF34343A;
+static unsigned int TM_TAB_TXT  = 0xFF9A9AA2;
+static unsigned int TM_TAB_ACT  = 0xFFF0F0F2;
+static unsigned int TM_HEAD_BG  = 0xFF202023;
+static unsigned int TM_ROW_ALT  = 0xFF1F1F22;
+static unsigned int TM_SEL_BG   = 0xFF2C3E5C;
+static unsigned int TM_TEXT     = 0xFFE6E6EA;
+static unsigned int TM_DIM      = 0xFF8E8E96;
+static unsigned int TM_BLUE     = 0xFF3B82F6;
+static unsigned int TM_GREEN    = 0xFF22C55E;
+static unsigned int TM_RED      = 0xFFEF4444;
+static unsigned int TM_YELLOW   = 0xFFEAB308;
+static unsigned int TM_ORANGE   = 0xFFF97316;
+static unsigned int TM_PURPLE   = 0xFF8B5CF6;
+static unsigned int TM_CYAN     = 0xFF06B6D4;
+static unsigned int TM_GRAPH_BG = 0xFF17171A;
+static unsigned int TM_GRAPH_GD = 0xFF2A2A2F;
+static unsigned int TM_BORDER   = 0xFF34343A;
+static unsigned int TM_WHITE    = 0xFFFFFFFF;
+static unsigned int TM_STATUS   = 0xFF202023;
+
+// the theme's colours, or the look above when no theme is on
+static void tm_colors(){
+    static unsigned int* const c[] = { &TM_BG, &TM_PANEL, &TM_TAB_BG, &TM_TAB_SEL, &TM_TAB_TXT, &TM_TAB_ACT, &TM_HEAD_BG, &TM_ROW_ALT,
+        &TM_SEL_BG, &TM_TEXT, &TM_DIM, &TM_GRAPH_BG, &TM_GRAPH_GD, &TM_BORDER, &TM_STATUS, &TM_WHITE, &TM_BLUE, &TM_GREEN, &TM_RED };
+    const int n = (int)(sizeof(c) / sizeof(*c));
+    static unsigned int plain[n];
+    static bool saved;
+    if (!saved) { for (int i = 0; i < n; i++) plain[i] = *c[i]; saved = true; }
+    const kui::Theme& t = kui::CurrentTheme();
+    const kui::AppColors& a = t.app;
+    const unsigned int v[n] = { a.win, a.card, a.win2, a.sel, a.text2, a.text, a.win2, kui::Mix(a.win, a.win2, 128), a.sel, a.text, a.text2,
+        a.card, a.line, a.line, a.win2, a.text, a.accent, a.ok, a.danger };
+    for (int i = 0; i < n; i++) *c[i] = kui::Themed(t) ? v[i] : plain[i];
+}
 
 static const int ROW_H = 22;
 static const int TAB_H = 36;
 
-// Processes-tab column geometry (content-relative x offsets), sized so every
-// column + its widest value fits inside the ~558 px content width with clean
-// gaps. The old layout collided cpu% into memory ("0%16 KB") and the kernel
-// stack value into the status dot ("1024/32768RUNNING"); these offsets give
-// each field breathing room. The header, the cells, and the sort hit-test all
-// read from here so they can never drift apart. (satoru)
+// column offsets for the processes tab, sized so every column fits the ~558 px content
+// width. the header, cells and sort hit-test all use these.
 static const int PL_PID    = 8;    // pid (up to ~6 digits)
 static const int PL_NAME   = 56;   // process name (~15 chars before cpu)
 static const int PL_CPUBAR = 188;  // cpu utilisation bar (36 px wide)
@@ -125,7 +136,7 @@ static bool tm_starts_with(const char* s,const char* prefix){
     return true;
 }
 // the shell launcher tasks exist only to host one ring-3 app; the app itself
-// is the row the user cares about, so the launcher plumbing stays hidden. (satoru)
+// is the row the user cares about, so the launcher plumbing stays hidden.
 static bool tm_is_hidden_task(const char* n){
     if(tm_starts_with(n, "r3launch")) return true;
     if(tm_starts_with(n, "launcher") && n[8] >= '0' && n[8] <= '9') return true;
@@ -134,7 +145,7 @@ static bool tm_is_hidden_task(const char* n){
 static int tm_max(int a,int b){ return a > b ? a : b; }
 static int tm_clamp(int v,int lo,int hi){ return v < lo ? lo : (v > hi ? hi : v); }
 
-// AppIcons::Id values, duplicated so the ring 3 build needs no kernel header. (satoru)
+// AppIcons::Id values, duplicated so the ring 3 build needs no kernel header.
 enum { TM_ICON_TERMINAL = 0, TM_ICON_FILES = 1, TM_ICON_CALCULATOR = 2, TM_ICON_EDITOR = 3,
        TM_ICON_SETTINGS = 4, TM_ICON_BROWSER = 5, TM_ICON_TASKS = 6, TM_ICON_MEDIA = 7,
        TM_ICON_HOME = 8, TM_ICON_FIREFOX = 9, TM_ICON_GENERIC = 10 };
@@ -142,7 +153,7 @@ enum { TM_ICON_TERMINAL = 0, TM_ICON_FILES = 1, TM_ICON_CALCULATOR = 2, TM_ICON_
 // friendly process names for the rows: a ring-3 app is named after its binary
 // (denji, taskmgr), which is not what the user opened. the table also gives
 // each row its app tile and the few kernel tasks that belong with the apps
-// (a guest vm). unknown names keep their own name and a generic tile. (satoru)
+// (a guest vm). unknown names keep their own name and a generic tile.
 struct TmNameMap { const char* proc; const char* label; int icon; int group; };
 static const TmNameMap kTmNames[] = {
     { "calculator",  "Calculator",       TM_ICON_CALCULATOR, 0 },
@@ -172,7 +183,7 @@ static const TmNameMap kTmNames[] = {
     { "disklog",     "Disk log",         TM_ICON_GENERIC,    1 },
     { "installer-job","Installer job",   TM_ICON_GENERIC,    1 },
 };
-// icon for an in-kernel window title, -1 when the title is not a built-in app. (satoru)
+// icon for an in-kernel window title, -1 when the title is not a built-in app.
 static int tm_icon_for_title(const char* t){
     if(!t || !t[0]) return -1;
     if(tm_starts_with(t, "Calculator")) return TM_ICON_CALCULATOR;
@@ -186,7 +197,7 @@ static int tm_icon_for_title(const char* t){
     return -1;
 }
 
-// apply the map to one row name. returns the group when the name is known. (satoru)
+// apply the map to one row name. returns the group when the name is known.
 static bool tm_name_map(const char* raw, char* out, int mx, int* icon, int* group){
     *icon = TM_ICON_GENERIC;
     *group = -1;
@@ -207,33 +218,33 @@ static bool tm_name_map(const char* raw, char* out, int mx, int* icon, int* grou
 
 
 struct TMThread { uint32_t leader; uint32_t pid; int cpu_pct; char state[12]; };
-static TMThread g_threads[192];
+static TMThread g_threads[TM_MAX_THREADS];
 static int      g_thread_count = 0;
 static uint32_t g_expanded[8];
 static int      g_expanded_n = 0;
-// 32: the laptop has 20 cpus, the old 16 hid cpus 16-19 (satoru)
+// 32: the laptop has 20 cpus, the old 16 hid cpus 16-19
 static int      g_core_pct[32];
 static int      g_core_n = 1;
-static int      g_core_hist[32][60];   // per-cpu usage history for the performance graphs (satoru)
+static int      g_core_hist[32][60];   // per-cpu usage history for the performance graphs
 static int      g_core_hist_idx = 0;
-static int      g_net_rx_hist[60], g_net_tx_hist[60], g_dsk_rd_hist[60], g_dsk_wr_hist[60];   // kb/s (satoru)
+static int      g_net_rx_hist[60], g_net_tx_hist[60], g_dsk_rd_hist[60], g_dsk_wr_hist[60];   // kb/s
 static int      g_io_idx = 0;
 static int      g_net_rx_rate = 0, g_net_tx_rate = 0, g_dsk_rd_rate = 0, g_dsk_wr_rate = 0;
-struct TMRow { int16_t kind; int16_t idx; int16_t proc; };   // kind 0 = process, 1 = thread (idx into g_threads); proc = owning procs index (satoru)
-static TMRow    g_rows[TM_MAX_PROCS + 192];
+struct TMRow { int16_t kind; int16_t idx; int16_t proc; };   // kind 0 = process, 1 = thread (idx into g_threads); proc = owning procs index
+static TMRow    g_rows[TM_MAX_PROCS + TM_MAX_THREADS];
 static int      g_row_count = 0;
 
 static int tm_kb_i(uint64_t kb){ return kb > 0x7FFFFFFFull ? 0x7FFFFFFF : (int)kb; }
 
 
-static int g_tm_user_kb = 0;      // unique user ram (pss sum) over the address spaces walked in the last few seconds (satoru)
-static int g_tm_other_kb = 0;     // used minus the named parts, never negative (satoru)
-static int g_tm_kmx_kb = 0;       // kmemx pool, for the memory card (satoru)
-static uint64_t g_tm_last_render_ms = 0;   // page-table walks only run while the window is being drawn (satoru)
+static int g_tm_user_kb = 0;      // unique user ram (pss sum) over the address spaces walked in the last few seconds
+static int g_tm_other_kb = 0;     // used minus the named parts, never negative
+static int g_tm_kmx_kb = 0;       // kmemx pool, for the memory card
+static uint64_t g_tm_last_render_ms = 0;   // page-table walks only run while the window is being drawn
 
 // transient action feedback shown in the status bar ("real replies"): the
 // last kill/restart outcome plus when it happened, so the user sees what the
-// action actually did instead of a silent list refresh. (satoru)
+// action actually did instead of a silent list refresh.
 static char     g_tm_action_msg[96] = {0};
 static uint32_t g_tm_action_ms      = 0;
 
@@ -280,8 +291,8 @@ static void tm_draw_device_pane(int x,int y,int w,int h,const char* title,unsign
 
 struct TMCpuSample {
     uint32_t pid;
-    uint64_t cpu_ticks_total;   // busy ms of this pid at the last full window (satoru)
-    int      pct;               // percentage computed at that window (satoru)
+    uint64_t cpu_ticks_total;   // busy ms of this pid at the last full window
+    int      pct;               // percentage computed at that window
 };
 
 static TMCpuSample g_tm_cpu_samples[TM_MAX_PROCS];
@@ -352,8 +363,8 @@ static int tm_cpu_pct_from_ticks(uint64_t delta_ticks,uint32_t elapsed_ms){
 }
 
 
-extern volatile uint64_t g_cpu_busy_ticks[32];   // per-cpu busy ms, charged from the timer irqs in hal.cpp (satoru)
-extern uint64_t hal_kernel_cpu_ms();             // busy kernel time no task owns, hal.cpp (satoru)
+extern volatile uint64_t g_cpu_busy_ticks[32];   // per-cpu busy ms, charged from the timer irqs in hal.cpp
+extern uint64_t hal_kernel_cpu_ms();             // busy kernel time no task owns, hal.cpp
 
 static void tm_store_cpu_samples(const SchedulerProcessSnapshot* snapshots,const int* pcts,int count){
     if(!snapshots || count <= 0){
@@ -381,24 +392,14 @@ static void tm_format_process_state(ProcessState state,char* out,int max_len){
     }
 }
 
-// honest system-ram accounting straight from the physical memory manager:
-// total = all usable frames, free = unallocated frames, used = total - free.
-// this is REAL physical ram, not a sum of per-process figures. the used figure
-// is split into the parts the kernel can name: the kernel heap arena, the kmemx
-// pool, user memory (the proportional share of every walked address space, so a
-// page shared by several processes is counted once) and "other" (kernel image,
-// page tables, framebuffers, dma buffers, shared memory not yet attributed).
-// everything comes from MemAcct (kernel/memacct.cpp), read-only. (satoru)
-extern uint64_t pmm_installed_ram_bytes();   // firmware-map ram incl. what kurono.memcap or the 512 gb identity bound leaves out, pmm.cpp (satoru)
+// system ram from the physical memory manager: total usable, free and used. used is split
+// into what the kernel can name, and shared pages are counted once.
+extern uint64_t pmm_installed_ram_bytes();   // firmware-map ram incl. what kurono.memcap or the 512 gb identity bound leaves out, pmm.cpp
 static MemAcct::SysMem g_tm_sys;
-static uint64_t tm_now64(){ return Timer::GetRealMs64(); }   // tsc clock, the base the busy samplers use (satoru)
+static uint64_t tm_now64(){ return Timer::GetRealMs64(); }   // tsc clock, the base the busy samplers use
 
-// kurono.taskmem=1: owner records copied once per refresh. a kernel task's row
-// is its committed kernel stack + the heap blocks and pmm blocks it allocated;
-// a user process adds the kernel heap it caused (fd tables, sockets, thread
-// records) to its resident set; each built-in app with memory gets its own row
-// (its heap is not in the host task's row), and "Kernel (shared)" is whatever
-// used ram no row claims, so the rows add up to the used figure. (satoru)
+// kurono.taskmem=1 copies owner records once per refresh. a kernel task shows its stack
+// and blocks it allocated, a user process adds kernel heap, and the rest is shared.
 static TaskMem::Row    g_tmrows[1024];
 static int             g_tmrow_n = 0;
 static TaskMem::Totals g_tmtot = {};
@@ -416,7 +417,7 @@ static void tm_query_memory_usage_kb(int& total_kb,int& used_kb,int& free_kb,int
     MemAcct::QuerySystem(&m);
 
     // pmm not initialised (e.g. very early / fallback): fall back to the heap
-    // arena so we still show a plausible total instead of zero. (satoru)
+    // arena so we still show a plausible total instead of zero.
     if (m.total_kb == 0) {
         m.total_kb = (uint64_t)KernelHeap::GetTotal() / 1024;
         m.free_kb  = (uint64_t)KernelHeap::GetFree() / 1024;
@@ -469,7 +470,7 @@ static int tm_find_linux_process_index_by_task_pid(int native_pid){
 // a linux/user process is backed by a scheduler task but carries richer info
 // in its LinuxProcess record: a real command name and a heap (brk) region the
 // scheduler snapshot's region scan may not fully cover. find the live, non-exited
-// LinuxProcess whose task matches this pid so we can enrich the row. (satoru)
+// LinuxProcess whose task matches this pid so we can enrich the row.
 static const LinuxProcess* tm_find_live_linux_proc(int native_pid){
     int idx = tm_find_linux_process_index_by_task_pid(native_pid);
     if(idx < 0) return nullptr;
@@ -480,7 +481,7 @@ static const LinuxProcess* tm_find_live_linux_proc(int native_pid){
 
 static const int TM_KILL_GROUP_MAX = 64;
 
-// true when the address-space group of `pid` contains `who`. (satoru)
+// true when the address-space group of `pid` contains `who`.
 static bool tm_group_has(uint32_t pid, const Process* who){
     if(!who) return false;
     uint32_t g[TM_KILL_GROUP_MAX];
@@ -492,7 +493,7 @@ static bool tm_group_has(uint32_t pid, const Process* who){
 // post SIGKILL to every live linux record of one thread group, so whichever
 // member reaches a syscall boundary first takes the fatal path. the group's
 // mixer streams are dropped now: a killed process may sit unreaped (its pulse
-// socket still open) for a long time, and it must not hold audio slots. (satoru)
+// socket still open) for a long time, and it must not hold audio slots.
 static void tm_post_kill_group(uint32_t pid){
     uint32_t g[TM_KILL_GROUP_MAX];
     int n = Scheduler::CollectAddressSpacePids(pid, g, TM_KILL_GROUP_MAX);
@@ -507,7 +508,7 @@ static void tm_post_kill_group(uint32_t pid){
 // end one thread group without quiescing it from here: SIGKILL when it holds
 // the task we run inside (it exits at its own boundary), else the async group
 // kill kill(2) uses (mark dead now, the scheduler's reaper frees it once every
-// member is off cpu). (satoru)
+// member is off cpu).
 static void tm_kill_group_async(Process* leader, const Process* cur){
     if(!leader) return;
     int li = tm_find_linux_process_index_by_task_pid((int)leader->pid);
@@ -527,19 +528,16 @@ static void tm_kill_group_async(Process* leader, const Process* cur){
     if(lp && lp->active && !lp->exited){ lp->exit_code = -9; lp->exited = true; }
 }
 
-// the async kill applies when the target's group holds the current task or
-// the bsp's userspace session root (the shell's launcher sits on that one). it
-// also takes the rest of the job: when the target leads its process group,
-// every other process in that group (forked children, a stuck bash tool) goes
-// too, or they keep the session alive and hold the shell. returns how many
-// groups were ended, 0 when the plain synchronous kill should run. (satoru)
+// the async kill path. it is used when the target's group holds the current task or the
+// session root, and when the target leads its process group the whole group goes too.
+// it returns how many groups ended, or 0 for the plain kill.
 static int tm_kill_job_async(Process* task){
     Process* cur  = Scheduler::GetCurrentProcess();
     Process* sess = Userspace::IsActive() ? Userspace::ActiveProcess() : nullptr;
     int li = tm_find_linux_process_index_by_task_pid((int)task->pid);
     LinuxProcess* lp = li >= 0 ? LinuxSyscall::GetProcess(li) : nullptr;
     uint32_t pgid = (lp && lp->pgid && lp->pgid == lp->pid) ? lp->pgid : 0;
-    // which groups take part: the target's, plus the job's other leaders. (satoru)
+    // which groups take part: the target's, plus the job's other leaders.
     Process* leaders[TM_KILL_GROUP_MAX];
     int nl = 0;
     leaders[nl++] = task;
@@ -558,7 +556,7 @@ static int tm_kill_job_async(Process* task){
     }
     if(!special){
         // the caller's synchronous kill takes the target; the rest of the job
-        // still goes, asynchronously. (satoru)
+        // still goes, asynchronously.
         for(int i=1;i<nl;i++) tm_kill_group_async(leaders[i], cur);
         return 0;
     }
@@ -573,24 +571,15 @@ static bool tm_terminate_scheduler_process(const TMProcess* proc){
     if(!task){ tm_set_action_msg("Not running anymore: ", proc->name, nullptr); return false; }
 
     // kernel tasks ARE the os (gui, input, kvfs, net...) - ending one bricks
-    // the session, so the ui refuses instead of letting the kill crash. (satoru)
+    // the session, so the ui refuses instead of letting the kill crash.
     if(!task->is_user()){
         tm_set_action_msg("Protected: ", proc->name, " is a kernel process");
         return false;
     }
 
-    // the gui pumps from inside a user thread's syscall on the bsp, and a linux
-    // program started from a terminal runs as the shell process's userspace
-    // session. if the target's thread group holds the task we are running
-    // inside, or the session root the shell is parked under, it cannot be
-    // quiesced and reaped from here: the old path refused its own group
-    // ("Failed to end") whenever the gui happened to pump from a sibling thread,
-    // so a stuck program stayed listed and the shell (and every new terminal)
-    // stayed blocked behind it. end it the way kill(pid, SIGKILL) does instead:
-    // the pending SIGKILL makes the thread we are inside leave its syscall at
-    // once (DispatchInner), the fatal-signal path marks the whole group dead,
-    // and the last exit unwinds the shell's session. the rest of the job
-    // (children in the same process group) goes the same way. (satoru)
+    // a target that owns the task we are running inside cannot be quiesced and reaped here.
+    // end it like kill(pid, SIGKILL): the pending signal makes this thread leave its
+    // syscall, the group is marked dead, and the last exit unwinds the session.
     {
         int njob = tm_kill_job_async(task);
         if(njob > 0){
@@ -605,26 +594,23 @@ static bool tm_terminate_scheduler_process(const TMProcess* proc){
         }
     }
 
-    // user process: end the WHOLE address-space group (leader + threads).
-    // killing one thread and freeing the shared address space under the
-    // siblings still running on other cores crashed the entire os. collect
-    // the linux-side records first (the mapping needs live task pointers),
-    // quiesce + reap via the scheduler, then release the linux records and
-    // drop the dead client's windows so the kill visibly closes the app. (satoru)
+    // end the whole address-space group for a user process, because freeing the space under
+    // running threads crashed the os. collect the linux records, quiesce and reap the
+    // group, then drop its windows.
     uint32_t member_pids[TM_KILL_GROUP_MAX];
     int      linux_idx[TM_KILL_GROUP_MAX];
     uint32_t linux_pid_at[TM_KILL_GROUP_MAX];
     int      idx_count = 0;
     // pids only, copied under the scheduler lock - the raw Process* variant
     // could hand back pointers a concurrent DestroyProcess heap-frees before
-    // we read them. (satoru)
+    // we read them.
     int n = Scheduler::CollectAddressSpacePids(task->pid, member_pids, TM_KILL_GROUP_MAX);
     if(n <= 0){ tm_set_action_msg("No task group for ", proc->name, nullptr); return false; }
     for(int i=0;i<n;i++){
         int li = tm_find_linux_process_index_by_task_pid((int)member_pids[i]);
         if(li >= 0 && idx_count < TM_KILL_GROUP_MAX){
             LinuxProcess* lp0 = LinuxSyscall::GetProcess(li);
-            linux_pid_at[idx_count] = lp0 ? lp0->pid : 0;   // revalidation stamp (satoru)
+            linux_pid_at[idx_count] = lp0 ? lp0->pid : 0;   // revalidation stamp
             linux_idx[idx_count++] = li;
         }
     }
@@ -639,7 +625,7 @@ static bool tm_terminate_scheduler_process(const TMProcess* proc){
         // deferred reaper, but a member may still be finishing a syscall on
         // another core - destroying its fd tables NOW would be a teardown uaf.
         // mark the linux records exited and leave the destroy to a later kill
-        // attempt / the records simply staying exited. (satoru)
+        // attempt / the records simply staying exited.
         for(int i=0;i<idx_count;i++){
             LinuxProcess* linux_proc = LinuxSyscall::GetProcess(linux_idx[i]);
             if(linux_proc && linux_proc->pid == linux_pid_at[i]){
@@ -655,14 +641,14 @@ static bool tm_terminate_scheduler_process(const TMProcess* proc){
         LinuxProcess* linux_proc = LinuxSyscall::GetProcess(linux_idx[i]);
         // revalidate: the slot can be recycled by an unrelated exec while the
         // kill drained (up to 1.6s) - destroying a recycled slot killed the
-        // wrong process's records. (satoru)
+        // wrong process's records.
         if(!linux_proc || linux_proc->pid != linux_pid_at[i]) continue;
         linux_proc->exit_code = -9;
         linux_proc->exited = true;
         LinuxSyscall::DestroyProcess(linux_idx[i]);
     }
     for(int i=0;i<n;i++) WaylandServer::DropClientsOfPid(member_pids[i]);
-    for(int i=0;i<n;i++) AudioServer::ReleaseStreamsOf(member_pids[i]);   // (satoru)
+    for(int i=0;i<n;i++) AudioServer::ReleaseStreamsOf(member_pids[i]);
 
     if(n > 1){
         char extra[32] = " (";
@@ -675,7 +661,7 @@ static bool tm_terminate_scheduler_process(const TMProcess* proc){
     return true;
 }
 
-// kurono.tmkill=1: the kill rehearsal driven from the gui loop. (satoru)
+// kurono.tmkill=1: the kill rehearsal driven from the gui loop.
 bool g_tmkill_test = false;
 void TaskManagerApp::DebugKillTick(){
     if(!g_tmkill_test) return;
@@ -739,7 +725,7 @@ void TaskManagerApp::DebugKillTick(){
         SerialLogger::Log(" live:");
         SerialLogger::Log(who);
         SerialLogger::Log("\r\n");
-        // a fresh terminal must be able to start a linux program again. (satoru)
+        // a fresh terminal must be able to start a linux program again.
         if(now - t0 >= 5000 && now - t0 < 6000){
             SerialLogger::Log("[tmkill] new terminal: claude\r\n");
             DesktopEnvironment::LaunchTerminal();
@@ -769,14 +755,14 @@ static const char* tm_cpu_brand(){
 }
 static int tm_installed_mb(){ return (int)(pmm_installed_ram_bytes() >> 20); }
 
-#else  // ring 3 host: /proc and kill(2), see agent_port_B.md for what the kernel does not expose yet (satoru)
+#else  // ring 3 host, via /proc and kill(2); not all of it is exposed yet
 
 static uint64_t tm_now64(){
     struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL;
 }
 
-// reads a small /proc file whole, returns the length (0 when missing). (satoru)
+// reads a small /proc file whole, returns the length (0 when missing).
 static int tm_read_file(const char* path, char* buf, int max){
     int fd = open(path, O_RDONLY);
     if(fd < 0) return 0;
@@ -790,7 +776,7 @@ static int tm_read_file(const char* path, char* buf, int max){
     buf[n] = 0;
     return n;
 }
-// the value after "Key:" at the start of a line, or nullptr. (satoru)
+// the value after "Key:" at the start of a line, or nullptr.
 static const char* tm_key(const char* text, const char* key){
     int kl = slen(key);
     for(const char* p = text; *p; ){
@@ -824,7 +810,7 @@ static const char* tm_cpu_brand(){
     }
     return brand;
 }
-static int g_tm_installed_mb = 0;   // /proc/meminfo KuronoInstalledRam (satoru)
+static int g_tm_installed_mb = 0;   // /proc/meminfo KuronoInstalledRam
 static int tm_installed_mb(){ return g_tm_installed_mb; }
 
 struct TMCpuSample { uint32_t pid; uint64_t ticks; int pct; };
@@ -837,8 +823,8 @@ static int tm_find_cpu_sample(uint32_t pid){
 }
 
 // per-thread cpu baselines are separate from the process table: a thread row is
-// only built when its process is expanded. (satoru)
-static TMCpuSample g_tm_thread_samples[192];
+// only built when its process is expanded.
+static TMCpuSample g_tm_thread_samples[TM_MAX_THREADS];
 static int g_tm_thread_sample_count = 0;
 static bool g_tm_thread_samples_ready = false;
 static int tm_find_thread_sample(uint32_t tid){
@@ -846,7 +832,7 @@ static int tm_find_thread_sample(uint32_t tid){
     return -1;
 }
 
-// utime + stime and the state char from one /proc/<pid>/stat line. (satoru)
+// utime + stime and the state char from one /proc/<pid>/stat line.
 static void tm_parse_stat(const char* buf, uint64_t* ticks, char* state){
     *ticks = 0; if(state) *state = 'S';
     if(!buf) return;
@@ -859,7 +845,7 @@ static void tm_parse_stat(const char* buf, uint64_t* ticks, char* state){
     if(*q == ' ') *ticks += (uint64_t)strtoull(q + 1, nullptr, 10);
 }
 
-// sectors read/written for one disk from /proc/diskstats. (satoru)
+// sectors read/written for one disk from /proc/diskstats.
 static void tm_parse_diskstats(const char* buf, const char* name, uint64_t* sr, uint64_t* sw){
     *sr = 0; *sw = 0;
     if(!buf || !name) return;
@@ -896,7 +882,7 @@ void TaskManagerApp::Init(){
     RefreshProcesses();
 }
 
-// services mirror the kernel-task rows /proc exposes (non-user tasks). (satoru)
+// services mirror the kernel-task rows /proc exposes (non-user tasks).
 void TaskManagerApp::InitServices(){
     service_count = 0;
     for(int i=0;i<proc_count && service_count<32;i++){
@@ -912,13 +898,13 @@ void TaskManagerApp::InitServices(){
     }
 }
 
-// no window list reaches a wayland client; the Windows tab stays empty. (satoru)
+// no window list reaches a wayland client; the Windows tab stays empty.
 void TaskManagerApp::RefreshWindows(){ window_count = 0; selected_window = -1; }
 
 void TaskManagerApp::RefreshProcesses(){
     // keep the selected row across the rebuild: the list is re-sorted every
     // refresh, so an index would drift to whatever process took that slot and
-    // End Task would end the wrong one. match by pid (synthetic rows by name). (satoru)
+    // End Task would end the wrong one. match by pid (synthetic rows by name).
     int keep_pid = -2; char keep_name[32] = {0};
     if(selected_proc >= 0 && selected_proc < proc_count){
         keep_pid = procs[selected_proc].pid;
@@ -933,7 +919,7 @@ void TaskManagerApp::RefreshProcesses(){
     if(fresh) last_sample_ms = now_ms;
 
     // pids: the numeric directories of /proc. kurono's /proc does not list them yet, so fall back to
-    // probing the first few hundred. (satoru)
+    // probing the first few hundred.
     int pids[TM_MAX_PROCS]; int np = 0;
     DIR* d = opendir("/proc");
     if(d){
@@ -975,7 +961,7 @@ void TaskManagerApp::RefreshProcesses(){
         const char sc = v ? *v : 'S';
         scpy(p->state, sc=='R' ? "RUNNING" : (sc=='Z' ? "ZOMBIE" : (sc=='T' ? "STOPPED" : "SLEEPING")), 12);
         // the exact scheduler state (READY vs RUNNING vs SLEEPING) is a kurono
-        // line because linux's state char collapses ready and running to R. (satoru)
+        // line because linux's state char collapses ready and running to R.
         const char* ks = tm_key(buf, "KuronoState");
         if(ks){
             int stv = atoi(ks);
@@ -985,7 +971,7 @@ void TaskManagerApp::RefreshProcesses(){
         p->shared_kb = (int)tm_num(tm_key(buf, "RssShmem"));
         p->threads = (int)tm_num(tm_key(buf, "Threads")); if(p->threads < 1) p->threads = 1;
         // kernel tasks are the non-user rows /proc now exposes. their stack is in
-        // VmRSS and the taskmem charge is a kurono-specific line. (satoru)
+        // VmRSS and the taskmem charge is a kurono-specific line.
         bool kern = tm_num(tm_key(buf, "KuronoKernelTask")) != 0;
         scpy(p->user, kern ? "kernel" : "user", 16);
         p->is_kernel_proc = kern;
@@ -996,12 +982,12 @@ void TaskManagerApp::RefreshProcesses(){
         p->stack_cap_kb = (uint32_t)tm_num(tm_key(buf, "KuronoStackCap"));
         p->stack_grow_count = (uint32_t)tm_num(tm_key(buf, "KuronoStackGrows"));
         p->prio_tier = (uint8_t)tm_num(tm_key(buf, "KuronoPrioTier"));
-        // in-kernel rows add the per-task kernel heap to the resident figure. (satoru)
+        // in-kernel rows add the per-task kernel heap to the resident figure.
         int kheap_kb = (int)tm_num(tm_key(buf, "KuronoTaskHeap"));
         kheap_kb += (int)tm_num(tm_key(buf, "KuronoTaskFrames"));
         if(!kern) user_rss_kb += p->mem_kb;
         p->mem_kb += kheap_kb;
-        // cpu: utime + stime (clock ticks of 10 ms) from /proc/<pid>/stat. (satoru)
+        // cpu: utime + stime (clock ticks of 10 ms) from /proc/<pid>/stat.
         uint64_t ticks = 0;
         path[0] = 0; sapp(path, "/proc/", 64); sapp(path, nb, 64); sapp(path, "/stat", 64);
         if(tm_read_file(path, buf, sizeof(buf))){
@@ -1011,7 +997,7 @@ void TaskManagerApp::RefreshProcesses(){
         }
         int si = tm_find_cpu_sample((uint32_t)p->pid);
         uint64_t prev = (g_tm_cpu_samples_ready && si >= 0) ? g_tm_cpu_samples[si].ticks : ticks;
-        uint64_t delta = ticks >= prev ? (ticks - prev) * 10ULL : 0;   // ticks -> ms (satoru)
+        uint64_t delta = ticks >= prev ? (ticks - prev) * 10ULL : 0;   // ticks -> ms
         int pct = fresh ? (g_tm_cpu_samples_ready ? tm_cpu_pct_from_ticks(delta, elapsed_ms) : 0) : (si >= 0 ? g_tm_cpu_samples[si].pct : 0);
         cpu_pcts[proc_count-1] = pct;
         p->cpu_pct = tm_clamp(pct, 0, 100);
@@ -1019,14 +1005,14 @@ void TaskManagerApp::RefreshProcesses(){
         total_busy += p->cpu_pct;
 
         // thread rows: /proc/<pid>/task lists the thread group even though only
-        // the leader is a top-level /proc entry. (satoru)
-        if(p->threads > 1 && g_thread_count < 192){
+        // the leader is a top-level /proc entry.
+        if(p->threads > 1 && g_thread_count < TM_MAX_THREADS){
             char tdir[64];
             tdir[0] = 0; sapp(tdir, "/proc/", 64); sapp(tdir, nb, 64); sapp(tdir, "/task", 64);
             DIR* td = opendir(tdir);
             if(td){
                 struct dirent* te;
-                while((te = readdir(td)) && g_thread_count < 192){
+                while((te = readdir(td)) && g_thread_count < TM_MAX_THREADS){
                     if(te->d_name[0] < '1' || te->d_name[0] > '9') continue;
                     int tid = atoi(te->d_name);
                     if(tid == pids[i]) continue;
@@ -1049,7 +1035,7 @@ void TaskManagerApp::RefreshProcesses(){
                         if(tsi >= 0){
                             g_tm_thread_samples[tsi].ticks = tticks;
                             g_tm_thread_samples[tsi].pct = th.cpu_pct;
-                        } else if(g_tm_thread_sample_count < 192){
+                        } else if(g_tm_thread_sample_count < TM_MAX_THREADS){
                             g_tm_thread_samples[g_tm_thread_sample_count].pid = (uint32_t)tid;
                             g_tm_thread_samples[g_tm_thread_sample_count].ticks = tticks;
                             g_tm_thread_samples[g_tm_thread_sample_count].pct = th.cpu_pct;
@@ -1070,7 +1056,7 @@ void TaskManagerApp::RefreshProcesses(){
     RefreshWindows();
     SortProcesses();
 
-    // whole-system cpu and the per-core bars from /proc/stat deltas. (satoru)
+    // whole-system cpu and the per-core bars from /proc/stat deltas.
     {
         static uint64_t pb[33], pt[33];
         static uint64_t pkern = 0;
@@ -1082,7 +1068,7 @@ void TaskManagerApp::RefreshProcesses(){
                 if(l[0]=='c' && l[1]=='p' && l[2]=='u'){
                     int idx = (l[3] == ' ') ? -1 : atoi(l + 3);
                     const char* q = l + 3;
-                    while(*q >= '0' && *q <= '9') q++;   // the cpu index of "cpuN", none for the aggregate (satoru)
+                    while(*q >= '0' && *q <= '9') q++;   // the cpu index of "cpuN", none for the aggregate
                     while(*q == ' ') q++;
                     uint64_t v[8] = {0}; const char* e = q;
                     for(int k=0;k<8;k++){ v[k] = (uint64_t)strtoull(e, (char**)&e, 10); }
@@ -1105,7 +1091,7 @@ void TaskManagerApp::RefreshProcesses(){
         g_core_n = n > 0 ? n : 1;
         cpu_cores = g_core_n;
         if(cpu_usage == 0 && total_busy > 0 && !g_tm_cpu_samples_ready) cpu_usage = tm_clamp(total_busy, 0, 100);
-        // kernel time no task row owns: its own System row. (satoru)
+        // kernel time no task row owns: its own System row.
         {
             uint64_t d = kticks >= pkern ? kticks - pkern : 0;
             int kpct = 0;
@@ -1126,13 +1112,13 @@ void TaskManagerApp::RefreshProcesses(){
                 p->icon = TM_ICON_GENERIC; p->group = 1;
             }
         }
-        // per-cpu history for the performance graphs. (satoru)
+        // per-cpu history for the performance graphs.
         if(fresh){
             for(int c=0;c<g_core_n && c<32;c++) g_core_hist[c][g_core_hist_idx % 60] = g_core_pct[c];
             g_core_hist_idx++;
         }
     }
-    // network and disk rates from /proc/net/dev and /proc/diskstats. (satoru)
+    // network and disk rates from /proc/net/dev and /proc/diskstats.
     {
         static uint64_t pr_rx = 0, pr_tx = 0, pr_sr = 0, pr_sw = 0;
         char buf[2048]; uint64_t rx = 0, tx = 0;
@@ -1155,7 +1141,7 @@ void TaskManagerApp::RefreshProcesses(){
         net_rx_kb = (int)(rx / 1024); net_tx_kb = (int)(tx / 1024);
         disk_read_kb = (int)((sr * 512ULL) / 1024ULL); disk_write_kb = (int)((sw * 512ULL) / 1024ULL);
     }
-    // system memory from /proc/meminfo; the split mirrors the in-kernel card. (satoru)
+    // system memory from /proc/meminfo; the split mirrors the in-kernel card.
     {
         char buf[2048];
         if(tm_read_file("/proc/meminfo", buf, sizeof(buf))){
@@ -1209,7 +1195,7 @@ void TaskManagerApp::KillProcess(int idx){
 void TaskManagerApp::RestartProcess(int idx){
     if(idx < 0 || idx >= proc_count) return;
     action_menu_open = false;
-    kui::Log("tasks-restart-denied", procs[idx].name);   // no launcher in ring 3 (satoru)
+    kui::Log("tasks-restart-denied", procs[idx].name);   // no launcher in ring 3
 }
 void TaskManagerApp::KillWindow(int idx){ (void)idx; action_menu_open = false; }
 void TaskManagerApp::RestartWindow(int idx){ (void)idx; action_menu_open = false; }
@@ -1260,9 +1246,9 @@ void TaskManagerApp::Init(){
     sort_col=TM_SORT_CPU; sort_asc=false;
     cpu_cores=CPUDetect::GetCoreCount();
     if(cpu_cores < 1) cpu_cores = 1;
-    g_tm_last_render_ms = tm_now64();   // the window is about to be drawn: allow the first walk (satoru)
+    g_tm_last_render_ms = tm_now64();   // the window is about to be drawn: allow the first walk
     tm_query_memory_usage_kb(mem_total_kb, mem_used_kb, mem_free_kb, mem_heap_kb);
-    if(mem_total_kb < 1024) mem_total_kb = 1024;   // divide-by-zero guard only; the pmm total is never below this once it is up (satoru)
+    if(mem_total_kb < 1024) mem_total_kb = 1024;   // divide-by-zero guard only; the pmm total is never below this once it is up
     for(int i=0;i<60;i++){cpu_history[i]=0;mem_history[i]=0;}
     hist_idx=0; tick_counter=0;
     InitServices();
@@ -1270,17 +1256,18 @@ void TaskManagerApp::Init(){
 }
 #endif
 
-// the toolkit handler of the Task Manager window. all state is static in TaskManagerApp, as before,
-// so a second window shows the same lists. a 500 ms timer keeps the graphs and the 1 Hz refresh
-// running while the window is open, the job the gui loop's IsOpen() check used to do. (satoru)
+// the toolkit handler of the Task Manager window. all state is static in TaskManagerApp, so a
+// second window shows the same lists. a 500 ms timer keeps the graphs and the 1 Hz refresh
+// running while the window is open.
 static int g_tm_windows = 0;
-static const int TM_RCLICK = -4;   // Input() key value for a right click (ctrl-d is ascii 4) (satoru)
+static const int TM_RCLICK = -4;   // Input() key value for a right click (ctrl-d is ascii 4)
 
 class TMApp : public kui::AppHandler {
 public:
     ~TMApp() override { if(g_tm_windows > 0) g_tm_windows--; TaskManagerApp::win_id = g_tm_windows ? 1 : -1; }
     void OnCreate(kui::Window& w) override {
         g_tm_windows++; TaskManagerApp::win_id = 1;
+        kui::DrawDiff(w, true);
         kui::StartTimer(&w, 500, true);
     }
     void OnFrame(kui::Window& w, kui::Canvas& c, uint32_t) override {
@@ -1290,13 +1277,13 @@ public:
     bool OnEvent(kui::Window& w, const kui::Event& e) override {
         using kui::EventType;
         switch(e.type){
-        case EventType::Click:        // left press, the old wm event 1 (satoru)
+        case EventType::Click:        // left press, the old wm event 1
             TaskManagerApp::Input(w, e.x, e.y, true, 0); return true;
-        case EventType::PointerDown:  // right press, the old wm events 4 and 6 (satoru)
+        case EventType::PointerDown:  // right press, the old wm events 4 and 6
             if(e.button == kui::Button::Right){ TaskManagerApp::Input(w, e.x, e.y, false, TM_RCLICK); return true; }
             return false;
-        case EventType::Scroll:       // the old event 3 passed notches, positive = wheel up, the same sign kui uses (satoru)
-            TaskManagerApp::Scroll(e.scroll_steps); return true;   // whole notches, positive = wheel up like the old p1 (satoru)
+        case EventType::Scroll:       // the old event 3 passed notches, positive = wheel up, the same sign kui uses
+            TaskManagerApp::Scroll(e.scroll_steps); return true;   // whole notches, positive = wheel up like the old p1
         case EventType::KeyDown: {
             int k = e.key;
             if(k==kui::K_SHIFT || k==kui::K_CTRL || k==kui::K_ALT || k==kui::K_SUPER) return false;
@@ -1312,40 +1299,38 @@ public:
     }
 };
 
-// content size = the old 720 x 590 window minus the 1 px borders and the 36 px title bar (satoru)
+// content size = the old 720 x 590 window minus the 1 px borders and the 36 px title bar
 static const kui::WindowSpec kTmSpec = { "Task Manager", "taskmgr", 718, 553, 560, 380, -1, -1, true, true, 0, -1 };
 
 static kui::AppHandler* MakeTaskManager(){ TaskManagerApp::Init(); return new TMApp; }
 
 #if !defined(KUI_BACKEND_WAYLAND)
 int TaskManagerApp::Open(){
-    TaskMem::AppScope _tms(TaskMem::APP_TASKMGR);   // kurono.taskmem=1: charge to the app (satoru)
+    TaskMem::AppScope _tms(TaskMem::APP_TASKMGR);   // kurono.taskmem=1: charge to the app
     kui::AppHandler* a = MakeTaskManager();
     RuntimeLog::LogAppEvent("tasks", "open");
-    // taller (590) so the Performance tab's four device panes fit fully under
-    // the disk/network/system rows instead of overflowing the panel + the
-    // content area (the old 420-tall window clipped them). (satoru)
+    // taller (590) so the Performance tab's four device panes fit fully under the
+    // disk/network/system rows instead of overflowing the panel and the content area.
     kui::Window* w = kui::OpenWindow(kTmSpec, a);
     if(!w){ delete a; return -1; }
     return 1;
 }
 #endif
 
-// true while a Task Manager window is open. (satoru)
+// true while a Task Manager window is open.
 bool TaskManagerApp::IsOpen(){ return g_tm_windows > 0; }
 
 #if !defined(KUI_BACKEND_WAYLAND)
 void TaskManagerApp::InitServices(){
-    // real kernel tasks from the live scheduler - name, real pid, real state -
-    // instead of the old hardcoded placeholder table (fake pids, everything
-    // pinned "Running"). refreshed every Tick alongside the process list. (satoru)
+    // the kernel tasks come from the live scheduler, with their name, pid and state. they are
+    // refreshed on every Tick, together with the process list.
     service_count = 0;
     SchedulerProcessSnapshot snaps[TM_MAX_PROCS];
     int cnt = Scheduler::GetProcessSnapshot(snaps, TM_MAX_PROCS - 1);
     for(int i=0;i<cnt && service_count<32;i++){
         const SchedulerProcessSnapshot& s = snaps[i];
-        if(s.pid == 0) continue;                                  // idle task (satoru)
-        if((s.flags & PROCESS_FLAG_USER) != 0) continue;          // user procs live on Processes (satoru)
+        if(s.pid == 0) continue;                                  // idle task
+        if((s.flags & PROCESS_FLAG_USER) != 0) continue;          // user procs live on Processes
         TMService* sv = &services[service_count++];
         scpy(sv->name, s.name[0] ? s.name : "ktask", 32);
         if(s.state == Process_Running || s.state == Process_Ready)
@@ -1362,28 +1347,31 @@ void TaskManagerApp::InitServices(){
 
 void TaskManagerApp::Tick(){
 #if !defined(KUI_BACKEND_WAYLAND)
-    TaskMem::AppScope _tms(TaskMem::APP_TASKMGR);   // kurono.taskmem=1: charge to the app (satoru)
+    TaskMem::AppScope _tms(TaskMem::APP_TASKMGR);   // kurono.taskmem=1: charge to the app
+    // the gfx oracle is drawing the same frame again for its reference: do not
+    // let the 1 Hz sample land between the checked frame and the reference.
+    if (Timer::UiHeld()) return;
 #endif
-    // Time-based, not frame-based: refresh process list at ~1 Hz so we
-    // don't burn CPU at high frame rates and stay smooth at low ones.
+    // refreshed by time, not by frame: the process list updates at about 1 Hz, so a high frame
+    // rate does not spend cpu on it.
     static uint32_t last_refresh_ms = 0;
-    uint32_t now = kui::NowMs();   // monotonic; the wall clock can step when the rtc syncs (satoru)
+    uint32_t now = kui::NowMs();   // monotonic; the wall clock can step when the rtc syncs
     if(last_refresh_ms != 0 && (now - last_refresh_ms) < 1000) return;
     last_refresh_ms = now;
     tick_counter++;
     RefreshProcesses();
-    InitServices();   // services mirror the live kernel tasks (satoru)
+    InitServices();   // services mirror the live kernel tasks
 }
 
 // scroll the list on the active tab. positive delta = scroll toward the end.
 // the offset is clamped against the row count of whichever list this tab shows
-// and the last-rendered viewport height; the renderers re-clamp too. (satoru)
+// and the last-rendered viewport height; the renderers re-clamp too.
 void TaskManagerApp::Scroll(int delta){
     if(delta == 0) return;
     int count = (current_tab == TM_WINDOWS) ? window_count : (current_tab == TM_PROCESSES ? g_row_count : proc_count);
     int vis = last_list_vis > 0 ? last_list_vis : 1;
     int max_off = count - vis; if(max_off < 0) max_off = 0;
-    // wheel deltas come in as small signed steps; one notch == one row. (satoru)
+    // wheel deltas come in as small signed steps; one notch == one row.
     scroll_offset -= delta;
     if(scroll_offset > max_off) scroll_offset = max_off;
     if(scroll_offset < 0) scroll_offset = 0;
@@ -1391,7 +1379,7 @@ void TaskManagerApp::Scroll(int delta){
 
 #if !defined(KUI_BACKEND_WAYLAND)
 void TaskManagerApp::RefreshProcesses(){
-    // keep the selected row across the rebuild (see the ring 3 twin). (satoru)
+    // keep the selected row across the rebuild (see the ring 3 twin).
     int keep_pid = -2; char keep_name[32] = {0};
     if(selected_proc >= 0 && selected_proc < proc_count){
         keep_pid = procs[selected_proc].pid;
@@ -1401,14 +1389,14 @@ void TaskManagerApp::RefreshProcesses(){
     g_thread_count=0;
     // monotonic boot clock (pit-driven) for cpu% sampling + uptime. Time::GetTicks
     // is wall-clock-derived (utc ms) and produces a nonsense "uptime" of hundreds
-    // of hours; Scheduler::NowMs counts from boot. (satoru)
-    uint64_t now_ms = Timer::GetRealMs64();   // tsc clock, the same base the busy samplers use (satoru)
+    // of hours; Scheduler::NowMs counts from boot.
+    uint64_t now_ms = Timer::GetRealMs64();   // tsc clock, the same base the busy samplers use
     static uint64_t last_sample_ms = 0;
     uint32_t elapsed_ms = (last_sample_ms == 0 || now_ms <= last_sample_ms)
                               ? 500u : (uint32_t)(now_ms - last_sample_ms);
     // a refresh triggered by a click lands a few ms after the last one; a rate over
     // that window is pure quantisation noise. only re-baseline on a full window and
-    // keep showing the previous percentages otherwise. (satoru)
+    // keep showing the previous percentages otherwise.
     const bool fresh = (last_sample_ms == 0 || elapsed_ms >= 400u);
     if(fresh) last_sample_ms = now_ms;
 
@@ -1423,7 +1411,7 @@ void TaskManagerApp::RefreshProcesses(){
     int total_busy_cpu = 0;
 
     // per-snapshot cpu% first (threads included), so thread activity can roll
-    // up into its leader row and the overall figure counts every task. (satoru)
+    // up into its leader row and the overall figure counts every task.
     static int cpu_pcts[TM_MAX_PROCS];
     for(int i=0;i<snapshot_count && i<TM_MAX_PROCS;i++){
         const SchedulerProcessSnapshot& snap = snapshots[i];
@@ -1442,28 +1430,28 @@ void TaskManagerApp::RefreshProcesses(){
     // page-table walks are the only costly part of the memory column: run them only
     // while this window was drawn in the last 3 s (the desktop loop also refreshes
     // every 5 s with the window closed), and stop paying for new walks once one
-    // refresh has spent 12 ms on them (rows then show their last walk). (satoru)
+    // refresh has spent 12 ms on them (rows then show their last walk).
     const bool tm_visible = (now_ms - g_tm_last_render_ms) < 3000u;
     const uint64_t walk_t0 = Timer::GetRealMs64();
     const bool taskmem = TaskMem::On();
     g_tmrow_n = taskmem ? TaskMem::Snapshot(g_tmrows, 1024, &g_tmtot) : 0;
-    int tm_user_kheap_kb = 0;   // kernel heap charged to user processes, for the shared row (satoru)
+    int tm_user_kheap_kb = 0;   // kernel heap charged to user processes, for the shared row
 
     for(int i=0;i<snapshot_count && proc_count<TM_MAX_PROCS-1;i++){
         const SchedulerProcessSnapshot& snap = snapshots[i];
         // skip the kernel idle task (pid 0): the scheduler charges it a tick
         // whenever the cpu would otherwise halt, so it reads as ~100% and is not
         // a process the user cares about. idle is reflected in the overall cpu
-        // figure on the performance tab instead. (satoru)
+        // figure on the performance tab instead.
         if(snap.pid == 0) continue;
         // clone threads fold into their leader's row (real thread counts +
-        // summed cpu below) instead of appearing as duplicate processes. (satoru)
+        // summed cpu below) instead of appearing as duplicate processes.
         if(snap.flags & PROCESS_FLAG_THREAD) continue;
         int cpu_pct = (i < TM_MAX_PROCS) ? cpu_pcts[i] : 0;
 
         // a scheduler task may also be a linux/user process - if so, take its
         // real command name and add its heap to the rss. user processes are
-        // tagged via PROCESS_FLAG_USER; everything else is a kernel task. (satoru)
+        // tagged via PROCESS_FLAG_USER; everything else is a kernel task.
         bool is_user = (snap.flags & PROCESS_FLAG_USER) != 0;
         const LinuxProcess* lp = is_user ? tm_find_live_linux_proc((int)snap.pid) : nullptr;
         if(!is_user && tm_is_hidden_task(lp && lp->name[0] ? lp->name : snap.name)) continue;
@@ -1479,16 +1467,8 @@ void TaskManagerApp::RefreshProcesses(){
             p->icon = icon;
             p->group = (uint8_t)(grp >= 0 ? grp : (is_user ? 0 : 1));
         }
-        // per-process memory: the scheduler snapshot already accounts kernel
-        // stack + user stack + mapped regions (rss-style). for user processes
-        // fold in the heap (brk) so the figure is meaningful, not just the
-        // stack. kernel tasks keep their committed kernel-stack cost. (satoru)
-        // memory column = resident set. a user process is its address space's
-        // present user pages, counted from the page tables (MemAcct, cached
-        // ~1 s, only while this window is drawn); the old figure was the sum
-        // of the mapped region SIZES (virtual) plus the brk window, which made
-        // firefox read tens of gb. a kernel task is its committed kernel stack.
-        // clone threads share the leader's space, so they add nothing here. (satoru)
+        // memory shown for a process is its resident user pages from the page tables, plus the
+        // brk heap. a kernel task shows its committed stack, and threads sharing a space add nothing.
         int mem_kb = 0, shr_kb = 0;
         if(is_user){
             MemAcct::SpaceMem sm;
@@ -1499,15 +1479,15 @@ void TaskManagerApp::RefreshProcesses(){
             }
         } else {
             mem_kb = snap.stack_kb ? (int)snap.stack_kb : (int)snap.memory_kb;
-            if(taskmem) mem_kb = (int)snap.stack_kb + tm_task_kb(snap.pid);   // stack + own heap + own frames (satoru)
+            if(taskmem) mem_kb = (int)snap.stack_kb + tm_task_kb(snap.pid);   // stack + own heap + own frames
         }
         p->threads = 1;
         // real thread count for user processes: the address-space group size
-        // (leader + clone threads); the siblings' cpu + memory roll up here. (satoru)
+        // (leader + clone threads); the siblings' cpu + memory roll up here.
         if(is_user){
             // pids copied under the scheduler lock - reading grp[g]->pid after
             // the pointer variant returned raced a concurrent DestroyProcess
-            // heap-free (uaf read of a recycled block). (satoru)
+            // heap-free (uaf read of a recycled block).
             uint32_t gpids[TM_KILL_GROUP_MAX];
             int gn = Scheduler::CollectAddressSpacePids(snap.pid, gpids, TM_KILL_GROUP_MAX);
             if(gn > 1){
@@ -1517,7 +1497,7 @@ void TaskManagerApp::RefreshProcesses(){
                     if(gpid == snap.pid) continue;
                     for(int s2=0; s2<snapshot_count && s2<TM_MAX_PROCS; s2++){
                         if(snapshots[s2].pid != gpid) continue;
-                        if(g_thread_count < 192){
+                        if(g_thread_count < TM_MAX_THREADS){
                             TMThread& th = g_threads[g_thread_count++];
                             th.leader = snap.pid; th.pid = gpid; th.cpu_pct = cpu_pcts[s2];
                             tm_format_process_state(snapshots[s2].state, th.state, 12);
@@ -1529,7 +1509,7 @@ void TaskManagerApp::RefreshProcesses(){
             }
         }
         if(taskmem && is_user){
-            // kernel heap the process caused, summed over its threads (satoru)
+            // kernel heap the process caused, summed over its threads
             uint32_t kpids[TM_KILL_GROUP_MAX];
             int kn = Scheduler::CollectAddressSpacePids(snap.pid, kpids, TM_KILL_GROUP_MAX);
             int kh = 0;
@@ -1542,7 +1522,7 @@ void TaskManagerApp::RefreshProcesses(){
         p->mem_kb = mem_kb;
         p->shared_kb = shr_kb;
         tm_format_process_state(snap.state, p->state, 12);
-        // label kernel vs user clearly (shown in the Details "User" column). (satoru)
+        // label kernel vs user clearly (shown in the Details "User" column).
         scpy(p->user, is_user ? "user" : "kernel", 16);
         p->priority = (int)snap.priority;
         p->io_read_kb = 0;
@@ -1555,7 +1535,7 @@ void TaskManagerApp::RefreshProcesses(){
         p->stack_grow_count = snap.stack_grow_count;
         p->prio_tier = snap.prio_tier;
         // is_kernel_proc drives the kernel-stack telemetry column; treat any
-        // non-user task as kernel so the column populates correctly. (satoru)
+        // non-user task as kernel so the column populates correctly.
         p->is_kernel_proc = snap.is_kernel_proc || !is_user;
     }
 
@@ -1567,12 +1547,12 @@ void TaskManagerApp::RefreshProcesses(){
     // open windows are NOT processes - a window is a ui surface owned by some
     // process, and listing it here both inflated the count and double-counted
     // its framebuffer as "memory". windows have their own dedicated tab
-    // (RenderWindows). just refresh that list; don't blend it into procs. (satoru)
+    // (RenderWindows). just refresh that list; don't blend it into procs.
     RefreshWindows();
 
     // in-kernel app windows have no task of their own, so the fallback build
     // (kurono.r3apps=0) would show no row for them. list each as an app row;
-    // ring-3 windows are skipped because their process is already a row. (satoru)
+    // ring-3 windows are skipped because their process is already a row.
     for(int wi=0; wi<window_count && proc_count<TM_MAX_PROCS-2; wi++){
         if(WaylandServer::IsWaylandWindow(window_rows[wi].id)) continue;
         const char* t = window_rows[wi].title;
@@ -1595,7 +1575,7 @@ void TaskManagerApp::RefreshProcesses(){
     }
 
     // built-in app rows (kurono.taskmem=1): the heap allocated while the app's
-    // code ran inside its host task. synthetic: pid 0, never killable. (satoru)
+    // code ran inside its host task. synthetic: pid 0, never killable.
     int tm_synth_kb = 0;
     if(taskmem){
         for(int i=0;i<g_tmrow_n && proc_count<TM_MAX_PROCS-2;i++){
@@ -1603,7 +1583,7 @@ void TaskManagerApp::RefreshProcesses(){
             if(!(r.key & TaskMem::APP_KEY)) continue;
             int kb = tm_kb_i((r.heap_bytes + r.frame_bytes) >> 10);
             if(kb <= 0) continue;
-            // one row per app; several hosts (desktop, window_mgr) fold together (satoru)
+            // one row per app; several hosts (desktop, window_mgr) fold together
             TMProcess* p = nullptr;
             for(int j=0;j<proc_count;j++)
                 if(procs[j].source_kind == TM_PROC_SYNTH && procs[j].pid == 0 && tm_starts_with(procs[j].name, r.name) && procs[j].name[slen(r.name)] == 0) { p = &procs[j]; break; }
@@ -1611,7 +1591,7 @@ void TaskManagerApp::RefreshProcesses(){
                 p = &procs[proc_count++];
                 scpy(p->name, r.name, 32);
                 p->pid = 0; p->cpu_pct = 0; p->mem_kb = 0; p->shared_kb = 0; p->threads = 0;
-                bool fc = (r.key & 0xFF) == TaskMem::APP_FILECACHE;   // shared file data, not an app (satoru)
+                bool fc = (r.key & 0xFF) == TaskMem::APP_FILECACHE;   // shared file data, not an app
                 scpy(p->state, fc ? "-" : "IN DESKTOP", 12);
                 scpy(p->user, fc ? "kernel" : "app", 16);
                 p->priority = 0; p->io_read_kb = 0; p->io_write_kb = 0; p->flags = 0;
@@ -1632,7 +1612,7 @@ void TaskManagerApp::RefreshProcesses(){
     cpu_usage = tm_clamp(total_busy_cpu, 0, 100);
 
     // per-core load from the per-cpu busy-tick side table (one tick ~1ms); the
-    // overall figure is the mean over cores so it matches the bars. (satoru)
+    // overall figure is the mean over cores so it matches the bars.
     {
         static uint64_t prev_busy[32];
         int n = (int)SMP::CpuCount(); if(n < 1) n = 1; if(n > 32) n = 32;
@@ -1650,7 +1630,7 @@ void TaskManagerApp::RefreshProcesses(){
         cpu_usage = tm_clamp(sum / n, 0, 100);
     }
     // kernel time no task row owns: its own System row, so the kernel reports
-    // its own usage next to the service tasks. (satoru)
+    // its own usage next to the service tasks.
     {
         static uint64_t prev_kms = 0;
         uint64_t kms = hal_kernel_cpu_ms();
@@ -1675,12 +1655,12 @@ void TaskManagerApp::RefreshProcesses(){
             p->icon = TM_ICON_GENERIC; p->group = 1;
         }
     }
-    // per-cpu history for the performance graphs. (satoru)
+    // per-cpu history for the performance graphs.
     if(fresh){
         for(int c=0;c<g_core_n && c<32;c++) g_core_hist[c][g_core_hist_idx % 60] = g_core_pct[c];
         g_core_hist_idx++;
     }
-    // disk + network rates (kb/s) from the real nvme / nic byte counters (satoru)
+    // disk + network rates (kb/s) from the real nvme / nic byte counters
     {
         static uint64_t pr_rd = 0, pr_wr = 0, pr_rx = 0, pr_tx = 0;
         uint64_t rd = NVMe::GetBytesRead(), wr = NVMe::GetBytesWritten();
@@ -1697,25 +1677,18 @@ void TaskManagerApp::RefreshProcesses(){
         g_io_idx++;
     }
 
-    // honest system ram: real total/used/free from the pmm - never a sum of
-    // per-process figures (that double-counts shared pages + framebuffers). (satoru)
+    // system ram: total, used and free come from the pmm, never a sum of per-process
+    // figures, which double-counts shared pages and framebuffers.
     tm_query_memory_usage_kb(mem_total_kb, mem_used_kb, mem_free_kb, mem_heap_kb);
-    mem_cached_kb = mem_free_kb;   // keep the legacy field coherent (satoru)
+    mem_cached_kb = mem_free_kb;   // keep the legacy field coherent
 
-    // memory no task row claims, split into what the kernel can name, so the
-    // rows sum to the used figure (user processes count once here, by their
-    // proportional share). synthetic rows: pid 0, never killable. (satoru)
-    //   kernel heap (shared)  heap blocks with no task owner: boot-time init,
-    //                         interrupt work, table overflow
-    //   kernel heap (exited)  heap still held by records of tasks that exited
-    //   kernel heap (free)    the part of the heap arena nobody has allocated
-    //   kernel (other)        the rest: kernel image, page tables, the buddy
-    //                         and kmemx pools, framebuffers, dma buffers (satoru)
+    // memory no task row claims, split into named synthetic rows so the rows add up to used.
+    // there are shared, exited and free kernel heap rows, and an other row for the rest.
     if(taskmem && proc_count < TM_MAX_PROCS-4){
         int64_t exited_b = 0;
         for(int i=0;i<g_tmrow_n;i++){
             const TaskMem::Row& r = g_tmrows[i];
-            if(r.key & TaskMem::APP_KEY) continue;   // app / file cache rows are shown on their own (satoru)
+            if(r.key & TaskMem::APP_KEY) continue;   // app / file cache rows are shown on their own
             bool alive = false;
             for(int j=0;j<snapshot_count && !alive;j++) if(snapshots[j].pid == r.pid) alive = true;
             if(!alive) exited_b += (int64_t)(r.heap_bytes + r.frame_bytes);
@@ -1732,7 +1705,7 @@ void TaskManagerApp::RefreshProcesses(){
         const char* names[4] = {"Kernel heap (shared)", "Kernel heap (exited)", "Kernel heap (free)", "Kernel (other)"};
         int64_t vals[4] = {shared_kb, exited_kb, free_kb, other_kb};
         for(int k=0;k<4;k++){
-            if(k == 1 && vals[k] <= 0) continue;   // only while some exited task still holds heap (satoru)
+            if(k == 1 && vals[k] <= 0) continue;   // only while some exited task still holds heap
             TMProcess* p = &procs[proc_count++];
             scpy(p->name, names[k], 32);
             p->pid = 0; p->cpu_pct = 0; p->mem_kb = tm_kb_i((uint64_t)vals[k]); p->shared_kb = 0; p->threads = 0;
@@ -1747,14 +1720,13 @@ void TaskManagerApp::RefreshProcesses(){
         SortProcesses();
     }
 
-    uptime_sec = (int)(Timer::GetRealMs64() / 1000ULL);   // tsc clock: the pit-irq count runs slow when irqs coalesce (satoru)
+    uptime_sec = (int)(Timer::GetRealMs64() / 1000ULL);   // tsc clock: the pit-irq count runs slow when irqs coalesce
     disk_read_kb = (int)(KVFS::DiskUsage("/") / 1024);
-    disk_write_kb = 0;   // no real disk-write counter exists; pane shows honest fields (satoru)
+    disk_write_kb = 0;
 
-    // record history
     cpu_history[hist_idx % 60] = tm_clamp(cpu_usage, 0, 100);
-    mem_history[hist_idx % 60] = tm_clamp((int)(((int64_t)mem_used_kb * 100) / (mem_total_kb > 0 ? mem_total_kb : 1)), 0, 100);   // 64-bit: kb*100 overflowed int above 20 gb (satoru)
-    if(hist_idx == 0){ for(int i=1;i<60;i++) mem_history[i] = mem_history[0]; }   // no fake ramp from zero (satoru)
+    mem_history[hist_idx % 60] = tm_clamp((int)(((int64_t)mem_used_kb * 100) / (mem_total_kb > 0 ? mem_total_kb : 1)), 0, 100);   // 64-bit: kb*100 overflowed int above 20 gb
+    if(hist_idx == 0){ for(int i=1;i<60;i++) mem_history[i] = mem_history[0]; }   // no fake ramp from zero
     hist_idx++;
 
     if(keep_pid != -2){
@@ -1800,7 +1772,7 @@ void TaskManagerApp::SortProcesses(){
     // simple bubble sort
     // apps first, then the system services; the chosen column orders each
     // group, so the two blocks stay readable while cpu still sorts hottest
-    // first inside them. (satoru)
+    // first inside them.
     for(int i=0;i<proc_count-1;i++){
         for(int j=0;j<proc_count-1-i;j++){
             bool swap=false;
@@ -1824,24 +1796,24 @@ void TaskManagerApp::SortProcesses(){
 }
 
 //  rendering
-// modern redesign: tabs, smooth graphs, overview cards, grouped process list (satoru)
+// modern redesign: tabs, smooth graphs, overview cards, grouped process list
 
-// new column geometry for the grouped process list (content-relative x) (satoru)
+// new column geometry for the grouped process list (content-relative x)
 static const int NC_ICON = 8, NC_CHEV = 28, NC_PID = 46, NC_NAME = 100, NC_CPUBAR = 330, NC_CPUNUM = 402,
                  NC_MEM = 462, NC_THR = 560, NC_STATE = 606;
-static const int SB_H = 30;     // bottom bar height (status text + End Task) (satoru)
+static const int SB_H = 30;     // bottom bar height (status text + End Task)
 
 #if !defined(KUI_BACKEND_WAYLAND)
 static bool tm_anim_on(){ return UIConfig::Bool("compositor.window_animations", true); }
 #else
 static bool tm_anim_on(){ return !kui::CurrentTheme().reduced_motion; }
 #endif
-// eased display value, keyed per metric; snaps to the target when animations are off (satoru)
+// eased display value, keyed per metric; snaps to the target when animations are off
 static int tm_ease_x100(uint32_t key, int target_pct){
     // integer ease-out cubic over 350ms (this file is built without sse, so no
-    // floats); re-marks the ui dirty only while a value is still moving (satoru)
+    // floats); re-marks the ui dirty only while a value is still moving
     if(!tm_anim_on()) return target_pct * 100;
-    // 16 metric slots + 32 per-core slots: cores 16-19 had shared cores 0-3's (satoru)
+    // 16 metric slots + 32 per-core slots: cores 16-19 had shared cores 0-3's
     static int from[48], tgt[48], cur[48]; static uint32_t t0[48]; static bool seeded[48];
     int i = key < 0x100u ? (int)(key & 15u) : 16 + (int)(key & 31u);
     uint32_t now = kui::NowMs();
@@ -1853,7 +1825,7 @@ static int tm_ease_x100(uint32_t key, int target_pct){
     int inv = 1000 - q;
     int e = 1000 - (inv * inv / 1000) * inv / 1000; // 1-(1-t)^3, 0..1000
     cur[i] = from[i] + (tgt[i] - from[i]) * e / 1000;
-    if(g_tm_win) g_tm_win->RequestAnimationFrame();   // one more frame while the value moves (satoru)
+    if(g_tm_win) g_tm_win->RequestAnimationFrame();   // one more frame while the value moves
     return cur[i];
 }
 
@@ -1869,7 +1841,7 @@ static void tm_toggle_expand(uint32_t pid){
 }
 
 // flat visible rows: group headers, each process, then its threads when
-// expanded. kind 0 process, 1 thread, 2 group header (idx = group). (satoru)
+// expanded. kind 0 process, 1 thread, 2 group header (idx = group).
 static void tm_build_rows(const TMProcess* procs_, int proc_count_){
     g_row_count = 0;
     int last_group = -1;
@@ -1902,7 +1874,7 @@ static void tm_card(int x,int y,int w,int h,const char* title,unsigned int accen
 }
 
 // smooth area graph: linear interpolation between samples, newest point eased,
-// filled with a translucent wash under the line (satoru)
+// filled with a translucent wash under the line
 static void tm_graph(int gx,int gy,int gw,int gh,const int* data,int idx,int max_val,unsigned int col,int latest_x100){
     g_cv->FillRoundedRect(gx,gy,gw,gh,6,TM_GRAPH_BG);
     for(int i=1;i<4;i++){
@@ -1978,7 +1950,7 @@ void TaskManagerApp::RenderProcessList(int x,int y,int w,int h){
         char num[12];
         if(rw.kind == 2){
             // group header: Apps first, then the System services. quiet, one
-            // accent bar and a count instead of a boxed table. (satoru)
+            // accent bar and a count instead of a boxed table.
             bool sys = rw.idx == 1;
             g_cv->FillRect(x, ry, w, ROW_H, TM_HEAD_BG);
             g_cv->FillRoundedRect(x+NC_ICON, ry+7, 3, 9, 1, sys ? TM_DIM : TM_BLUE);
@@ -2008,7 +1980,7 @@ void TaskManagerApp::RenderProcessList(int x,int y,int w,int h){
         if(idx==selected_proc) g_cv->RoundRect(x+4,ry,w-8,ROW_H,6,TM_SEL_BG,255);
         else if(i%2) g_cv->FillRect(x,ry,w,ROW_H,TM_ROW_ALT);
         // the app tile makes a row readable at a glance; services get the same
-        // generic tile so the two groups stay visually even. (satoru)
+        // generic tile so the two groups stay visually even.
         g_cv->AppTile(p->icon, x+NC_ICON, ry+3, 16);
         if(p->threads > 1){
             // expand chevron
@@ -2016,7 +1988,7 @@ void TaskManagerApp::RenderProcessList(int x,int y,int w,int h){
             tm_ds(x+NC_CHEV, ry+3, ex ? "v" : ">", TM_DIM);
         }
         int_to_str(p->pid,num,12);
-        if(p->source_kind == TM_PROC_SYNTH) scpy(num, "-", 12);   // no task of its own (satoru)
+        if(p->source_kind == TM_PROC_SYNTH) scpy(num, "-", 12);   // no task of its own
         tm_ds(x+NC_PID, ry+3, num, TM_DIM);
         char nm[30]; scpy(nm, p->name, 28);
         unsigned int nc = (p->state[0]=='R') ? TM_TEXT : TM_DIM;
@@ -2030,12 +2002,12 @@ void TaskManagerApp::RenderProcessList(int x,int y,int w,int h){
         int_to_str(p->cpu_pct, num, 12); sapp(num, "%", 12);
         tm_ds(x+NC_CPUNUM, ry+3, num, p->cpu_pct>0 ? bar_c : TM_DIM);
         char mem[16]={0};
-        if (p->mem_kb <= 0) { sapp(mem, "-", 16); }   // nothing resident is known for this task: a dash, not an invented figure (satoru)
+        if (p->mem_kb <= 0) { sapp(mem, "-", 16); }   // nothing resident is known for this task: a dash, not an invented figure
         else if (p->mem_kb >= 1024) { int_to_str(p->mem_kb/1024, mem, 16); sapp(mem, " MB", 16); }
         else { int_to_str(p->mem_kb, mem, 16); sapp(mem, " KB", 16); }
         tm_ds(x+NC_MEM, ry+3, mem, TM_TEXT);
         int_to_str(p->threads, num, 12);
-        if(p->source_kind == TM_PROC_SYNTH) scpy(num, "-", 12);   // (satoru)
+        if(p->source_kind == TM_PROC_SYNTH) scpy(num, "-", 12);
         tm_ds(x+NC_THR, ry+3, num, TM_DIM);
         unsigned int st_clr = TM_DIM;
         if(p->state[0]=='R') st_clr = TM_GREEN;
@@ -2074,14 +2046,14 @@ void TaskManagerApp::RenderPerformance(int x,int y,int w,int h){
         tm_ds(x+pad+12, ly+128, line, TM_DIM);
     }
 
-    int mem_pct = tm_clamp((int)(((int64_t)mem_used_kb*100)/(mem_total_kb>0?mem_total_kb:1)), 0, 100);   // 64-bit, see RefreshProcesses (satoru)
+    int mem_pct = tm_clamp((int)(((int64_t)mem_used_kb*100)/(mem_total_kb>0?mem_total_kb:1)), 0, 100);   // 64-bit, see RefreshProcesses
     tm_card(x+pad+half+gap, ly, half, 150, "Memory", TM_PURPLE);
     int mem_e = tm_ease_x100(2, mem_pct);
     int_to_str(mem_e/100, t, 16); sapp(t, "%", 16);
     tm_ds(x+pad+half+gap+half-12-slen(t)*8, ly+11, t, TM_WHITE);
     tm_graph(x+pad+half+gap+10, ly+34, half-20, 72, mem_history, hist_idx, 100, TM_PURPLE, mem_e);
     {
-        // line 1: in use / total, free. line 2: where the used part went (mb). (satoru)
+        // line 1: in use / total, free. line 2: where the used part went (mb).
         char a[12];
         scpy(line, "In use ", 64);
         int_to_str(mem_used_kb/1024, a, 12); sapp(line, a, 64); sapp(line, " / ", 64);
@@ -2098,7 +2070,7 @@ void TaskManagerApp::RenderPerformance(int x,int y,int w,int h){
     ly += 150 + gap;
 
     // per-core load: real busy-tick counters per cpu, each with its own
-    // usage graph so every online cpu is visible, not only the bars. (satoru)
+    // usage graph so every online cpu is visible, not only the bars.
     {
         int rows = (g_core_n + 3) / 4;
         int ch = 34 + rows * 28 + 6;
@@ -2143,18 +2115,17 @@ void TaskManagerApp::RenderPerformance(int x,int y,int w,int h){
         ly += ch + gap;
     }
 
-    // summary line
     {
         int hrs=uptime_sec/3600, mins=(uptime_sec%3600)/60;
         int total_threads=0; for(int i=0;i<proc_count;i++) total_threads+=procs[i].threads;
         char a[12];
-        char line[96];   // wider than the shared 64: the installed-ram note below needs the room (satoru)
+        char line[96];   // wider than the shared 64: the installed-ram note below needs the room
         scpy(line, "Uptime ", 96);
         int_to_str(hrs,a,12); sapp(line,a,96); sapp(line,"h ",96);
         int_to_str(mins,a,12); sapp(line,a,96); sapp(line,"m    Processes ",96);
         int_to_str(proc_count,a,12); sapp(line,a,96); sapp(line,"    Threads ",96);
         int_to_str(total_threads,a,12); sapp(line,a,96);
-        // when the pmm manages less than is installed (kurono.memcap, or ram past the 512 gb identity map): say so instead of implying the machine has less. (satoru)
+        // when the pmm manages less than is installed (kurono.memcap, or ram past the 512 gb identity map): say so instead of implying the machine has less.
         uint64_t inst_mb = (uint64_t)tm_installed_mb();
         if(inst_mb > (uint64_t)(mem_total_kb / 1024) + 64){
             sapp(line,"    RAM installed ",96);
@@ -2165,8 +2136,8 @@ void TaskManagerApp::RenderPerformance(int x,int y,int w,int h){
 }
 
 void TaskManagerApp::RenderDetails(int x,int y,int w,int h){
-    // detailed view - header x and value x share one set of offsets so the
-    // numbers line up under their labels (Thr/Pri used to be a few px off). (satoru)
+    // headers and values share one set of x offsets in the detailed view, so the numbers
+    // line up under their labels.
     const int D_PID=4, D_USER=40, D_NAME=104, D_CPU=224, D_MEM=264, D_SHR=316, D_THR=364, D_PRI=396, D_IOR=430, D_IOW=486;
     g_cv->FillRect(x,y,w,ROW_H,TM_HEAD_BG);
     tm_ds(x+D_PID, y+3,"PID",  TM_DIM);
@@ -2196,19 +2167,19 @@ void TaskManagerApp::RenderDetails(int x,int y,int w,int h){
         char num[12];
         int_to_str(p->pid,num,12);
         tm_ds(x+D_PID, ry+2,num,TM_DIM);
-        // kernel vs user, colour-coded so the distinction reads at a glance. (satoru)
-        bool is_user = p->user[0] == 'u';   // "user"; kernel and app rows say otherwise (satoru)
+        // kernel vs user, colour-coded so the distinction reads at a glance.
+        bool is_user = p->user[0] == 'u';   // "user"; kernel and app rows say otherwise
         tm_ds(x+D_USER,ry+2,p->user,is_user?TM_CYAN:TM_DIM);
         tm_ds(x+D_NAME,ry+2,p->name,TM_TEXT);
         int_to_str(p->cpu_pct,num,12); sapp(num,"%",12);
         tm_ds(x+D_CPU, ry+2,num,p->cpu_pct>20?TM_ORANGE:TM_DIM);
-        // memory: MB rollup over 1 MB, else KB - consistent with Processes. (satoru)
+        // memory: MB rollup over 1 MB, else KB - consistent with Processes.
         char mem[16]={0};
         if(p->mem_kb <= 0)   { sapp(mem,"-",16); }
         else if(p->mem_kb >= 1024){ int_to_str(p->mem_kb/1024,mem,16); sapp(mem,"M",16); }
         else                 { int_to_str(p->mem_kb,mem,16); sapp(mem,"K",16); }
         tm_ds(x+D_MEM, ry+2,mem,TM_DIM);
-        char shr[16]={0};   // shared (memfd / MAP_SHARED) part of the rss; a dash for kernel tasks (satoru)
+        char shr[16]={0};   // shared (memfd / MAP_SHARED) part of the rss; a dash for kernel tasks
         if(!is_user)                  { sapp(shr,"-",16); }
         else if(p->shared_kb >= 1024) { int_to_str(p->shared_kb/1024,shr,16); sapp(shr,"M",16); }
         else                          { int_to_str(p->shared_kb,shr,16); sapp(shr,"K",16); }
@@ -2217,8 +2188,7 @@ void TaskManagerApp::RenderDetails(int x,int y,int w,int h){
         tm_ds(x+D_THR, ry+2,num,TM_DIM);
         int_to_str(p->priority,num,12);
         tm_ds(x+D_PRI, ry+2,num,TM_DIM);
-        // no per-process io accounting exists in the kernel yet - show an
-        // honest dash instead of a fake zero. (satoru)
+        // the kernel has no per-process io accounting yet, so a dash is shown instead of a zero.
         tm_ds(x+D_IOR, ry+2,"-",TM_DIM);
         tm_ds(x+D_IOW, ry+2,"-",TM_DIM);
     }
@@ -2284,7 +2254,7 @@ void TaskManagerApp::RenderServices(int x,int y,int w,int h){
         if(i%2) g_cv->FillRect(x,ry,w,ROW_H,TM_ROW_ALT);
 
         tm_ds(x+8,  ry+2, services[i].name, TM_TEXT);
-        // green = running, yellow = sleeping/blocked, red = stopped. (satoru)
+        // green = running, yellow = sleeping/blocked, red = stopped.
         unsigned int sc = TM_RED;
         if(services[i].status[0]=='R') sc = TM_GREEN;
         else if(services[i].status[0]=='S' && services[i].status[1]=='l') sc = TM_YELLOW;
@@ -2310,7 +2280,7 @@ void TaskManagerApp::RenderStatusBar(int x,int y,int w){
     }
 
     // action feedback owns the bar for a few seconds after a kill/restart so
-    // the user sees the real outcome, not just a silently refreshed list. (satoru)
+    // the user sees the real outcome, not just a silently refreshed list.
     if(g_tm_action_msg[0]){
         uint32_t now = kui::NowMs();
         if(now - g_tm_action_ms < 5000){
@@ -2334,7 +2304,8 @@ void TaskManagerApp::Render(kui::Window& win, kui::Canvas& c){
     g_cv = &c;
     g_tm_win = &win;
     const int cx=0, cy=0, cw=c.Width(), ch=c.Height();
-    g_tm_last_render_ms = tm_now64();   // lets RefreshProcesses run its page-table walks (satoru)
+    g_tm_last_render_ms = tm_now64();   // lets RefreshProcesses run its page-table walks
+    tm_colors();
     g_cv->FillRect(cx,cy,cw,ch,TM_BG);
 
     RenderTabs(cx,cy,cw);
@@ -2355,13 +2326,12 @@ void TaskManagerApp::Render(kui::Window& win, kui::Canvas& c){
     // action popup (kill / restart) drawn on top
     RenderActionMenu(cx, cy, cw, ch);
 
-    // auto-refresh perf data
     Tick();
 }
 
 bool TaskManagerApp::Input(kui::Window& w,int mx,int my,bool clicked,int key){
     const kui::Size cs = w.ContentSize();
-    // the window is the content here, so a point is already content-local (satoru)
+    // the window is the content here, so a point is already content-local
     int abs_mx = mx;
     int abs_my = my;
 
@@ -2410,10 +2380,9 @@ bool TaskManagerApp::Input(kui::Window& w,int mx,int my,bool clicked,int key){
     // action menu takes priority when open
     if(action_menu_open){
         int am_w = 120, am_h = 52;
-        // hit-test against the ACTUAL drawn position: RenderActionMenu clamps the
-        // popup to the content area, so a right-click near the right/bottom edge
-        // draws it shifted. mirror that exact clamp here or the click misses the
-        // visible menu - this was the broken hit test. (satoru)
+        // hit-test against the drawn position: RenderActionMenu clamps the popup to the
+        // content area, so a right-click near the right or bottom edge draws it shifted.
+        // mirror that exact clamp here or the click misses the visible menu.
         int am_x = action_menu_x;
         int am_y = action_menu_y;
         if(am_x + am_w > cs.w) am_x = cs.w - am_w;
@@ -2433,14 +2402,13 @@ bool TaskManagerApp::Input(kui::Window& w,int mx,int my,bool clicked,int key){
         return true;
     }
 
-    // tab selection
     if(my >= 0 && my < TAB_H){
         int tx=6;
         static const char* tabs[] = {"Processes", "Performance", "Details", "Services", "Windows"};
         for(int i=0;i<TM_TAB_COUNT;i++){
             int tw=slen(tabs[i])*8+20;
             if(mx>=tx && mx<tx+tw){
-                if(current_tab != (TMTab)i) scroll_offset = 0;  // fresh scroll per tab (satoru)
+                if(current_tab != (TMTab)i) scroll_offset = 0;  // fresh scroll per tab
                 current_tab=(TMTab)i;
                 return true;
             }
@@ -2449,7 +2417,7 @@ bool TaskManagerApp::Input(kui::Window& w,int mx,int my,bool clicked,int key){
     }
 
     // column header click for sorting (processes tab) - ranges mirror the
-    // PL_* column geometry so a header click hits the column it's under. (satoru)
+    // PL_* column geometry so a header click hits the column it's under.
     if(current_tab==TM_PROCESSES && my >= TAB_H+1 && my < TAB_H+1+ROW_H){
         if(mx>=NC_PID && mx<NC_NAME){ sort_col=TM_SORT_PID; sort_asc=!sort_asc; SortProcesses(); return true; }
         if(mx>=NC_NAME && mx<NC_CPUBAR){ sort_col=TM_SORT_NAME; sort_asc=!sort_asc; SortProcesses(); return true; }
@@ -2544,7 +2512,6 @@ void TaskManagerApp::RenderActionMenu(int cx, int cy, int cw, int ch){
     g_cv->FillRoundedRect(am_x, am_y, am_w, am_h, 6, 0xFF161626);
     g_cv->DrawRect(am_x, am_y, am_w, am_h, TM_BORDER);
 
-    // kill row
     tm_ds(am_x+10, am_y+6,  windows_menu ? "Kill" : "Terminate", TM_RED);
     // divider
     g_cv->FillRect(am_x+8, am_y+25, am_w-16, 1, 0xFF252540);

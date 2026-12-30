@@ -2,9 +2,9 @@
 //
 // the model owns a zeroed BAR; the accessors route only addresses inside a
 // claimed range to it. everything else falls back to the raw volatile access,
-// so a forgotten register cannot silently disappear. (satoru)
+// so a forgotten register cannot silently disappear.
 //
-// end (satoru)
+// end
 
 #include <linux/kernel.h>
 #include <linux/types.h>
@@ -96,4 +96,4 @@ void lx_mmio_write(u64 val, volatile void __iomem *addr, int size)
     }
 }
 
-// end (satoru)
+// end of file.

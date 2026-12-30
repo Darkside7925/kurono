@@ -97,9 +97,11 @@ struct AmdGPUInfo {
     AmdArch          arch;
     AmdMemType       mem_type;
     AmdDisplayEngine display_engine;
-    uint64_t         bar0;             // mmio base (bar0)
-    uint64_t         bar0_size;        // bar0 region size
-    uint64_t         vram_bar;         // vram aperture bar (bar2 or resizable)
+    uint64_t         bar0;             // BAR0: video memory aperture (VRAM)
+    uint64_t         bar0_size;        // BAR0 size
+    uint64_t         mmio_bar;         // register BAR: BAR5 on Bonaire+
+    uint64_t         mmio_size;        // register BAR size
+    uint64_t         vram_bar;         // vram aperture bar (BAR0 on Bonaire+)
     uint64_t         vram_size;        // detected vram size
     int              compute_units;    // cu count
     int              stream_processors;// sp count
@@ -153,6 +155,7 @@ public:
 
     // debug
     static void DumpRegisters(char* buf, int max_len);
+    static bool DevSelfTest();   // kurono.devself=1 gpu bar/register checks
 
     // accel capability - compositor checks this before issuing GPU work
     static bool HasHardwareAccel();

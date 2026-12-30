@@ -1,7 +1,7 @@
 #pragma once
 #include "../kernel/types.h"
 
-// comprehensive key enumeration
+// key codes the driver and the input layer use.
 enum Key {
     KEY_UNKNOWN = 0,
     
@@ -38,7 +38,7 @@ enum Key {
     KEY_PRINTSCREEN, KEY_PAUSE, KEY_MENU, KEY_POWER, KEY_SLEEP, KEY_WAKE,
 
     // laptop / multimedia keys: system keys handled by InputManager, never
-    // forwarded to apps. kept after KEY_WAKE so every table sized by it stays. (satoru)
+    // forwarded to apps. kept after KEY_WAKE so every table sized by it stays.
     KEY_MUTE, KEY_VOLUMEDOWN, KEY_VOLUMEUP, KEY_PLAYPAUSE,
     KEY_BRIGHTNESSDOWN, KEY_BRIGHTNESSUP, KEY_WLAN
 };
@@ -62,6 +62,10 @@ enum class ScancodeSet : uint8_t {
 class Keyboard {
 public:
     static void Init();
+    static void Restart();
+    static void Reinit();   // after sleep, while everything runs: nobody else reads the controller meanwhile
+    static void IrqHoldBegin();   // keep irq1 off the 8042 during a controller sequence
+    static void IrqHoldEnd();
     static void Poll();
     static bool HasChar();
     static char GetChar();
@@ -70,11 +74,21 @@ public:
     static bool IsKeyDown(Key key);
     static bool IsKeyPressed(Key key); // true only on the frame it was pressed
     static const KeyboardState& GetState();
+    // a key is routed some time after it went down, and by then caps lock or
+    // shift may have changed again ("a, caps lock, bc" gave "ABC" under load).
+    // every queued key and character carries the modifiers and locks of its own
+    // moment. kurono.kbd.moment=0: the live state is read, as before
+    static uint8_t ModBits();                  // the state now, packed
+    static void SetMomentBits(int bits);       // the router: the key being routed, -1 none
+    static KeyboardState Moment();             // of the key being routed, else now
+    static KeyboardState CharState();          // of the character GetChar() gave last
+    static void SetMomentOn(bool on);
     static char KeyToChar(Key key, bool shift, bool caps);
     
     // key event callback
     typedef void (*KeyCallback)(Key key, char c, bool pressed);
     static void SetCallback(KeyCallback cb);
+    static KeyCallback GetCallback() { return callback; }   // to put it back
     
     // enhanced features
     static void SetLEDs(bool num_lock, bool caps_lock, bool scroll_lock);
@@ -82,14 +96,15 @@ public:
     static void SetRepeatRate(uint8_t rate, uint8_t delay); // rate: 0-31, delay: 0-3
     static void EnableTypematic(bool enable);
     
-    // usb hid support (stubs for future expansion)
     static void InitUSB();
+    static bool OldOneInUse();      // the last key came over the old controller, or there is no usb keyboard
     static bool AddUSBDevice(uint8_t device_id);
     static void RemoveUSBDevice(uint8_t device_id);
     static void ProcessUSBReport(uint8_t device_id, const uint8_t* report, size_t length);
     
     // diagnostics
     static void SelfTest();
+    static bool DevSelfTest();   // input-path checks run by kurono.devself=1
     static bool GetControllerStatus(uint8_t& status);
     static void FlushBuffers();
 
@@ -109,7 +124,6 @@ private:
     static void HandleScancode(uint8_t sc);
     
     static Key ScancodeToKey(uint8_t sc, bool e0);
-    // static char keytochar(key key, bool shift, bool caps); // moved to public
     
     // state
     static KeyboardState state;
@@ -120,6 +134,6 @@ private:
     static KeyCallback callback;
     
     // key state tracking
-    static bool keys[256]; // simple array for now, mapped by key enum
+    static bool keys[256]; // one flag per key, indexed by the key enum.
     static bool prev_keys[256];
 };

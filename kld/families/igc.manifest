@@ -1,0 +1,7 @@
+# igc family properties, read by kld/tools/gen_match_table.sh and baked
+# into the generated match table the kernel embeds.
+name igc
+# igc runs on MSI or MSI-X; the BAR has no table page exception.
+needs_msix_table_page 0
+line_irq pci
+# end

@@ -1,16 +1,7 @@
-//  kurono os - PC speaker fallback audio backend
-//
-//  Last-resort backend when nothing else is present.  Uses the PIT
-//  channel 2 + KB controller port 0x61 to drive the motherboard speaker
-//  with a square wave whose frequency tracks the dominant tone in each
-//  submitted period.  Quality is awful - this is for "did we boot?"
-//  feedback, not for music playback.
-//
-//  Implementation:
-//    * Submit() scans the period for the largest absolute peak; if the
-//      peak exceeds a threshold, it estimates the dominant frequency
-//      via a zero-crossing rate and drives the PIT to that frequency.
-//      If the peak is below threshold, the speaker is muted.
+// pc speaker fallback audio backend. it is the last resort when nothing else is present. it uses PIT
+// channel 2 and keyboard controller port 0x61 to drive the motherboard speaker with a square wave. the
+// frequency follows the dominant tone of each submitted period. the sound is poor. it is meant as a
+// 'did we boot?' signal, not for music. Submit() looks for the largest absolute peak in the period.
 
 #include "audio_backend.h"
 #include "audio_mixer.h"

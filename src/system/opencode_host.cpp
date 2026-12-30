@@ -1,31 +1,34 @@
 // claude's not the only one here anymore lol
 #include "opencode_host.h"
-#include "claude_host.h"      // EnsureCaBundle: the shared https trust roots (satoru)
+#include "claude_host.h"      // EnsureCaBundle: the shared https trust roots
 #include "../drivers/disklog.h"
 #include "../drivers/serial.h"
 #include "../drivers/timer.h"
 #include "../fs/kvfs.h"
+#include "../fs/vfs_walk.h"
 #include "../kernel/pmm.h"
 #include "../kernel/userspace.h"
 #include "../linux/ld_kurono.h"
 #include "../linux/linux_syscall.h"
 #include "../proc/scheduler.h"
+#include "../net/network.h"   // WiFi::IsLinkUp for the [oc] log
 
 extern "C" uint8_t kernel_start;
 extern "C" uint8_t kernel_end;
 
 // see opencode_host.h. modelled on claude_host.cpp, kept separate so the two
-// loaders can change independently. (satoru)
+// loaders can change independently.
 
 namespace {
     const char* const OC_PATH = "/system/bin/opencode";
-    // fat 8.3 root names, space padded (satoru)
+    // fat 8.3 root names, space padded
     const char OC_83[11]  = { 'O','P','E','N','C','O','D','E',' ',' ',' ' };
     const char ENV_83[11] = { 'O','P','E','N','C','O','D','E','E','N','V' };
 
     uint8_t* g_image = nullptr;
     uint64_t g_image_len = 0;
     uint64_t g_last_as = 0;
+    bool g_ram_only = false;   // the only copy is the loaded one
 
     void put(char* msg, int mx, const char* s) {
         if (!msg || mx <= 0) return;
@@ -50,7 +53,7 @@ namespace {
         SerialLogger::Log(" MB\r\n");
     }
 
-    // split on spaces; 'single quotes' group words (satoru)
+    // split on spaces; 'single quotes' group words
     int split_args(char* line, const char** argv, int max) {
         int n = 0;
         char* p = line;
@@ -72,7 +75,7 @@ namespace {
     }
 
     // the launch defaults. no auto-update (the binary is a read-only root
-    // file), no lsp server downloads. (satoru)
+    // file), no lsp server downloads.
     const char* const kDefaults[] = {
         "PATH=/system/bin:/usr/bin:/bin",
         "HOME=/home/user",
@@ -82,11 +85,14 @@ namespace {
         "TMPDIR=/tmp",
         "OPENCODE_DISABLE_AUTOUPDATE=1",
         "OPENCODE_DISABLE_LSP_DOWNLOAD=true",
+        // the first start cached the full models catalog over the network before
+        // the TUI was ready; the bundled catalog is used when the fetch is off.
+        "OPENCODE_DISABLE_MODELS_FETCH=1",
         "NODE_EXTRA_CA_CERTS=/etc/ssl/certs/ca-certificates.crt",
         "SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt",
         nullptr };
 
-    char g_env_cache[2048];   // NAME=value\0NAME=value\0\0 (satoru)
+    char g_env_cache[2048];   // NAME=value\0NAME=value\0\0
     bool g_env_cached = false;
 
     bool env_has(const char** ev, int n, const char* line) {
@@ -103,6 +109,64 @@ namespace {
     }
 }
 
+// [oc] one line per event for the KTEST.LOG file, [oc+] the numbers behind them.
+// at most 200 lines a boot.
+namespace OcLog {
+    const int MAX_LINES = 200;
+    int lines = 0;
+    int starts = 0;
+    uint64_t typed_ms = 0, answered_ms = 0;   // the typed command and the approval, from the terminal path
+    uint64_t img_ms = 0, img_mb = 0;          // the last image read
+    struct Line {
+        char b[400]; int n = 0;
+        explicit Line(const char* tag) { put(tag); }
+        void put(const char* s) { while (*s && n < 398) b[n++] = *s++; b[n] = 0; }
+        void num(uint64_t v) {
+            char t[24]; int k = 0;
+            do { t[k++] = (char)('0' + v % 10); v /= 10; } while (v && k < 22);
+            while (k && n < 398) b[n++] = t[--k];
+            b[n] = 0;
+        }
+        void emit() {
+            if (lines >= MAX_LINES) return;
+            lines++;
+            SerialLogger::Log(b); SerialLogger::Log("\r\n");
+        }
+    };
+}
+
+void OpenCodeHost::NoteTyped() {   // the terminal got "opencode"
+    OcLog::typed_ms = Timer::GetRealMs64();
+    OcLog::answered_ms = 0;
+    OcLog::Line l("[oc] typed opencode at ");
+    l.num(OcLog::typed_ms);
+    l.put(" ms, approval asked");
+    l.emit();
+}
+
+void OpenCodeHost::NoteApproval(bool ok) {   // the admin gate answered
+    OcLog::answered_ms = Timer::GetRealMs64();
+    if (ok) {
+        OcLog::Line l("[oc] approval answered: approved after ");
+        l.num(OcLog::answered_ms - OcLog::typed_ms);
+        l.put(" ms");
+        l.emit();
+        return;
+    }
+    OcLog::Line l("[oc] typed opencode, approval denied after ");
+    l.num(OcLog::answered_ms - OcLog::typed_ms);
+    l.put(" ms: no start");
+    l.emit();
+}
+
+void OpenCodeHost::LogFetch(const char* what, uint64_t bytes, uint64_t ms, int rc, int attempts) {   // kpkg downloads
+    OcLog::Line l("[oc] download ");
+    l.put(what); l.put(": ");
+    l.num(bytes); l.put(" bytes in "); l.num(ms); l.put(" ms, ");
+    l.put(rc == 0 ? "ok" : "failed"); l.put(", attempts "); l.num((uint64_t)attempts);
+    l.emit();
+}
+
 bool OpenCodeHost::ProbeInstalled() {
     uint64_t sz = 0;
     return DiskLog::ProbeRootFile(OC_83, &sz) == 0 && sz > 0;
@@ -114,11 +178,24 @@ bool OpenCodeHost::Installed() {
     return DiskLog::StatRootFile(OC_83, &sz) == 0 && sz > 0;
 }
 
+void OpenCodeHost::Forget() {
+    g_ram_only = false;
+    ReleaseImage();
+}
+
+bool OpenCodeHost::Adopt(uint8_t* buf, uint64_t len) {
+    KVFS::Mkdirs("/system/bin");
+    if (KVFS::WriteFileStatic(OC_PATH, buf, (uint32_t)len) != 0) return false;
+    KVFS::Chmod(OC_PATH, 0755);
+    g_image = buf; g_image_len = len; g_ram_only = true;
+    return true;
+}
+
 void OpenCodeHost::ReleaseImage() {
-    if (!g_image) return;
+    if (!g_image || g_ram_only) return;
     uint32_t live = g_last_as ? Scheduler::FindLivePidInAddressSpace(g_last_as) : 0;
     if (live) Scheduler::KillProcessGroup(live);
-    KVFS::Unlink(OC_PATH);   // the borrowed node goes before its buffer (satoru)
+    KVFS::Unlink(OC_PATH);   // the borrowed node goes before its buffer
     uint64_t alloc = (g_image_len + 4095) & ~4095ull;
     PMM::FreeBytes(g_image, (size_t)alloc);
     SerialLogger::Log("[opencode] released the loaded image (");
@@ -138,8 +215,7 @@ bool OpenCodeHost::EnsureLoaded(char* msg, int msgmax) {
     uint64_t sz = 0;
     int rc = DiskLog::StatRootFile(OC_83, &sz);
     if (rc != 0) {
-        put2(msg, msgmax, "opencode: no OPENCODE file on the KURONO partition (copy the linux-x64-musl "
-                          "opencode binary there as OPENCODE): ", DiskLog::RootFileMsg(rc));
+        put(msg, msgmax, "opencode is not installed; run: kpkg install opencode");
         return false;
     }
     if (sz < 4096 || sz > 0xF0000000ull) { put(msg, msgmax, "opencode: OPENCODE has an implausible size"); return false; }
@@ -169,6 +245,7 @@ bool OpenCodeHost::EnsureLoaded(char* msg, int msgmax) {
     }
     KVFS::Chmod(OC_PATH, 0755);
     g_image = buf; g_image_len = sz;
+    OcLog::img_ms = Timer::GetRealMs64() - t0; OcLog::img_mb = sz >> 20;
     SerialLogger::Log("[opencode] loaded in ");
     SerialLogger::LogDec((int)(Timer::GetRealMs64() - t0));
     SerialLogger::Log(" ms\r\n");
@@ -177,6 +254,11 @@ bool OpenCodeHost::EnsureLoaded(char* msg, int msgmax) {
 }
 
 int OpenCodeHost::Run(const char* args_line, const char* env_extra, char* msg, int msgmax) {
+    const uint64_t t_run = Timer::GetRealMs64();
+    const uint64_t free0 = PMM::GetFreeMemory();
+    const uint64_t t_typed = OcLog::typed_ms ? OcLog::typed_ms : t_run;
+    const int n_start = ++OcLog::starts;
+    OcLog::img_ms = 0; OcLog::img_mb = 0;
     if (!Userspace::IsReady()) Userspace::Init();
     if (!EnsureLoaded(msg, msgmax)) return -10;
     if (!PMM::ImageWindowFullyReserved() && !PMM::TryReserveImageWindow()) {
@@ -184,16 +266,14 @@ int OpenCodeHost::Run(const char* args_line, const char* env_extra, char* msg, i
         return -15;
     }
     if (!KVFS::Exists("/system/lib/libstdc++.so.6") || !KVFS::Exists("/system/lib/libgcc_s.so.1")) {
-        put(msg, msgmax, "opencode: the musl c++ runtime is missing: copy libstdc++.so.6 and libgcc_s.so.1 "
-                         "(alpine, or firefox/lib from FIREFOX.TAR) to the KURONO partition as LIBSTDC.SO "
-                         "and LIBGCCS.SO, then reboot");
+        put(msg, msgmax, "opencode: the musl c++ runtime is missing; run: kpkg install opencode");
         return -16;
     }
     KVFSNode* node = KVFS::Resolve(OC_PATH);
     if (!node || !node->content || node->size < 4096) { put(msg, msgmax, "opencode: /system/bin/opencode has no content"); return -11; }
 
     // a fixed-address image over a low-linked kernel would take the gdt out from
-    // under it (same check as claude). (satoru)
+    // under it (same check as claude).
     {
         const uint8_t* img = node->content;
         uint64_t phoff = *(const uint64_t*)(img + 32);
@@ -213,7 +293,7 @@ int OpenCodeHost::Run(const char* args_line, const char* env_extra, char* msg, i
             uint64_t ks = (uint64_t)(uintptr_t)&kernel_start;
             uint64_t ke = (uint64_t)(uintptr_t)&kernel_end;
             if (lo != ~0ull && lo < ke && hi > 0x100000ull && ks < hi) {
-                put(msg, msgmax, "opencode: this kernel is linked low; rebuild with KURONO_KERNEL_BASE=0x14000000");
+                put(msg, msgmax, "opencode: this kernel is linked low; rebuild it from the current sources");
                 return -14;
             }
         }
@@ -242,9 +322,20 @@ int OpenCodeHost::Run(const char* args_line, const char* env_extra, char* msg, i
         envbuf[n] = 0;
         ec += split_args(envbuf, ev, 32);
     }
-    // explicit pairs first so they win; then the cached env file + defaults (satoru)
+    // explicit pairs first so they win; then the cached env file + defaults
     ec = AugmentExecEnv(ev, ec, 62);
 
+    {   // [oc+] state at the start: what the boot left, the network and the memory
+        KVFSNode* cat = KVFS::Resolve("/home/user/.cache/opencode/models.json");
+        KVFSNode* svc = KVFS::Resolve("/home/user/.local/state/opencode/service.json");
+        OcLog::Line l("[oc+] start "); l.num((uint64_t)n_start);
+        l.put(": net link "); l.put(WiFi::IsLinkUp() ? "up" : "down");
+        l.put(", service.json "); l.num(svc ? svc->size : 0); l.put(" B");
+        l.put(", models.json "); l.num(cat ? cat->size : 0); l.put(" B");
+        l.put(", free before "); l.num(free0 >> 20); l.put(" MB, image "); l.num(OcLog::img_mb);
+        l.put(" MB in "); l.num(OcLog::img_ms); l.put(" ms");
+        l.emit();
+    }
     Process* proc = Scheduler::CreateUserProcess("opencode", 0, 1);
     if (!proc) { put(msg, msgmax, "opencode: CreateUserProcess failed"); return -12; }
     uint64_t entry = 0, rsp = 0;
@@ -259,15 +350,55 @@ int OpenCodeHost::Run(const char* args_line, const char* env_extra, char* msg, i
     SerialLogger::Log("[opencode] exec ready, entering ring 3\r\n");
     LinuxSyscall::ClearConsoleOutput();
     LinuxSyscall::SetNextProcessCwd("/home/user");
-    int rc = Userspace::RunProcessWithArgs(proc, av, ev, 1000, 1000);   // user program, not root (satoru)
+    const uint64_t t_exec = Timer::GetRealMs64();
+    {   // [oc] the process is running; approval and image are the steps before it
+        OcLog::Line l("[oc] start "); l.num((uint64_t)n_start);
+        l.put(": approval "); l.num(OcLog::answered_ms > OcLog::typed_ms ? OcLog::answered_ms - OcLog::typed_ms : 0);
+        l.put(" ms, image "); l.num(OcLog::img_ms); l.put(" ms, process started "); l.num(t_exec - t_typed); l.put(" ms after typed");
+        l.emit();
+    }
+    int rc = Userspace::RunProcessWithArgs(proc, av, ev, 1000, 1000);   // user program, not root
     g_last_as = proc->address_space;
     LinuxSyscall::SetNextProcessCwd("");
     Scheduler::DestroyProcess(proc);
+    {   // [oc] how it ended, and the memory it left
+        const uint64_t t_end = Timer::GetRealMs64();
+        OcLog::Line l("[oc] start "); l.num((uint64_t)n_start);
+        l.put(": exited code ");
+        if (rc < 0) { l.put("-"); l.num((uint64_t)(-(int64_t)rc)); } else l.num((uint64_t)rc);
+        l.put(" after "); l.num(t_end - t_exec); l.put(" ms, free "); l.num(free0 >> 20);
+        l.put(" -> "); l.num(PMM::GetFreeMemory() >> 20); l.put(" MB");
+        l.emit();
+    }
     put(msg, msgmax, "ok");
     return rc;
 }
 
-void OpenCodeHost::CacheEnvFile() {   // (satoru)
+void OpenCodeHost::CacheEnvFile() {
+    // a hard stop leaves the background service registration and its lock
+    // directories behind; no service survives a reboot, so they are stale.
+    // only these four names; the sign-in, settings and sessions are never touched.
+    {
+        struct Gone { const char* path; const char* name; bool dir; };
+        static const Gone gone[] = {
+            { "/home/user/.local/state/opencode/service.json", "service.json", false },
+            { "/home/user/.local/state/opencode/service.json.pty-handoff", "service.json.pty-handoff", false },
+            { "/home/user/.local/state/opencode/locks", "locks", true },
+            { "/home/user/.local/state/opencode/latest/locks", "latest/locks", true },
+        };
+        OcLog::Line l("[oc] boot: stale opencode state removed: ");
+        int nrm = 0;
+        for (const Gone& g : gone) {
+            if (!KVFS::Exists(g.path)) continue;
+            uint64_t sz = 0;
+            if (!g.dir) { KVFSNode* nd = KVFS::Resolve(g.path); if (nd) sz = nd->size; }
+            if (g.dir) VfsWalk::RmTree(g.path); else KVFS::Unlink(g.path);
+            l.put(g.name); l.put(" ("); l.num(sz); l.put(" B) ");
+            nrm++;
+        }
+        if (!nrm) l.put("none");
+        l.emit();
+    }
     int w = 0;
     static char file[1024];
     for (int src = 0; src < 2; src++) {
@@ -296,13 +427,13 @@ void OpenCodeHost::CacheEnvFile() {   // (satoru)
         }
     }
     g_env_cache[w] = 0;
-    for (int i = 0; i < (int)sizeof(file); i++) file[i] = 0;   // no copy of a key left behind (satoru)
+    for (int i = 0; i < (int)sizeof(file); i++) file[i] = 0;   // no copy of a key left behind
     g_env_cached = true;
     SerialLogger::Log(w ? "[opencode] launch environment cached (values not logged)\r\n"
                         : "[opencode] no OPENCODE.ENV / /etc/opencode.env\r\n");
 }
 
-bool OpenCodeHost::IsOpenCodeBinary(const char* p) {   // (satoru)
+bool OpenCodeHost::IsOpenCodeBinary(const char* p) {
     static const char* const names[] = { "/system/bin/opencode", "/usr/bin/opencode", "/bin/opencode" };
     for (const char* n : names) {
         int i = 0;
@@ -312,7 +443,7 @@ bool OpenCodeHost::IsOpenCodeBinary(const char* p) {   // (satoru)
     return false;
 }
 
-int OpenCodeHost::AugmentExecEnv(const char** ev, int count, int max) {   // (satoru)
+int OpenCodeHost::AugmentExecEnv(const char** ev, int count, int max) {
     int n = count;
     if (g_env_cached) {
         for (const char* l = g_env_cache; *l && n < max; ) {
@@ -327,4 +458,4 @@ int OpenCodeHost::AugmentExecEnv(const char** ev, int count, int max) {   // (sa
     return n;
 }
 
-// end (satoru)
+// end of file.

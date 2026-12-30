@@ -13,8 +13,8 @@ Panic init runs before the full display stack. Deliberate. If the graphics drive
 later in boot, panic already has the framebuffer address from the bootloader's GOP or
 linear framebuffer handoff, so it can still draw a screen with the driver broken.
 
-That ordering is one of the more load-bearing decisions in the boot sequence. Don't
-move panic init later without knowing why it sits there.
+This ordering matters a lot in the boot sequence. Do not move panic init later without knowing why
+it sits where it does.
 
 ## What goes on the screen
 

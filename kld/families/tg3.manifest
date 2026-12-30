@@ -1,0 +1,7 @@
+# tg3 family properties, read by kld/tools/gen_match_table.sh and baked
+# into the generated match table the kernel embeds.
+name tg3
+# tg3 uses MSI (or line irq); no MSI-X table page exception.
+needs_msix_table_page 0
+line_irq pci
+# end

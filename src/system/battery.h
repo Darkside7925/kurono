@@ -1,28 +1,24 @@
-// battery: charge level, charging state and the time estimate (4c). (satoru)
-//
-// kurono has no aml interpreter in the kernel, so _BST/_BIX (and the
-// embedded controller fields they read) cannot be evaluated here. the KLD
-// ACPI container (kld/acpi, unmodified ACPICA in ring 3, kurono.kld.acpi=1)
-// can: the contract for it is one RAM-only file, /system/run/kld/battery
-// (/run/kld/battery inside the container), rewritten every few seconds:
-//     <percent 0..100>\t<charging|discharging|full|unknown>\t<minutes or -1>\n
-// from _BST (state bits, remaining capacity, present rate) and _BIX/_BIF
-// (last full charge capacity): pct = remaining * 100 / last_full, minutes =
-// remaining * 60 / rate when discharging, (last_full - remaining) * 60 /
-// rate when charging. Tick() reads it; without the file there is no battery
-// and the menu bar shows none (it used to draw a full battery always). (satoru)
+// battery: charge level, charging state and time estimate. the kernel has no acpi
+// interpreter, so the acpi container (kurono.kld.acpi=1) writes one small file with
+// the status, and the kernel reads it. without the file no battery is shown.
 #pragma once
 #include "../kernel/types.h"
 
 namespace Battery {
 enum State : uint8_t { S_UNKNOWN = 0, S_CHARGING, S_DISCHARGING, S_FULL };
-void  Tick();            // cheap; rereads the source every 5 s (satoru)
+void  Tick();            // cheap; rereads the source every 5 s
 bool  Present();
 int   Percent();
 State GetState();
-int   Minutes();         // -1 unknown (satoru)
-// "72%, 2 h 10 min left" / "Charging, 40 min until full" (satoru)
+int   Minutes();         // -1 unknown
+// "72%, 2 h 10 min left" / "Charging, 40 min until full"
 void  Describe(char* out, int cap);
+// fake source for QEMU and tests: kurono.battfake=PCT[,drain_pct_per_min[,charging]].
+// never active without that boot flag. copies the reading into the file-backed
+// one only while set, and time advances it by drain pct per minute.
+void  SetFake(int pct, int drain_pct_per_min, bool charging);
+// test injection: pin a reading with no drain (kurono.batttest=1).
+void  SetFakeReading(int pct, State st, int minutes);
 }
 
-// end (satoru)
+// end of file.

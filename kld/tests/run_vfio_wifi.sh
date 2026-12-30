@@ -1,18 +1,8 @@
 #!/bin/bash
-# boot a Kurono ISO in QEMU+KVM with the real BE200 Wi-Fi card passed through by
-# VFIO and capture the serial log. the card 0000:82:00.0 must already be bound
-# to vfio-pci (see the M0 report / Step 5 command).
-#
-#   usage: run_vfio_wifi.sh <iso> [timeout_seconds]
-#
-# serial log: $KLD_SCRATCH/serial_vfio_<UTC timestamp>.log
-# defaults: KLD_SCRATCH=/mnt/windows/Users/ibrah/kw/scratch/kld, timeout 180.
-# qemu runs under sudo because vfio needs its guest memory locked.
-#
-# QEMU slot rule for KLD: -smp 2 -m 2G, start when MemAvailable >= guest RAM +
-# 6 GiB regardless of other QEMUs; unique names under scratch/kld; kill
-# only the pid we started. (satoru)
-# end (satoru)
+# boot a Kurono ISO in QEMU+KVM with the real BE200 Wi-Fi card passed through by VFIO and capture the
+# serial log. The card 0000:82:00.0 must already be bound to vfio-pci before the run. usage:
+# run_vfio_wifi.sh <iso> [timeout_seconds] serial log: $KLD_SCRATCH/serial_vfio_<UTC timestamp>.log
+# defaults: KLD_SCRATCH=$HOME/kw/scratch/kld, timeout 180.
 set -u
 
 if [ $# -lt 1 ]; then
@@ -22,7 +12,7 @@ fi
 ISO=$1
 SECS=${2:-180}
 BDF=0000:82:00.0
-SCRATCH=${KLD_SCRATCH:-/mnt/windows/Users/ibrah/kw/scratch/kld}
+SCRATCH=${KLD_SCRATCH:-$HOME/kw/scratch/kld}
 STAMP=$(date -u +%Y%m%d_%H%M%S)_$$
 LOG="$SCRATCH/serial_vfio_$STAMP.log"
 PIDFILE="$SCRATCH/qemu_vfio_$STAMP.pid"
@@ -101,4 +91,4 @@ echo "$LOG"
 [ -f "$LOG" ] || exit 1
 grep -qi '8086:272b' "$LOG"
 
-# end (satoru)
+# end

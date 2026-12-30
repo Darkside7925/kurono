@@ -2,6 +2,9 @@
 //  the master orchestrator for linux integration inside kurono os
 
 #include "kls.h"
+#include "../shell/clistyle.h"
+#include "linux_kernel.h"   // the release uname reports
+#include "../system/ui_config.h"   // system.hostname
 #include "ext4.h"
 #include "linux_syscall.h"
 #include "../fs/kvfs.h"
@@ -68,7 +71,7 @@ void KLS::Init() {
     config.auto_mount_ext4 = true;
     config.enable_x11 = false;
     kls_scpy(config.linux_root, "/linux", sizeof(config.linux_root));
-    kls_scpy(config.hostname, "kurono", sizeof(config.hostname));
+    kls_scpy(config.hostname, UIConfig::Str("system.hostname", "kurono"), sizeof(config.hostname));   // the pc's name
     kls_scpy(config.default_shell, "/bin/bash", sizeof(config.default_shell));
     config.linux_partition_lba = 0;
     config.linux_partition_size = 0;
@@ -224,8 +227,8 @@ void KLS::SaveConfig() {
 void KLS::LoadConfig() {
     char buf[1024];
     if (KVFS::ReadString("/etc/kls.conf", buf, sizeof(buf)) > 0) {
-        // simple parser - look for key=value lines
-        // in production, parse properly; simplified here
+        // reads key=value lines. The parser is a small one, so keep the file to plain key=value
+        // lines.
         SerialLogger::Log("[KLS] Config loaded from /etc/kls.conf\r\n");
     }
 }
@@ -297,10 +300,10 @@ void KLS::InitRootfs() {
 void KLS::PopulateDefaultRootfs() {
     // /etc/os-release
     KVFS::WriteString("/linux/etc/os-release",
-        "PRETTY_NAME=\"Kurono Linux 1.0 (Integrated)\"\n"
+        "PRETTY_NAME=\"Kurono Linux 0.7.9 (Integrated)\"\n"
         "NAME=\"Kurono Linux\"\n"
-        "VERSION_ID=\"1.0\"\n"
-        "VERSION=\"1.0 (kurono)\"\n"
+        "VERSION_ID=\"0.7.9\"\n"
+        "VERSION=\"0.7.9 (kurono)\"\n"
         "ID=kurono-linux\n"
         "ID_LIKE=debian\n"
         "HOME_URL=\"https://kurono-os.dev\"\n"
@@ -396,16 +399,15 @@ void KLS::PopulateDefaultRootfs() {
 
     // /etc/issue
     KVFS::WriteString("/linux/etc/issue",
-        "Kurono Linux 1.0 \\n \\l\n\n"
+        "Kurono Linux 0.7.9 \\n \\l\n\n"
     );
 
     // /etc/motd
     KVFS::WriteString("/linux/etc/motd",
-        "╔══════════════════════════════════════════════╗\n"
-        "║     Welcome to Kurono Linux Subsystem        ║\n"
-        "║   Deeply integrated with Kurono OS kernel    ║\n"
-        "║   Same users • Same files • Same system      ║\n"
-        "╚══════════════════════════════════════════════╝\n"
+        "\n"
+        "  Kurono Linux\n"
+        "  Same users, same files and same system as Kurono.\n"
+        "\n"
     );
 
     // /etc/init.d/kurono-sync (startup script)
@@ -490,14 +492,13 @@ void KLS::UnmountSharedDirs() {
 }
 
 void KLS::SyncFilesystems() {
-    // flush any pending ext4 writes
-    // in a real implementation, this would sync the block device cache
+    // flush any pending ext4 writes. The block device cache is not synced yet.
     if (Ext4::IsMounted()) {
         SerialLogger::Log("[KLS] FS sync complete\r\n");
     }
 }
 
-//  user synchronization (ken ↔ linux)
+// user synchronization between ken and linux
 
 void KLS::GeneratePasswd(char* buf, int max_len) {
     int p = 0;
@@ -509,7 +510,7 @@ void KLS::GeneratePasswd(char* buf, int max_len) {
     p = kls_pa(buf, p, max_len, "sys:x:3:3:sys:/dev:/usr/sbin/nologin\n");
     p = kls_pa(buf, p, max_len, "nobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin\n");
 
-    // ken users → linux users (uid starting at 1000)
+    // ken users map to linux users, with uids starting at 1000.
     KENUser* users = KEN::GetUsers();
     int ucount = KEN::GetUserCount();
     for (int i = 0; i < ucount; i++) {
@@ -687,82 +688,26 @@ bool KLS::IsValidELF(const void* data, uint32_t size) {
     return true;
 }
 
-uint32_t KLS::FindEntryPoint(const void* elf_data) {
-    const Elf32Header* h = (const Elf32Header*)elf_data;
-    return h->e_entry;
-}
-
-int KLS::LoadELFSegments(const void* elf_data, uint32_t size) {
-    const Elf32Header* eh = (const Elf32Header*)elf_data;
-    const uint8_t* data = (const uint8_t*)elf_data;
-
-    // 64-bit math so a crafted ELF can't overflow this bound check. (satoru)
-    if ((uint64_t)eh->e_phoff +
-        (uint64_t)eh->e_phnum * (uint64_t)eh->e_phentsize > (uint64_t)size)
-        return -1;
-
-    for (int i = 0; i < eh->e_phnum; i++) {
-        const Elf32Phdr* ph = (const Elf32Phdr*)
-            (data + eh->e_phoff + i * eh->e_phentsize);
-
-        if (ph->p_type != PT_LOAD) continue;
-
-        // in a real implementation, we'd set up page tables
-        // for now, copy the segment data to its virtual address
-        // (only works if vaddr is in accessible memory)
-        if (ph->p_vaddr < 0x100000) continue;  // skip low addresses
-
-        // a crafted elf can name any p_vaddr (all <4gb is identity-mapped),
-        // turning this into an arbitrary kernel write. reject any segment whose
-        // [p_vaddr, p_vaddr+p_memsz) escapes a sane i386 user-image window or
-        // whose p_memsz is absurd. end computed in 64-bit so it can't wrap.
-        // window = [0x100000, 0xC0000000) - the classic i386 user space; a 1mb
-        // read-capped legit elf lands well inside it. this is a REJECT, not a
-        // page-table rewrite. (satoru)
-        const uint64_t USER_LO  = 0x100000ull;
-        const uint64_t USER_HI  = 0xC0000000ull;        // 3gb i386 TASK_SIZE (satoru)
-        const uint64_t MEMSZ_CAP = 256ull * 1024 * 1024; // generous bss cap (satoru)
-        uint64_t seg_lo = (uint64_t)ph->p_vaddr;
-        uint64_t seg_hi = seg_lo + (uint64_t)ph->p_memsz;
-        if (ph->p_memsz > MEMSZ_CAP || seg_lo < USER_LO || seg_hi > USER_HI) {
-            SerialLogger::Log("[KLS] rejecting out-of-range segment @ 0x");
-            SerialLogger::LogHex(ph->p_vaddr);
-            SerialLogger::Log("\r\n");
-            return -1;
-        }
-
-        uint8_t* dest = (uint8_t*)(uintptr_t)ph->p_vaddr;
-
-        // zero the memory region
-        memset(dest, 0, ph->p_memsz);
-
-        // copy file data (64-bit bound so p_offset+p_filesz can't wrap) (satoru)
-        if (ph->p_filesz > 0 &&
-            (uint64_t)ph->p_offset + (uint64_t)ph->p_filesz <= (uint64_t)size) {
-            memcpy(dest, data + ph->p_offset, ph->p_filesz);
-        }
-
-        SerialLogger::Log("[KLS] Loaded segment @ 0x");
-        SerialLogger::LogHex(ph->p_vaddr);
-        SerialLogger::Log(" (");
-        SerialLogger::LogDec((int)ph->p_memsz);
-        SerialLogger::Log(" bytes)\r\n");
-    }
-
-    return 0;
-}
-
 int KLS::LoadELF(const char* path) {
     if (state != KLS_RUNNING) return -1;
 
-    // read elf from kvfs or ext4
-    uint8_t* buf = (uint8_t*)KernelHeap::Alloc(1024 * 1024);  // 1mb max
+    // read elf from kvfs or ext4: size the buffer from the file instead of a
+    // fixed 1 MiB cap, so a file on a mounted volume is not limited.
+    int fsz = -1;
+    bool in_kvfs = KVFS::Exists(path);
+    if (in_kvfs) {
+        fsz = KVFS::GetFileSize(path);
+    } else if (Ext4::IsMounted()) {
+        int64_t es = Ext4::FileSize(path);
+        if (es > 0 && es <= 256ll * 1024 * 1024) fsz = (int)es;
+    }
+    if (fsz <= 0) return -2;
+    uint8_t* buf = (uint8_t*)KernelHeap::Alloc((size_t)fsz + 1);
     if (!buf) return -1;
 
-    int size = KVFS::ReadFile(path, buf, 1024 * 1024);
-    if (size <= 0 && Ext4::IsMounted()) {
-        size = Ext4::ReadWholeFile(path, buf, 1024 * 1024);
-    }
+    int size = -1;
+    if (in_kvfs) size = KVFS::ReadFile(path, buf, (uint32_t)fsz);
+    else if (Ext4::IsMounted()) size = Ext4::ReadWholeFile(path, buf, (uint32_t)fsz);
     if (size <= 0) {
         KernelHeap::Free(buf);
         return -2;
@@ -773,18 +718,11 @@ int KLS::LoadELF(const char* path) {
         return -3;
     }
 
-    int r = LoadELFSegments(buf, (uint32_t)size);
-    uint32_t entry = FindEntryPoint(buf);
-
+    // a 32 bit program cannot run here. Its image is not copied to its own addresses, because
+    // those are the kernel's view of ordinary ram, and copying there would overwrite whatever
+    // lived in them.
     KernelHeap::Free(buf);
-
-    if (r != 0) return -4;
-
-    SerialLogger::Log("[KLS] ELF loaded, entry=0x");
-    SerialLogger::LogHex(entry);
-    SerialLogger::Log("\r\n");
-
-    return 0;
+    return -8;                                      // ENOEXEC
 }
 
 int KLS::ExecELF(const char* path, int argc, const char** argv) {
@@ -802,9 +740,8 @@ int KLS::ExecELF(const char* path, int argc, const char** argv) {
         return r;
     }
 
-    // in a full implementation, we'd jump to entry point
-    // with proper stack setup (argc, argv, envp, auxv)
-    // for now, the process is loaded and ready
+    // the process is loaded here. Jumping to its entry point needs the stack set up with argc,
+    // argv, envp and auxv first, and that is not done yet.
 
     return pidx;
 }
@@ -994,49 +931,34 @@ int KLS::cmd_kls(void* sh, int argc, const char** argv,
         p = kls_pa(out, p, mx, "Linux Subsystem restarted.\n");
     }
     else if (kls_seq(sub, "status")) {
-        p = kls_pa(out, p, mx, "╔══════════════════════════════════════╗\n");
-        p = kls_pa(out, p, mx, "║   Kurono Linux Subsystem Status     ║\n");
-        p = kls_pa(out, p, mx, "╠══════════════════════════════════════╣\n");
-        p = kls_pa(out, p, mx, "║ State:     ");
+        Cli::Tone tone = Cli::OFF;
+        const char* word = "stopped";
         switch (state) {
-            case KLS_STOPPED:      p = kls_pa(out, p, mx, "STOPPED     "); break;
-            case KLS_INITIALIZING: p = kls_pa(out, p, mx, "INITIALIZING"); break;
-            case KLS_RUNNING:      p = kls_pa(out, p, mx, "RUNNING     "); break;
-            case KLS_ERROR:        p = kls_pa(out, p, mx, "ERROR       "); break;
-            case KLS_SUSPENDED:    p = kls_pa(out, p, mx, "SUSPENDED   "); break;
+            case KLS_STOPPED:      break;
+            case KLS_INITIALIZING: tone = Cli::WARN; word = "starting";  break;
+            case KLS_RUNNING:      tone = Cli::GOOD; word = "running";   break;
+            case KLS_ERROR:        tone = Cli::BAD;  word = "error";     break;
+            case KLS_SUSPENDED:    tone = Cli::WARN; word = "suspended"; break;
         }
-        p = kls_pa(out, p, mx, "       ║\n");
-        p = kls_pa(out, p, mx, "║ Kernel:    6.1.0-kurono        ║\n");
-        p = kls_pa(out, p, mx, "║ Arch:      i686                 ║\n");
-        p = kls_pa(out, p, mx, "║ Processes: ");
-        p = kls_pad(out, p, mx, LinuxProcessCount());
-        p = kls_pa(out, p, mx, "                      ║\n");
-        p = kls_pa(out, p, mx, "║ Packages:  ");
-        p = kls_pad(out, p, mx, package_count);
-        p = kls_pa(out, p, mx, " installed            ║\n");
-        p = kls_pa(out, p, mx, "║ Ext4:      ");
-        p = kls_pa(out, p, mx, Ext4::IsMounted() ? "mounted     " : "not mounted ");
-        p = kls_pa(out, p, mx, "       ║\n");
-        p = kls_pa(out, p, mx, "║ Shared:    /home /tmp /var/log  ║\n");
-        p = kls_pa(out, p, mx, "╚══════════════════════════════════════╝\n");
+        p = Cli::TitleState(out, p, mx, "Linux subsystem", tone, word);
+        p = Cli::Row(out, p, mx, "kernel", LINUX_KERNEL_RELEASE);
+        p = Cli::Row(out, p, mx, "arch", "x86_64");
+        p = Cli::RowNum(out, p, mx, "processes", LinuxProcessCount());
+        p = Cli::RowNum(out, p, mx, "packages", package_count, " installed");
+        p = Cli::RowState(out, p, mx, "ext4", Ext4::IsMounted() ? Cli::GOOD : Cli::OFF,
+                          Ext4::IsMounted() ? "mounted" : "not mounted");
+        p = Cli::Row(out, p, mx, "shared", "/home  /tmp  /var/log");
+        p = Cli::Put(out, p, mx, "\n");
     }
     else if (kls_seq(sub, "config")) {
-        p = kls_pa(out, p, mx, "KLS Configuration:\n");
-        p = kls_pa(out, p, mx, "  share_home:  ");
-        p = kls_pa(out, p, mx, config.share_home ? "yes\n" : "no\n");
-        p = kls_pa(out, p, mx, "  share_tmp:   ");
-        p = kls_pa(out, p, mx, config.share_tmp ? "yes\n" : "no\n");
-        p = kls_pa(out, p, mx, "  share_users: ");
-        p = kls_pa(out, p, mx, config.share_users ? "yes\n" : "no\n");
-        p = kls_pa(out, p, mx, "  hostname:    ");
-        p = kls_pa(out, p, mx, config.hostname);
-        p = kls_pa(out, p, mx, "\n");
-        p = kls_pa(out, p, mx, "  shell:       ");
-        p = kls_pa(out, p, mx, config.default_shell);
-        p = kls_pa(out, p, mx, "\n");
-        p = kls_pa(out, p, mx, "  linux_root:  ");
-        p = kls_pa(out, p, mx, config.linux_root);
-        p = kls_pa(out, p, mx, "\n");
+        p = Cli::Title(out, p, mx, "Linux subsystem", "settings");
+        p = Cli::Row(out, p, mx, "home", config.share_home ? "shared" : "separate");
+        p = Cli::Row(out, p, mx, "tmp", config.share_tmp ? "shared" : "separate");
+        p = Cli::Row(out, p, mx, "users", config.share_users ? "shared" : "separate");
+        p = Cli::Row(out, p, mx, "hostname", config.hostname);
+        p = Cli::Row(out, p, mx, "shell", config.default_shell);
+        p = Cli::Row(out, p, mx, "root", config.linux_root);
+        p = Cli::Put(out, p, mx, "\n");
     }
     else if (kls_seq(sub, "sync")) {
         SyncUsersToLinux();
@@ -1044,24 +966,24 @@ int KLS::cmd_kls(void* sh, int argc, const char** argv,
         p = kls_pa(out, p, mx, "Sync complete.\n");
     }
     else if (kls_seq(sub, "packages")) {
-        p = kls_pa(out, p, mx, "Installed Linux Packages:\n");
-        p = kls_pa(out, p, mx, "────────────────────────────────────────\n");
+        p = Cli::Title(out, p, mx, "Linux packages");
+        int shown = 0;
         for (int i = 0; i < package_count; i++) {
             if (!packages[i].installed) continue;
-            p = kls_pa(out, p, mx, "  ");
-            p = kls_pa(out, p, mx, packages[i].name);
-            // pad to 24 chars
-            int nm = kls_slen(packages[i].name);
-            for (int j = nm; j < 22; j++) p = kls_pa(out, p, mx, " ");
-            p = kls_pa(out, p, mx, packages[i].version);
-            if (packages[i].essential)
-                p = kls_pa(out, p, mx, "  [essential]");
-            p = kls_pa(out, p, mx, "\n");
+            shown++;
+            p = Cli::Put(out, p, mx, "  ");
+            p = Cli::Col(out, p, mx, packages[i].name, 24);
+            if (packages[i].essential) {
+                p = Cli::Col(out, p, mx, packages[i].version, 16);
+                p = Cli::Dim(out, p, mx, "essential");
+            } else {
+                p = Cli::Put(out, p, mx, packages[i].version);
+            }
+            p = Cli::Put(out, p, mx, "\n");
         }
-        p = kls_pa(out, p, mx, "────────────────────────────────────────\n");
-        p = kls_pa(out, p, mx, "Total: ");
-        p = kls_pad(out, p, mx, package_count);
-        p = kls_pa(out, p, mx, " packages\n");
+        p = Cli::Put(out, p, mx, "\n  ");
+        p = Cli::Num(out, p, mx, shown);
+        p = Cli::Put(out, p, mx, " installed\n\n");
     }
     else if (kls_seq(sub, "install") && argc >= 3) {
         int r = InstallPackage(argv[2]);
@@ -1144,7 +1066,7 @@ int KLS::cmd_lsb(void* sh, int argc, const char** argv,
     (void)sh; (void)argc; (void)argv;
     int p = 0;
     p = kls_pa(out, p, mx, "Distributor ID:\tKurono Linux\n");
-    p = kls_pa(out, p, mx, "Description:\tKurono Linux 1.0 (Integrated)\n");
+    p = kls_pa(out, p, mx, "Description:\tKurono Linux 0.7.9 (Integrated)\n");
     p = kls_pa(out, p, mx, "Release:\t1.0\n");
     p = kls_pa(out, p, mx, "Codename:\tkurono\n");
     return 0;

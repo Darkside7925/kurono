@@ -9,6 +9,7 @@
 #include "../drivers/mouse.h"
 #include "../kernel/heap.h"
 #include "../ui/window_manager.h"
+#include "../ui/gui_lock.h"   // g_gui_lock: the guest display buffer vs the gui render
 
 LinuxDevice   LinuxDeviceBridge::devices[LDEV_MAX_DEVICES];
 int           LinuxDeviceBridge::device_count = 0;
@@ -228,7 +229,7 @@ static void ld_render_surface(Window* win, int cx, int cy, int cw, int ch) {
         // clip the destination rect to the back buffer. the guest controls its
         // fb size and the window can be dragged partly/fully off-screen, so
         // draw_x/draw_y can be negative or run past the edge -> this memcpy
-        // would write out of bounds without clamping. (satoru)
+        // would write out of bounds without clamping.
         int sw = Graphics::GetWidth();
         int sh = Graphics::GetHeight();
         int x0 = draw_x, y0 = draw_y;
@@ -240,9 +241,9 @@ static void ld_render_surface(Window* win, int cx, int cy, int cw, int ch) {
         if (y1 > sh) y1 = sh;
         if (x1 > x0 && y1 > y0) {
             uint32_t dst_pitch = Graphics::GetPitch();
-            int copy_w = (x1 - x0) * 4;                 // bytes per visible row (satoru)
+            int copy_w = (x1 - x0) * 4;                 // bytes per visible row
             for (int dy = y0; dy < y1; dy++) {
-                uint32_t src_row = (uint32_t)(dy - draw_y);   // in-bounds by construction (satoru)
+                uint32_t src_row = (uint32_t)(dy - draw_y);   // in-bounds by construction
                 uint32_t src_col = (uint32_t)(x0 - draw_x);
                 memcpy(dst + (uint32_t)dy * dst_pitch + (uint32_t)x0 * 4,
                        g_linux_display.pixels + src_row * g_linux_display.pitch + src_col * 4,
@@ -253,7 +254,7 @@ static void ld_render_surface(Window* win, int cx, int cy, int cw, int ch) {
     }
 
     // slow/scaled path: every write goes through Graphics::DrawPixel which
-    // bounds-checks via IsPointInBounds, so it is already clamped. (satoru)
+    // bounds-checks via IsPointInBounds, so it is already clamped.
     for (int y = 0; y < draw_h; y++) {
         uint32_t src_y = (uint32_t)(((uint64_t)y * g_linux_display.height) / (uint32_t)draw_h);
         const uint32_t* src_row = (const uint32_t*)(g_linux_display.pixels + src_y * g_linux_display.pitch);
@@ -261,7 +262,7 @@ static void ld_render_surface(Window* win, int cx, int cy, int cw, int ch) {
             uint32_t src_x = (uint32_t)(((uint64_t)x * g_linux_display.width) / (uint32_t)draw_w);
             // virtio-gpu scanouts are x8r8g8b8: the x byte is 0, which
             // DrawPixel treated as fully transparent, so the guest frame never
-            // showed. force it opaque (satoru)
+            // showed. force it opaque
             Graphics::DrawPixel(draw_x + x, draw_y + y, src_row[src_x] | 0xFF000000u);
         }
     }
@@ -326,6 +327,7 @@ static void ld_ensure_window() {
     if (win) {
         win->user_data = &g_linux_display;
         win->bg_color = 0xFF080810;
+        win->dark_body = true;
     }
     ld_update_window_title();
     SerialLogger::Log("[LinuxDevBridge] Linux guest display window created\r\n");
@@ -406,14 +408,17 @@ void LinuxDeviceBridge::RegisterDefaults() {
         devices[idx].write = WriteNull;
     }
 
-    // /dev/kshell (5, 200) - rescue-agent command channel. the real read/write
-    // behaviour lives in linux_syscall.cpp (LFD_DEVKSHELL); this entry only
-    // makes it visible to anything that enumerates /dev. (satoru)
+    // /dev/kshell (5, 200) is the rescue-agent command channel. The real read and write
+    // behaviour lives in linux_syscall.cpp (LFD_DEVKSHELL). This entry only makes the device
+    // visible to anything that lists /dev.
     Register("kshell", "/dev/kshell", LDEV_CHAR, LDEV_CLASS_TTY, 5, 200);
 
     // /dev/kaudio (5, 201) - the same command channel under an audio name, for
-    // `echo "audio restart" > /dev/kaudio` and `audio status` from ring 3. (satoru)
+    // `echo "audio restart" > /dev/kaudio` and `audio status` from ring 3.
     Register("kaudio", "/dev/kaudio", LDEV_CHAR, LDEV_CLASS_TTY, 5, 201);
+
+    // /dev/kcast (5, 202) - screen sharing device; the handlers are in linux_syscall.
+    Register("kcast", "/dev/kcast", LDEV_CHAR, LDEV_CLASS_TTY, 5, 202);
 
     // /dev/tty (5, 0) - current terminal
     Register("tty", "/dev/tty", LDEV_CHAR, LDEV_CLASS_TTY, 5, 0);
@@ -543,6 +548,10 @@ bool LinuxDeviceBridge::BlitFramebufferRect(const void* buf, uint32_t src_pitch,
                                             uint32_t width, uint32_t height,
                                             int dst_x, int dst_y) {
     if (!buf || width == 0 || height == 0) return false;
+    // kls step "gui": a VM exit on the vm cpu writes the guest display buffer
+    // and touches its wm window (create/focus/dirty), which the gui render
+    // reads/blits. take g_gui_lock so it cannot race the composite.
+    GuiLockGuard _guig;
 
     uint32_t required_w = width;
     uint32_t required_h = height;
@@ -594,6 +603,7 @@ bool LinuxDeviceBridge::BlitFramebufferRect(const void* buf, uint32_t src_pitch,
 
 void LinuxDeviceBridge::PresentFramebuffer() {
     if (!g_linux_display.has_content) return;
+    GuiLockGuard _guig;   // kls step "gui": WM window mutations vs the render
     ld_present_surface();
 }
 
@@ -636,6 +646,8 @@ int LinuxDeviceBridge::WriteFB(const void* buf, uint32_t offset, uint32_t len) {
     uint32_t fb_size = fb_info.smem_len;
     if (offset >= fb_size) return 0;
     if (offset + len > fb_size) len = fb_size - offset;
+    // kls step "gui": writes the guest display buffer the render blits
+    GuiLockGuard _guig;
 
     if (!ld_resize_surface(fb_info.xres_virtual, fb_info.yres_virtual, fb_info.bits_per_pixel) ||
         !g_linux_display.pixels) {
@@ -774,6 +786,13 @@ void LinuxDeviceBridge::PopulateDevFS() {
         if (!devices[i].active) continue;
         // create the file path in kvfs
         KVFS::CreateFile(devices[i].path);
+        KVFS::Chmod(devices[i].path, 0666);   // programs run as uid 1000
+    }
+    static const char* const open_dirs[] = { "/dev/shm", "/system/dev/shm", "/system/tmp",
+                                             "/kurono/runtime/tmp", "/var/tmp", "/tmp" };
+    for (const char* d : open_dirs) {
+        if (!KVFS::Exists(d)) KVFS::Mkdirs(d);
+        KVFS::Chmod(d, 0777);
     }
 
     // create symlinks

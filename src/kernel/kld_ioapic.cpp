@@ -1,20 +1,7 @@
-//  KLD line interrupts: MADT discovery and I/O APIC redirection entries.
-//
-//  The MADT is read through the bootloader's RSDP with the same XSDT/RSDT walk
-//  SMP::find_madt uses. At boot this file only reads the ACPI table: the I/O
-//  APIC registers are not touched until the first IRQ_LINE_ATTACH (their
-//  version and redirection count are read lazily then). The registers are
-//  reached through the boot identity map exactly as smp.cpp reaches the local
-//  APIC; before the first access the base is checked against the identity-map
-//  limit (PMM::IDENTITY_CEIL_BYTES) and the firmware memory map (usable ram is
-//  refused). The access counter proves the default boot never touches them.
-//
-//  Every IOREGSEL/IOWIN pair runs under one irqsave lock (the isr masks a
-//  delivery on the bsp while a syscall programs another cpu), and the whole
-//  read-modify-write of a redirection entry is one critical section. Logs run
-//  after the lock is released.
-//
-// end (satoru)
+// the KLD line interrupt code reads MADT discovery and I/O APIC redirection entries. The MADT is read
+// through the bootloader's RSDP, with the same XSDT and RSDT walk that SMP::find_madt uses. At boot
+// this file only reads the ACPI table. The I/O APIC registers are not touched until the first
+// IRQ_LINE_ATTACH, and their version and redirection count are read then.
 
 #include "kld_ioapic.h"
 #include "../proc/smp.h"
@@ -65,8 +52,8 @@ int g_nio;
 Override g_ov[MAX_OVERRIDES];
 int g_nov;
 bool g_madt_done;
-volatile int g_hw_state;      // 0 cold, 1 mapping/reading, 2 ready (satoru)
-Spinlock g_io_lock;           // one select+data pair at a time (satoru)
+volatile int g_hw_state;      // 0 cold, 1 mapping/reading, 2 ready
+Spinlock g_io_lock;           // one select+data pair at a time
 unsigned long g_accesses;
 unsigned long g_reg_reads;
 unsigned long g_reg_writes;
@@ -81,7 +68,7 @@ bool sdt_ok(const AcpiSdt* t)
     if (p + t->length > PMM::IDENTITY_CEIL_BYTES)
         return false;
     // a firmware table that claims to live in usable ram is not a table we
-    // may dereference (the broker's map snapshot answers this). (satoru)
+    // may dereference (the broker's map snapshot answers this).
     if (KldBroker::PhysIsUsableRam(p, t->length))
         return false;
     return true;
@@ -93,7 +80,7 @@ const AcpiSdt* root_table(uint64_t rsdp_phys)
     // the boot rsdp lives in a KERNEL static (high-half under main's kernel);
     // the table pointers inside it are firmware physical addresses and are
     // walked through the low identity map, which main keeps. only the table
-    // pointers, not this kernel pointer, are bounded below. (satoru)
+    // pointers, not this kernel pointer, are bounded below.
     if (!rsdp)
         return nullptr;
     if (rsdp[15] >= 2) {
@@ -157,7 +144,7 @@ void parse_madt(const AcpiSdt* madt)
     }
 }
 
-// raw access, caller holds g_io_lock. (satoru)
+// raw access, caller holds g_io_lock.
 uint32_t raw_read(IoApic* io, uint8_t reg)
 {
     volatile uint32_t* sel = (volatile uint32_t*)(uintptr_t)io->base;
@@ -190,7 +177,7 @@ void map_and_read()
         // identity-map check, the way smp.cpp reaches the local APIC: the boot
         // pages only cover up to PMM::IDENTITY_CEIL_BYTES, and a base that the
         // firmware calls usable ram is the kernel's memory, not mmio. the
-        // mtrrs already make this hole uncached. (satoru)
+        // mtrrs already make this hole uncached.
         if (!page || io->base + 0x1000 > PMM::IDENTITY_CEIL_BYTES ||
             KldBroker::PhysIsUsableRam(page, 0x1000)) {
             SerialLogger::Log("[kld-ioapic] ioapic ");
@@ -210,7 +197,7 @@ void map_and_read()
         io->max_redir = (v >> 16) & 0xFF;
         if (v == 0xFFFFFFFFu || io->max_redir > 240) {
             // no ioapic there (or an implausible register): never program it.
-            // (satoru)
+            //
             SerialLogger::Log("[kld-ioapic] ioapic ");
             SerialLogger::LogDec(i);
             SerialLogger::Log(" version ");
@@ -248,7 +235,7 @@ void ensure_hw()
         __asm__ __volatile__("pause");
 }
 
-// the ioapic whose redirection range contains @gsi, never a fallback. (satoru)
+// the ioapic whose redirection range contains @gsi, never a fallback.
 IoApic* io_for_gsi(uint32_t gsi)
 {
     for (int i = 0; i < g_nio; i++) {
@@ -269,7 +256,7 @@ bool gsi_entry(uint32_t gsi, IoApic** io_out, uint32_t* index_out)
         return false;
     uint32_t idx = gsi - io->gsi_base;
     // the register index is one byte: 0x10 + 2*idx + 1 must stay <= 0xff.
-    // real ioapics top out at 120 pins; anything more refuses the attach. (satoru)
+    // real ioapics top out at 120 pins; anything more refuses the attach.
     if (idx > 119) {
         SerialLogger::Log("[kld-ioapic] gsi ");
         SerialLogger::LogDec((int)gsi);
@@ -325,6 +312,8 @@ uint32_t IoApicCount()
     return (uint32_t)g_nio;
 }
 
+uint64_t BaseOf(uint32_t i) { return i < (uint32_t)g_nio ? g_io[i].base : 0; }
+
 uint64_t Base()
 {
     return g_nio ? g_io[0].base : 0;
@@ -348,14 +337,14 @@ bool Resolve(uint32_t gsi, bool isa, uint32_t* out_gsi, uint32_t* out_flags)
 
 bool IsKernelOwned(uint32_t gsi)
 {
-    // the 8259 cascade is never a device line. (satoru)
+    // the 8259 cascade is never a device line.
     return gsi == 2;
 }
 
 bool LegacyBusy(uint32_t gsi, uint32_t resolved_gsi)
 {
     // read the two 8259 masks the kernel keeps in PIC1_DATA/PIC2_DATA: a clear
-    // bit means the line is enabled and has a native user. (satoru)
+    // bit means the line is enabled and has a native user.
     uint16_t mask = (uint16_t)(inb(0x21) | ((uint16_t)inb(0xA1) << 8));
     bool busy = false;
     if (gsi < 16 && !(mask & (1u << gsi)))
@@ -404,6 +393,32 @@ bool Program(uint32_t gsi, uint32_t vector, uint32_t apic_id, uint32_t flags,
     SerialLogger::LogDec((int)apic_id);
     SerialLogger::Log((flags & LINE_LEVEL) ? " level" : " edge");
     SerialLogger::Log((flags & LINE_ACTIVE_LOW) ? " active-low" : " active-high");
+    SerialLogger::Log(masked ? " masked" : " unmasked");
+    SerialLogger::Log("\r\n");
+    return true;
+}
+
+bool ProgramNmi(uint32_t gsi, uint32_t apic_id, uint32_t flags, bool masked)
+{
+    IoApic* io;
+    uint32_t idx;
+    if (!gsi_entry(gsi, &io, &idx))
+        return false;
+    uint32_t low = (4u << 8) |                             // NMI delivery
+                   (0u << 11) |                            // physical destination
+                   ((flags & LINE_ACTIVE_LOW) ? (1u << 13) : 0u) |
+                   ((flags & LINE_LEVEL) ? (1u << 15) : 0u) |
+                   (masked ? (1u << 16) : 0u);
+    uint32_t high = (apic_id & 0xFFu) << 24;
+    {
+        SpinLockGuard g(g_io_lock);
+        raw_write(io, (uint8_t)(0x10 + 2 * idx), low);
+        raw_write(io, (uint8_t)(0x10 + 2 * idx + 1), high);
+    }
+    SerialLogger::Log("[kld-ioapic] program NMI gsi ");
+    SerialLogger::LogDec((int)gsi);
+    SerialLogger::Log(" apic ");
+    SerialLogger::LogDec((int)apic_id);
     SerialLogger::Log(masked ? " masked" : " unmasked");
     SerialLogger::Log("\r\n");
     return true;
@@ -462,7 +477,7 @@ bool Eoi(uint32_t gsi, uint32_t vector)
     SpinLockGuard g(g_io_lock);
     // EOIR is a DIRECT memory-mapped register at base+0x40, not an indexed
     // one: IOREGSEL 0x40 would name the low dword of redirection entry 24 on a
-    // 120-pin PCH ioapic. (satoru)
+    // 120-pin PCH ioapic.
     volatile uint32_t* eoir = (volatile uint32_t*)(uintptr_t)(io->base + 0x40);
     g_accesses++;
     g_reg_writes++;
@@ -471,14 +486,14 @@ bool Eoi(uint32_t gsi, uint32_t vector)
 }
 
 // snapshot of the redirection table, low dwords with the read-only status bits
-// (delivery status bit 12, remote irr bit 14) masked out. (satoru)
+// (delivery status bit 12, remote irr bit 14) masked out.
 constexpr int SNAP_MAX = 240;
 uint32_t g_snap_lo[SNAP_MAX];
 uint32_t g_snap_hi[SNAP_MAX];
 int g_snap_n;
 IoApic* g_snap_io;
 
-bool g_audit;   // kurono.kld.ioapic.audit=1: debug only, ~1000 register reads per call (satoru)
+bool g_audit;   // debug only, ~1000 register reads per call
 
 void SetAudit(bool on) { g_audit = on; }
 bool AuditEnabled() { return g_audit; }
@@ -590,4 +605,4 @@ unsigned long RegWrites()
 
 }  // namespace KldIoApic
 
-// end (satoru)
+// end of file.

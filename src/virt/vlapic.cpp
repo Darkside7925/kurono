@@ -1,4 +1,5 @@
 //  kurono os - per vcpu local apic (see vlapic.h)
+#include "vm_trace.h"
 #include "vlapic.h"
 #include "vmexit.h"
 #include "../drivers/serial.h"
@@ -11,9 +12,12 @@ namespace {
         uint32_t t_init, t_div;         // initial count, divisor
         uint64_t t_start_ns;            // when the current count started
         bool     t_armed;
+        volatile uint64_t due_ns;       // the next timer interrupt, 0 = none. whoever swaps it out raises it
+        uint64_t deadline;              // the tsc deadline as written, 0 once it passed
     };
     Lapic g_l[VLAPIC_MAX];
     int g_n = 1;
+    bool g_x2 = false;
     VLapic::IpiFn g_ipi = nullptr;
 
     enum { ID = 0x20, VER = 0x30, TPR = 0x80, PPR = 0xA0, EOI = 0xB0, LDR = 0xD0, DFR = 0xE0, SVR = 0xF0,
@@ -32,9 +36,10 @@ namespace {
         R(l, VER) = 0x00050014;
         R(l, DFR) = 0xFFFFFFFF;
         R(l, SVR) = 0xFF;
+        if (g_x2) R(l, LDR) = ((uint32_t)(c >> 4) << 16) | (1u << (c & 15));   // fixed by the id in x2apic mode
         for (uint32_t o = LVT_TIMER; o <= LVT_ERR; o += 0x10) R(l, o) = 0x10000;   // masked
         l.enabled = false;
-        l.t_init = 0; l.t_div = 2; l.t_armed = false;
+        l.t_init = 0; l.t_div = 2; l.t_armed = false; l.due_ns = 0; l.deadline = 0;
     }
 
     int highest(const uint32_t* v) {
@@ -52,17 +57,19 @@ namespace {
         // smi / nmi / startup of a running cpu: ignored
     }
 
-    void send_icr(int src, uint32_t lo, uint32_t hi) {
+    // dest is the 8 bit id of an xapic or the 32 bit one of an x2apic
+    void send_icr(int src, uint32_t lo, uint32_t dest) {
         int mode = (lo >> 8) & 7, shorthand = (lo >> 18) & 3;
         bool logical = (lo >> 11) & 1;
         uint8_t vec = (uint8_t)lo;
-        uint8_t dest = (uint8_t)(hi >> 24);
+        const uint32_t all = g_x2 ? 0xFFFFFFFFu : 0xFFu;
         if (mode == 5 && (lo & (1u << 15)) && !(lo & (1u << 14))) return;   // init level de-assert
         for (int c = 0; c < g_n; c++) {
             bool hit = false;
             switch (shorthand) {
                 case 0:
-                    if (!logical) hit = (dest == 0xFF) || dest == c;
+                    if (!logical || dest == all) hit = dest == all || dest == (uint32_t)c;
+                    else if (g_x2) hit = (uint32_t)(c >> 4) == (dest >> 16) && ((dest >> (c & 15)) & 1);   // cluster model
                     else hit = (R(g_l[c], LDR) >> 24) & dest;     // flat model
                     break;
                 case 1: hit = (c == src); break;
@@ -73,11 +80,83 @@ namespace {
         }
     }
 
-    void timer_fire(int c) {
+    // the timer went off at `due` (already swapped out by the caller)
+    void timer_fire(int c, uint64_t due, uint64_t now) {
         Lapic& l = g_l[c];
+        VmTrace::cpu[c].fire(now - due);
         uint32_t lvt = R(l, LVT_TIMER);
+        const int mode = (lvt >> 17) & 3;
+        if (mode == 1 && l.t_armed && l.t_init) {                // periodic: missed periods collapse into one tick
+            const uint64_t per = period_ns(l);
+            uint64_t next = due + per;
+            if (next <= now) next = now + per - (now - due) % per;
+            l.t_start_ns = next - per;
+            __atomic_store_n(&l.due_ns, next, __ATOMIC_RELEASE);
+        } else { l.t_armed = false; l.deadline = 0; }
         if (!(lvt & 0x10000)) VLapic::Raise(c, (uint8_t)lvt);
     }
+    void arm(Lapic& l) {
+        l.t_start_ns = VMExitHandler::GuestClockNs();
+        l.t_armed = l.t_init != 0;
+        uint64_t due = l.t_armed ? l.t_start_ns + period_ns(l) : 0;
+        __atomic_store_n(&l.due_ns, due, __ATOMIC_RELEASE);
+    }
+}
+
+uint64_t VLapic::DueNs(int c) { return c >= 0 && c < g_n ? __atomic_load_n(&g_l[c].due_ns, __ATOMIC_ACQUIRE) : 0; }
+void VLapic::FireDue(int c, uint64_t now) {
+    if (c < 0 || c >= g_n) return;
+    uint64_t due = __atomic_load_n(&g_l[c].due_ns, __ATOMIC_ACQUIRE);
+    if (!due || due > now) return;
+    if (__atomic_compare_exchange_n(&g_l[c].due_ns, &due, 0ull, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) timer_fire(c, due, now);
+}
+void VLapic::Msi(uint32_t lo, uint32_t hi, uint32_t data) {
+    if ((lo >> 20) != 0xFEE) return;
+    const uint32_t dest = ((lo >> 12) & 0xFF) | (hi & 0xFFFFFF00u);
+    const int mode = (data >> 8) & 7;
+    if (mode > 1) return;                                        // fixed / lowest priority
+    if (!(lo & 4)) { if (dest < (uint32_t)g_n) Raise((int)dest, (uint8_t)data); return; }
+    for (int c = 0; c < g_n; c++) {                              // logical: the first cpu it names
+        const bool hit = g_x2 ? ((uint32_t)(c >> 4) == (dest >> 16) && ((dest >> (c & 15)) & 1)) : ((R(g_l[c], LDR) >> 24) & dest) != 0;
+        if (hit) { Raise(c, (uint8_t)data); return; }
+    }
+}
+void VLapic::SetX2(bool on) { g_x2 = on; }
+bool VLapic::X2() { return g_x2; }
+
+bool VLapic::MsrRead(int c, uint32_t msr, uint64_t* v) {
+    if (!g_x2 || c < 0 || c >= g_n) return false;
+    if (msr == 0x6E0) { *v = __atomic_load_n(&g_l[c].due_ns, __ATOMIC_ACQUIRE) ? g_l[c].deadline : 0; return true; }
+    if (msr < 0x800 || msr > 0x8FF) return false;
+    const uint32_t off = (msr - 0x800) << 4;
+    if (off >= 0x400) { *v = 0; return true; }
+    if (off == ID) *v = (uint32_t)c;
+    else if (off == ICR_LO) *v = R(g_l[c], ICR_LO) | ((uint64_t)R(g_l[c], ICR_HI) << 32);
+    else *v = Read(c, off);
+    return true;
+}
+
+bool VLapic::MsrWrite(int c, uint32_t msr, uint64_t v) {
+    if (!g_x2 || c < 0 || c >= g_n) return false;
+    if (msr == 0x6E0) {
+        Lapic& l = g_l[c];
+        if (((R(l, LVT_TIMER) >> 17) & 3) != 2) return true;     // only in tsc-deadline mode
+        l.deadline = v;
+        __atomic_store_n(&l.due_ns, v ? VMExitHandler::GuestTscToNs(v) : 0, __ATOMIC_RELEASE);
+        return true;
+    }
+    if (msr < 0x800 || msr > 0x8FF) return false;
+    const uint32_t off = (msr - 0x800) << 4;
+    if (off >= 0x400) return true;
+    if (off == 0x3F0) { Raise(c, (uint8_t)v); return true; }     // self ipi
+    if (off == ICR_LO) {
+        R(g_l[c], ICR_LO) = (uint32_t)v & ~0x1000u; R(g_l[c], ICR_HI) = (uint32_t)(v >> 32);
+        send_icr(c, (uint32_t)v, (uint32_t)(v >> 32));
+        return true;
+    }
+    if (off == LDR || off == DFR || off == ID) return true;
+    Write(c, off, (uint32_t)v);
+    return true;
 }
 
 void VLapic::Reset(int ncpu, IpiFn ipi) {
@@ -124,19 +203,23 @@ void VLapic::Write(int c, uint32_t off, uint32_t v) {
             break;
         case ESR: R(l, ESR) = 0; break;
         case ICR_HI: R(l, ICR_HI) = v; break;
-        case ICR_LO: R(l, ICR_LO) = v & ~0x1000u; send_icr(c, v, R(l, ICR_HI)); break;
+        case ICR_LO: R(l, ICR_LO) = v & ~0x1000u; send_icr(c, v, R(l, ICR_HI) >> 24); break;
         case LVT_TIMER: case LVT_THERM: case LVT_PERF: case LVT_LINT0: case LVT_LINT1: case LVT_ERR:
+            if (off == LVT_TIMER && ((v ^ R(l, off)) & 0x60000) && (((v | R(l, off)) >> 17) & 2)) {   // to or from deadline mode: disarmed
+                l.t_armed = false; l.deadline = 0;
+                __atomic_store_n(&l.due_ns, 0ull, __ATOMIC_RELEASE);
+            }
             R(l, off) = l.enabled ? v : (v | 0x10000);
             break;
         case T_INIT:
             R(l, T_INIT) = v; l.t_init = v;
-            l.t_start_ns = VMExitHandler::GuestClockNs();
-            l.t_armed = v != 0;
+            if (((R(l, LVT_TIMER) >> 17) & 3) != 2) arm(l);
             break;
         case T_DIV: {
             R(l, T_DIV) = v;
             static const uint32_t tab[8] = { 2, 4, 8, 16, 32, 64, 128, 1 };
             l.t_div = tab[((v & 8) >> 1 | (v & 3)) & 7];
+            if (l.t_armed && __atomic_load_n(&l.due_ns, __ATOMIC_ACQUIRE)) __atomic_store_n(&l.due_ns, l.t_start_ns + period_ns(l), __ATOMIC_RELEASE);
             break;
         }
         case 0x20 + 0x1000: break;
@@ -145,17 +228,7 @@ void VLapic::Write(int c, uint32_t off, uint32_t v) {
 }
 
 void VLapic::Poll(uint64_t now) {
-    for (int c = 0; c < g_n; c++) {
-        Lapic& l = g_l[c];
-        if (!l.t_armed || !l.t_init) continue;
-        uint64_t per = period_ns(l);
-        if (now - l.t_start_ns < per) continue;
-        timer_fire(c);
-        if (((R(l, LVT_TIMER) >> 17) & 3) == 1) {                // periodic
-            uint64_t n = (now - l.t_start_ns) / per;
-            l.t_start_ns += n * per;                             // missed periods collapse into one tick
-        } else l.t_armed = false;
-    }
+    for (int c = 0; c < g_n; c++) FireDue(c, now);
 }
 
 int VLapic::Pending(int c) {
@@ -170,12 +243,15 @@ int VLapic::Pending(int c) {
     return h;
 }
 
+int VLapic::InService(int c) { return c >= 0 && c < g_n ? highest(g_l[c].isr) : -1; }
+bool VLapic::IrrPending(int c) { return c >= 0 && c < g_n && highest(g_l[c].irr) >= 0; }
+
 uint32_t g_cnt[VLAPIC_MAX][256];
 void VLapic::Accept(int c, int vec) {
     if (c < 0 || c >= g_n || vec < 0) return;
     g_cnt[c][vec & 255]++;
     Lapic& l = g_l[c];
-    l.irr[vec / 32] &= ~(1u << (vec % 32));
+    __atomic_fetch_and(&l.irr[vec / 32], ~(1u << (vec % 32)), __ATOMIC_ACQ_REL);   // ipis set bits from other cpus
     l.isr[vec / 32] |= 1u << (vec % 32);
 }
 
@@ -183,7 +259,7 @@ static void (*g_kickfn)(int) = nullptr;
 void VLapic::SetKick(void (*fn)(int)) { g_kickfn = fn; }
 void VLapic::Raise(int c, uint8_t vec) {
     if (c < 0 || c >= g_n || vec < 16) return;
-    g_l[c].irr[vec / 32] |= 1u << (vec % 32);
+    __atomic_fetch_or(&g_l[c].irr[vec / 32], 1u << (vec % 32), __ATOMIC_SEQ_CST);
     if (g_kickfn) g_kickfn(c);
 }
 
@@ -197,4 +273,4 @@ void VLapic::DumpCounts() {
     }
 }
 
-// end (satoru)
+// end of file.

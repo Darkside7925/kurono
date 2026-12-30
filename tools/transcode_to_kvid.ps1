@@ -1,29 +1,3 @@
-# kurono os - host-side transcoder: any video file → .kvid
-# ============================================================================
-# this script converts an arbitrary input video (mp4, mkv, mov, webm, avi ...)
-# into the kurono native KVID container so the os can play it natively
-# without an h264/aac decoder.
-#
-# strategy
-#   1. probe input with ffprobe to discover dimensions, fps, audio sr/ch.
-#   2. extract every video frame as a separate jpeg (mjpeg @ q=4, ~20 KB
-#      per 480p frame) into a scratch dir.
-#   3. extract the entire audio track as 48 kHz s16 stereo PCM into one .raw.
-#   4. assemble the kvid: header → sequential frame index → payload pages
-#      where each page = [jpeg_bytes][pcm_bytes_for_this_frame_interval].
-#
-# output is a single .kvid file ready for objcopy embedding into the
-# kernel via $(MEDIA_DIR)/<name>.kvid → denji_kvid.o.
-#
-# usage:
-#   .\tools\transcode_to_kvid.ps1 -InputPath .\path\video.mp4 `
-#                                  -OutputPath .\src\media\denji.kvid `
-#                                  [-Width 480] [-Fps 24] [-Quality 5] `
-#                                  [-NoAudio] [-AudioRate 48000] [-AudioChannels 2]
-#
-# constraints / defaults chosen to be small and embed-friendly:
-#   - default width 480 (height auto), fps 24, jpeg qscale 5
-#   - default audio 48 kHz / stereo / s16 little-endian (matches mixer rate)
 [CmdletBinding()]
 param(
     [Parameter(Mandatory=$true)] [string] $InputPath,
@@ -62,7 +36,6 @@ Write-Host "  output : $OutputPath"
 Write-Host "  ffmpeg : $ffmpeg"
 Write-Host ""
 
-# 1. probe
 $probeJson = & $ffprobe -v error -print_format json -show_streams -show_format $InputPath | Out-String
 $probe = $probeJson | ConvertFrom-Json
 $vstream = $probe.streams | Where-Object { $_.codec_type -eq 'video' } | Select-Object -First 1

@@ -1,4 +1,4 @@
-// kcrypto: see kcrypto.h. (satoru)
+// kcrypto: see kcrypto.h.
 #include "kcrypto.h"
 #ifndef KCRYPTO_HOSTTEST
 #include "../net/wifi_crypto.h"
@@ -41,7 +41,7 @@ void compress(uint32_t s[8], const uint8_t* p) {
 }
 
 // hmac state with the inner and outer pads already absorbed, so pbkdf2 costs
-// two compressions per iteration instead of four. (satoru)
+// two compressions per iteration instead of four.
 struct Hmac { Sha256 in, out; };
 
 void hmac_init(Hmac* h, const uint8_t* key, uint32_t key_len) {
@@ -191,7 +191,7 @@ void Wipe(void* p, uint32_t n) {
 
 void Random(void* out, uint32_t n) {
     // whitened through sha-256 so a weak source (tsc only) still yields
-    // uniform bytes; rdrand adds real entropy when present. (satoru)
+    // uniform bytes; rdrand adds real entropy when present.
     static uint64_t counter = 0;
     static int have = -1;
     if (have < 0) have = cpu_has_rdrand() ? 1 : 0;
@@ -261,4 +261,4 @@ bool SelfTest() {
 
 }  // namespace KCrypto
 
-// end (satoru)
+// end of file.

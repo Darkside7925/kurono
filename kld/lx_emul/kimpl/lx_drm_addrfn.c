@@ -1,12 +1,5 @@
-// address-taken functions of the drm families (turn 5, strict gen_stubs).
-// these functions are only stored in driver tables (file_operations, dev_pm_ops,
-// drm_driver, sysctl tables, wait entries) on paths a container never runs
-// (debugfs/sysfs files, system suspend, perf, an unused tiny driver in the same
-// image). gen_stubs refuses a stub for an address it cannot classify, so each
-// gets its real prototype here and is loud if anything ever calls it ("real or
-// loud", the rule of lx_aux_providers.c). weak: a family that links the real
-// implementation (bochs: the vram helpers; kdrm_uapi.c: kill_anon_super)
-// keeps it. survey: scratch/kld/gfx/survey_datastubs.md. (satoru)
+// address-taken drm functions that only sit in driver tables on paths a container
+// never runs. they are weak, so a family that links the real one keeps it.
 
 #include <linux/kernel.h>
 #include <linux/fs.h>
@@ -28,7 +21,6 @@ extern void lx_unimpl(const char *sym) __attribute__((noreturn));
 #define W __attribute__((weak))
 
 W int bit_wait(struct wait_bit_key *key, int mode) { LOUD(bit_wait); }
-W loff_t default_llseek(struct file *file, loff_t offset, int whence) { LOUD(default_llseek); }
 W loff_t generic_file_llseek(struct file *file, loff_t offset, int whence) { LOUD(generic_file_llseek); }
 W void kill_anon_super(struct super_block *sb) { LOUD(kill_anon_super); }
 W resource_size_t pcibios_align_resource(void *data, const struct resource *res,
@@ -71,7 +63,7 @@ W void drm_vram_mm_debugfs_init(struct drm_minor *minor) { LOUD(drm_vram_mm_debu
 
 // cpu_sibling_map is per-cpu DATA (topology_sibling_cpumask), read only by the
 // i915 pmu cpu-offline callback, which never runs (perf_pmu_register answers
-// -ENODEV). a real per-cpu object so the read would see a cpumask. (satoru)
+// -ENODEV). a real per-cpu object so the read would see a cpumask.
 DEFINE_PER_CPU_READ_MOSTLY(cpumask_var_t, cpu_sibling_map);
 
-// end (satoru)
+// end of file.

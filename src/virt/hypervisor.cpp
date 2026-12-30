@@ -1,32 +1,14 @@
-//  kurono os - hypervisor / vm lifecycle manager implementation
-//  orchestrates all virtualization components to create and run a vm
-//  capable of booting a linux kernel.
-//
-//  architecture:
-//    hypervisor::init()
-//      → detect hardware (vt-x / amd-v)
-//      → initialize vmm
-//    hypervisor::createvm(config)
-//      → allocate guest ram (guestmemorymanager)
-//      → create vcpu, ept/npt
-//      → initialize virtual devices (pic, apic, pit, hpet, serial, disk)
-//      → set up i/o bitmap, msr bitmap
-//    hypervisor::loadlinuxkernel(bzimage, cmdline)
-//      → parse bzimage header (linuxbootloader)
-//      → load setup code + kernel into guest memory
-//      → fill boot_params, e820, command line
-//    hypervisor::runvm()
-//      → configure vmcs/vmcb for protected-mode entry
-//      → vm-entry → vm-exit → handle → re-enter loop
-//      → tick virtual devices periodically
-//      → inject interrupts when guest is interruptible
-//
-//  reference: intel sdm vol 3c chapters 23-33, amd apm vol 2 chapter 15
-#include "../linux/linux_syscall.h"   // kls released while the guest runs (satoru)
+#include "vm_trace.h"
+#include "hvcalls.h"
+#include "../hyper/load.h"
+#include "../linux/linux_syscall.h"   // kls released while the guest runs
 #include "hypervisor.h"
-#include "mb2_boot.h"   // multiboot2 guests (satoru)
-#include "vi8042.h"     // their ps/2 controller (satoru)
-#include "../kernel/kimage.h"   // heap direct-map pointers -> phys (satoru)
+#include "vaudio.h"
+#include "mb2_boot.h"   // multiboot2 guests
+#include "workguest.h"
+#include "vnvme.h"
+#include "vi8042.h"     // their ps/2 controller
+#include "../kernel/kimage.h"   // heap direct-map pointers -> phys
 #include "../system/kasset.h"
 #include "../kernel/types.h"
 #include "../kernel/heap.h"
@@ -38,6 +20,7 @@
 #include "virtio_gpu_host.h"
 #include "virtio_dev.h"
 #include "vblk.h"
+#include "vefi.h"
 #include "vballoon.h"
 #include "vlapic.h"
 #include "../proc/smp.h"
@@ -45,9 +28,12 @@
 #include "vcon.h"
 #include "vnet.h"
 #include "vm_host.h"
+#include "guest_sync.h"
 #include "../proc/scheduler.h"
 #include "../drivers/disklog.h"
 #include "pci_passthrough.h"
+#include "../system/kos.h"   // boot cmdline: kurono.kls.vmhost=global revert flag
+#include "../security/ksa.h" // KSA_VMCALL_CHANNEL: that vmcall keeps kls
 
 // helper: allocate aligned memory from kernel heap
 static void* HVAllocAligned(size_t size, size_t align) {
@@ -66,8 +52,11 @@ static void HVFreeAligned(void* aligned) {
 }
 
 static void _auto_setup_alpine_userland();
+static bool g_next_mb2 = false;               // the vm being created is a multiboot2 guest
+static bool g_par_on = false;                 // this vm runs parallel vcpus
+static volatile uint32_t g_vlock = 0;         // the vm lock, see "parallel vcpus" below
 
-// rolling tail of guest serial text, see NoteGuestText (satoru)
+// rolling tail of guest serial text, see NoteGuestText
 static char g_guest_tail[192];
 static int  g_guest_tail_len = 0;
 static bool g_guest_prompt_seen = false;
@@ -86,12 +75,15 @@ uint8_t*     Hypervisor::io_bitmap_b   = nullptr;
 uint8_t*     Hypervisor::msr_bitmap    = nullptr;
 VMStats      Hypervisor::stats;
 bool         Hypervisor::guest_halted      = false;
-vCPU*        Hypervisor::vcpus[8]          = {};
+vCPU*        Hypervisor::vcpus[HV_MAX_VCPU] = {};
 int          Hypervisor::nvcpus            = 1;
 int          Hypervisor::cur_vcpu          = 0;
 int          Hypervisor::want_cpus         = 1;
-uint8_t      Hypervisor::ap_state[8]       = {};
-bool         Hypervisor::vhalted[8]        = {};
+uint8_t      Hypervisor::ap_state[HV_MAX_VCPU] = {};
+bool         Hypervisor::vhalted[HV_MAX_VCPU]  = {};
+uint32_t     Hypervisor::host_sleep_ms     = 1;
+const char*  Hypervisor::why_not           = "";
+int          Hypervisor::force_why         = 0;
 bool         Hypervisor::yield_req         = false;
 bool         Hypervisor::reboot_requested  = false;
 void*        Hypervisor::owner_proc        = nullptr;
@@ -102,10 +94,10 @@ bool         Hypervisor::debian_booted     = false;
 char         Hypervisor::debian_boot_log[8192];
 int          Hypervisor::debian_boot_log_len = 0;
 bool         Hypervisor::linux_guest_enabled = true;
-bool         Hypervisor::mb2_mode = false;   // (satoru)
-static bool  mb2_guest = false;              // a multiboot2 (kurono) guest is up (satoru)
+bool         Hypervisor::mb2_mode = false;
+static bool  mb2_guest = false;              // a multiboot2 (kurono) guest is up
 bool Hypervisor::Mb2Guest() { return mb2_guest; }
-bool         Hypervisor::i8042_on = false;   // (satoru)
+bool         Hypervisor::i8042_on = false;
 uint32_t     Hypervisor::mb2_entry = 0;
 uint32_t     Hypervisor::mb2_info = 0;
 LinuxGuestProfile Hypervisor::linux_guest_profile = LINUX_GUEST_ALPINE;
@@ -230,10 +222,19 @@ bool Hypervisor::IsAvailable() {
     return hw_available;
 }
 
-//  createvm - set up a new virtual machine
 
 bool Hypervisor::CreateVM(const VMConfig& cfg) {
-    if (ForeignCaller()) return false;   // (satoru)
+    if (ForeignCaller()) return false;
+
+    if (Hyper::Active() && !HvCalls::On()) {
+        SerialLogger::Log("Hypervisor: this hypervisor runs no guests (kurono.hyper.vm=0, or the processor lacks something)\r\n");
+        return false;
+    }
+
+    if (VMM::GetType() == VIRT_AMD_SVM && !VMM::GuestsAllowed()) {
+        SerialLogger::Log("Hypervisor: guests are not ready on amd processors, not started (kurono.vm.svm=1 tries anyway)\r\n");
+        return false;
+    }
 
     if (vm_state != VM_STATE_UNINITIALIZED && vm_state != VM_STATE_DESTROYED) {
         SerialLogger::Log("Hypervisor: VM already exists\r\n");
@@ -253,7 +254,7 @@ bool Hypervisor::CreateVM(const VMConfig& cfg) {
         return false;
     }
 
-    VMM::ResetGuestFPU();               // (satoru)
+    VMM::ResetGuestFPU();
     VMExitHandler::ResetGuestClock();
     VMExitHandler::ResetLogBudget();
     if (hw_available) {
@@ -264,7 +265,7 @@ bool Hypervisor::CreateVM(const VMConfig& cfg) {
             return false;
         }
     } else {
-        // software emulation: create a dummy vcpu
+        // software emulation:
         vcpu = (vCPU*)KernelHeap::Alloc(sizeof(vCPU));
         if (vcpu) {
             memset(vcpu, 0, sizeof(vCPU));
@@ -273,25 +274,50 @@ bool Hypervisor::CreateVM(const VMConfig& cfg) {
     }
 
     nvcpus = 1; cur_vcpu = 0;
-    for (int i = 0; i < 8; i++) { vcpus[i] = nullptr; ap_state[i] = 0; vhalted[i] = false; }
+    for (int i = 0; i < HV_MAX_VCPU; i++) { vcpus[i] = nullptr; ap_state[i] = 0; vhalted[i] = false; }
     vcpus[0] = vcpu;
     ap_state[0] = 1;
-    if (VMHost::Par() && want_cpus > 1) {      // parallel vcpus need planned service cpus; else fewer (satoru)
+    const bool threads = hw_available && ThreadsWanted() && (want_cpus > 1 || cfg.single_lapic);
+    if (!threads && want_cpus > 8) want_cpus = 8;
+    if (!threads && VMHost::Par() && want_cpus > 1) {      // parallel vcpus need planned service cpus; else fewer
         int ok = 1;
         while (ok < want_cpus && Scheduler::VcpuCpu(ok)) ok++;
         if (ok < want_cpus) want_cpus = ok;
     }
     if (hw_available && vcpu && vcpu->type == VIRT_INTEL_VTX && want_cpus > 1) {
-        for (int k = 1; k < want_cpus && k < 8; k++) {
+        for (int k = 1; k < want_cpus && k < HV_MAX_VCPU; k++) {
             vcpus[k] = VMM::CreateVCPU();
             if (!vcpus[k]) break;
             nvcpus = k + 1;
         }
         SerialLogger::Log("Hypervisor: smp guest, "); SerialLogger::LogDec(nvcpus); SerialLogger::Log(" vcpus\r\n");
     }
+    // a kurono guest brings its lapics up through the xapic registers itself
+    // the workshop's guest too (it boots with kurono.x2apictest=2): an apic access is one msr exit instead
+    // of an instruction to fetch and take apart, and newer laptops have no xapic any more
+    VLapic::SetX2(((nvcpus > 1 && (!g_next_mb2 || WorkGuest::Wanted())) || (cfg.single_lapic && !g_next_mb2)) && !HasFlag("kurono.vm.x2apic=0"));
+    VirtioSetMsix(VLapic::X2() && !HasFlag("kurono.vm.msix=0"));
     VLapic::Reset(nvcpus, LapicIpi);
-    if (nvcpus > 1) BuildMpTable(nvcpus);
-    ParStart();
+    if (threads && (nvcpus > 1 || VLapic::X2()) && VcpuThreadsStart()) { g_vlock = 0; g_par_on = true; }
+    else {
+        if (nvcpus == 1 && VLapic::X2()) {
+            VLapic::SetX2(false);
+            VirtioSetMsix(false);
+            VLapic::Reset(1, LapicIpi);
+        }
+        // A failed thread launch falls back to SwitchVcpu, which has eight saved contexts.
+        if (nvcpus > 8) {
+            SerialLogger::Log("[vcpu] no threads, limiting the guest to eight cpus\r\n");
+            while (nvcpus > 8) {
+                if (!VMM::DestroyVCPU(vcpus[nvcpus - 1])) break;
+                vcpus[--nvcpus] = nullptr;
+            }
+            VLapic::Reset(nvcpus, LapicIpi);
+        }
+        ParStart();
+    }
+    if (nvcpus > 1 || VLapic::X2()) { BuildMpTable(nvcpus); BuildAcpiMadt(nvcpus); }
+    else if (g_next_mb2) BuildAcpiMadt(1);   // or the guest waits for the cpus cpuid talks about
 
     if (hw_available) {
         if (!SetupEPT()) {
@@ -314,7 +340,7 @@ bool Hypervisor::CreateVM(const VMConfig& cfg) {
 //  destroyvm - tear down and free all vm resources
 
 // the background vm host's stop request, used when another thread wants the
-// vm gone while the host owns it (satoru)
+// vm gone while the host owns it
 void (*g_hv_foreign_destroy)() = nullptr;
 
 void Hypervisor::DestroyVM() {
@@ -324,29 +350,49 @@ void Hypervisor::DestroyVM() {
         return;
     }
     SerialLogger::Log("Hypervisor: Destroying VM...\r\n");
-    i8042_on = false;   // (satoru)
+    ParStop();      // the ap threads clear their vmcs on their own cpus first
+    i8042_on = false;
     mb2_guest = false;
-    VNet::Shutdown();               // (satoru)
+    VNet::Shutdown();
     DiskLog::DisarmGuestImage();
 
-    ParStop();      // the ap threads clear their vmcs on their own cpus first (satoru)
-    for (int k = 1; k < nvcpus; k++) if (vcpus[k]) { VMM::DestroyVCPU(vcpus[k]); vcpus[k] = nullptr; }
-    nvcpus = 1; cur_vcpu = 0;
+    // the parallel loop moves `vcpu` between vcpus[] (ParSetCtx), so it can still
+    // point at an ap here: freeing vcpus[1..] and then `vcpu` freed that ap twice
+    // and leaked vcpu 0 ("Heap: Double free" at every multi-vcpu guest shutdown,
+    // then the desktop and audio spun forever on the corrupt heap). point it back
+    // at vcpu 0 before anything is freed.
+    if (vcpus[0]) { cur_vcpu = 0; vcpu = vcpus[0]; VMM::SetCurrent(vcpu); }
+    bool gone = true;
+    for (int k = 1; k < nvcpus; k++) if (vcpus[k]) {
+        if (vcpus[k] != vcpu) { if (!VMM::DestroyVCPU(vcpus[k])) { gone = false; continue; } }
+        vcpus[k] = nullptr;
+    }
     if (vcpu) {
+        vCPU* const being = vcpu;
         if (hw_available && vcpu->type != VIRT_NONE) {
-            VMM::DestroyVCPU(vcpu);
+            if (!VMM::DestroyVCPU(vcpu)) gone = false;
+            else {
+                vcpu = nullptr;
+                VMM::SetCurrent(nullptr);
+                for (int k = 0; k < nvcpus; k++) if (vcpus[k] == being) vcpus[k] = nullptr;      // no freed slot for the next destroy
+            }
         } else {
             KernelHeap::Free(vcpu);
+            vcpu = nullptr;
+            VMM::SetCurrent(nullptr);   // no stale per-cpu pointer to the freed vcpu
+            for (int k = 0; k < nvcpus; k++) if (vcpus[k] == being) vcpus[k] = nullptr;
         }
-        vcpu = nullptr;
     }
+    if (!gone) { SerialLogger::Log("[hvguest] a guest cpu does not go away: its memory is kept\r\n"); return; }
+    vcpus[0] = nullptr;
+    nvcpus = 1; cur_vcpu = 0;
 
     if (ept_root) {
-        EPTManager::DestroyEPT(ept_root);
+        if (!EPTManager::DestroyEPT(ept_root)) { SerialLogger::Log("[hvguest] the guest does not go away: its memory is kept\r\n"); return; }
         ept_root = nullptr;
     }
     if (npt_root) {
-        EPTManager::DestroyNPT(npt_root);
+        if (!EPTManager::DestroyNPT(npt_root)) { SerialLogger::Log("[hvguest] the guest does not go away: its memory is kept\r\n"); return; }
         npt_root = nullptr;
     }
 
@@ -354,7 +400,7 @@ void Hypervisor::DestroyVM() {
     if (io_bitmap_b)  { HVFreeAligned(io_bitmap_b); io_bitmap_b = nullptr; }
     if (msr_bitmap)   { HVFreeAligned(msr_bitmap); msr_bitmap = nullptr; }
 
-    PCIPassthrough::DetachGuest();   // bus master off before the frames go (satoru)
+    PCIPassthrough::DetachGuest();   // bus master off before the frames go
     GuestMemoryManager::FreeGuestRAM();
 
     alpine_booted = false;
@@ -401,8 +447,8 @@ bool Hypervisor::SetupIOBitmap() {
         return false;
     }
 
-    // set all bits = 1 → all i/o ports cause vm-exit
-    // this gives us full control but we can selectively allow later
+    // all bits set to 1 means every i/o port causes a vm-exit.
+    // This gives full control, and ports can be allowed one by one later.
     memset(io_bitmap_a, 0xFF, IO_BITMAP_A_SIZE);
     memset(io_bitmap_b, 0xFF, IO_BITMAP_B_SIZE);
 
@@ -456,13 +502,27 @@ bool Hypervisor::SetupMSRBitmap() {
     // start with all msrs intercepted
     memset(msr_bitmap, 0xFF, MSR_BITMAP_SIZE);
 
+    // segment bases and the syscall msrs: the vmcs or the entry code switches them, and linux writes
+    // the bases at every task switch
+    if (!HasFlag("kurono.vm.msrpass=0")) {
+        static const uint32_t pass[] = { 0xC0000081, 0xC0000082, 0xC0000083, 0xC0000084, 0xC0000100, 0xC0000101, 0xC0000102 };
+        for (uint32_t m : pass) {
+            const uint32_t i = m & 0x1FFF;
+            msr_bitmap[0x400 + i / 8] &= (uint8_t)~(1u << (i % 8));
+            msr_bitmap[0xC00 + i / 8] &= (uint8_t)~(1u << (i % 8));
+        }
+        uint32_t a, b, c, d;
+        asm volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(7), "c"(0));
+        if (d & (1u << 26)) msr_bitmap[0x800 + 0x49 / 8] &= (uint8_t)~(1u << (0x49 % 8));   // ibpb: a command, no state
+    }
+
     // allow safe msrs to pass through (no vm-exit):
     // ia32_time_stamp_counter (0x10) - let guest read tsc directly
     uint32_t tsc_byte = 0x10 / 8;
     uint32_t tsc_bit  = 0x10 % 8;
     msr_bitmap[tsc_byte] &= ~(1 << tsc_bit);               // read pass-through
     // writes still exit: without tsc offsetting a guest wrmsr would move the
-    // host's own tsc, which is the host scheduler clock (satoru)
+    // host's own tsc, which is the host scheduler clock
 
     // write msr bitmap address to vmcs
     if (VMM::GetType() == VIRT_INTEL_VTX && vcpu && vcpu->vmcs) {
@@ -489,19 +549,18 @@ bool Hypervisor::SetupMSRBitmap() {
     return true;
 }
 
-static bool g_par_on = false;                 // this vm runs parallel vcpus (satoru)
 static inline uint64_t rdtsc_raw_h() { uint32_t lo, hi; asm volatile("rdtsc" : "=a"(lo), "=d"(hi)); return ((uint64_t)hi << 32) | lo; }
 static volatile uint8_t g_ap_start[8];        // 0 parked, 1 sipi seen (start me), 2 running
 static uint8_t g_ap_vec[8];
 static volatile uint32_t g_ept_gen = 0;       // bumped when ept leaves are removed: other cpus invept
 static volatile uint32_t g_seen_gen[8];       // the gen each vcpu thread flushed its ept tlb for
 static volatile uint8_t  g_in_guest[8];       // vcpu k is inside the guest right now
-static uint32_t g_lazy_mapped[(GUEST_MAX_HI_CHUNKS + 31) / 32];   // chunks with ept leaves (satoru)
+static bool g_ept_large = true;               // 2 mb ept entries (kurono.vm.largept=0)
 
 //  setupept - create extended page tables mapping guest physical memory
 
 bool Hypervisor::SetupEPT() {
-    for (uint32_t i = 0; i < sizeof(g_lazy_mapped) / sizeof(g_lazy_mapped[0]); i++) g_lazy_mapped[i] = 0;
+    { uint64_t cap = 0; g_ept_large = VMM::SafeReadMSR(0x48C, cap) && ((cap >> 16) & 1) && !HasFlag("kurono.vm.largept=0"); }
     if (VMM::GetType() == VIRT_INTEL_VTX) {
         ept_root = EPTManager::CreateEPT();
         if (!ept_root) return false;
@@ -513,7 +572,7 @@ bool Hypervisor::SetupEPT() {
             EPTManager::MapRAM(ept_root, 0x00000000ULL,
                                KernelPhysOf(low_ram), low_size);
             EPTManager::AddRegion({0x00000000ULL,
-                                   (uint64_t)(uintptr_t)low_ram,
+                                   KernelPhysOf(low_ram),
                                    low_size, MEM_RAM, true, true, true});
         }
 
@@ -531,13 +590,12 @@ bool Hypervisor::SetupEPT() {
                                KernelPhysOf(rom), (uint32_t)GUEST_ROM_SIZE);
         }
 
-        // map high ram (1 mb+), one ept range per host-contiguous chunk (satoru)
+        // map high ram (1 mb+), one ept range per host-contiguous chunk
         for (uint32_t ci = 0; ci < GuestMemoryManager::GetHighChunkCount(); ci++) {
             uint64_t cgpa = 0; uint8_t* chost = nullptr; uint32_t csz = 0;
-            if (!GuestMemoryManager::GetHighChunk(ci, &cgpa, &chost, &csz)) break;
-            if (!chost) continue;      // lazy ram: mapped on first touch (satoru)
+            if (!GuestMemoryManager::GetHighChunk(ci, &cgpa, &chost, &csz)) continue;   // the pci hole
+            if (!chost) continue;      // lazy ram: mapped on first touch
             EPTManager::MapRAM(ept_root, cgpa, KernelPhysOf(chost), csz);
-            g_lazy_mapped[ci / 32] |= 1u << (ci % 32);
         }
         EPTManager::AddRegion({GUEST_HIGH_RAM_START, 0, GuestMemoryManager::GetHighRAMSize(),
                                MEM_RAM, true, true, true});
@@ -573,17 +631,16 @@ bool Hypervisor::SetupEPT() {
         uint32_t low_size = GuestMemoryManager::GetLowRAMSize();
         if (low_ram) {
             EPTManager::MapGuestPhysicalNPT(npt_root, 0x00000000ULL,
-                (uint64_t)(uintptr_t)low_ram, low_size,
+                KernelPhysOf(low_ram), low_size,   // a direct-map pointer under kurono.directmap
                 NPT_PRESENT | NPT_WRITE | NPT_USER);
         }
 
-        for (uint32_t ci = 0; ci < GuestMemoryManager::GetHighChunkCount(); ci++) {   // (satoru)
+        for (uint32_t ci = 0; ci < GuestMemoryManager::GetHighChunkCount(); ci++) {
             uint64_t cgpa = 0; uint8_t* chost = nullptr; uint32_t csz = 0;
-            if (!GuestMemoryManager::GetHighChunk(ci, &cgpa, &chost, &csz)) break;
-            if (!chost) continue;      // lazy ram (satoru)
+            if (!GuestMemoryManager::GetHighChunk(ci, &cgpa, &chost, &csz)) continue;   // the pci hole
+            if (!chost) continue;      // lazy ram
             EPTManager::MapGuestPhysicalNPT(npt_root, cgpa, KernelPhysOf(chost), csz,
                 NPT_PRESENT | NPT_WRITE | NPT_USER);
-            g_lazy_mapped[ci / 32] |= 1u << (ci % 32);
         }
 
         // set ncr3 in vmcb
@@ -693,7 +750,7 @@ void Hypervisor::ConfigureGuestProtectedMode(uint32_t entry_point,
         VMM::VMWrite(VMCS_GUEST_CR0, cr0);
         VMM::VMWrite(VMCS_CR0_READ_SHADOW, 0x00000031);
         // host owns the cr0 fixed-1 bits (ne) so a guest write that clears
-        // them traps instead of #gp'ing in non-root mode (sdm 25.3) (satoru)
+        // them traps instead of #gp'ing in non-root mode (sdm 25.3)
         {
             uint64_t f0 = 0;
             VMM::SafeReadMSR(MSR_IA32_VMX_CR0_FIXED0, f0);
@@ -702,7 +759,7 @@ void Hypervisor::ConfigureGuestProtectedMode(uint32_t entry_point,
         VMM::VMWrite(VMCS_GUEST_CR3, 0);
         // sdm 26.3.1.1: guest cr4 must obey ia32_vmx_cr4_fixed0, which has
         // vmxe set. cr4=0 is an invalid guest state. keep the fixed bits in
-        // the real cr4, owned by the host, and show the guest 0 (satoru)
+        // the real cr4, owned by the host, and show the guest 0
         {
             uint64_t f0 = 0, f1 = ~0ULL;
             VMM::SafeReadMSR(MSR_IA32_VMX_CR4_FIXED0, f0);
@@ -711,7 +768,7 @@ void Hypervisor::ConfigureGuestProtectedMode(uint32_t entry_point,
             VMM::VMWrite(VMCS_CR4_GUEST_HOST_MASK, f0 | ~f1);
             VMM::VMWrite(VMCS_CR4_READ_SHADOW, 0);
         }
-        VMM::VMWrite(VMCS_GUEST_IA32_EFER, 0); // (satoru)
+        VMM::VMWrite(VMCS_GUEST_IA32_EFER, 0);
 
         // cs: selector 0x10, flat code segment, 32-bit, dpl 0
         VMM::VMWrite(VMCS_GUEST_CS_SEL, 0x0010);
@@ -877,7 +934,7 @@ void Hypervisor::ConfigureGuestProtectedMode(uint32_t entry_point,
 //  runvm - main execution loop
 
 VMState Hypervisor::RunVM(uint32_t max_exits) {
-    if (ForeignCaller()) return vm_state;   // (satoru)
+    if (ForeignCaller()) return vm_state;
 
     if (vm_state != VM_STATE_CREATED) {
         SerialLogger::Log("Hypervisor: Cannot run - VM not ready\r\n");
@@ -897,7 +954,7 @@ VMState Hypervisor::RunVM(uint32_t max_exits) {
         // vmptrld, so vmwrite dropped them (no current vmcs). the eptp stayed 0,
         // whose page-walk length field (bits 5:3) is not 3, which sdm 26.2.1.1
         // rejects with error 7 "invalid control field". write them into the
-        // now-current vmcs (satoru)
+        // now-current vmcs
         if (vcpu->type == VIRT_INTEL_VTX) {
             if (ept_root) VMM::VMWrite(VMCS_EPT_POINTER, EPTManager::BuildEPTP(ept_root));
             if (io_bitmap_a) VMM::VMWrite(VMCS_IO_BITMAP_A, KernelPhysOf(io_bitmap_a));
@@ -914,7 +971,7 @@ VMState Hypervisor::RunVM(uint32_t max_exits) {
     // this must come after setupvcpu because setupvcpu sets real-mode defaults
     if (mb2_mode) {
         // multiboot2 entry, as GRUB does it: same flat 32-bit state, eax = the
-        // magic, ebx = the info (regs[] is modrm order: 0 rax, 3 rbx) (satoru)
+        // magic, ebx = the info (regs[] is modrm order: 0 rax, 3 rbx)
         ConfigureGuestProtectedMode(mb2_entry, 0);
         if (vcpu) { vcpu->regs[0] = 0x36d76289u; vcpu->regs[3] = mb2_info; }
     } else {
@@ -971,10 +1028,16 @@ VMState Hypervisor::RunVM(uint32_t max_exits) {
     return vm_state;
 }
 
-//  runonecycle - single vm-entry → vm-exit → handle cycle
+// runonecycle: one cycle of vm-entry, vm-exit and exit handling.
+
+// does handling this exit touch linux-layer state without a lock of its own?
+// defined below.
+static bool par_exit_needs_kls(vCPU* c);
+
+static uint64_t TimerGetMsTrace() { return VAudio::TraceOn() ? Timer::GetRealMs64() : 0; }
 
 VMState Hypervisor::RunOneCycle() {
-    if (ForeignCaller()) return vm_state;   // (satoru)
+    if (ForeignCaller()) return vm_state;
 
     if (!vcpu) return VM_STATE_CRASHED;
 
@@ -984,19 +1047,21 @@ VMState Hypervisor::RunOneCycle() {
     CheckAndInjectPendingIRQs();
 
     if (!hw_available) {
-        // no hardware virt - can't actually run guest
-        // in production this would be a software interpreter
+        // without hardware virtualization the guest cannot run.
+        // A production build would need a software interpreter here.
         if (stats.run_cycles <= 1) {
             SerialLogger::Log("Hypervisor: No HW virt, cannot execute guest\r\n");
         }
         return VM_STATE_HALTED;
     }
 
-    // enter guest. the guest runs without kls; the exit is handled under it
-    // again (the vm host loop holds it, see HostKls in vm_host.cpp). (satoru)
+    // enter the guest without kls. The exit handler takes kls only when it can reach linux-layer state
+    // (par_exit_needs_kls). Taking it after every exit would make the vm host the top kls acquirer,
+    // since a Debian guest's preemption-timer exits alone run about 25k/s. A caller that already holds
+    // kls (the shell `vm run`, the tests) keeps holding it, and it is restored before the exit.
     int kls_depth = Scheduler::SchedV2() ? LinuxSyscall::KlsDropAll() : 0;
     int exit_reason = VMM::RunVCPU(vcpu);
-    LinuxSyscall::KlsRestore(kls_depth);
+    if (kls_depth) LinuxSyscall::KlsRestore(kls_depth);
     if (exit_reason < 0) {
         // vm-entry failed - under whpx this can happen if nested virt
         // isn't truly supported despite cpuid detection succeeding
@@ -1022,84 +1087,159 @@ VMState Hypervisor::RunOneCycle() {
         return VM_STATE_CRASHED;
     }
 
-    return ProcessVMExit();
+    bool need = !kls_depth && Scheduler::SchedV2() && par_exit_needs_kls(vcpu);
+    uint64_t gpa_dbg = (exit_reason == 48 && VMM::GetType() == VIRT_INTEL_VTX) ? (uint64_t)VMM::VMRead(VMCS_GUEST_PHYS_ADDR) : 0;
+    uint64_t tx0 = TimerGetMsTrace();
+    if (need) LinuxSyscall::LayerLock();
+    uint64_t tx1 = TimerGetMsTrace();
+    VMState st = ProcessVMExit();
+    if (need) LinuxSyscall::LayerUnlock();
+    if (tx1) {
+        uint64_t tx2 = TimerGetMsTrace();
+        if (tx2 - tx0 > 20) {
+            SerialLogger::Log("[vaudio-t] slow exit ms="); SerialLogger::LogDec((int)(tx2 - tx0));
+            SerialLogger::Log(" kls_wait="); SerialLogger::LogDec((int)(tx1 - tx0));
+            SerialLogger::Log(" reason="); SerialLogger::LogDec(exit_reason);
+            SerialLogger::Log(" rip=0x"); SerialLogger::LogHex64(GuestRIP());
+            if (exit_reason == 48 && VMM::GetType() == VIRT_INTEL_VTX) { SerialLogger::Log(" gpa=0x"); SerialLogger::LogHex64(gpa_dbg); }
+            SerialLogger::Log("\r\n");
+        }
+    }
+    return st;
 }
 
-// lazy guest ram: the guest touched a chunk with no ept mapping yet. back it with host
-// frames (it may already be, a device model can touch it first) and map the whole chunk
-// 4 kb leaf by leaf. (satoru)
+// lazy guest ram: the guest touched a page with no ept mapping yet. back it with host frames (it may
+// already be, a device model can touch it first) and map what is backed: a whole 2 mb piece with one
+// large entry when its frames sit on a 2 mb boundary, else page by page. any vcpu, no vm lock: the
+// tables have a lock of their own.
+static volatile uint32_t g_ept_lk = 0;
+struct EptLock {
+    uint64_t f;
+    EptLock() { asm volatile("pushfq; pop %0; cli" : "=r"(f) :: "memory"); while (__atomic_exchange_n(&g_ept_lk, 1u, __ATOMIC_ACQUIRE)) while (g_ept_lk) asm volatile("pause"); }
+    ~EptLock() { __atomic_store_n(&g_ept_lk, 0u, __ATOMIC_RELEASE); if (f & 0x200) asm volatile("sti" ::: "memory"); }
+};
+static const uint64_t EPT_RAM = EPT_READ | EPT_WRITE | EPT_EXECUTE | EPT_MT_WB;
+
+// the pv eoi byte is guest memory the balloon may take away: the lookup and the
+// exchange happen in one ept-lock section, the same lock the release holds.
+bool Hypervisor::PvEoiExchange(uint64_t gpa, uint8_t value, uint8_t* old) {
+    EptLock l;
+    uint8_t* p = GuestMemoryManager::GuestPhysToHost(gpa);
+    if (!p) return false;
+    if (old) *old = __atomic_exchange_n(p, value, __ATOMIC_ACQ_REL);
+    return true;
+}
+
 bool Hypervisor::LazyMapRAM(uint64_t gpa) {
     if (!GuestMemoryManager::IsLazy()) return false;
     uint64_t cgpa = 0; uint8_t* chost = nullptr; uint32_t csz = 0;
     if (!GuestMemoryManager::EnsureHighChunk(gpa, &cgpa, &chost, &csz)) return false;
-    uint32_t ci = GuestMemoryManager::ChunkIndex(cgpa);
-    bool split = GuestMemoryManager::IsSplit(ci);
-    if (!chost && !split) return false;
-    uint32_t* w = &g_lazy_mapped[ci / 32];
-    uint32_t bit = 1u << (ci % 32);
-    if (*w & bit) {
-        // mapped already. with parallel vcpus another cpu may have just done it: the retry then succeeds;
-        // otherwise this violation is something else (satoru)
-        if (VMM::GetType() != VIRT_AMD_SVM && ept_root) { uint64_t* lf = EPTManager::KmemxLeafEntry(ept_root, gpa & ~0xFFFULL); return lf && (*lf & 7); }
-        return false;
-    }
+    const uint32_t ci = GuestMemoryManager::ChunkIndex(gpa);
     if (VMM::GetType() == VIRT_AMD_SVM) {
         if (!npt_root) return false;
-        if (split) {
-            for (uint32_t k = 0; k * 4096 < csz; k++) {
-                uint8_t* pg = nullptr; GuestMemoryManager::SplitPage(ci, k, &pg);
-                EPTManager::MapGuestPhysicalNPT(npt_root, cgpa + k * 4096, KernelPhysOf(pg), 4096, NPT_PRESENT | NPT_WRITE | NPT_USER);
-            }
-        } else EPTManager::MapGuestPhysicalNPT(npt_root, cgpa, KernelPhysOf(chost), csz, NPT_PRESENT | NPT_WRITE | NPT_USER);
-    } else {
-        if (!ept_root) return false;
-        if (split) {
-            for (uint32_t k = 0; k * 4096 < csz; k++) {
-                uint8_t* pg = nullptr; GuestMemoryManager::SplitPage(ci, k, &pg);
-                EPTManager::MapRAM(ept_root, cgpa + k * 4096, KernelPhysOf(pg), 4096);
-            }
-        } else EPTManager::MapRAM(ept_root, cgpa, KernelPhysOf(chost), csz);
+        uint8_t* h = chost;
+        if (h) return EPTManager::MapGuestPhysicalNPT(npt_root, cgpa, KernelPhysOf(h), csz, NPT_PRESENT | NPT_WRITE | NPT_USER);
+        if (!GuestMemoryManager::SplitPage(ci, (uint32_t)((gpa - cgpa) >> 12), &h) || !h) return false;
+        return EPTManager::MapGuestPhysicalNPT(npt_root, gpa & ~0xFFFULL, KernelPhysOf(h), 4096, NPT_PRESENT | NPT_WRITE | NPT_USER);
     }
-    *w |= bit;
-    return true;
+    if (!ept_root) return false;
+    EptLock l;
+    // read again under the lock: a release takes the backing out before it takes the entry out
+    if (!GuestMemoryManager::GetHighChunk(ci, &cgpa, &chost, &csz)) return false;
+    uint64_t* pde = EPTManager::PdEntry(ept_root, gpa, true);
+    if (!pde) return false;
+    if (*pde & EPT_LARGE_PAGE) return true;                      // another vcpu was faster
+    if (chost && csz == 0x200000 && !(KernelPhysOf(chost) & 0x1FFFFF) && !(*pde & 7) && g_ept_large) {
+        if (HvCalls::On() && !HvCalls::Map(cgpa, KernelPhysOf(chost), csz, 7, true)) return false;
+        *pde = KernelPhysOf(chost) | EPT_RAM | EPT_LARGE_PAGE;
+        return true;
+    }
+    if (chost) return EPTManager::MapRAM(ept_root, cgpa, KernelPhysOf(chost), csz);
+    uint8_t* pg = nullptr;
+    if (!GuestMemoryManager::SplitPage(ci, (uint32_t)((gpa - cgpa) >> 12), &pg) || !pg) return true;   // just released: the access faults again
+    return EPTManager::MapRAM(ept_root, gpa & ~0xFFFULL, KernelPhysOf(pg), 4096);
 }
 
+// no cpu holds a translation any more that was removed before this call
+void Hypervisor::FlushGuestTlbs() {
+    if (HvCalls::On()) { HvCalls::Flush(); return; }
+    EPTManager::InvalidateEPT();
+    if (g_threads) { VcpuFlushEpt(); return; }
+    if (!g_par_on) return;
+    uint32_t gen = __atomic_add_fetch(&g_ept_gen, 1u, __ATOMIC_SEQ_CST);
+    g_seen_gen[cur_vcpu] = gen;
+    uint64_t guard = rdtsc_raw_h() + 4000000000ULL;
+    for (;;) {
+        bool wait = false;
+        for (int k = 0; k < nvcpus; k++) {
+            if (k == cur_vcpu) continue;
+            if (g_in_guest[k] && g_seen_gen[k] != gen) { wait = true; KickVcpu(k); }
+        }
+        if (!wait || rdtsc_raw_h() > guard) break;
+        __asm__ volatile("pause");
+    }
+}
+
+// free page report: whole 2 mb pieces. out of the tables, one flush for all of them, then the frames
+// go back to the pool.
 uint64_t Hypervisor::ReleaseGuestRam(uint64_t gpa, uint64_t len) {
     if (!GuestMemoryManager::IsLazy() || !ept_root || VMM::GetType() != VIRT_INTEL_VTX) return 0;
-    uint64_t freed = 0;
-    uint64_t end = gpa + len;
+    const uint64_t end = gpa + len;
     if (end < gpa) return 0;
-    for (uint32_t ci = GuestMemoryManager::ChunkIndex(gpa); ; ci++) {
-        uint64_t b = 0; uint8_t* h = nullptr; uint32_t sz = 0;
-        if (!GuestMemoryManager::GetHighChunk(ci, &b, &h, &sz)) break;
-        if (b >= end) break;
-        if (b < gpa || b + sz > end || !GuestMemoryManager::HighChunkBacked(ci)) continue;       // partly covered or not backed
-        EPTManager::UnmapRange(ept_root, b, sz);
-        EPTManager::InvalidateEPT();
-        if (g_par_on) {
-            // another vcpu may hold a cached translation of the leaves just cleared. the host frames go
-            // back to the pool below, so first make every other vcpu leave the guest and flush: it cannot
-            // re-enter before it saw the new generation (satoru)
-            uint32_t gen = __atomic_add_fetch(&g_ept_gen, 1u, __ATOMIC_SEQ_CST);
-            g_seen_gen[cur_vcpu] = gen;
-            uint64_t guard = rdtsc_raw_h() + 4000000000ULL;
-            for (;;) {
-                bool wait = false;
-                for (int k = 0; k < nvcpus; k++) {
-                    if (k == cur_vcpu) continue;
-                    if (g_in_guest[k] && g_seen_gen[k] != gen) { wait = true; KickVcpu(k); }
-                }
-                if (!wait || rdtsc_raw_h() > guard) break;
-                __asm__ volatile("pause");
-            }
+    uint64_t freed = 0;
+    uint32_t ci = GuestMemoryManager::ChunkIndex(gpa);
+    for (bool more = true; more; ) {
+        struct { uint32_t ci; uint8_t* run; uint8_t** pages; uint64_t pde; } d[32];
+        int n = 0;
+        for (; n < 32; ci++) {
+            uint64_t b = 0; uint32_t sz = 0;
+            if (!GuestMemoryManager::GetHighChunk(ci, &b, nullptr, &sz) || b >= end) { more = false; break; }
+            if (b < gpa || b + sz > end || sz != 0x200000 || !GuestMemoryManager::HighChunkBacked(ci)) continue;   // partly covered or not backed
+            EptLock l;
+            if (!GuestMemoryManager::DetachChunk(ci, &d[n].run, &d[n].pages)) continue;
+            d[n].ci = ci; d[n].pde = 0;
+            // the hypervisor has the real tables: if it refuses the unmap the memory stays
+            // the guest's, nothing is freed here.
+            if (HvCalls::On() && !HvCalls::Unmap(b, 512)) { GuestMemoryManager::AttachChunk(ci, d[n].run, d[n].pages); continue; }
+            if (uint64_t* p = EPTManager::PdEntry(ept_root, b, false)) { d[n].pde = *p; *p = 0; }
+            n++;
         }
-        uint64_t rb = 0; uint32_t rs = 0;
-        if (GuestMemoryManager::ReleaseHighChunk(ci, &rb, &rs)) {
-            g_lazy_mapped[ci / 32] &= ~(1u << (ci % 32));
-            freed += rs;
+        if (!n) break;
+        FlushGuestTlbs();
+        for (int i = 0; i < n; i++) {
+            EPTManager::FreeTableOf(d[i].pde);
+            freed += GuestMemoryManager::FreeDetached(d[i].ci, d[i].run, d[i].pages);
         }
     }
     return freed;
+}
+
+// single pages the balloon took from the guest, by frame number. a 2 mb piece that loses some of its
+// pages is mapped page by page from then on.
+uint64_t Hypervisor::ReleaseGuestPages(const uint32_t* pfn, int n) {
+    if (!GuestMemoryManager::IsLazy() || !ept_root || VMM::GetType() != VIRT_INTEL_VTX || n < 1 || n > 256) return 0;
+    uint8_t* pg[256];
+    int np = 0; bool unmapped = false;
+    for (int i = 0; i < n; i++) {
+        const uint64_t gpa = (uint64_t)pfn[i] << 12;
+        const uint32_t ci = GuestMemoryManager::ChunkIndex(gpa);
+        if (!GuestMemoryManager::IsRam(gpa) || !ci || !GuestMemoryManager::HighChunkBacked(ci)) continue;
+        EptLock l;
+        uint64_t* pde = EPTManager::PdEntry(ept_root, gpa, false);
+        if (pde && (*pde & EPT_LARGE_PAGE)) {   // the other pages come back one by one as they are touched
+            if (HvCalls::On() && !HvCalls::Unmap(gpa & ~0x1FFFFFull, 512)) continue;     // refused: the page stays, never freed
+            *pde = 0; unmapped = true;
+        }
+        if (!GuestMemoryManager::MakeSplit(ci)) continue;
+        if (uint64_t* e = EPTManager::KmemxLeafEntry(ept_root, gpa)) {
+            if (*e) { if (HvCalls::On() && !HvCalls::Unmap(gpa, 1)) continue; *e = 0; if (HvCalls::On()) unmapped = true; }
+        }
+        if (uint8_t* h = GuestMemoryManager::DetachPage(ci, (uint32_t)((gpa >> 12) & 511))) pg[np++] = h;
+    }
+    if (!np && !unmapped) return 0;
+    FlushGuestTlbs();
+    for (int i = 0; i < np; i++) GuestMemoryManager::FreePage(pg[i]);
+    return (uint64_t)np * 4096;
 }
 
 //  processvmexit - dispatch vm-exit to handlers
@@ -1117,10 +1257,12 @@ VMState Hypervisor::ProcessVMExit() {
 
     stats.total_exits++;
     { extern uint32_t g_hv_reason_hist[80]; g_hv_reason_hist[(vcpu->exit_reason & 0xFFFF) % 80]++; }
-    // trace the first exits so a bring-up failure names its exit (satoru)
+    // trace the first exits so a bring-up failure names its exit
     static uint32_t traced = 0;
     if (stats.total_exits <= 1) traced = 0;
-    if (traced < 300 && (vcpu->exit_reason & 0xFFFF) != 1 && (vcpu->exit_reason & 0xFFFF) != 30 && (vcpu->exit_reason & 0xFFFF) != 12 && vcpu->type == VIRT_INTEL_VTX) {
+    static int trace_on = -1;
+    if (trace_on < 0) trace_on = HasFlag("kurono.vmdebug=1") ? 1 : 0;   // the uart is slow and the vm lock is held
+    if (trace_on && traced < 300 && (vcpu->exit_reason & 0xFFFF) != 1 && (vcpu->exit_reason & 0xFFFF) != 30 && (vcpu->exit_reason & 0xFFFF) != 12 && vcpu->type == VIRT_INTEL_VTX) {
         traced++;
         SerialLogger::Log("[vmx] exit#");
         SerialLogger::LogDec((int)stats.total_exits);
@@ -1175,6 +1317,7 @@ VMState Hypervisor::ProcessVMExit() {
 
 bool Hypervisor::HandleGuestIO(uint16_t port, bool is_out, uint8_t size,
                                  uint32_t& value) {
+    VmTrace::ports[port]++;
     stats.io_exits++;
 
     // try virtual serial port (com1: 0x3f8-0x3ff)
@@ -1228,12 +1371,12 @@ bool Hypervisor::HandleGuestIO(uint16_t port, bool is_out, uint8_t size,
     }
 
     // reboot: keyboard controller pulse (0x64 <- 0xfe) or the reset control
-    // register (0xcf9 <- 0x06/0x0e), linux's acpi=off reboot paths (satoru)
+    // register (0xcf9 <- 0x06/0x0e), linux's acpi=off reboot paths
     if (port == 0x64 && is_out && (value & 0xFF) == 0xFE) { NoteRebootRequest(); return true; }
     if (port == 0xCF9 && is_out && (value & 0x04)) { NoteRebootRequest(); return true; }
     if (port == 0xCF9) { if (!is_out) value = 0; return true; }
 
-    // a multiboot2 (kurono) guest probes a real 8042 (satoru)
+    // a multiboot2 (kurono) guest probes a real 8042
     if (i8042_on && VI8042::HandlePort(port, is_out, value)) return true;
 
     // unhandled
@@ -1244,24 +1387,33 @@ bool Hypervisor::HandleGuestIO(uint16_t port, bool is_out, uint8_t size,
 static uint64_t g_disk_virt = 0;
 void Hypervisor::SetDiskVirtualGb(uint32_t gb) { g_disk_virt = (uint64_t)gb << 30; }
 
-//  smp guests: vcpu bookkeeping, mp table, init / sipi (satoru)
+//  smp guests: vcpu bookkeeping, mp table, init / sipi
 
 extern "C" uint8_t g_vmx_guest_fx[512];
 namespace {
     // what is left to swap per vcpu when they take turns on one cpu: cr2 (not in the vmcs).
-    // the fx image, the switched msrs and the debug registers live in each vCPU now (satoru)
+    // the fx image, the switched msrs and the debug registers live in each vCPU now
     struct VAux { uint64_t cr2; };
     VAux g_aux[8];
 }
 
-void Hypervisor::SetGuestCpus(int n) { want_cpus = n < 1 ? 1 : (n > 8 ? 8 : n); }
+void Hypervisor::SetGuestCpus(int n) { want_cpus = n < 1 ? 1 : (n > HV_MAX_VCPU ? HV_MAX_VCPU : n); }
 int  Hypervisor::GuestCpus() { return nvcpus; }
-int  Hypervisor::CurrentVcpu() { return cur_vcpu; }
+// the vcpu this host cpu is running. with parallel vcpus each ap runs on its own
+// host thread, while the global cur_vcpu is the vmhost thread's (0), so the
+// per-host-cpu value says which vcpu an ap is.
+int  Hypervisor::CurrentVcpu() {
+    if (g_par_on) {
+        vCPU* c = VMM::Current();
+        if (c) for (int k = 0; k < nvcpus; k++) if (vcpus[k] == c) return k;
+    }
+    return cur_vcpu;
+}
 
 void Hypervisor::SwitchVcpu(int k) {
     if (k < 0 || k >= nvcpus || !vcpus[k]) return;
     if (k != cur_vcpu) {
-        asm volatile("mov %%cr2, %0" : "=r"(g_aux[cur_vcpu].cr2));        // cr2 is not in the vmcs: a guest page fault's address would be lost across a switch (satoru)
+        asm volatile("mov %%cr2, %0" : "=r"(g_aux[cur_vcpu].cr2));        // cr2 is not in the vmcs: a guest page fault's address would be lost across a switch
         asm volatile("mov %0, %%cr2" : : "r"(g_aux[k].cr2) : "memory");
         cur_vcpu = k;
         vcpu = vcpus[k];
@@ -1271,7 +1423,7 @@ void Hypervisor::SwitchVcpu(int k) {
 }
 
 void Hypervisor::SetupAPs() {
-    if (g_par_on) return;                       // each ap thread builds its vmcs on its own cpu (satoru)
+    if (g_par_on || g_threads) return;          // each ap thread builds its vmcs on its own cpu
     for (int i = 0; i < 8; i++) g_aux[i].cr2 = 0;
     for (int k = 1; k < nvcpus; k++) {
         if (!VMM::SetupVCPU(vcpus[k])) { SerialLogger::Log("Hypervisor: AP setup failed\r\n"); nvcpus = k; break; }
@@ -1282,7 +1434,7 @@ void Hypervisor::SetupAPs() {
     }
     if (nvcpus > 1) {
         // vmx preemption timer: every vcpu exits about every 100 us, so lapic timers fire on
-        // time and a spinning vcpu cannot hold the thread for a whole host tick (satoru)
+        // time and a spinning vcpu cannot hold the thread for a whole host tick
         uint64_t basic = VMM::ReadMSR(0x480);
         uint64_t pin = VMM::ReadMSR(((basic >> 55) & 1) ? 0x48D : 0x481);
         uint32_t rate = (uint32_t)(VMM::ReadMSR(0x485) & 0x1F);
@@ -1307,7 +1459,7 @@ void Hypervisor::StartAP(int k, uint8_t vector) {
     int back = cur_vcpu;
     SwitchVcpu(k);
     VMM::SetupVMCSGuestState(vcpu);                         // real mode power-on state
-    {   // same cr0 / cr4 ownership as the bsp (sdm 26.3.1.1: guest cr4 must carry vmxe) (satoru)
+    {   // same cr0 / cr4 ownership as the bsp (sdm 26.3.1.1: guest cr4 must carry vmxe)
         uint64_t f0 = 0, f1 = ~0ULL;
         VMM::SafeReadMSR(MSR_IA32_VMX_CR0_FIXED0, f0);
         VMM::VMWrite(VMCS_CR0_GUEST_HOST_MASK, f0 & ~((1ULL << 0) | (1ULL << 31)));
@@ -1322,11 +1474,12 @@ void Hypervisor::StartAP(int k, uint8_t vector) {
     VMM::VMWrite(VMCS_GUEST_CS_BASE, seg << 4);
     VMM::VMWrite(VMCS_GUEST_RIP, 0);
     for (int i = 0; i < 16; i++) vcpu->regs[i] = 0;
-    for (int i = 0; i < 5; i++) vcpu->sw_msr[i] = 0;
+    for (int i = 0; i < 6; i++) vcpu->sw_msr[i] = 0;
     for (int i = 0; i < 8; i++) vcpu->dr[i] = 0;
     vcpu->dr[6] = 0xFFFF0FF0ULL; vcpu->dr[7] = 0x400ULL;
     for (int i = 0; i < 512; i++) vcpu->fx[i] = g_vmx_guest_fx[i];
     g_aux[k].cr2 = 0;
+    if (vcpus[k]) vcpus[k]->cr2 = 0;
     ap_state[k] = 1; vhalted[k] = false;
     SerialLogger::Log("[smp] vcpu "); SerialLogger::LogDec(k); SerialLogger::Log(" started at page 0x");
     SerialLogger::LogHex(vector); SerialLogger::Log("\r\n");
@@ -1335,6 +1488,20 @@ void Hypervisor::StartAP(int k, uint8_t vector) {
 
 void Hypervisor::DumpSmp() {
     if (nvcpus < 2) return;
+    if (g_threads) { VcpuStats(); VLapic::DumpCounts(); return; }
+    if (g_par_on) {
+        // parallel vcpus: each ap's vmcs is live on its own cpu. loading it here
+        // (vmptrld of a vmcs active elsewhere) left a dead vmcs current on the bsp,
+        // so the next rflags read said "interrupts off" and the vmdebug heartbeat
+        // powered the debian guest off. only the flags then.
+        for (int k = 0; k < nvcpus; k++) {
+            SerialLogger::Log("[smp] vcpu "); SerialLogger::LogDec(k);
+            SerialLogger::Log(ap_state[k] ? (vhalted[k] ? " halted" : " running") : " parked");
+            SerialLogger::Log(" (parallel)\r\n");
+        }
+        VLapic::DumpCounts();
+        return;
+    }
     int back = cur_vcpu;
     for (int k = 0; k < nvcpus; k++) {
         SwitchVcpu(k);
@@ -1354,7 +1521,8 @@ void Hypervisor::DumpSmp() {
 
 void Hypervisor::LapicIpi(int target, int mode, uint8_t vector) {
     if (target <= 0 || target >= nvcpus) return;
-    if (g_par_on) {                                         // the ap thread starts itself (satoru)
+    if (g_threads) { VcpuIpi(target, mode, vector); return; }
+    if (g_par_on) {                                         // the ap thread starts itself
         if (mode == 6 && g_ap_start[target] == 0 && ap_state[target] == 0) { g_ap_vec[target] = vector; __atomic_store_n(&g_ap_start[target], (uint8_t)1, __ATOMIC_RELEASE); KickVcpu(target); }
         return;
     }
@@ -1363,11 +1531,57 @@ void Hypervisor::LapicIpi(int target, int mode, uint8_t vector) {
         ap_state[target] = 0; vhalted[target] = false;
         VLapic::ResetOne(target);
     } else if (mode == 6) {
-        StartAP(target, vector);
+        // a sipi only starts a cpu that waits for one, as on real hardware: the
+        // init-sipi-sipi sequence (kurono's smp bring-up) sends a second sipi,
+        // which restarted an ap already on its way through the trampoline
+        if (ap_state[target] == 0) StartAP(target, vector);
+        else SerialLogger::Log("[smp] sipi ignored: cpu already started\r\n");
     }
 }
 
-// intel mp table in the bios area (0xf0000..): lapics only, pic mode (imcr present) (satoru)
+// acpi tables for a guest that enumerates cpus from the madt (a kurono guest's
+// SMP::Init: it scans 0xe0000..0xfffff for "RSD PTR "; linux guests run with
+// acpi=off and use the mp table below). rsdp v1 at 0xf0400, rsdt at 0xf0440,
+// madt at 0xf0480: one local apic per vcpu (apic id = vcpu index, as VLapic
+// numbers them), no io apic (the guest keeps the 8259 pic).
+void Hypervisor::BuildAcpiMadt(int n) {
+    uint8_t* rom = GuestMemoryManager::GetROMArea();
+    if (!rom || n < 1) return;
+    auto at = [&](uint32_t gpa) { return rom + (gpa - GUEST_ROM_BASE); };
+    auto sum8 = [](const uint8_t* p, int len) { uint8_t s = 0; for (int i = 0; i < len; i++) s = (uint8_t)(s + p[i]); return (uint8_t)(0 - s); };
+    auto hdr = [&](uint8_t* t, const char* sig, uint32_t len, uint8_t rev) {
+        memcpy(t, sig, 4); memcpy(t + 4, &len, 4); t[8] = rev; t[9] = 0;
+        memcpy(t + 10, "KURONO", 6); memcpy(t + 16, "KURONOVM", 8);
+        uint32_t one = 1; memcpy(t + 24, &one, 4); memcpy(t + 28, "KRNO", 4); memcpy(t + 32, &one, 4);
+    };
+    // madt
+    uint8_t* madt = at(0xF0480);
+    uint32_t mlen = 44 + 8u * (uint32_t)n;
+    memset(madt, 0, mlen);
+    hdr(madt, "APIC", mlen, 3);
+    uint32_t lapic = 0xFEE00000, flags = 1;   // pcat compat: a legacy pic is present
+    memcpy(madt + 36, &lapic, 4); memcpy(madt + 40, &flags, 4);
+    for (int c = 0; c < n; c++) {
+        uint8_t* e = madt + 44 + 8 * c;
+        e[0] = 0; e[1] = 8; e[2] = (uint8_t)c; e[3] = (uint8_t)c;
+        uint32_t en = 1; memcpy(e + 4, &en, 4);
+    }
+    madt[9] = sum8(madt, (int)mlen);
+    // rsdt with one entry
+    uint8_t* rsdt = at(0xF0440);
+    memset(rsdt, 0, 40);
+    hdr(rsdt, "RSDT", 40, 1);
+    uint32_t mp = 0xF0480; memcpy(rsdt + 36, &mp, 4);
+    rsdt[9] = sum8(rsdt, 40);
+    // rsdp v1
+    uint8_t* rsdp = at(0xF0400);
+    memset(rsdp, 0, 20);
+    memcpy(rsdp, "RSD PTR ", 8); memcpy(rsdp + 9, "KURONO", 6); rsdp[15] = 0;
+    uint32_t rt = 0xF0440; memcpy(rsdp + 16, &rt, 4);
+    rsdp[8] = sum8(rsdp, 20);
+}
+
+// intel mp table in the bios area (0xf0000..): lapics only, pic mode (imcr present)
 void Hypervisor::BuildMpTable(int n) {
     uint8_t* rom = GuestMemoryManager::GetROMArea();
     if (!rom) return;
@@ -1375,7 +1589,7 @@ void Hypervisor::BuildMpTable(int n) {
     uint8_t* mpf = rom + (0xF0010 - GUEST_ROM_BASE);
     uint32_t sig, d0, d1, d2;
     asm volatile("cpuid" : "=a"(sig), "=b"(d0), "=c"(d1), "=d"(d2) : "a"(1), "c"(0));
-    memset(cfg, 0, 512);
+    memset(cfg, 0, 0x300);                      // up to 32 cpus: 692 bytes, the acpi tables start at 0xf0400
     memcpy(cfg, "PCMP", 4);
     cfg[6] = 4;
     memcpy(cfg + 8, "KURONO  ", 8);
@@ -1475,22 +1689,31 @@ bool Hypervisor::InjectException(uint8_t vector, bool has_error,
 }
 
 void Hypervisor::CheckAndInjectPendingIRQs() {
-    // the old code acked the pic first and dropped the irq when the guest had
-    // if=0, so the guest lost most timer ticks. peek first; if the guest
-    // cannot take it, ask for an interrupt-window exit (sdm 26.7.5) (satoru)
+    // peek the irq first; if the guest cannot take it, ask for an interrupt-window
+    // exit (sdm 26.7.5), so a guest with if=0 does not lose timer ticks.
+    if (vcpu && vcpu->type == VIRT_INTEL_VTX && vcpu->late_valid) {
+        VMM::VMPtrLoad(vcpu->vmcs);
+        const uint64_t rflags = VMM::VMRead(VMCS_GUEST_RFLAGS), intr = VMM::VMRead(VMCS_GUEST_INTERRUPTIBILITY);
+        const uint64_t inj = VMM::VMRead(VMCS_ENTRY_INT_INFO);
+        if ((rflags & (1u << 9)) && !(intr & 3) && !(inj & (1u << 31))) {
+            if (vcpu->late_event & (1u << 11)) VMM::VMWrite(VMCS_ENTRY_EXCEPTION_ERROR, vcpu->late_err);
+            const uint32_t lt = (vcpu->late_event >> 8) & 7;
+            if (lt == 4 || lt == 5 || lt == 6) VMM::VMWrite(VMCS_ENTRY_INSTR_LENGTH, vcpu->late_len);
+            VMM::VMWrite(VMCS_ENTRY_INT_INFO, vcpu->late_event);
+            vcpu->inj_valid = true; vcpu->late_valid = false;
+        }
+    }
     if (vcpu && vcpu->type == VIRT_INTEL_VTX) {
         VirtualPIC& m = VirtualDevices::GetMasterPIC();
-        // smp: the pic feeds the bsp only (virtual wire); every vcpu has a lapic (satoru)
+        // smp: the pic feeds the bsp only (virtual wire); every vcpu has a lapic
         bool bsp = (cur_vcpu == 0);
         // a one-vcpu kurono guest still runs its tick on the lapic timer
-        // (SMP::StartBspLapicTick): the old single-vcpu VirtualAPIC never
-        // delivered it, so the guest got no timer once the 8259 tick stopped
-        // (satoru)
-        int lv = (nvcpus > 1 || mb2_guest) ? VLapic::Pending(cur_vcpu) : -1;
+        // (SMP::StartBspLapicTick), so it keeps a timer after the 8259 tick stops.
+        int lv = (nvcpus > 1 || mb2_guest || VLapic::X2()) ? VLapic::Pending(cur_vcpu) : -1;
         bool pending = false;
         if (bsp) {
             // cascade: a pending slave request drives master line 2, which
-            // nothing did before, so irqs 8-15 were never delivered (satoru)
+            // nothing did before, so irqs 8-15 were never delivered
             if (VirtualDevices::GetSlavePIC().GetHighestPriorityIRQ() >= 0) m.SetIRQ(2, true);
             int hi = m.GetHighestPriorityIRQ();
             pending = hi >= 0 && (hi != 2 || VirtualDevices::GetSlavePIC().GetHighestPriorityIRQ() >= 0);
@@ -1549,9 +1772,9 @@ void Hypervisor::TickDevices() {
     // guest forgot to ring the doorbell, then present any dirty scanout.
     VirtIOGPUHost::ProcessQueues();
     VirtIOGPUHost::PresentIfDirty();
-    VirtioPollAll();    // doorbell-less work from the guest (satoru)
-    if (i8042_on) VI8042::Tick();   // host-typed keys -> irq1 (satoru)
-    if (mb2_guest) PCIPassthrough::TickIntx();   // passed-through INTx -> guest (satoru)
+    VirtioPollAll();    // doorbell-less work from the guest
+    if (i8042_on) VI8042::Tick();   // host-typed keys -> irq1
+    if (mb2_guest) PCIPassthrough::TickIntx();   // passed-through INTx -> guest
 }
 
 //  pause / resume
@@ -1566,6 +1789,7 @@ void Hypervisor::PauseVM() {
 void Hypervisor::ResumeVM() {
     if (vm_state == VM_STATE_PAUSED) {
         vm_state = VM_STATE_RUNNING;
+        if (g_threads) for (int k = 0; k < nvcpus; k++) VcpuKick(k);
         SerialLogger::Log("Hypervisor: VM resumed\r\n");
     }
 }
@@ -1580,7 +1804,7 @@ bool Hypervisor::HasSerialOutput() {
     return serial.HasOutput();
 }
 
-//  serial command bridge - host → guest via virtual com1
+// serial command bridge: host to guest via virtual com1.
 
 void Hypervisor::SendSerialCommand(const char* cmd) {
     if (!cmd || vm_state != VM_STATE_RUNNING) return;
@@ -1624,7 +1848,7 @@ int Hypervisor::DrainSerialOutput(char* buf, int max, int max_cycles) {
 //  bootalpine - one-call boot of embedded alpine linux guest vm
 
 bool Hypervisor::BootAlpine() {
-    if (IsOwned()) return false;   // the background vm host has the vm (satoru)
+    if (IsOwned()) return false;   // the background vm host has the vm
 
     if (!alpine_data_available()) {
         SerialLogger::Log("Hypervisor: Alpine kernel/initramfs not embedded\r\n");
@@ -1649,7 +1873,7 @@ bool Hypervisor::BootAlpine() {
     cfg.timer_tick_us = 1000;
     cfg.cmdline       = "console=ttyS0 earlyprintk=serial,ttyS0,115200 "
                         "root=/dev/ram0 rw init=/sbin/init nokaslr noapic "
-                        "nolapic nosmp noacpi"; // (satoru)
+                        "nolapic nosmp noacpi";
 
     if (!CreateVM(cfg)) {
         SerialLogger::Log("Hypervisor: Failed to create VM for Alpine\r\n");
@@ -1681,11 +1905,11 @@ bool Hypervisor::BootAlpine() {
 
 // with no console up yet, the guest's printk text still sits in its ram.
 // find "Linux version" in guest memory and print the readable text after it,
-// so an early guest panic is visible in the host log (satoru)
+// so an early guest panic is visible in the host log
 static void DumpGuestPrintkText() {
     uint8_t* ram = GuestMemoryManager::GetHighRAM();
     uint32_t sz = GuestMemoryManager::GetHighRAMSize();
-    if (sz > GuestMemoryManager::ChunkBytes()) sz = GuestMemoryManager::ChunkBytes();   // chunk 0 is all that is contiguous (satoru)
+    if (sz > GuestMemoryManager::ChunkBytes()) sz = GuestMemoryManager::ChunkBytes();   // chunk 0 is all that is contiguous
     if (!ram || sz < 64) return;
     static const char pat[] = "Linux version 6";
     const uint32_t pl = sizeof(pat) - 1;
@@ -1693,7 +1917,7 @@ static void DumpGuestPrintkText() {
     for (uint32_t i = 0; i + pl < sz; i++) {
         if (ram[i] != 'L' || memcmp(ram + i, pat, pl) != 0) continue;
         // the first hit is usually linux_banner in .rodata, the log copy
-        // comes later; dump up to four hits (satoru)
+        // comes later; dump up to four hits
         if (++hits > 4) break;
         SerialLogger::Log("[guestlog] at gpa 0x");
         SerialLogger::LogHex64((uint64_t)i + GUEST_HIGH_RAM_START);
@@ -1733,7 +1957,7 @@ static void DumpGuestPrintkText() {
 //  bootalpinewithextraction - boot alpine, capture boot log, extract drivers
 
 bool Hypervisor::BootAlpineWithExtraction(uint32_t max_boot_exits) {
-    if (IsOwned()) return false;   // (satoru)
+    if (IsOwned()) return false;
 
     if (!alpine_data_available()) {
         SerialLogger::Log("Hypervisor: Alpine kernel/initramfs not embedded\r\n");
@@ -1771,7 +1995,7 @@ bool Hypervisor::BootAlpineWithExtraction(uint32_t max_boot_exits) {
         cfg.timer_tick_us = 10000;
         cfg.cmdline       = "console=ttyS0 earlyprintk=serial,ttyS0,115200 "
                             "root=/dev/ram0 rw init=/sbin/init nokaslr noapic "
-                            "nolapic nosmp noacpi"; // (satoru)
+                            "nolapic nosmp noacpi";
 
         bool hw_ok = false;
         if (CreateVM(cfg)) {
@@ -1784,13 +2008,7 @@ bool Hypervisor::BootAlpineWithExtraction(uint32_t max_boot_exits) {
 
                     VMState st = RunVM(max_boot_exits);
 
-                    // bare-metal alpine boot can need substantially more
-                    // exits than the initial probe window, especially on
-                    // real vt-x with frequent timer/serial exits. if the vm
-                    // is still alive but hasn't emitted serial yet, continue
-                    // incrementally rather than treating that as failure.
-                    // keep running until the guest reaches a shell prompt or
-                    // panics, not just until its first serial byte (satoru)
+                    // a bare-metal alpine boot can need more exits; keep running a live guest without serial.
                     g_guest_tail_len = 0;
                     g_guest_prompt_seen = false;
                     g_guest_panic_seen = false;
@@ -1829,7 +2047,7 @@ bool Hypervisor::BootAlpineWithExtraction(uint32_t max_boot_exits) {
                     SerialLogger::Log(", captured ");
                     SerialLogger::LogDec(alpine_boot_log_len);
                     SerialLogger::Log(" bytes of boot log\r\n");
-                    if (!g_guest_prompt_seen) DumpGuestPrintkText(); // (satoru)
+                    if (!g_guest_prompt_seen) DumpGuestPrintkText();
 
                     if (st == VM_STATE_RUNNING || st == VM_STATE_PAUSED) {
                         alpine_booted = true;
@@ -1907,7 +2125,7 @@ bool Hypervisor::BootAlpineWithExtraction(uint32_t max_boot_exits) {
         }
     }
 
-    // no software fallback - honest failure beats fake success
+    // there is no software fallback, so this returns false.
     return false;
 }
 
@@ -1919,7 +2137,7 @@ void Hypervisor::SetOwner(void* proc) { owner_proc = proc; }
 
 void Hypervisor::GuestIrqState(uint64_t* rf, uint64_t* in, uint64_t* ij, uint64_t* pc) {
     *rf = *in = *ij = *pc = 0;
-    if (!vcpu || vcpu->type != VIRT_INTEL_VTX || ForeignCaller()) return;
+    if (!vcpu || vcpu->type != VIRT_INTEL_VTX || ForeignCaller() || g_threads) return;
     if (vm_state != VM_STATE_RUNNING && vm_state != VM_STATE_PAUSED) return;
     *rf = VMM::VMRead(VMCS_GUEST_RFLAGS);
     *in = VMM::VMRead(VMCS_GUEST_INTERRUPTIBILITY);
@@ -1928,22 +2146,39 @@ void Hypervisor::GuestIrqState(uint64_t* rf, uint64_t* in, uint64_t* ij, uint64_
 }
 
 uint64_t Hypervisor::GuestRIP() {
-    if (!vcpu || vcpu->type != VIRT_INTEL_VTX || ForeignCaller()) return 0;
+    if (!vcpu || vcpu->type != VIRT_INTEL_VTX || ForeignCaller() || g_threads) return 0;
     if (vm_state != VM_STATE_RUNNING && vm_state != VM_STATE_PAUSED) return 0;
     return VMM::VMRead(VMCS_GUEST_RIP);
 }
 
 // true when the vm belongs to the background host and the caller is not its
 // thread: that caller must not touch the vmcs (it lives on the host's cpu and
-// is in the middle of a run) (satoru)
+// is in the middle of a run)
 bool Hypervisor::ForeignCaller() {
     if (!owner_proc) return false;
     return (void*)Scheduler::GetCurrentProcess() != owner_proc;
 }
 
+static bool hv_cmdline_token(const char* s, const char* tok);
+bool Hypervisor::HasFlag(const char* token) { return hv_cmdline_token(Kos::Cmdline(), token); }
+uint32_t Hypervisor::FlagNum(const char* key, uint32_t def) {
+    const char* s = Kos::Cmdline();
+    size_t n = 0; while (key[n]) n++;
+    for (const char* p = s; p && *p; p++) {
+        if (p != s && p[-1] != ' ') continue;
+        size_t i = 0; while (i < n && p[i] == key[i]) i++;
+        if (i != n || p[n] != '=' || p[n + 1] < '0' || p[n + 1] > '9') continue;
+        uint32_t v = 0;
+        for (const char* q = p + n + 1; *q >= '0' && *q <= '9'; q++) v = v * 10 + (uint32_t)(*q - '0');
+        return v;
+    }
+    return def;
+}
+
 bool Hypervisor::PrepareLinuxGuest(const LinuxGuestSpec& spec) {
     if (!spec.kernel || !spec.kernel_size || !spec.initrd || !spec.initrd_size) {
         SerialLogger::Log("Hypervisor: guest kernel / initramfs missing\r\n");
+        why_not = "the Linux kernel file is missing";
         return false;
     }
     guest_halted = false;
@@ -1951,8 +2186,9 @@ bool Hypervisor::PrepareLinuxGuest(const LinuxGuestSpec& spec) {
     if (vm_state != VM_STATE_UNINITIALIZED && vm_state != VM_STATE_DESTROYED) DestroyVM();
     Init();
     hw_available = VMM::IsSupported();
-    if (!hw_available) {
+    if (!hw_available || force_why == 1) {
         SerialLogger::Log("Hypervisor: linux guests need vt-x\r\n");
+        why_not = "virtualization (Intel VT-x) is missing or turned off in the computer's firmware setup";
         return false;
     }
     VMConfig cfg;
@@ -1965,38 +2201,120 @@ bool Hypervisor::PrepareLinuxGuest(const LinuxGuestSpec& spec) {
     cfg.enable_gpu    = spec.gpu;
     cfg.timer_tick_us = 1000;
     cfg.cmdline       = spec.cmdline;
-    if (!CreateVM(cfg)) { SerialLogger::Log("Hypervisor: CreateVM failed\r\n"); return false; }
-    if (GuestMemoryManager::GetTotalRAM() < (cfg.ram_mb - 1) * 1024u * 1024u) {
-        SerialLogger::Log("Hypervisor: not enough host memory for the guest\r\n");
+    cfg.single_lapic  = spec.single_lapic;
+    if (!CreateVM(cfg)) { SerialLogger::Log("Hypervisor: CreateVM failed\r\n"); why_not = "not enough free memory for the virtual machine"; return false; }
+    // no linux guest here. On this path the thread enters the guest itself, and on nested test
+    // machines every start on it failed. kurono.vm.x2apic=0 still selects it, for debugging.
+    if (VMM::GetType() == VIRT_INTEL_VTX && !g_threads && !HasFlag("kurono.vm.x2apic=0")) {
+        SerialLogger::Log("Hypervisor: no vcpu thread, guest not started\r\n");
+        why_not = "the virtual cpu thread could not start, so Linux was not started";
         DestroyVM();
         return false;
     }
-    // virtio devices, one legacy pic line each (satoru)
+    if (GuestMemoryManager::TotalBytes() < (uint64_t)(cfg.ram_mb - 1) * 1024 * 1024 || force_why == 2) {
+        SerialLogger::Log("Hypervisor: not enough host memory for the guest\r\n");
+        why_not = "not enough free memory for the virtual machine";
+        DestroyVM();
+        return false;
+    }
+    // virtio devices, one legacy pic line each
     GuestConsole::ResetRings(0);
     GuestConsole::ResetRings(1);
     GuestConsole::ResetRings(2);
     GuestConsole::ResetRings(3);
     GuestConsole::Init(0, 5, "virtio-console");
     GuestConsole::Init(1, 3, "virtio-console-agent");
-    GuestConsole::Init(2, 11, "virtio-console-wayland");   // wayland bridge channel (satoru)
-    GuestConsole::Init(3, 7, "virtio-console-audio");      // guest pulse pcm channel (satoru)
+    GuestConsole::Init(2, 11, "virtio-console-wayland");   // wayland bridge channel
+    GuestConsole::Init(3, 7, "virtio-console-audio");      // guest pulse pcm channel
     if (spec.disk_bytes) {
-        // dynamic mode: the guest sees a bigger disk than the image; the rest is chunk files (satoru)
+        // dynamic mode: the guest sees a bigger disk than the image; the rest is chunk files
         bool deb = (linux_guest_profile == LINUX_GUEST_DEBIAN);
-        VBlk::Init(spec.disk_lba, spec.disk_bytes, 10, spec.disk_id,
-                   deb ? "DEBIAN  " : "ALPINE  ",
-                   deb ? "DEBIAN  IMG" : "ALPINE  IMG", g_disk_virt);
+        // a guest on its own partition is the partition, nothing more: no chunk files
+        // on KURONO behind it
+        bool nochunk = spec.no_chunks || DiskLog::GuestIsPartition(deb ? "DEBIAN  IMG" : "ALPINE  IMG");
+        // my linux in overlay mode: CowDisk, opened by ownlinux, reads fall through to the
+        // real partition and nothing is ever written there
+        if (spec.cow) VBlk::InitCow(10, spec.disk_id);
+        else {
+            VBlk::Init(spec.disk_lba, spec.disk_bytes, 10, spec.disk_id,
+                   nochunk ? nullptr : (deb ? "DEBIAN  " : "ALPINE  "),
+                   nochunk ? nullptr : (deb ? "DEBIAN  IMG" : "ALPINE  IMG"),
+                   nochunk ? 0 : g_disk_virt);
+            if (spec.flush_dev) VBlk::SetDeviceFlush(true);
+        }
+    }
+    if (spec.efi_dev) {
+        if (!VEfi::Init(12, spec.efi_id ? spec.efi_id : "kurono-mylinux-efi")) {
+            SerialLogger::Log("Hypervisor: the EFI disk of My Linux could not be created\r\n");
+            why_not = "the disk for its EFI files could not be created";
+            DestroyVM();
+            return false;
+        }
     }
     if (spec.net) VNet::Init(9);
-    if (GuestMemoryManager::IsLazy()) VBalloon::Init(6);     // dynamic mode: free page reporting (satoru)
-    if (!LoadLinuxKernel(spec.kernel, spec.kernel_size, spec.cmdline) || !LoadInitrd(spec.initrd, spec.initrd_size)) {
+    if (GuestMemoryManager::IsLazy()) VBalloon::Init(6);     // dynamic mode: free page reporting
+    // kurono.vm.pt / kurono.vm.gpu=nvidia devices go to the debian guest, on pic
+    // line 14 (11 is its wayland console). its ram is eager (vm_host)
+    if (PCIPassthrough::ReservedCount()) {
+        if (linux_guest_profile == LINUX_GUEST_DEBIAN) {
+            int n = PCIPassthrough::AttachReserved(ept_root, 14);
+            SerialLogger::Log("Hypervisor: passthrough devices attached to debian: ");
+            SerialLogger::LogDec(n);
+            SerialLogger::Log("\r\n");
+        } else {
+            SerialLogger::Log("[vmpt] reserved devices go to debian and kurono guests only; this guest gets none\r\n");
+        }
+    }
+    // a distro kernel zeroes every page it hands out. ours come zeroed from the host, and with that
+    // on, a page that only goes into the balloon was touched first and so needed a host frame: with
+    // the host short of memory the balloon could not fill at all
+    static char cl[1100];   // 1000 copied + the appended flags (up to 27) fit
+    {
+        int n = 0;
+        for (const char* p = spec.cmdline; p && *p && n < 1000; p++) cl[n++] = *p;
+        for (const char* p = GuestMemoryManager::IsLazy() ? " init_on_alloc=0" : ""; *p; p++) cl[n++] = *p;
+        // an msi address holds eight bits of apic id: physical ids fit, cluster ids of cpu 8 and up do not
+        for (const char* p = VLapic::X2() ? " x2apic_phys" : ""; *p; p++) cl[n++] = *p;
+        // hvc0 comes up late: a kernel that stops before it was silent (it waits in panic() for ever). com1
+        // goes to the log as [gs] until the real console takes over. kurono.vm.early=0
+        if (FlagNum("kurono.vm.early", 1) && n + 40 < (int)sizeof(cl))
+            for (const char* p = " earlyprintk=serial,ttyS0,115200"; *p; p++) cl[n++] = *p;
+        if (spec.single_lapic && nvcpus == 1 && !VLapic::X2())
+            for (const char* p = " nolapic nosmp"; *p; p++) cl[n++] = *p;
+        cl[n] = 0;
+    }
+    const uint8_t* use_initrd = spec.initrd;
+    uint32_t use_initrd_size = spec.initrd_size;
+    const char* use_cmdline = cl;
+    char cmd_copy[768];
+    uint8_t* init_owned = nullptr;
+    uint32_t init_owned_bytes = 0;
+    const char* nm = spec.name ? spec.name : "";
+    const bool proxy_guest = (nm[0] == 'a' && nm[1] == 'l' && nm[2] == 'p' && nm[3] == 'i' && nm[4] == 'n' && nm[5] == 'e' && !nm[6]) ||
+                             (nm[0] == 'd' && nm[1] == 'e' && nm[2] == 'b' && nm[3] == 'i' && nm[4] == 'a' && nm[5] == 'n' && !nm[6]);
+    if (proxy_guest) {
+        const uint8_t* ni = nullptr;
+        uint32_t ns = 0;
+        if (GuestSync::BuildInitrd(spec.initrd, spec.initrd_size, cl,
+                                   &ni, &ns, &init_owned, &init_owned_bytes, cmd_copy, (int)sizeof(cmd_copy))) {
+            use_initrd = ni;
+            use_initrd_size = ns;
+            use_cmdline = cmd_copy;
+        }
+    }
+    bool loaded = false;
+    if (force_why != 3) loaded = LoadLinuxKernel(spec.kernel, spec.kernel_size, use_cmdline) && LoadInitrd(use_initrd, use_initrd_size);
+    GuestSync::FreeInitrd(init_owned, init_owned_bytes);
+    if (force_why == 3 || !loaded) {
         SerialLogger::Log("Hypervisor: failed to load the guest kernel / initramfs\r\n");
+        why_not = "the Linux kernel file is damaged, or there is no memory left for it";
         DestroyVM();
         return false;
     }
     // first entry: vmcs setup + protected-mode entry state; one exit leaves
-    // the vm RUNNING for RunSlice (satoru)
+    // the vm RUNNING for RunSlice
     RunVM(1);
+    VcpuHandOver();
     return vm_state == VM_STATE_RUNNING || vm_state == VM_STATE_PAUSED;
 }
 
@@ -2012,14 +2330,17 @@ bool Hypervisor::PrepareMultiboot2Guest(const uint8_t* elf, uint64_t size, const
     cfg.SetDefaults();
     cfg.ram_mb        = ram_mb ? ram_mb : 1024;
     cfg.disk_size_mb  = 0;
-    cfg.enable_serial = true;     // the guest's whole log comes out of com1 (satoru)
+    cfg.enable_serial = true;     // the guest's whole log comes out of com1
     cfg.enable_disk   = false;
     cfg.enable_apic   = true;
     cfg.enable_gpu    = false;
     cfg.timer_tick_us = 1000;
     cfg.cmdline       = cmdline;
-    if (!CreateVM(cfg)) { SerialLogger::Log("Hypervisor: CreateVM failed\r\n"); return false; }
-    if (GuestMemoryManager::GetTotalRAM() < (cfg.ram_mb - 1) * 1024u * 1024u) {
+    g_next_mb2 = true;
+    const bool made = CreateVM(cfg);
+    g_next_mb2 = false;
+    if (!made) { SerialLogger::Log("Hypervisor: CreateVM failed\r\n"); return false; }
+    if (GuestMemoryManager::TotalBytes() < (uint64_t)(cfg.ram_mb - 1) * 1024 * 1024) {
         SerialLogger::Log("Hypervisor: not enough host memory for the guest\r\n");
         DestroyVM();
         return false;
@@ -2027,13 +2348,15 @@ bool Hypervisor::PrepareMultiboot2Guest(const uint8_t* elf, uint64_t size, const
     VI8042::Reset();
     i8042_on = true;
     mb2_guest = true;
-    // kurono.vm.pt devices (satoru)
+    // kurono.vm.pt devices
     if (PCIPassthrough::ReservedCount()) {
         int n = PCIPassthrough::AttachReserved(ept_root);
         SerialLogger::Log("Hypervisor: passthrough devices attached: ");
         SerialLogger::LogDec(n);
         SerialLogger::Log("\r\n");
     }
+    WorkGuest::Attach();   // the workshop's test disk
+    MB2Boot::WantChannel(WorkGuest::Wanted());
     uint32_t entry = 0, info = 0;
     if (!MB2Boot::Load(elf, size, cmdline, &entry, &info)) {
         SerialLogger::Log("Hypervisor: multiboot2 load failed: ");
@@ -2042,18 +2365,21 @@ bool Hypervisor::PrepareMultiboot2Guest(const uint8_t* elf, uint64_t size, const
         DestroyVM();
         return false;
     }
+    if (WorkGuest::Wanted()) WorkGuest::SetChannel(MB2Boot::ChannelGPA());
     mb2_entry = entry; mb2_info = info; mb2_mode = true;
     RunVM(1);
+    VcpuHandOver();
     mb2_mode = false;
     return vm_state == VM_STATE_RUNNING || vm_state == VM_STATE_PAUSED;
 }
 
 bool Hypervisor::DebianPrepare(uint32_t ram_mb, bool debug) {
     // debian's own cloud kernel + a small initramfs (DEBKERN.BIN / DEBINIT.BIN
-    // on the kurono partition); the rootfs DEBIAN.IMG behind virtio-blk. (satoru)
+    // on the kurono partition); the rootfs DEBIAN.IMG behind virtio-blk.
     static const char deb83[11] = { 'D','E','B','I','A','N',' ',' ','I','M','G' };
     LinuxGuestSpec sp = {};
     sp.name = "debian";
+    sp.single_lapic = ThreadsWanted() && !HasFlag("kurono.vm.x2apic=0");
     sp.kernel = KAsset::Data("DEBKERN BIN", nullptr, nullptr);
     sp.kernel_size = KAsset::Size("DEBKERN BIN", nullptr, nullptr);
     sp.initrd = KAsset::Data("DEBINIT BIN", nullptr, nullptr);
@@ -2062,12 +2388,20 @@ bool Hypervisor::DebianPrepare(uint32_t ram_mb, bool debug) {
         SerialLogger::Log("Hypervisor: DEBKERN.BIN / DEBINIT.BIN missing from the KURONO partition\r\n");
         return false;
     }
-    sp.cmdline = debug
-        ? "console=ttyS0 console=hvc0 rdinit=/init kroot=/dev/vda loglevel=7 nokaslr noapic nolapic nosmp acpi=off panic=5"
-        : "console=hvc0 rdinit=/init kroot=/dev/vda loglevel=4 nokaslr noapic nolapic nosmp acpi=off panic=5";
+    // DEBKERN.BIN reads the mp table CreateVM builds, so several vcpus boot like
+    // alpine's (local apics on, no io apic, acpi off). the kernel has the i8042 driver
+    // built in, and the vm has no controller, so it is told not to probe as alpine does.
+    if (want_cpus > 1 || sp.single_lapic)
+        sp.cmdline = debug
+            ? "console=ttyS0 console=hvc0 rdinit=/init kroot=/dev/vda loglevel=7 nokaslr noapic acpi=off panic=5 i8042.noaux i8042.nokbd"
+            : "console=hvc0 rdinit=/init kroot=/dev/vda loglevel=4 nokaslr noapic acpi=off panic=5 i8042.noaux i8042.nokbd";
+    else
+        sp.cmdline = debug
+            ? "console=ttyS0 console=hvc0 rdinit=/init kroot=/dev/vda loglevel=7 nokaslr noapic nolapic nosmp acpi=off panic=5 i8042.noaux i8042.nokbd"
+            : "console=hvc0 rdinit=/init kroot=/dev/vda loglevel=4 nokaslr noapic nolapic nosmp acpi=off panic=5 i8042.noaux i8042.nokbd";
     sp.ram_mb = ram_mb ? ram_mb : 768;
     if (!DiskLog::ArmGuestImage(deb83, &sp.disk_lba, &sp.disk_bytes)) {
-        SerialLogger::Log("Hypervisor: DEBIAN.IMG missing or fragmented in the KURONO partition\r\n");
+        SerialLogger::Log(DiskLog::GuestPartition(nullptr, 0, nullptr) ? "Hypervisor: the Debian disk (DEBIAN.IMG or its own partition) was not found\r\n" : "Hypervisor: DEBIAN.IMG missing or fragmented in the KURONO partition\r\n");
         return false;
     }
     sp.disk_id = "kurono-debian";
@@ -2080,14 +2414,34 @@ bool Hypervisor::DebianPrepare(uint32_t ram_mb, bool debug) {
     return PrepareLinuxGuest(sp);
 }
 
+// the guest ends as "powered off" when its bsp halts with interrupts off: name
+// where (rip, rflags) so a guest that did not mean to stop can be told apart
+static void LogHaltOff(const char* path) {
+    SerialLogger::Log("[vmhost] guest hlt with interrupts off (");
+    SerialLogger::Log(path);
+    SerialLogger::Log(") rip=0x"); SerialLogger::LogHex64(VMM::VMRead(VMCS_GUEST_RIP));
+    SerialLogger::Log(" rflags=0x"); SerialLogger::LogHex64(VMM::VMRead(VMCS_GUEST_RFLAGS));
+    SerialLogger::Log(" cs=0x"); SerialLogger::LogHex64(VMM::VMRead(VMCS_GUEST_CS_SEL));
+    SerialLogger::Log("\r\n");
+}
+
 static bool GuestIrqPending() {
     return VirtualDevices::GetMasterPIC().GetHighestPriorityIRQ() >= 0 ||
            VirtualDevices::GetSlavePIC().GetHighestPriorityIRQ() >= 0;
 }
 
 // real-time device ticking: the guest's timers advance by elapsed host time
-// (kvm-clock's tsc base), and the virtio devices are serviced (satoru)
+// (kvm-clock's tsc base), and the virtio devices are serviced
 static uint64_t g_slice_last_us = 0;
+
+// kls around a vm-side section that reaches linux-layer objects (the device pumps:
+// virtio-gpu -> WindowManager/Graphics, the wayland bridge -> WaylandServer, vnet ->
+// TCPStack). rank 1: taken before g_vlock, never inside it.
+struct VmKlsGuard {
+    bool on;
+    explicit VmKlsGuard(bool take) : on(take) { if (on) LinuxSyscall::LayerLock(); }
+    ~VmKlsGuard() { if (on) LinuxSyscall::LayerUnlock(); }
+};
 
 VMState Hypervisor::RunSlice(uint32_t budget_us, bool* idle) {
     if (idle) *idle = false;
@@ -2095,11 +2449,14 @@ VMState Hypervisor::RunSlice(uint32_t budget_us, bool* idle) {
     vm_state = VM_STATE_RUNNING;
     uint64_t t0 = VMExitHandler::GuestClockNs() / 1000;
     if (g_slice_last_us == 0 || t0 < g_slice_last_us) g_slice_last_us = t0;
+    host_sleep_ms = 1;
+    if (g_threads) { if (idle) *idle = true; return RunSliceThreads(&host_sleep_ms); }
     if (nvcpus > 1 && g_par_on) return RunSlicePar(budget_us, idle);
     if (nvcpus > 1) return RunSliceSmp(budget_us, idle);
     for (;;) {
         uint64_t now = VMExitHandler::GuestClockNs() / 1000;
         if (now - g_slice_last_us >= 250) {
+            VmKlsGuard tick_kls(Scheduler::SchedV2());   // the device pumps reach linux-layer state
             uint64_t d = now - g_slice_last_us;
             if (d > 100000) d = 100000;             // do not replay a long stall as a tick storm
             g_slice_last_us = now;
@@ -2116,16 +2473,21 @@ VMState Hypervisor::RunSlice(uint32_t budget_us, bool* idle) {
             GuestConsole::Poll(3);
             VNet::Poll();
             VirtioPollAll();
+            // passed-through INTx -> the linux guest's pic. a kurono guest keeps its verified
+            // shape (its INTx only from TickDevices)
+            if (PCIPassthrough::ReservedCount() && !mb2_guest) PCIPassthrough::TickIntx();
         }
         // a kurono guest ticks from its lapic timer (VLapic, see vdevices
-        // HandleMMIO): fire it here and let it wake a halted guest (satoru)
-        if (mb2_guest) VLapic::Poll(VMExitHandler::GuestClockNs());
+        // HandleMMIO): fire it here and let it wake a halted guest
+        const bool local = mb2_guest || VLapic::X2();
+        if (local) VLapic::FireDue(0, VMExitHandler::GuestClockNs());
         if (guest_halted) {
-            if (!GuestIrqPending() && !(mb2_guest && VLapic::Pending(0) >= 0)) {
+            if (!GuestIrqPending() && !(local && VLapic::Pending(0) >= 0)) {
                 // hlt with interrupts off never wakes: linux's poweroff path
-                // (no acpi here) ends exactly like that (satoru)
+                // (no acpi here) ends exactly like that
                 if (vcpu && vcpu->type == VIRT_INTEL_VTX &&
                     !(VMM::VMRead(VMCS_GUEST_RFLAGS) & (1u << 9))) {
+                    LogHaltOff("one vcpu");
                     vm_state = VM_STATE_HALTED;
                     break;
                 }
@@ -2133,23 +2495,45 @@ VMState Hypervisor::RunSlice(uint32_t budget_us, bool* idle) {
                 break;
             }
             guest_halted = false;
+            VmTrace::Counts& s = VmTrace::cpu[0];
+            s.kicks++;
+            s.parked = false;
+            const uint64_t at = VMExitHandler::GuestClockNs();
+            if (s.ready_ns) s.woke(at > s.ready_ns ? at - s.ready_ns : 0);
+            s.ready_ns = 0;
         }
         vm_state = RunOneCycle();
+        VmTrace::Counts& sample = VmTrace::cpu[0];
+        sample.exits++;
+        if (guest_halted) sample.halts++;
         if (reboot_requested) { reboot_requested = false; vm_state = VM_STATE_REBOOTING; }
         if (vm_state != VM_STATE_RUNNING) break;
         if (VMExitHandler::GuestClockNs() / 1000 - t0 >= budget_us) break;
     }
+    // Only the VMCS owner reads guest registers, once per slice.
+    if (vcpu && vcpu->type == VIRT_INTEL_VTX) {
+        VmTrace::Counts& s = VmTrace::cpu[0];
+        s.rip = VMM::VMRead(VMCS_GUEST_RIP);
+        s.flags = (uint32_t)VMM::VMRead(VMCS_GUEST_RFLAGS);
+        s.reason = vcpu->exit_reason & 0xFFFF;
+        s.parked = guest_halted;
+    }
     return vm_state;
 }
 
-// parallel vcpus (satoru)
+// parallel vcpus
 // the bsp stays on the vm host thread; every other vcpu gets a kernel thread of its own on a service
 // cpu. one big vm lock (g_vlock) covers every exit handler, interrupt injection and the device pumps;
 // the guest itself runs outside it. lock order: kls (only for exits that reach the device models)
-// first, then g_vlock. the order is never reversed. (satoru)
-static volatile uint32_t g_vlock = 0;
-static inline void vlock() { while (__atomic_exchange_n(&g_vlock, 1u, __ATOMIC_ACQUIRE)) while (g_vlock) __asm__ volatile("pause"); }
-static inline void vunlock() { __atomic_store_n(&g_vlock, 0u, __ATOMIC_RELEASE); }
+// first, then g_vlock. the order is never reversed.
+static inline void vlock() {
+    while (__atomic_exchange_n(&g_vlock, 1u, __ATOMIC_ACQUIRE)) while (g_vlock) __asm__ volatile("pause");
+    VmTrace::lock_cpu = (int)SMP::CpuIndex();
+}
+static inline void vunlock() {
+    VmTrace::lock_cpu = -1;
+    __atomic_store_n(&g_vlock, 0u, __ATOMIC_RELEASE);
+}
 static volatile bool g_par_run = false;       // ap threads may run guests
 static uint32_t g_vcpu_cpu[8];
 static uint32_t g_bsp_cpu = 0;
@@ -2165,13 +2549,14 @@ void Hypervisor::ParUnlock() { if (g_par_on) vunlock(); }
 void Hypervisor::ParSetCtx(int k) { cur_vcpu = k; vcpu = vcpus[k]; VMM::SetCurrent(vcpu); }
 
 void Hypervisor::KickVcpu(int c) {
+    if (g_threads) { VcpuKick(c); return; }
     if (!g_par_on || c < 0 || c >= nvcpus) return;
     uint32_t cpu = c == 0 ? g_bsp_cpu : g_vcpu_cpu[c];
     if (cpu && cpu != SMP::CpuIndex()) SMP::KickCpu(cpu);
     else if (!cpu && c == 0 && SMP::CpuIndex() != g_bsp_cpu) SMP::KickCpu(g_bsp_cpu);
 }
 
-// the bsp side of the tsc handshake: answer pings in a tight loop while an ap measures (satoru)
+// the bsp side of the tsc handshake: answer pings in a tight loop while an ap measures
 static void par_serve_sync() {
     if (!g_sync_req) return;
     g_sync_ready = 1;
@@ -2185,7 +2570,7 @@ static void par_serve_sync() {
     g_sync_ready = 0; g_sync_req = 0;
 }
 
-// the ap side: offset so that this cpu's tsc + offset is the bsp cpu's tsc (satoru)
+// the ap side: offset so that this cpu's tsc + offset is the bsp cpu's tsc
 static int64_t par_tsc_offset() {
     while (__atomic_exchange_n(&g_sync_owner, 1u, __ATOMIC_ACQUIRE)) __asm__ volatile("pause");
     g_sync_done = 0; g_sync_ping = 0; g_sync_pong = 0;
@@ -2211,16 +2596,143 @@ static int64_t par_tsc_offset() {
     return best_off;
 }
 
-static bool par_exit_needs_kls(vCPU* c) {
-    uint32_t r = c->exit_reason & 0xFFFF;
-    if (r == 30 || r == 18) return true;                     // port io, vmcall
-    if (r == 48 || r == 49) {
-        uint64_t gpa = VMM::VMRead(VMCS_GUEST_PHYS_ADDR);
-        if (gpa >= GUEST_LAPIC_BASE && gpa < GUEST_LAPIC_BASE + 0x1000) return false;
-        if (gpa < (uint64_t)GUEST_HIGH_RAM_START + GuestMemoryManager::GetHighRAMSize()) return false;   // ram (lazy backing)
-        return true;
+// exact token on the boot cmdline, the same test as ls_boot_flag
+static bool hv_cmdline_token(const char* s, const char* tok) {
+    if (!s || !tok || !*tok) return false;
+    size_t n = 0; while (tok[n]) n++;
+    for (const char* p = s; *p; p++) {
+        if (p != s && p[-1] != ' ') continue;
+        size_t i = 0; while (i < n && p[i] == tok[i]) i++;
+        if (i == n && (p[n] == 0 || p[n] == ' ')) return true;
     }
     return false;
+}
+
+// kurono.kls.vmhost=global (or kurono.kls=global): every guest exit takes kls
+// again. read once.
+bool VmHostKlsGlobal() {
+    static int v = -1;
+    if (v < 0) {
+        const char* s = Kos::Cmdline();
+        v = (hv_cmdline_token(s, "kurono.kls.vmhost=global") ||
+             hv_cmdline_token(s, "kurono.kls=global")) ? 1 : 0;
+    }
+    return v != 0;
+}
+
+// does handling this exit reach linux-layer state that has no lock of its own? The default answer is yes.
+static bool par_exit_needs_kls(vCPU* c) {
+    if (!c) return true;
+    if (c->type != VIRT_INTEL_VTX) return true;   // svm exit codes differ: keep the old serialization
+    if (VmHostKlsGlobal()) return true;
+    uint32_t r = c->exit_reason & 0xFFFF;
+    switch (r) {
+        case EXIT_REASON_VMCALL: {                // only the calls that drive a linux-layer device
+            uint64_t call = c->regs[0];
+            if (call == 0x11) return (c->regs[1] & 0xFF) != 1;   // audio playpcm takes g_pump_lock; stop/volume do not
+            return call == 0x10 || call == 0x13 || call == (uint64_t)KSA_VMCALL_CHANNEL;
+        }
+        case EXIT_REASON_IO_INSTR: {              // pci config: vpci/passthrough. every other port is vm state
+            uint32_t port = (uint32_t)((c->exit_qualification >> 16) & 0xFFFF);
+            return port >= 0xCF8 && port <= 0xCFF;
+        }
+        case EXIT_REASON_EPT_VIOLATION:
+        case EXIT_REASON_EPT_MISCONFIG: {
+            uint64_t gpa = VMM::VMRead(VMCS_GUEST_PHYS_ADDR);
+            if (gpa >= GUEST_LAPIC_BASE && gpa < GUEST_LAPIC_BASE + 0x1000) return false;   // VLapic
+            if (gpa >= GUEST_HPET_BASE && gpa < GUEST_HPET_BASE + 0x400) return false;       // hpet timer regs
+            if (gpa < (uint64_t)GUEST_HIGH_RAM_START + GuestMemoryManager::GetHighRAMSize() || GuestMemoryManager::IsRam(gpa)) return false;   // ram (lazy backing)
+            if (Hypervisor::Threads() && VirtioKlsFree(gpa, (c->exit_qualification & 2) != 0)) return false;
+            return true;                          // device bars:
+        }
+        // vm state only (vmcs / vcpu / vdevices / vi8042): preempt timer, hlt, msr,
+        // cpuid, cr, dr, exceptions, pause/mwait/monitor, invlpg, task switch ...
+        case EXIT_REASON_EXCEPTION_NMI:
+        case EXIT_REASON_EXTERNAL_INT:
+        case EXIT_REASON_TRIPLE_FAULT:
+        case EXIT_REASON_INT_WINDOW:
+        case EXIT_REASON_TASK_SWITCH:
+        case EXIT_REASON_CPUID:
+        case EXIT_REASON_HLT:
+        case EXIT_REASON_INVLPG:
+        case EXIT_REASON_RDTSC:
+        case EXIT_REASON_CR_ACCESS:
+        case EXIT_REASON_MOV_DR:
+        case EXIT_REASON_RDMSR:
+        case EXIT_REASON_WRMSR:
+        case EXIT_REASON_MWAIT:
+        case EXIT_REASON_MONITOR:
+        case EXIT_REASON_PAUSE:
+        case EXIT_REASON_RDTSCP:
+        case EXIT_REASON_PREEMPT_TIMER:
+        case EXIT_REASON_WBINVD:
+        case EXIT_REASON_XSETBV:
+            return false;
+        default:
+            return true;                          // unproven: keep kls
+    }
+}
+
+// the locked half of an exit for a vcpu thread: same order as the ap threads below
+void Hypervisor::VcpuSlowExit(vCPU* c, int k) {
+    const bool kls = Scheduler::SchedV2() && par_exit_needs_kls(c);
+    if (kls) LinuxSyscall::LayerLock();
+    vlock(); ParSetCtx(k);
+    VMState st = ProcessVMExit();
+    if (reboot_requested) { reboot_requested = false; st = VM_STATE_REBOOTING; }
+    if (st != VM_STATE_RUNNING && vm_state == VM_STATE_RUNNING) vm_state = st;
+    vunlock();
+    if (kls) LinuxSyscall::LayerUnlock();
+    VBlk::Inline();   // a lone disk request is done right here, with no lock held
+    VNvme::Inline();  // the test guest's disk
+}
+
+bool Hypervisor::PicPending() {
+    // what CheckAndInjectPendingIRQs would find: a slave request counts only if the master lets its
+    // line 2 through
+    VirtualPIC m = VirtualDevices::GetMasterPIC();
+    const bool slave = VirtualDevices::GetSlavePIC().GetHighestPriorityIRQ() >= 0;
+    if (slave) m.irr |= 1 << 2;
+    const int hi = m.GetHighestPriorityIRQ();
+    return hi >= 0 && (hi != 2 || slave);
+}
+
+void Hypervisor::WriteBitmaps() {
+    if (io_bitmap_a) VMM::VMWrite(VMCS_IO_BITMAP_A, KernelPhysOf(io_bitmap_a));
+    if (io_bitmap_b) VMM::VMWrite(VMCS_IO_BITMAP_B, KernelPhysOf(io_bitmap_b));
+    if (msr_bitmap) VMM::VMWrite(VMCS_MSR_BITMAP_ADDR, KernelPhysOf(msr_bitmap));
+}
+
+
+// devices, about once a millisecond. the timers and com1 are vm state; the pumps below them reach the
+// network stack, the compositor bridge and the mixer and need the big kernel lock, so they run only
+// when one of them has something to move (and ten times a second for their own timeouts).
+void Hypervisor::HostTick() {
+    const uint64_t now = VMExitHandler::GuestClockNs() / 1000;
+    static uint64_t s_full = 0;
+    if (now < s_full) s_full = 0;
+    uint64_t d = now - g_slice_last_us;
+    if (d < 250) return;
+    if (d > 100000) d = 100000;
+    g_slice_last_us = now;
+    vlock();
+    stats.tick_count++;
+    VirtualDevices::Tick((uint32_t)d);
+    if (config.enable_serial) serial.Tick((uint32_t)d);
+    bool work = now - s_full > 100000 || PCIPassthrough::ReservedCount() || VNet::HasWork() || VirtioAnyAvail();
+    for (int i = 0; i < 4 && !work; i++) work = GuestConsole::HasWork(i);
+    vunlock();
+    if (!work) return;
+    s_full = now;
+    VmKlsGuard tick_kls(Scheduler::SchedV2());
+    vlock();
+    for (int i = 0; i < 4; i++) GuestConsole::Poll(i);
+    VNet::Poll();
+    VirtioPollAll();
+    if (PCIPassthrough::ReservedCount() && !mb2_guest) PCIPassthrough::TickIntx();
+    if (i8042_on) VI8042::Tick();
+    vunlock();
+    VBlk::WakeQueued();
 }
 
 static void par_idle_hlt() { __asm__ volatile("sti; hlt" ::: "memory"); }
@@ -2276,7 +2788,7 @@ void Hypervisor::ApMain(int k) {
         VMM::VMWrite(VMCS_GUEST_CS_BASE, seg << 4);
         VMM::VMWrite(VMCS_GUEST_RIP, 0);
         for (int i = 0; i < 16; i++) c->regs[i] = 0;
-        for (int i = 0; i < 5; i++) c->sw_msr[i] = 0;
+        for (int i = 0; i < 6; i++) c->sw_msr[i] = 0;
         for (int i = 0; i < 8; i++) c->dr[i] = 0;
         c->dr[6] = 0xFFFF0FF0ULL; c->dr[7] = 0x400ULL;
         for (int i = 0; i < 512; i++) c->fx[i] = g_vmx_guest_fx[i];
@@ -2323,6 +2835,7 @@ template<int K> static void ap_tramp() { Hypervisor::ApMain(K); }
 void Hypervisor::ParStart() {
     g_par_on = false;
     if (nvcpus < 2 || !VMHost::Par()) return;
+    if (nvcpus > 8) return;
     for (int k = 1; k < nvcpus; k++) if (!Scheduler::VcpuCpu(k)) return;      // not planned: time-multiplexed instead
     static void (*const tr[8])() = { nullptr, ap_tramp<1>, ap_tramp<2>, ap_tramp<3>, ap_tramp<4>, ap_tramp<5>, ap_tramp<6>, ap_tramp<7> };
     static const char* nm[8] = { "", "vmcpu1", "vmcpu2", "vmcpu3", "vmcpu4", "vmcpu5", "vmcpu6", "vmcpu7" };
@@ -2339,6 +2852,7 @@ void Hypervisor::ParStart() {
 }
 
 void Hypervisor::ParStop() {
+    if (g_threads) { VcpuThreadsStop(); g_par_on = false; return; }
     if (!g_par_on) return;
     g_par_run = false;
     for (int k = 1; k < nvcpus; k++) KickVcpu(k);
@@ -2358,49 +2872,63 @@ VMState Hypervisor::RunSlicePar(uint32_t budget_us, bool* idle) {
     uint64_t t0 = VMExitHandler::GuestClockNs() / 1000;
     for (;;) {
         par_serve_sync();
-        vlock();
-        uint64_t nowns = VMExitHandler::GuestClockNs();
-        uint64_t now = nowns / 1000;
-        if (now - g_slice_last_us >= 250) {
-            uint64_t d = now - g_slice_last_us;
-            if (d > 100000) d = 100000;
-            g_slice_last_us = now;
-            stats.tick_count++;
-            VirtualDevices::Tick((uint32_t)d);
-            if (config.enable_serial) serial.Tick((uint32_t)d);
-            GuestConsole::Poll(0); GuestConsole::Poll(1); GuestConsole::Poll(2); GuestConsole::Poll(3);
-            VNet::Poll();
-            VirtioPollAll();
-        }
-        VLapic::Poll(nowns);
-        ParSetCtx(0);
-        if (vm_state != VM_STATE_RUNNING && vm_state != VM_STATE_PAUSED) { VMState st = vm_state; vunlock(); return st; }
-        if (vhalted[0]) {
-            bool pend = VLapic::Pending(0) >= 0 || GuestIrqPending();
-            if (!pend) {
-                bool others = false;
-                for (int k = 1; k < nvcpus; k++) if (g_ap_start[k] == 2 && !vhalted[k]) others = true;
-                bool off = vcpu->type == VIRT_INTEL_VTX && !(VMM::VMRead(VMCS_GUEST_RFLAGS) & (1u << 9));
-                vunlock();
-                if (!others && off) { vm_state = VM_STATE_HALTED; return vm_state; }
-                if (!others && idle) *idle = true;
-                return vm_state;
+        // kls first, then the vm lock (the order the ap exit threads use). the tick
+        // block reaches linux-layer device state; the exit below takes kls only when
+        // it needs it.
+        bool tick_due = (VMExitHandler::GuestClockNs() / 1000 - g_slice_last_us >= 250);
+        {
+            VmKlsGuard tick_kls(tick_due && Scheduler::SchedV2());
+            vlock();
+            uint64_t nowns = VMExitHandler::GuestClockNs();
+            uint64_t now = nowns / 1000;
+            if (tick_due) {
+                uint64_t d = now - g_slice_last_us;
+                if (d > 100000) d = 100000;
+                g_slice_last_us = now;
+                stats.tick_count++;
+                VirtualDevices::Tick((uint32_t)d);
+                if (config.enable_serial) serial.Tick((uint32_t)d);
+                GuestConsole::Poll(0); GuestConsole::Poll(1); GuestConsole::Poll(2); GuestConsole::Poll(3);
+                VNet::Poll();
+                VirtioPollAll();
+                if (PCIPassthrough::ReservedCount() && !mb2_guest) PCIPassthrough::TickIntx();
             }
-            vhalted[0] = false;
+            VLapic::Poll(nowns);
+            ParSetCtx(0);
+            if (vm_state != VM_STATE_RUNNING && vm_state != VM_STATE_PAUSED) { VMState st = vm_state; vunlock(); return st; }
+            if (vhalted[0]) {
+                bool pend = VLapic::Pending(0) >= 0 || GuestIrqPending();
+                if (!pend) {
+                    bool others = false;
+                    for (int k = 1; k < nvcpus; k++) if (g_ap_start[k] == 2 && !vhalted[k]) others = true;
+                    bool off = vcpu->type == VIRT_INTEL_VTX && !(VMM::VMRead(VMCS_GUEST_RFLAGS) & (1u << 9));
+                    if (!others && off) LogHaltOff("par");
+                    vunlock();
+                    if (!others && off) { vm_state = VM_STATE_HALTED; return vm_state; }
+                    // the other threads have cpus and timers of their own, so this thread would otherwise spin
+                    // beside them at 100 % for as long as one of them runs.
+                    if (idle) *idle = true;
+                    return vm_state;
+                }
+                vhalted[0] = false;
+            }
+            CheckAndInjectPendingIRQs();
+            vunlock();
         }
-        CheckAndInjectPendingIRQs();
-        vunlock();
         { uint32_t g = g_ept_gen; if (g != g_seen_gen[0]) { EPTManager::InvalidateEPT(); g_seen_gen[0] = g; } }
         int kls_depth = Scheduler::SchedV2() ? LinuxSyscall::KlsDropAll() : 0;
         __atomic_store_n(&g_in_guest[0], (uint8_t)1, __ATOMIC_SEQ_CST);
         int er = VMM::RunVCPU(vcpus[0]);
         __atomic_store_n(&g_in_guest[0], (uint8_t)0, __ATOMIC_SEQ_CST);
-        LinuxSyscall::KlsRestore(kls_depth);
+        if (kls_depth) LinuxSyscall::KlsRestore(kls_depth);
         if (er < 0) return VM_STATE_CRASHED;
+        bool need = !kls_depth && Scheduler::SchedV2() && par_exit_needs_kls(vcpus[0]);
+        if (need) LinuxSyscall::LayerLock();
         vlock(); ParSetCtx(0);
         VMState st = ProcessVMExit();
         if (reboot_requested) { reboot_requested = false; st = VM_STATE_REBOOTING; }
         vunlock();
+        if (need) LinuxSyscall::LayerUnlock();
         if (st != VM_STATE_RUNNING) return st;
         if (VMExitHandler::GuestClockNs() / 1000 - t0 >= budget_us) break;
     }
@@ -2408,13 +2936,14 @@ VMState Hypervisor::RunSlicePar(uint32_t budget_us, bool* idle) {
 }
 
 // smp: the vcpus take turns on this thread, one vm exit each; a vcpu that halted sleeps until
-// its lapic (or, for the bsp, the pic) has something for it (satoru)
+// its lapic (or, for the bsp, the pic) has something for it
 VMState Hypervisor::RunSliceSmp(uint32_t budget_us, bool* idle) {
     uint64_t t0 = VMExitHandler::GuestClockNs() / 1000;
     for (;;) {
         uint64_t nowns = VMExitHandler::GuestClockNs();
         uint64_t now = nowns / 1000;
         if (now - g_slice_last_us >= 250) {
+            VmKlsGuard tick_kls(Scheduler::SchedV2());   // the device pumps reach linux-layer state
             uint64_t d = now - g_slice_last_us;
             if (d > 100000) d = 100000;
             g_slice_last_us = now;
@@ -2424,6 +2953,7 @@ VMState Hypervisor::RunSliceSmp(uint32_t budget_us, bool* idle) {
             GuestConsole::Poll(0); GuestConsole::Poll(1); GuestConsole::Poll(2); GuestConsole::Poll(3);
             VNet::Poll();
             VirtioPollAll();
+            if (PCIPassthrough::ReservedCount() && !mb2_guest) PCIPassthrough::TickIntx();
         }
         VLapic::Poll(nowns);
                 bool ran = false;
@@ -2437,7 +2967,7 @@ VMState Hypervisor::RunSliceSmp(uint32_t budget_us, bool* idle) {
             }
             guest_halted = false;
             // a turn lasts until the vcpu halts, spins in a pause loop, or ~250 us have passed;
-            // one exit per turn starved the bsp behind its own timer interrupts (satoru)
+            // one exit per turn starved the bsp behind its own timer interrupts
             uint64_t qs = VMExitHandler::GuestClockNs();
             for (;;) {
                 yield_req = false;
@@ -2453,9 +2983,10 @@ VMState Hypervisor::RunSliceSmp(uint32_t budget_us, bool* idle) {
         }
         if (!ran) {
             // every started vcpu is halted with nothing pending. the bsp halting with interrupts
-            // off is the guest's poweroff (satoru)
+            // off is the guest's poweroff
             SwitchVcpu(0);
             if (vcpu->type == VIRT_INTEL_VTX && vhalted[0] && !(VMM::VMRead(VMCS_GUEST_RFLAGS) & (1u << 9))) {
+                LogHaltOff("smp");
                 vm_state = VM_STATE_HALTED;
                 return vm_state;
             }
@@ -2469,9 +3000,9 @@ VMState Hypervisor::RunSliceSmp(uint32_t budget_us, bool* idle) {
 
 bool Hypervisor::BootDebianWithExtraction(uint32_t max_boot_exits) {
     (void)max_boot_exits;
-    if (IsOwned()) return false;    // the background vm host has it (satoru)
+    if (IsOwned()) return false;    // the background vm host has it
     if (!DebianPrepare()) return false;
-    // synchronous variant: run for a while and capture the console (satoru)
+    // synchronous variant: run for a while and capture the console
     uint64_t t0 = Timer::GetRealMs64();
     while (vm_state == VM_STATE_RUNNING && Timer::GetRealMs64() - t0 < 20000) {
         bool idle = false;
@@ -2483,23 +3014,21 @@ bool Hypervisor::BootDebianWithExtraction(uint32_t max_boot_exits) {
     return debian_booted;
 }
 
-// bootalpinesoftware - removed
-// all stubs removed. alpine requires real hardware virtualization (amd-v / vt-x).
-// honest failure > fake success.
+// alpine needs hardware virtualization (amd-v or vt-x). There is no software fallback.
 
 // softwarealpineexec - removed
 // no fake command responses. alpine runs real or not at all.
 
-//  extractalpinedrivers - parse boot log + query /proc /sys for drivers
+// extractalpinedrivers parses the boot log and queries /proc and /sys for drivers.
 //
-//  strategy:
-//    1. parse the kernel boot log for "driver loaded" / module messages
-//    2. if vm is still running, send commands via serial to enumerate:
-//       - cat /proc/modules
-//       - ls /sys/bus/pci/drivers
-//       - cat /proc/devices
-//       - cat /proc/cpuinfo
-//    3. parse the output and register each driver into linuxdriverframework
+// strategy:
+//   1. parse the kernel boot log for "driver loaded" and module messages
+//   2. if the vm is still running, send commands over serial to list:
+//      cat /proc/modules
+//      ls /sys/bus/pci/drivers
+//      cat /proc/devices
+//      cat /proc/cpuinfo
+//   3. parse the output and register each driver with linuxdriverframework
 
 // helpers for parsing serial output
 static bool _starts_with(const char* str, const char* prefix) {
@@ -2851,8 +3380,8 @@ int Hypervisor::ExtractAlpineDrivers() {
         n = AlpineExec("cat /proc/devices 2>/dev/null", proc_buf, (int)sizeof(proc_buf) - 1);
         if (n > 0) {
             proc_buf[n] = 0;
-            // parse: "character devices:\n  1 mem\n  4 tty\n..."
-            // we just log this for now - the boot log parse above covers most
+            // the output looks like "character devices:" followed by lines such as "1 mem" and "4 tty".
+            // Only the log is written here, because the boot log parse above covers most of it.
             SerialLogger::Log("Hypervisor: /proc/devices (");
             SerialLogger::LogDec(n);
             SerialLogger::Log(" bytes):\r\n");
@@ -2888,7 +3417,7 @@ int Hypervisor::ExtractAlpineDrivers() {
 //  runalpinecycles - incremental alpine vm execution
 
 // rolling tail of guest serial text, so the boot loop can stop at a shell
-// prompt or a panic instead of at the first byte of output (satoru)
+// prompt or a panic instead of at the first byte of output
 
 static bool TailHas(const char* s) {
     int n = 0;
@@ -2914,7 +3443,7 @@ static void NoteGuestText(const char* t, int n) {
 }
 
 VMState Hypervisor::RunAlpineCycles(uint32_t max_exits) {
-    if (ForeignCaller()) return vm_state;   // (satoru)
+    if (ForeignCaller()) return vm_state;
 
     if (vm_state != VM_STATE_RUNNING && vm_state != VM_STATE_PAUSED) {
         return vm_state;
@@ -2934,7 +3463,7 @@ VMState Hypervisor::RunAlpineCycles(uint32_t max_exits) {
         if (remain > 0) {
             int n = serial.ReadOutput(alpine_boot_log + alpine_boot_log_len, remain);
             if (n > 0) {
-                NoteGuestText(alpine_boot_log + alpine_boot_log_len, n); // (satoru)
+                NoteGuestText(alpine_boot_log + alpine_boot_log_len, n);
                 alpine_boot_log_len += n;
                 alpine_boot_log[alpine_boot_log_len] = 0;
             }
@@ -2943,7 +3472,7 @@ VMState Hypervisor::RunAlpineCycles(uint32_t max_exits) {
             char discard[256];
             int n;
             while ((n = serial.ReadOutput(discard, (int)sizeof(discard) - 1)) > 0)
-                NoteGuestText(discard, n); // (satoru)
+                NoteGuestText(discard, n);
         }
     }
 
@@ -2951,7 +3480,7 @@ VMState Hypervisor::RunAlpineCycles(uint32_t max_exits) {
 }
 
 // mirror the guest console to the host serial log, one "[g] " line at a time,
-// and keep the tail in the boot log buffer for the shell commands. (satoru)
+// and keep the tail in the boot log buffer for the shell commands.
 static void PumpGuestConsole(VirtualSerial& ser, char* keep, int& keep_len, int keep_max) {
     static char line[256]; static int ll = 0;
     char buf[256];
@@ -2973,7 +3502,7 @@ static void PumpGuestConsole(VirtualSerial& ser, char* keep, int& keep_len, int 
 }
 
 VMState Hypervisor::RunDebianCycles(uint32_t max_exits) {
-    if (ForeignCaller()) return vm_state;   // (satoru)
+    if (ForeignCaller()) return vm_state;
 
     if (vm_state != VM_STATE_RUNNING && vm_state != VM_STATE_PAUSED) {
         return vm_state;
@@ -2995,8 +3524,8 @@ VMState Hypervisor::RunDebianCycles(uint32_t max_exits) {
 //  alpineexec - send command to guest, run cycles, capture output
 
 int Hypervisor::AlpineExec(const char* cmd, char* out_buf, int out_max) {
-    // the background vm: the command goes through its guest agent. never from
-    // the vm thread itself, which would wait on its own output (satoru)
+    // for a background vm the command goes through its guest agent. Never call this from the vm
+    // thread itself, which would wait on its own output.
     if (IsOwned()) {
         if (!ForeignCaller() || !cmd || !out_buf || out_max <= 0) return 0;
         int n = VMHost::Exec(cmd, out_buf, out_max + 1, 600000);
@@ -3057,7 +3586,7 @@ int Hypervisor::AlpineExec(const char* cmd, char* out_buf, int out_max) {
 }
 
 int Hypervisor::DebianExec(const char* cmd, char* out_buf, int out_max) {
-    if (IsOwned()) return 0;   // the background vm host has the vm (satoru)
+    if (IsOwned()) return 0;   // the background vm host has the vm
     if (!cmd || out_max <= 0) return 0;
     if (vm_state != VM_STATE_RUNNING) return 0;
 
@@ -3104,7 +3633,7 @@ int Hypervisor::DebianExec(const char* cmd, char* out_buf, int out_max) {
 
 //  alpine state accessors
 
-// the background alpine vm counts as booted once its agent answers (satoru)
+// the background alpine vm counts as booted once its agent answers
 bool Hypervisor::IsAlpineBooted() {
     if (IsOwned()) return VMHost::AgentReady() && VMHost::DistroName()[0] == 'a';
     return alpine_booted;
@@ -3124,7 +3653,7 @@ void Hypervisor::ResetStats() {
 //  debug
 
 void Hypervisor::DumpState() {
-    SerialLogger::Log("=== Hypervisor State ===\r\n");
+    SerialLogger::Log("Hypervisor State\r\n");
     SerialLogger::Log("  State: ");
     switch (vm_state) {
         case VM_STATE_UNINITIALIZED: SerialLogger::Log("UNINITIALIZED"); break;
@@ -3178,7 +3707,7 @@ void Hypervisor::DumpState() {
 void Hypervisor::DumpGuestRegs() {
     if (!vcpu) return;
 
-    SerialLogger::Log("=== Guest Registers ===\r\n");
+    SerialLogger::Log("Guest Registers\r\n");
     const char* names[] = {"EAX","ECX","EDX","EBX","ESP","EBP","ESI","EDI"};
     for (int i = 0; i < 8; i++) {
         SerialLogger::Log("  ");

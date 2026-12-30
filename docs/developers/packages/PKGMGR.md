@@ -37,10 +37,9 @@ a newer version and a payload `Filename`.
 
 ## Limits
 
-Install and update fetch the remote payload and store it under
-`/kurono/packages/<name>/payload.pkg`, but they don't unpack archives or run filesystem-level
-post-install scripts yet. It's a real network-backed fetch path, not a full archive and
-extraction pipeline.
+Install and update fetch the remote payload and store it under `/kurono/packages/<name>/payload.pkg`.
+They do not unpack archives or run filesystem-level post-install scripts yet. The fetch is
+network-backed, but there is no archive extraction pipeline yet.
 
 ## Files
 

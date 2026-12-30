@@ -1,21 +1,21 @@
-//  kurono os - minimal virtual i8042 (see vi8042.h) (satoru)
+//  kurono os - minimal virtual i8042 (see vi8042.h)
 #include "vi8042.h"
 #include "vdevices.h"
 
 namespace {
-    // controller / device replies: vm thread only (satoru)
+    // controller / device replies: vm thread only
     struct Reply { uint8_t b; bool aux; };
     Reply    g_rep[16];
     int      g_rep_h = 0, g_rep_n = 0;
     // host-typed scancodes: single producer (any thread, serialized by a flag),
-    // single consumer (the vm thread) (satoru)
+    // single consumer (the vm thread)
     const uint32_t KQ = 1024;
     uint8_t  g_kq[KQ];
     volatile uint32_t g_kq_w = 0, g_kq_r = 0;
     volatile uint32_t g_inj_busy = 0;
 
-    uint8_t  g_cfg = 0x45;           // kbd irq on, system flag, translation (satoru)
-    int      g_pending = 0;          // 0x64 command waiting for its data byte (satoru)
+    uint8_t  g_cfg = 0x45;           // kbd irq on, system flag, translation
+    int      g_pending = 0;          // 0x64 command waiting for its data byte
     bool     g_kbd_off = false;
 
     void reply(uint8_t b, bool aux = false) {
@@ -25,7 +25,7 @@ namespace {
     }
     bool kq_empty() { return __atomic_load_n(&g_kq_w, __ATOMIC_ACQUIRE) == g_kq_r; }
 
-    // set-1 make codes for ascii; bit 7 of the table entry = needs shift (satoru)
+    // set-1 make codes for ascii; bit 7 of the table entry = needs shift
     uint8_t ascii_sc(char c, bool* shift) {
         static const char lo[] = "1234567890-=";
         static const char hi[] = "!@#$%^&*()_+";
@@ -48,7 +48,7 @@ namespace {
     }
     void kq_push(uint8_t b) {
         uint32_t w = g_kq_w;
-        if (w - __atomic_load_n(&g_kq_r, __ATOMIC_ACQUIRE) >= KQ) return;   // full: drop (satoru)
+        if (w - __atomic_load_n(&g_kq_r, __ATOMIC_ACQUIRE) >= KQ) return;   // full: drop
         g_kq[w % KQ] = b;
         __atomic_store_n(&g_kq_w, w + 1, __ATOMIC_RELEASE);
     }
@@ -68,7 +68,7 @@ bool VI8042::HandlePort(uint16_t port, bool is_out, uint32_t& value) {
     if (port != 0x60 && port != 0x64) return false;
     uint8_t v = (uint8_t)value;
     if (port == 0x64 && !is_out) {
-        uint8_t st = 0x14;                                     // system flag + unlocked (satoru)
+        uint8_t st = 0x14;                                     // system flag + unlocked
         if (g_rep_n) { st |= 0x01; if (g_rep[g_rep_h].aux) st |= 0x20; }
         else if (!g_kbd_off && !kq_empty()) st |= 0x01;
         value = st;
@@ -85,29 +85,29 @@ bool VI8042::HandlePort(uint16_t port, bool is_out, uint32_t& value) {
         value = 0;
         return true;
     }
-    if (port == 0x64) {   // controller command (satoru)
+    if (port == 0x64) {   // controller command
         switch (v) {
             case 0x20: reply(g_cfg); break;
             case 0x60: case 0xD1: case 0xD2: case 0xD3: case 0xD4: g_pending = v; break;
-            case 0xAA: reply(0x55); break;                    // controller self test ok (satoru)
+            case 0xAA: reply(0x55); break;                    // controller self test ok
             case 0xAB: reply(0x00); break;                    // keyboard interface ok
-            case 0xA9: reply(0x01); break;                    // aux interface: clock stuck low = no mouse (satoru)
+            case 0xA9: reply(0x01); break;                    // aux interface: clock stuck low = no mouse
             case 0xAD: g_kbd_off = true; break;
             case 0xAE: g_kbd_off = false; break;
             case 0xC0: reply(0x00); break;                    // input port
             case 0xD0: reply(0x02); break;                    // output port: a20 on
-            default: break;                                   // 0xA7/0xA8 and the rest: accepted (satoru)
+            default: break;                                   // 0xA7/0xA8 and the rest: accepted
         }
         return true;
     }
-    // data write (satoru)
+    // data write
     int pend = g_pending; g_pending = 0;
     if (pend == 0x60) { g_cfg = v; return true; }
     if (pend == 0xD2) { reply(v); return true; }              // echo as keyboard byte
     if (pend == 0xD3) { reply(v, true); return true; }        // echo as aux byte
-    if (pend == 0xD4) { reply(0xFE, true); return true; }     // aux device: RESEND (absent) (satoru)
+    if (pend == 0xD4) { reply(0xFE, true); return true; }     // aux device: RESEND (absent)
     if (pend == 0xD1) return true;
-    // a keyboard command: every one is acknowledged (satoru)
+    // a keyboard command: every one is acknowledged
     reply(0xFA);
     if (v == 0xFF) reply(0xAA);                               // reset -> bat ok
     else if (v == 0xF2) { reply(0xAB); reply(0x83); }         // identify: mf2 keyboard
@@ -118,7 +118,7 @@ bool VI8042::HandlePort(uint16_t port, bool is_out, uint32_t& value) {
 void VI8042::Tick() {
     if (g_rep_n || g_kbd_off || kq_empty() || !(g_cfg & 0x01)) return;
     // edge on irq1 for every tick that finds keys waiting; the guest's handler
-    // drains 0x60 while bit 0 of 0x64 is set (satoru)
+    // drains 0x60 while bit 0 of 0x64 is set
     VirtualDevices::GetMasterPIC().SetIRQ(1, true);
     VirtualDevices::GetMasterPIC().SetIRQ(1, false);
 }
@@ -158,4 +158,4 @@ bool VI8042::InjectKeyName(const char* k) {
     return false;
 }
 
-// end (satoru)
+// end of file.

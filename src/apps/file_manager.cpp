@@ -1,12 +1,20 @@
 //  kurono os - file manager (multi-tab, dual-pane, bookmarks, trash, search)
+#include "../fs/pathbuf.h"
 #include "file_manager.h"
-#include "../kui/kui.h"           // the toolkit: one source for the kernel and the ring 3 build (satoru)
+#include "../system/openwith.h"
+#include "../kui/kui.h"           // the toolkit: one source for the kernel and the ring 3 build
+#include "../kui/field_clip.h"
+
+// Files rename result codes, the same in the kernel and ring 3 builds
+enum { FM_RENAME_OK = 0, FM_RENAME_INVALID = 1, FM_RENAME_EXISTS = 2,
+       FM_RENAME_BUSY = 3, FM_RENAME_FULL = 4, FM_RENAME_FAIL = 5 };
 
 // everything below the toolkit that only the kernel build has (open-with into the other built-in
 // apps, kvfs node details, the desktop icon refresh, the app event log). the ring 3 build compiles
-// the same file with these replaced by plain syscalls, see the host layer further down. (satoru)
+// the same file with these replaced by plain syscalls, see the host layer further down.
 #if !defined(KUI_BACKEND_WAYLAND)
 #include "../fs/kvfs.h"
+#include "../fs/vfs_walk.h"   // mount-aware walks for the datafs volumes
 #include "../system/logging.h"
 #include "../drivers/serial.h"
 #include "../ui/desktop.h"
@@ -15,21 +23,28 @@
 #include "denji_app.h"
 #include "terminal.h"
 #include "../kcl/kcl.h"
-#include "../ui/kss.h"            // classic chrome tokens (satoru)
-#include "../kernel/taskmem.h"   // kurono.taskmem=1 app scopes (satoru)
-#include "../kernel/pmm.h"      // lazy files-window tables (satoru)
-#include "../media/mediadecoder.h"   // png/jpeg thumbnails (satoru)
-#include "../fs/fat32.h"         // mounted removable volume in the drives group (satoru)
-#include "../linux/ext4.h"       // mounted linux partition in the drives group (satoru)
+#include "../ui/kss.h"            // classic chrome tokens
+#include "../kernel/taskmem.h"   // kurono.taskmem=1 app scopes
+#include "../kernel/pmm.h"      // lazy files-window tables
+#include "../kui/kui_kernel.h"
+#include "../media/mediadecoder.h"   // png/jpeg thumbnails
+#include "../fs/fat32.h"         // mounted removable volume in the drives group
+#include "../linux/ext4.h"       // mounted linux partition in the drives group
+#include "../fs/kfs.h"
+#include "../system/klkl_client.h"   // mount a drive from the sidebar
+#include "../apps/settings_mod_storage.h"   // data volume free space
 #else
 #include <sys/stat.h>
+#include <sys/statfs.h>
 #include <dirent.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #include <fcntl.h>
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
-// the ring 3 build carries its own stb_image, the kernel one calls MediaDecoder (satoru)
+#include <errno.h>
+// the ring 3 build carries its own stb_image, the kernel one calls MediaDecoder
 #define STBI_NO_STDIO
 #define STBI_NO_HDR
 #define STBI_NO_LINEAR
@@ -45,7 +60,7 @@
 #endif
 
 // the files window tables are pmm-backed in the kernel build and malloc-backed
-// in the ring 3 build. (satoru)
+// in the ring 3 build.
 #if defined(KUI_BACKEND_WAYLAND)
 #define FM_TABLE_ALLOC(n) malloc(n)
 #define FM_TABLE_FREE(p,n) free(p)
@@ -54,13 +69,8 @@
 #define FM_TABLE_FREE(p,n) PMM::FreeBytes(p,n)
 #endif
 
-// color palette
-// re-pointed onto the shared kss theme so files matches the black/grey chrome
-// of settings: one accent, neutral surfaces/text/borders, no rainbow. these are
-// macros (not statics) so every draw reads the live theme tokens after kss init,
-// and a ui.conf theme reload retints the app for free. the former multicolor
-// file-type hues all collapse to the single accent (folders) or dim text
-// (everything else). (satoru)
+// the palette uses the shared kss theme, so files matches the settings chrome.
+// the values are macros, so every draw reads the live tokens.
 #define FM_BG        (fm_tok().bg)
 #define FM_TOOLBAR   (fm_tok().header)
 #define FM_PATH_BG   (fm_tok().surface)
@@ -73,7 +83,7 @@
 #define FM_TEXT      (fm_tok().text)
 #define FM_DIM       (fm_tok().text_dim)
 #define FM_ACCENT    (fm_tok().accent)
-// folders/active carry the one accent; all other former hues read as dim text. (satoru)
+// folders/active carry the one accent; all other former hues read as dim text.
 #define FM_BLUE      (fm_tok().text_dim)
 #define FM_GREEN     (fm_tok().text_dim)
 #define FM_AMBER     (fm_tok().accent)
@@ -91,14 +101,14 @@
 
 // toolkit shims
 // the canvas of the frame being drawn; the draw helpers below read it so the render code keeps its
-// old shape (x, y, w, h, colour). valid only inside OnFrame. (satoru)
+// old shape (x, y, w, h, colour). valid only inside OnFrame.
 static kui::Canvas* g_cv = nullptr;
-static int g_mx = -1, g_my = -1;   // pointer in window-local pixels, -1 when outside (hover states) (satoru)
+static int g_mx = -1, g_my = -1;   // pointer in window-local pixels, -1 when outside (hover states)
 
-#define FM_BODY_PX 16.0f   // what KSS::BodyPx() returned (satoru)
+#define FM_BODY_PX 16.0f   // body text size in pixels, the value KSS::BodyPx() returns
 
 // the chrome tokens the classic style reads. the kernel build takes them from the live kss theme
-// (identical to before); the ring 3 build derives them from the kui palette. (satoru)
+// (identical to before); the ring 3 build derives them from the kui palette.
 struct FmTok { uint32_t bg, surface, surface_hi, sel, header, text, text_dim, heading, border, accent, on, off, track, white; };
 static FmTok fm_tok(){
     FmTok t;
@@ -117,8 +127,8 @@ static FmTok fm_tok(){
 }
 static bool fm_modern(){ return kui::CurrentTheme().style == kui::Style::Modern; }
 
-// Graphics::DrawString drew inter at the body size (16 px, 20 px on 1440p+, times the font scale); the
-// theme's ui_scale carries that factor. (satoru)
+// text is drawn at the body size (16 px, 20 px on 1440p+), scaled by the
+// theme's ui_scale.
 static float fm_ds_px(){ return FM_BODY_PX * (float)kui::CurrentTheme().ui_scale / 100.0f; }
 static int fm_ds(int x,int y,const char* s,uint32_t c){ return g_cv->Text(x,y,kui::Face::Sans,fm_ds_px(),s,c); }
 static int fm_dt(int x,int y,float px,const char* s,uint32_t c,bool bold=false){
@@ -144,7 +154,7 @@ static void sapp(char* d,const char* s,int mx){
     int n=slen(d),i=0;if(s)while(s[i]&&n<mx-1){d[n++]=s[i++];}d[n]=0;}
 static bool seq(const char*a,const char*b){
     int i=0;while(a[i]&&b[i]){if(a[i]!=b[i])return false;i++;}return a[i]==b[i];}
-// join a directory and a name, tolerating a trailing slash on the dir (satoru)
+// join a directory and a name, tolerating a trailing slash on the dir
 static void fm_join(char* dst,int max,const char* dir,const char* name){
     scpy(dst,dir,max);
     int n=slen(dst);
@@ -152,6 +162,15 @@ static void fm_join(char* dst,int max,const char* dir,const char* name){
     sapp(dst,name,max);
 }
 static const char* fm_basename(const char* p);
+// true when path is dir itself or lies below it: a folder moved there would be copied into itself and then
+// deleted with everything in it
+static bool fm_path_in_or_same(const char* path,const char* dir){
+    if(!path || !dir || !*path || !*dir) return false;
+    int dl=slen(dir);
+    while(dl>1 && dir[dl-1]=='/') dl--;
+    for(int i=0;i<dl;i++) if(path[i]!=dir[i]) return false;
+    return path[dl]==0 || path[dl]=='/' || (dl==1 && dir[0]=='/');
+}
 static bool path_under_desktop(const char* path){
     static const char* desktop_root = "/home/user/Desktop";
     if(!path) return false;
@@ -165,7 +184,7 @@ static void notify_desktop_path_changed(const char* path){
 #if !defined(KUI_BACKEND_WAYLAND)
     if(path_under_desktop(path)) Desktop::RefreshFiles();
 #else
-    if(path_under_desktop(path)) kui::Launch::RefreshDesktop();   // desktop rescans over the launcher socket (satoru)
+    if(path_under_desktop(path)) kui::Launch::RefreshDesktop();   // desktop rescans over the launcher socket
 #endif
 }
 static void int_to_str(int v,char*b,int mx){
@@ -177,6 +196,17 @@ static void size_to_human(int b,char* out,int mx){
     if(b<1024){int_to_str(b,out,mx);sapp(out," B",mx);return;}
     if(b<1024*1024){int_to_str(b/1024,out,mx);sapp(out," KB",mx);return;}
     int_to_str(b/(1024*1024),out,mx);sapp(out," MB",mx);
+}
+static void fm_human(uint64_t b,char* out,int mx){
+    if(mx<2){out[0]=0;return;}
+    out[0]=0;
+    if(b<1024){int_to_str((int)b,out,mx);sapp(out," B",mx);return;}
+    if(b<1024ull*1024){int_to_str((int)(b/1024),out,mx);sapp(out," KB",mx);return;}
+    if(b<1024ull*1024*1024){int_to_str((int)(b/(1024*1024)),out,mx);sapp(out," MB",mx);return;}
+    int_to_str((int)(b/(1024ull*1024*1024)),out,mx);
+    sapp(out,".",mx);
+    char f[4]; int_to_str((int)(((b/(1024ull*1024))%1024)*10/1024),f,4); sapp(out,f,mx);
+    sapp(out," GB",mx);
 }
 static int  istricmp(const char* a,const char* b){
     while(*a||*b){
@@ -204,7 +234,7 @@ static bool ext_in(const char* name, const char* const* exts, int n){
 // the few things kui::Fs does not cover (mtime, permissions and owner for the date sort and the
 // properties dialog, recursive delete, copy of a tree) and the hand-off to the other built-in apps.
 // the kernel build keeps calling kvfs directly, so behaviour is exactly what it was; the ring 3
-// build reaches the same data through stat(2) / readdir(3). (satoru)
+// build reaches the same data through stat(2) / readdir(3).
 struct FmNode { char name[FM_NAME_MAX]; bool dir; bool link; int size; int mode; int uid; int gid; unsigned int modified; };
 
 #if !defined(KUI_BACKEND_WAYLAND)
@@ -216,7 +246,7 @@ static bool fm_fat_path(const char* path,const char** sub){
     if((*sub)[0]==0) *sub="/";
     return true;
 }
-// the fat32 driver only offers a text listing, so parse one line per entry. (satoru)
+// the fat32 driver only offers a text listing, so parse one line per entry.
 static int fm_fat_readdir(const char* sub,FmNode* out,int max){
     char* buf=(char*)kui::Alloc(8192);
     if(!buf) return -1;
@@ -259,7 +289,7 @@ static bool fm_stat(const char* path, FmNode* o){
     const char* fsub;
     if(fm_fat_path(path,&fsub)){
         if(seq(fsub,"/")){ scpy(o->name,"Removable",FM_NAME_MAX); o->dir=true; o->link=false; o->size=0; o->mode=0755; o->uid=0; o->gid=0; o->modified=0; return true; }
-        // a file on the volume; the listing of its parent has the size (satoru)
+        // a file on the volume; the listing of its parent has the size
         char parent[FM_MAX_PATH]; scpy(parent,fsub,FM_MAX_PATH);
         int last=-1; for(int i=0;parent[i];i++) if(parent[i]=='/') last=i;
         if(last<=0) scpy(parent,"/",FM_MAX_PATH); else parent[last]=0;
@@ -272,48 +302,84 @@ static bool fm_stat(const char* path, FmNode* o){
         kui::Free(kids);
         return found;
     }
-    KVFSNode* n = KVFS::ResolvePath(path);
-    if(!n) return false;
-    scpy(o->name,n->name,FM_NAME_MAX);
-    o->dir = n->is_dir(); o->link = (n->type==KVFS_SYMLINK);
-    o->size = n->size; o->mode = n->perms.mode; o->uid = n->perms.uid; o->gid = n->perms.gid;
-    o->modified = n->modified;
+    // lstat, never the link's target: trash, copy and delete must not turn a link into
+    // the folder or file it points at.
+    KVFSStatInfo st;
+    if(KVFS::StatInfo(path,&st,true)!=KVFS_OK) return false;
+    scpy(o->name,VfsWalk::BaseName(path),FM_NAME_MAX);
+    o->dir = (st.type==KVFS_DIR || st.type==KVFS_MOUNTPOINT); o->link = (st.type==KVFS_SYMLINK);
+    o->size = (int)st.size; o->mode = (int)st.mode; o->uid = (int)st.uid; o->gid = (int)st.gid;
+    o->modified = (unsigned int)st.mtime;
     return true;
 }
-// fills out[] with the children of a directory, -1 when path is not one. (satoru)
+// fills out[] with the children of a directory, -1 when path is not one.
 static int fm_readdir(const char* path, FmNode* out, int max){
     const char* fsub;
     if(fm_fat_path(path,&fsub)) return fm_fat_readdir(fsub,out,max);
-    KVFSNode* dir = KVFS::ResolvePath(path);
-    if(!dir || dir->type != KVFS_DIR) return -1;
-    int cnt=0;
-    for(int i=0;i<dir->child_count && cnt<max;i++){
-        KVFSNode* c = dir->children[i];
-        if(!c) continue;
-        FmNode* o=&out[cnt++];
-        scpy(o->name,c->name,FM_NAME_MAX);
-        o->dir = (c->type==KVFS_DIR); o->link = (c->type==KVFS_SYMLINK);
-        o->size = c->size; o->mode = c->perms.mode; o->uid = c->perms.uid; o->gid = c->perms.gid;
-        o->modified = c->modified;
+    // ListNode gives a KVFS dir's children and a mounted volume's entries alike;
+    // StatInfo then copies each entry's metadata out.
+    KVFSStatInfo dst;
+    if(KVFS::StatInfo(path,&dst,false)!=KVFS_OK ||
+       (dst.type!=KVFS_DIR && dst.type!=KVFS_MOUNTPOINT)) return -1;
+    int cnt=0, start=0;
+    for(;;){
+        KVFSEntry ent[4];
+        int next=0;
+        int got=KVFS::ListNode(path,start,ent,4,&next,nullptr,nullptr);
+        if(got<=0) break;
+        for(int i=0;i<got && cnt<max;i++){
+            FmNode* o=&out[cnt++];
+            bool isdir = (ent[i].type==KVFS_DIR || ent[i].type==KVFS_MOUNTPOINT);
+            scpy(o->name,ent[i].name,FM_NAME_MAX);
+            o->dir = isdir; o->link = (ent[i].type==KVFS_SYMLINK);
+            o->size=0; o->mode=0; o->uid=0; o->gid=0; o->modified=0;
+            PathBuf cp;
+            VfsWalk::JoinPath(cp,KVFS_MAX_PATH,path,ent[i].name);
+            KVFSStatInfo cs;
+            if(KVFS::StatInfo(cp,&cs,true)==KVFS_OK){
+                o->size=(int)cs.size; o->mode=(int)cs.mode; o->uid=(int)cs.uid; o->gid=(int)cs.gid;
+                o->modified=(unsigned int)cs.mtime;
+            }
+        }
+        if(next<=start) break;
+        start=next;
     }
     return cnt;
 }
 static void fm_rmtree(const char* path){
-    KVFSNode* nd = KVFS::ResolvePath(path);
-    if(nd && nd->is_dir()) KVFS::RmTree(path);
+    // recursive delete that can descend a mounted volume; on a KVFS path it is
+    // today's RmTree/Unlink. a link is unlinked, never its target.
+    KVFSStatInfo st;
+    if(KVFS::StatInfo(path,&st,true)==KVFS_OK &&
+       (st.type==KVFS_DIR || st.type==KVFS_MOUNTPOINT)) VfsWalk::RmTree(path);
     else KVFS::Unlink(path);
 }
 static bool fm_create_file(const char* path){ return KVFS::CreateFile(path)>=0; }
 static bool fm_mkdir(const char* path){ return KVFS::Mkdir(path)>=0; }
 // rename inside one folder: a file is copied under the new name and unlinked (the per-file ceiling
-// applies), a directory node is renamed in place and its parent's name hash rebuilt. (satoru)
-static void fm_rename(const char* old_p, const char* new_p, const char* new_name){
-    KVFSNode* n = KVFS::ResolvePath(old_p);
-    if(n && !n->is_dir()){
+// applies), a directory node is renamed in place and its parent's name hash rebuilt.
+static int fm_rename_code(int r){
+    switch(r){
+        case KVFS_OK: return FM_RENAME_OK;
+        case KVFS_ERR_INVALID: return FM_RENAME_INVALID;
+        case KVFS_ERR_EXISTS: return FM_RENAME_EXISTS;
+        case KVFS_ERR_BUSY: return FM_RENAME_BUSY;
+        case KVFS_ERR_FULL: return FM_RENAME_FULL;
+        default: return FM_RENAME_FAIL;
+    }
+}
+static int fm_rename(const char* old_p, const char* new_p, const char* new_name){
+    KVFSStatInfo st;
+    bool have = (KVFS::StatInfo(old_p, &st, true) == KVFS_OK);
+    if(have && KVFS::IsMedia(old_p)){
+        return fm_rename_code(KVFS::Move(old_p, new_p));   // media files rename on the FAT32 MEDIA folder
+    } else if(have && st.type == KVFS_SYMLINK){
+        return fm_rename_code(KVFS::Move(old_p, new_p));   // a link keeps being a link
+    } else if(have && st.type != KVFS_DIR && st.type != KVFS_MOUNTPOINT){
         // heap-allocate the copy buffer sized to the file (a big stack
         // frame overflows the GUI process stack). cap at the per-file
-        // ceiling so renaming large files doesn't truncate them. (satoru)
-        uint32_t need = n->size + 1;
+        // ceiling so renaming large files doesn't truncate them.
+        uint32_t need = (uint32_t)st.size + 1;
         if(need > KVFS_MAX_FILE_SIZE) need = KVFS_MAX_FILE_SIZE;
         char* buf = (char*)kui::Alloc(need);
         if(buf){
@@ -323,25 +389,27 @@ static void fm_rename(const char* old_p, const char* new_p, const char* new_name
             if(len>0) KVFS::WriteFile(new_p,buf,len);
             kui::Free(buf);
         }
-    } else if(n && n->is_dir()){
-        // mkdir new and recursive copy is too complex; just rename the node in place
-        // by mutating its name.
-        int i=0; while(new_name[i] && i<KVFS_MAX_NAME-1){ n->name[i]=new_name[i]; i++; } n->name[i]=0;
-        // the parent indexes children by name in a hash table; rebuild it
-        // so the renamed dir is reachable by its new name (and the old
-        // name stops resolving to it). (satoru)
-        if(n->parent) n->parent->rebuild_hash();
+    } else if(have && (st.type == KVFS_DIR || st.type == KVFS_MOUNTPOINT)){
+        KVFS::Move(old_p, new_p);
     }
+    return FM_RENAME_OK;
 }
 static void fm_log_event(const char* what, const char* arg){ RuntimeLog::LogAppEvent("files",what,arg); }
-// hand a file to another built-in app. these are C++ objects in the gui task today. (satoru)
+// hand a file to another built-in app. these are C++ objects in the gui task today.
 enum FmOpenKind { FO_TEXT, FO_PLAYER, FO_KVID };
 static void fm_open_with(FmOpenKind k, const char* path){
     if(k==FO_TEXT) TextEditorApp::OpenFile(path);
     else if(k==FO_PLAYER) MediaPlayerApp::Open(path);
     else DenjiApp::OpenFile(path);
 }
-static void fm_run_kcl(const char* cmd){ TerminalApp::Open(); TerminalApp::EnqueueCommand(cmd); }
+static void fm_open_default(const char* path){ KuiKernel::OpenFile(path); }
+static void fm_open_in(const char* who,const char* path){ KuiKernel::OpenArg(who,path); }
+static void fm_run_kcl(const char* cmd){
+    const char* p = cmd;
+    while(*p && *p!=' ') p++;
+    while(*p==' ') p++;
+    KuiKernel::RunScript(p);
+}
 #else
 static bool fm_stat(const char* path, FmNode* o){
     struct stat st;
@@ -389,17 +457,27 @@ static void fm_rmtree(const char* path){
 }
 static bool fm_create_file(const char* path){ return kui::Fs::WriteFile(path,"",0); }
 static bool fm_mkdir(const char* path){ return mkdir(path,0755)==0; }
-static void fm_rename(const char* old_p, const char* new_p, const char*){ kui::Fs::Rename(old_p,new_p); }
+static int fm_rename(const char* old_p, const char* new_p, const char*){
+    errno = 0;
+    if(kui::Fs::Rename(old_p,new_p)) return FM_RENAME_OK;
+    if(errno == EINVAL) return FM_RENAME_INVALID;
+    if(errno == EEXIST) return FM_RENAME_EXISTS;
+    if(errno == EBUSY) return FM_RENAME_BUSY;
+    if(errno == ENOSPC) return FM_RENAME_FULL;
+    return FM_RENAME_FAIL;
+}
 static void fm_log_event(const char* what, const char* arg){ (void)arg; kui::Log("files",what); }
-// ring 3 hands the request to the desktop launcher, which opens the same registered apps (satoru)
+// ring 3 hands the request to the desktop launcher, which opens the same registered apps
 enum FmOpenKind { FO_TEXT, FO_PLAYER, FO_KVID };
 static void fm_open_with(FmOpenKind k, const char* path){
     if(k==FO_TEXT) kui::Launch::App("texteditor",path);
     else if(k==FO_PLAYER) kui::Launch::App("mediaplayer",path);
-    else kui::Launch::Open(path);   // kvid: the desktop maps it to the video player (satoru)
+    else kui::Launch::Open(path);   // kvid: the desktop maps it to the video player
 }
+static void fm_open_default(const char* path){ kui::Launch::Open(path); }
+static void fm_open_in(const char* who,const char* path){ kui::Launch::App(who,path); }
 static void fm_run_kcl(const char* cmd){
-    // the caller builds "kcl <path>": run the script itself, not the command line (satoru)
+    // the caller builds "kcl <path>": run the script itself, not the command line
     const char* p = cmd;
     while(*p && *p!=' ') p++;
     while(*p==' ') p++;
@@ -409,22 +487,59 @@ static void fm_run_kcl(const char* cmd){
 
 // chunked io, mounts, trash metadata
 // progress copy works on descriptors so one file can be moved in slices
-// across frames instead of blocking the frame that started it. (satoru)
+// across frames instead of blocking the frame that started it.
 #if !defined(KUI_BACKEND_WAYLAND)
 static int  fm_open_read(const char* p){ return KVFS::Open(p,1); }
 static int  fm_read_chunk(int fd, void* b, int n){ return KVFS::Read(fd,b,(uint32_t)n); }
 static int  fm_open_write(const char* p){ return KVFS::Open(p,2); }
 static int  fm_write_chunk(int fd, const void* b, int n){ return KVFS::Write(fd,b,(uint32_t)n); }
 static void fm_close_fd(int fd){ KVFS::Close(fd); }
+static int  fm_readlink(const char* p, char* out, int mx){
+    KVFSStatInfo si;
+    if(KVFS::StatInfo(p,&si,true)!=KVFS_OK || si.type!=KVFS_SYMLINK) return -1;
+    const char* t=si.LinkTarget(); int n=0;
+    while(t && t[n] && n<mx-1){ out[n]=t[n]; n++; }
+    if(mx>0) out[n]=0;
+    return n;
+}
+static bool fm_symlink(const char* target, const char* p){ return KVFS::Symlink(p,target)==KVFS_OK; }
 #else
 static int  fm_open_read(const char* p){ return open(p,O_RDONLY); }
 static int  fm_read_chunk(int fd, void* b, int n){ return (int)read(fd,b,(size_t)n); }
 static int  fm_open_write(const char* p){ return open(p,O_WRONLY|O_CREAT|O_TRUNC,0644); }
 static int  fm_write_chunk(int fd, const void* b, int n){ return (int)write(fd,b,(size_t)n); }
 static void fm_close_fd(int fd){ if(fd>=0) close(fd); }
+static int  fm_readlink(const char* p, char* out, int mx){
+    if(mx<=0) return -1;
+    ssize_t n=readlink(p,out,(size_t)(mx-1));
+    if(n<0) return -1;
+    out[n]=0; return (int)n;
+}
+static bool fm_symlink(const char* target, const char* p){ return symlink(target,p)==0; }
 #endif
 
-// read a whole file into a kui allocation, caller frees. (satoru)
+// test hook: a source named fail.bin fails to copy while /home/user/.fm_failcopy exists.
+static bool fm_test_fail(const char* p){
+    if(!seq(fm_basename(p),"fail.bin")) return false;
+    return kui::Fs::Exists("/home/user/.fm_failcopy");
+}
+static bool fm_same_content(const char* a,const char* b,int len){
+    int fa=fm_open_read(a);
+    int fb=(fa>=0)?fm_open_read(b):-1;
+    if(fa<0 || fb<0){ if(fa>=0) fm_close_fd(fa); if(fb>=0) fm_close_fd(fb); return false; }
+    char x[512], y[512]; int rem=len; bool ok=true;
+    while(rem>0 && ok){
+        int w=rem<(int)sizeof(x)?rem:(int)sizeof(x);
+        int na=fm_read_chunk(fa,x,w), nb=fm_read_chunk(fb,y,w);
+        if(na!=w || nb!=w){ ok=false; break; }
+        for(int i=0;i<w;i++) if(x[i]!=y[i]){ ok=false; break; }
+        rem-=w;
+    }
+    fm_close_fd(fa); fm_close_fd(fb);
+    return ok;
+}
+
+// read a whole file into a kui allocation, caller frees.
 static char* fm_read_all(const char* path, int* out_len, int cap){
 #if !defined(KUI_BACKEND_WAYLAND)
     const char* fsub;
@@ -458,8 +573,9 @@ static char* fm_read_all(const char* path, int* out_len, int cap){
 }
 
 // mount points the sidebar can browse. the kernel asks the live drivers;
-// the ring 3 build probes the same paths through the linux abi. (satoru)
+// the ring 3 build probes the same paths through the linux abi.
 struct FmDrive { char label[24]; char path[FM_MAX_PATH]; char kind[12]; };
+static int fm_offline_drives(FmDrive* out, int n, int max);
 #if !defined(KUI_BACKEND_WAYLAND)
 static int fm_drives(FmDrive* out, int max){
     int n = 0;
@@ -486,7 +602,7 @@ static int fm_drives(FmDrive* out, int max){
         }
         kui::Free(kids);
     }
-    return n;
+    return fm_offline_drives(out, n, max);
 }
 #else
 static int fm_drives(FmDrive* out, int max){
@@ -510,11 +626,82 @@ static int fm_drives(FmDrive* out, int max){
         }
         kui::Free(kids);
     }
-    return n;
+    return fm_offline_drives(out, n, max);
 }
 #endif
 
-// a small sidecar next to a trashed item remembers where it came from. (satoru)
+// ring 3 asks the kernel shell (the usual approval prompt comes up)
+#if defined(KUI_BACKEND_WAYLAND)
+static void fm_mount_drive(const char* dev){
+    pid_t pid = fork();
+    if(pid == 0){
+        if(fork() == 0){ execl("/system/bin/kcmd", "kcmd", "mount", dev, (char*)nullptr); _exit(127); }
+        _exit(0);
+    }
+    if(pid > 0) waitpid(pid, nullptr, 0);
+}
+#else
+static void fm_mount_drive(const char* dev){
+    char root[64], why[200];
+    if(!KlklClient::MountAuto(dev, root, sizeof(root), why, sizeof(why))) SerialLogger::Log(why);
+}
+#endif
+
+// windows and exfat partitions not mounted yet: /system/run/drives has one
+// "dev<tab>fs<tab>name" line each. a click mounts it read-only on /mnt.
+static int fm_offline_drives(FmDrive* out, int n, int max){
+    char b[1024];
+    const int fd = fm_open_read("/system/run/drives");
+    if(fd < 0) return n;
+    int got = fm_read_chunk(fd, b, (int)sizeof(b) - 1);
+    fm_close_fd(fd);
+    if(got <= 0) return n;
+    b[got] = 0;
+    for(char* s = b; *s && n < max; ){
+        char* f[3] = { s, nullptr, nullptr };
+        int nf = 1;
+        while(*s && *s != '\n'){ if(*s == '\t' && nf < 3){ *s = 0; f[nf++] = s + 1; } s++; }
+        if(*s) *s++ = 0;
+        if(nf != 3) continue;
+        scpy(out[n].label, f[2], 24);
+        scpy(out[n].path, "mount:", FM_MAX_PATH);
+        scpy(out[n].path + 6, f[0], FM_MAX_PATH - 6);
+        scpy(out[n].kind, "disk", 12);
+        n++;
+    }
+    return n;
+}
+
+// free space of the filesystem holding `path`. ring 3 asks the kernel's statfs
+// (the mount table returns the ext4 data volume's numbers for a mounted prefix);
+// the in-kernel Files asks the data volume adapter, else the KFS store.
+#if !defined(KUI_BACKEND_WAYLAND)
+static bool fm_fs_space(const char* path,uint64_t* total,uint64_t* free){
+    const char* dummy=nullptr;
+    if(fm_fat_path(path,&dummy)) return false;
+    uint64_t t=0,f=0; bool journal=false,ro=false;
+    if(storage_info_data(&t,&f,&journal,&ro) && t>0){
+        if(total) *total=t;
+        if(free) *free=f;
+        return true;
+    }
+    if(KFS::IsMounted()){
+        t=KFS::TotalBytes(); f=KFS::FreeBytes();
+        if(t>0){ if(total) *total=t; if(free) *free=f; return true; }
+    }
+    return false;
+}
+#else
+static bool fm_fs_space(const char* path,uint64_t* total,uint64_t* free){
+    struct statfs s;
+    if(!path || statfs(path,&s)!=0 || !s.f_bsize || !s.f_blocks) return false;
+    if(total) *total=(uint64_t)s.f_blocks*(uint64_t)s.f_bsize;
+    if(free) *free=(uint64_t)s.f_bavail*(uint64_t)s.f_bsize;
+    return true;
+}
+#endif
+
+// a small sidecar next to a trashed item remembers where it came from.
 static void fm_trashinfo_path(const char* trash_path, char* out, int mx){
     scpy(out,trash_path,mx); sapp(out,".trashinfo",mx);
 }
@@ -548,13 +735,13 @@ static const char* IMG_EXT[]={"png","jpg","jpeg","bmp","gif","ppm","tga","ico","
 static bool is_media_file(const char* n){return ext_in(n,MEDIA_EXT,sizeof(MEDIA_EXT)/sizeof(MEDIA_EXT[0]));}
 static bool is_video_file(const char* n){return ext_in(n,VIDEO_EXT,sizeof(VIDEO_EXT)/sizeof(VIDEO_EXT[0]));}
 static bool is_image_file(const char* n){return ext_in(n,IMG_EXT,sizeof(IMG_EXT)/sizeof(IMG_EXT[0]));}
-// a .kcl script is double-click-runnable through the kcl interpreter. (satoru)
+// a .kcl script is double-click-runnable through the kcl interpreter.
 static const char* KCL_EXT[]={"kcl"};
 static bool is_kcl_file(const char* n){return ext_in(n,KCL_EXT,sizeof(KCL_EXT)/sizeof(KCL_EXT[0]));}
 
 static unsigned int icon_color_for(const FMEntry* e){
-    // monochrome theming: folders take the single accent, files all read as dim
-    // text so the type palette no longer competes with the chrome. (satoru)
+    // folders take the single accent color and files stay dim, so the type palette does not
+    // compete with the window chrome.
     if(e->is_dir) return FM_ACCENT;
     return FM_DIM;
 }
@@ -562,7 +749,7 @@ static unsigned int icon_color_for(const FMEntry* e){
 // image thumbnails
 // a small fixed cache of 48x48 argb thumbnails. decoding happens in the draw
 // path but at most a couple of images per frame, so a folder full of pngs
-// fills in over a few frames instead of stalling one. (satoru)
+// fills in over a few frames instead of stalling one.
 #define FM_THUMB_MAX   32
 #define FM_THUMB_SZ    48
 #define FM_THUMB_FILE  (16*1024*1024)
@@ -573,14 +760,14 @@ struct FmThumb {
     bool ok;
 };
 // 32 thumbnails, ~9 kb each; only a Files window that shows images needs
-// them. allocated on the first thumbnail and freed with the last window. (satoru)
+// them. allocated on the first thumbnail and freed with the last window.
 static FmThumb* g_thumbs = nullptr;
 static int  g_thumb_next = 0;
 static int  g_thumb_budget = 0;
 static bool g_thumb_pending = false;
 
 // 24/32 bpp uncompressed bmp, which is what the kernel screenshot command
-// writes. returns an argb top-down buffer. (satoru)
+// writes. returns an argb top-down buffer.
 static uint32_t* fm_decode_bmp(const unsigned char* d, int n, int* ow, int* oh){
     if(n < 54 || d[0]!='B' || d[1]!='M') return nullptr;
     int off = d[10] | (d[11]<<8) | (d[12]<<16) | (d[13]<<24);
@@ -612,7 +799,7 @@ static uint32_t* fm_decode_bmp(const unsigned char* d, int n, int* ow, int* oh){
     return out;
 }
 
-// decode an image into rgba and shrink it into the square cache slot. (satoru)
+// decode an image into rgba and shrink it into the square cache slot.
 static bool fm_decode_thumb_px(const char* path, uint32_t* dst){
     int len = 0;
     char* buf = fm_read_all(path,&len,FM_THUMB_FILE);
@@ -673,7 +860,7 @@ static bool fm_decode_thumb_px(const char* path, uint32_t* dst){
     return true;
 }
 
-// find or build the thumbnail of one entry. (satoru)
+// find or build the thumbnail of one entry.
 static const uint32_t* fm_thumb_get(const char* full,int stamp){
     if(!g_thumbs){
         g_thumbs = (FmThumb*)FM_TABLE_ALLOC(sizeof(FmThumb)*FM_THUMB_MAX);
@@ -684,7 +871,7 @@ static const uint32_t* fm_thumb_get(const char* full,int stamp){
         FmThumb* t = &g_thumbs[i];
         if(t->ok && t->stamp==(unsigned int)stamp && seq(t->path,full)) return t->px;
         if(t->ok && t->path[0] && seq(t->path,full) && t->stamp!=(unsigned int)stamp){
-            t->ok = false;   // stale after an edit or replace (satoru)
+            t->ok = false;   // stale after an edit or replace
         }
     }
     if(g_thumb_budget <= 0){ g_thumb_pending = true; return nullptr; }
@@ -698,7 +885,7 @@ static const uint32_t* fm_thumb_get(const char* full,int stamp){
 }
 
 // draw an entry's picture: the cached image if it has one, else the generic
-// drawn icon. returns true when a thumbnail was drawn. (satoru)
+// drawn icon. returns true when a thumbnail was drawn.
 bool FileManagerApp::DrawEntryIcon(int pane,int idx,int x,int y,int sz){
     FMEntry* e = &EntriesOf(pane)[idx];
     if(!e->is_dir && is_image_file(e->name)){
@@ -715,10 +902,9 @@ bool FileManagerApp::DrawEntryIcon(int pane,int idx,int x,int y,int sz){
     return false;
 }
 
-// bookmarks
-// color is kept in the struct for layout/compat but no longer carries a per-row
-// hue - the kss theme is runtime, so the dot is tinted from theme tokens at draw
-// time (accent for the current place, dim otherwise) for the monochrome look. (satoru)
+// the bookmark entries keep a color for layout and compat, but the dot is
+// tinted from theme tokens at draw time (accent for the current place, dim
+// otherwise) for the monochrome look.
 struct Bookmark { const char* label; const char* path; unsigned int color; };
 static const Bookmark BOOKMARKS[] = {
     {"Home",      "/home/user",            0},
@@ -737,7 +923,7 @@ static const int BOOKMARK_COUNT = sizeof(BOOKMARKS)/sizeof(BOOKMARKS[0]);
 
 // static state
 FMInst*  FileManagerApp::cur = nullptr;
-int      FileManagerApp::win_id = -1;   // id of the most recently opened Files window (satoru)
+int      FileManagerApp::win_id = -1;   // id of the most recently opened Files window
 char     FileManagerApp::clipboard_paths[FM_CLIP_MAX][FM_MAX_PATH];
 char     FileManagerApp::clipboard_names[FM_CLIP_MAX][FM_NAME_MAX];
 int      FileManagerApp::clipboard_count = 0;
@@ -746,14 +932,15 @@ bool     FileManagerApp::clipboard_cut = false;
 char     FileManagerApp::recent[FM_RECENT_MAX][FM_MAX_PATH];
 int      FileManagerApp::recent_count = 0;
 
-static const uint32_t DOUBLE_CLICK_MS = 500;
-static const int FM_RCLICK = -4;   // Input() key value for a right click (a ctrl-d is ascii 4) (satoru)
+#include "../drivers/click_rules.h"
+static uint32_t g_click_ms;   // when the click being handled was pressed
+static const int FM_RCLICK = -4;   // Input() key value for a right click (a ctrl-d is ascii 4)
 
-// per-window state (satoru)
+// per-window state
 // every Files window owns one FMInst, held by its FMApp handler. the frame and event
 // callbacks point cur at it; the helpers below then read and write through cur.
 // the clipboard and the recent list stay shared on purpose, so copy in one window
-// pastes in another. (satoru)
+// pastes in another.
 #define FM_MAX_INST 8
 struct FMInst {
     FMTab tabs[FM_MAX_TABS];
@@ -772,21 +959,22 @@ struct FMInst {
     int  context_menu_x, context_menu_y;
     int  context_menu_pane;
     int  context_menu_idx;
+    int  context_menu_ih;    // item height, shrunk to fit a short window
 
     bool properties_open;
     char properties_path[FM_MAX_PATH];
 
-    bool open_with_open;      // the open with chooser overlay (satoru)
+    bool open_with_open;      // the open with chooser overlay
     char open_with_path[FM_MAX_PATH];
 
-    // drag state: armed on a press over a row, a drag starts after 6 px. (satoru)
+    // drag state: armed on a press over a row, a drag starts after 6 px.
     bool drag_armed;
     bool dragging;
     int  drag_pane;
     int  drag_idx;
     int  drag_x0, drag_y0, drag_x, drag_y;
     bool drag_copy;
-    bool drag_on_item;        // hovering a folder row (drop into it) (satoru)
+    bool drag_on_item;        // hovering a folder row (drop into it)
     char drag_dest[FM_MAX_PATH];
 
     bool sort_menu_open;
@@ -796,7 +984,9 @@ struct FMInst {
     int  rename_target;
     char rename_buf[FM_NAME_MAX];
     int  rename_cursor;
-    bool rename_fresh;      // first typed key replaces the old name (satoru)
+    bool rename_fresh;      // first typed key replaces the old name
+    char rename_msg[96];    // short plain refusal shown in the status bar
+    uint32_t rename_msg_until;
 
     // double-click detection per pane
     int      last_click_idx[2];
@@ -805,27 +995,27 @@ struct FMInst {
     int s_last_left_pane_x, s_last_left_pane_y, s_last_left_pane_w, s_last_left_pane_h;
     int s_last_right_pane_x, s_last_right_pane_y, s_last_right_pane_w, s_last_right_pane_h;
 
-    FmDrive drives[FM_DRIVE_MAX];   // sidebar drives, rescanned a few times a minute (satoru)
+    FmDrive drives[FM_DRIVE_MAX];   // sidebar drives, rescanned a few times a minute
     int     drive_count;
     uint32_t drives_stamp;
 
-    uint32_t bg_set;   // window body colour last handed to the toolkit, 0 = none yet (satoru)
-    int  wid;      // unused since the toolkit port, kept so the slot layout is unchanged (satoru)
-    bool used;     // slot is live (satoru)
+    uint32_t bg_set;   // window body colour last handed to the toolkit, 0 = none yet
+    int  wid;      // unused since the toolkit port, kept so the slot layout is unchanged
+    bool used;     // slot is live
 };
 
 // the per-window Files state is ~82 kb each; the 8-slot table exists only
-// while a Files window is open. (satoru)
+// while a Files window is open.
 static FMInst* g_fm = nullptr;
 
-// copy / move jobs
-// a paste or a trash expands into a flat list of directory creations and
-// file copies up front. the app moves one slice per tick and draws a bar,
-// so a large folder no longer freezes the window. (satoru)
+// a paste or a trash job expands into a flat list of directory creations and
+// file copies up front. the app moves one slice per tick and draws a bar, so a
+// large folder does not freeze the window.
 struct FmJob {
     char src[FM_MAX_PATH];
     char dst[FM_MAX_PATH];
     bool dir;
+    bool link;
     bool remove_src;
     bool done;
 };
@@ -844,14 +1034,15 @@ struct FmJobs {
     long long cur_size;
     long long cur_done;
     char  label[FM_NAME_MAX];
+    char  failed_name[FM_NAME_MAX];   // the first source that could not be copied
     FMInst* owner;
 };
 static FmJobs g_jobs;
-static char g_copy_buf[64*1024];   // job slice, kept off the stack (satoru)
+static char g_copy_buf[64*1024];   // job slice, kept off the stack
 
 
 // a slot is freed by the handler's destructor, which the toolkit runs once the window is gone: closing a
-// Files window drops its tabs, selection and menus. (satoru)
+// Files window drops its tabs, selection and menus.
 
 FMTab* FileManagerApp::Active(int pane){
     int idx = (pane==1) ? cur->active_tab_right : cur->active_tab;
@@ -862,12 +1053,13 @@ FMEntry* FileManagerApp::EntriesOf(int pane){ return (pane==1)?cur->entries_r:cu
 int      FileManagerApp::EntryCount(int pane){ return (pane==1)?cur->entry_count_r:cur->entry_count_l; }
 
 // mouse-wheel scroll of the active pane's file list. dz>0 = wheel up = toward the
-// top. clamped to the entry range so it can't run off either end. (satoru)
-void FileManagerApp::Scroll(int dz){
+// top. clamped to the entry range so it can't run off either end.
+void FileManagerApp::Scroll(int dz){ ScrollRows(dz * 3); }
+void FileManagerApp::ScrollRows(int dz){
     FMTab* t = Active(0);
     if(!t) return;
     int n = EntryCount(0);
-    t->scroll -= dz * 3;
+    t->scroll -= dz;
     if(t->scroll < 0) t->scroll = 0;
     int maxs = (n > 0) ? n - 1 : 0;
     if(t->scroll > maxs) t->scroll = maxs;
@@ -916,6 +1108,7 @@ void FileManagerApp::SelToggle(int pane,int idx){
 void FileManagerApp::SelRange(int pane,int from,int to){
     FMTab* t=Active(pane);
     int n=EntryCount(pane);
+    if(n<=0){ SelClear(pane); t->selected=-1; return; }   // no entry to index
     if(from<0) from=0;
     if(to<0) to=0;
     if(from>=n) from=n-1;
@@ -926,7 +1119,7 @@ void FileManagerApp::SelRange(int pane,int from,int to){
     t->sel_count=(to>=from && n>0)?(to-from+1):0;
     t->sel_anchor=from; t->selected=to;
 }
-// names survive a resort or a refresh, indices do not. (satoru)
+// names survive a resort or a refresh, indices do not.
 static char g_sel_names[FM_MAX_ENTRIES][FM_NAME_MAX];
 static int  g_sel_saved;
 static char g_sel_cursor[FM_NAME_MAX];
@@ -998,15 +1191,15 @@ void FileManagerApp::RefreshPane(int pane){
     FMTab* t = Active(pane);
     FMEntry* e = EntriesOf(pane);
     int& cnt = (pane==1)?cur->entry_count_r:cur->entry_count_l;
-    sel_capture(t,e,cnt);   // keep the selection by name over the rescan (satoru)
+    sel_capture(t,e,cnt);   // keep the selection by name over the rescan
     cnt=0;
-    FmNode* kids = (FmNode*)kui::Alloc(sizeof(FmNode)*FM_MAX_ENTRIES);   // too big for the stack (satoru)
+    FmNode* kids = (FmNode*)kui::Alloc(sizeof(FmNode)*FM_MAX_ENTRIES);   // too big for the stack
     int total = kids ? fm_readdir(t->path,kids,FM_MAX_ENTRIES) : -1;
     if(total < 0){ if(kids) kui::Free(kids); t->selected=-1; t->scroll=0; SelClear(pane); return; }
     for(int i=0;i<total && cnt<FM_MAX_ENTRIES;i++){
         FmNode* c = &kids[i];
         if(!t->show_hidden && c->name[0]=='.') continue;
-        // the trash sidecar is bookkeeping, never a row (satoru)
+        // the trash sidecar is bookkeeping, never a row
         {
             int nl=slen(c->name);
             if(nl>10 && seq(c->name+nl-10,".trashinfo")) continue;
@@ -1053,7 +1246,7 @@ void FileManagerApp::RefreshBoth(){ RefreshPane(0); if(cur->dual_pane) RefreshPa
 void FileManagerApp::NotifyFilesystemChanged(const char* path){
     (void)path;
     // refresh every open Files window; this can be called from inside one window's
-    // own input handler, so put the current instance back afterwards. (satoru)
+    // own input handler, so put the current instance back afterwards.
     FMInst* saved=cur;
     if(!g_fm) return;
     for(int i=0;i<FM_MAX_INST;i++){
@@ -1144,14 +1337,14 @@ static const char* fm_basename(const char* p){
     return b;
 }
 
-// true when a name is on disk or already reserved by a queued job. (satoru)
+// true when a name is on disk or already reserved by a queued job.
 static bool fm_name_taken(const char* p){
     if(kui::Fs::Exists(p)) return true;
     for(int i=0;i<g_jobs.count;i++) if(seq(g_jobs.jobs[i].dst,p)) return true;
     return false;
 }
 
-// a free name in dir, keeping the extension. suffix is " - copy" or "" for -N. (satoru)
+// a free name in dir, keeping the extension. suffix is " - copy" or "" for -N.
 static void fm_unique_name(const char* dir,const char* name,const char* suffix,char* out){
     fm_join(out,FM_MAX_PATH,dir,name);
     if(!fm_name_taken(out)) return;
@@ -1181,19 +1374,22 @@ static void fm_unique_name(const char* dir,const char* name,const char* suffix,c
 }
 
 // copy / move job queue
-static bool fm_job_add(const char* src,const char* dst,bool dir,bool remove_src){
+static bool fm_job_add(const char* src,const char* dst,bool dir,bool remove_src,bool link=false){
     if(g_jobs.count >= FM_JOB_MAX) return false;
     FmJob* j=&g_jobs.jobs[g_jobs.count++];
     scpy(j->src,src,FM_MAX_PATH);
     scpy(j->dst,dst,FM_MAX_PATH);
-    j->dir=dir; j->remove_src=remove_src; j->done=false;
+    j->dir=dir; j->link=link; j->remove_src=remove_src; j->done=false;
     return true;
 }
 
 // flatten a tree into jobs: directories first, then their files, then the
-// source removal. returns files added, -1 when the job list is full. (satoru)
+// source removal. returns files added, -1 when the job list is full.
+static void fm_undo_add(const char* from,const char* to);
 static int fm_enqueue_tree(const char* src,const char* dst,bool remove_src,int depth){
     if(depth>24) return -1;
+    if(!depth && remove_src && fm_path_in_or_same(dst,src)) return -1;   // the last word, whoever asks
+    if(!depth && remove_src) fm_undo_add(src,dst);
     FmNode st;
     if(!fm_stat(src,&st)) return -1;
     if(st.dir && !st.link){
@@ -1216,16 +1412,31 @@ static int fm_enqueue_tree(const char* src,const char* dst,bool remove_src,int d
         }
         return added;
     }
-    if(!fm_job_add(src,dst,false,remove_src)) return -1;
+    if(!fm_job_add(src,dst,false,remove_src,st.link)) return -1;
     g_jobs.files_total++;
     g_jobs.bytes_total += st.size > 0 ? st.size : 0;
     return 1;
 }
 
+struct FmUndo { char from[FM_MAX_PATH]; char to[FM_MAX_PATH]; };
+static const int FM_UNDO_MAX=128;
+static FmUndo* g_undo;       // what the last move did, oldest first
+static int g_undo_n;
+static bool g_undo_off;      // set while undoing or restoring: those are not new moves
+static void fm_undo_add(const char* from,const char* to){
+    if(!g_undo) g_undo=(FmUndo*)kui::Alloc(sizeof(FmUndo)*FM_UNDO_MAX);
+    if(!g_undo || g_undo_off || g_undo_n>=FM_UNDO_MAX) return;
+    scpy(g_undo[g_undo_n].from,from,FM_MAX_PATH); scpy(g_undo[g_undo_n].to,to,FM_MAX_PATH); g_undo_n++;
+}
+// restore sidecars wait for the copy to finish; a failed restore keeps them
+static char g_restore_meta[FM_UNDO_MAX][FM_MAX_PATH];
+static int g_restore_meta_n;
+
 static void fm_jobs_begin(FMInst* owner,bool moving){
+    if(moving && !g_undo_off) g_undo_n=0;
     g_jobs.active=true; g_jobs.moving=moving; g_jobs.failed=false;
     g_jobs.next=0; g_jobs.files_done=0; g_jobs.fd_r=-1; g_jobs.fd_w=-1;
-    g_jobs.cur_size=0; g_jobs.cur_done=0; g_jobs.label[0]=0;
+    g_jobs.cur_size=0; g_jobs.cur_done=0; g_jobs.label[0]=0; g_jobs.failed_name[0]=0;
     g_jobs.owner=owner;
 }
 
@@ -1234,15 +1445,16 @@ static void fm_jobs_reset(){
     if(g_jobs.fd_r>=0){ fm_close_fd(g_jobs.fd_r); g_jobs.fd_r=-1; }
     if(g_jobs.fd_w>=0){ fm_close_fd(g_jobs.fd_w); g_jobs.fd_w=-1; }
     g_jobs.count=0; g_jobs.next=0; g_jobs.files_total=0; g_jobs.files_done=0;
-    g_jobs.bytes_total=0; g_jobs.bytes_done=0;
+    g_jobs.bytes_total=0; g_jobs.bytes_done=0; g_jobs.failed_name[0]=0;
     g_jobs.owner=nullptr;
+    g_restore_meta_n=0;
 }
 
 bool FileManagerApp::JobsActive(){ return g_jobs.active; }
 
 void FileManagerApp::CancelJobs(){
     if(!g_jobs.active) return;
-    // drop the half written destination of the file in flight (satoru)
+    // drop the half written destination of the file in flight
     if(g_jobs.fd_w>=0 && g_jobs.next<g_jobs.count){
         fm_close_fd(g_jobs.fd_w); g_jobs.fd_w=-1;
         kui::Fs::Remove(g_jobs.jobs[g_jobs.next].dst);
@@ -1251,28 +1463,64 @@ void FileManagerApp::CancelJobs(){
     if(cur){ RefreshBoth(); }
 }
 
+static void fm_job_fail(FmJob* j){
+    g_jobs.failed=true;
+    if(!g_jobs.failed_name[0]) scpy(g_jobs.failed_name,fm_basename(j->src),FM_NAME_MAX);
+}
+
 void FileManagerApp::PumpJobs(kui::Window* w){
     if(!g_jobs.active) return;
-    int budget = 32*1024;   // one slice per tick keeps the bar moving and the ui live (satoru)
+    int budget = 32*1024;   // one slice per tick keeps the bar moving and the ui live
     bool changed=false;
     while(g_jobs.active && budget>0 && g_jobs.next < g_jobs.count){
         FmJob* j=&g_jobs.jobs[g_jobs.next];
         if(j->dir){
-            if(j->remove_src) fm_rmtree(j->src);
-            else fm_mkdir(j->dst);
+            if(j->remove_src){
+                if(!g_jobs.failed) fm_rmtree(j->src);   // nothing is removed after a failed copy
+            } else {
+                FmNode ds;
+                if(!fm_mkdir(j->dst) && !(fm_stat(j->dst,&ds) && ds.dir && !ds.link)) fm_job_fail(j);
+            }
+            j->done=true; g_jobs.next++; changed=true;
+            continue;
+        }
+        if(j->link){
+            scpy(g_jobs.label,fm_basename(j->src),FM_NAME_MAX);
+            char target[FM_MAX_PATH]; char back[FM_MAX_PATH];
+            int tl=fm_readlink(j->src,target,(int)sizeof(target));
+            bool ok = tl>=0 && !fm_test_fail(j->src);
+            bool made=false;
+            if(ok){ ok=fm_symlink(target,j->dst); made=ok; }
+            if(ok){
+                int bl=fm_readlink(j->dst,back,(int)sizeof(back));
+                ok = bl>=0 && seq(back,target);
+            }
+            if(!ok){
+                if(made) kui::Fs::Remove(j->dst);
+                fm_job_fail(j);
+            } else {
+                g_jobs.cur_size=tl; g_jobs.cur_done=tl;
+                if(j->remove_src && !g_jobs.failed) fm_rmtree(j->src);
+                g_jobs.files_done++;
+            }
             j->done=true; g_jobs.next++; changed=true;
             continue;
         }
         if(g_jobs.fd_r<0){
-            g_jobs.fd_r=fm_open_read(j->src);
-            g_jobs.fd_w=(g_jobs.fd_r>=0) ? fm_open_write(j->dst) : -1;
             g_jobs.cur_size = (long long)kui::Fs::FileSize(j->src);
             g_jobs.cur_done=0;
             scpy(g_jobs.label,fm_basename(j->src),FM_NAME_MAX);
+            if(fm_test_fail(j->src)){
+                fm_job_fail(j); j->done=true; g_jobs.next++;
+                changed=true;
+                continue;
+            }
+            g_jobs.fd_r=fm_open_read(j->src);
+            g_jobs.fd_w=(g_jobs.fd_r>=0) ? fm_open_write(j->dst) : -1;
             if(g_jobs.fd_r<0 || g_jobs.fd_w<0){
                 if(g_jobs.fd_r>=0){ fm_close_fd(g_jobs.fd_r); g_jobs.fd_r=-1; }
-                if(g_jobs.fd_w>=0){ fm_close_fd(g_jobs.fd_w); g_jobs.fd_w=-1; }
-                g_jobs.failed=true; j->done=true; g_jobs.next++;
+                if(g_jobs.fd_w>=0){ fm_close_fd(g_jobs.fd_w); g_jobs.fd_w=-1; kui::Fs::Remove(j->dst); }
+                fm_job_fail(j); j->done=true; g_jobs.next++;
                 changed=true;
                 continue;
             }
@@ -1283,15 +1531,27 @@ void FileManagerApp::PumpJobs(kui::Window* w){
             fm_close_fd(g_jobs.fd_r); g_jobs.fd_r=-1;
             fm_close_fd(g_jobs.fd_w); g_jobs.fd_w=-1;
             kui::Fs::Remove(j->dst);
-            g_jobs.failed=true; j->done=true; g_jobs.next++;
+            fm_job_fail(j); j->done=true; g_jobs.next++;
             changed=true;
             continue;
         }
         if(n == 0){
             fm_close_fd(g_jobs.fd_r); g_jobs.fd_r=-1;
             fm_close_fd(g_jobs.fd_w); g_jobs.fd_w=-1;
-            if(j->remove_src) kui::Fs::Remove(j->src);
-            j->done=true; g_jobs.next++; g_jobs.files_done++;
+            bool ok = true;
+            if(g_jobs.cur_size >= 0 && g_jobs.cur_done != g_jobs.cur_size) ok = false;
+            if(ok && (long long)kui::Fs::FileSize(j->dst) != g_jobs.cur_done) ok = false;
+            // compare contents too when the file is small (cheap)
+            if(ok && g_jobs.cur_size >= 0 && g_jobs.cur_size <= 64*1024)
+                ok = fm_same_content(j->src,j->dst,(int)g_jobs.cur_done);
+            if(!ok){
+                kui::Fs::Remove(j->dst);
+                fm_job_fail(j);
+            } else {
+                if(j->remove_src && !g_jobs.failed) fm_rmtree(j->src);
+                g_jobs.files_done++;
+            }
+            j->done=true; g_jobs.next++;
             changed=true;
             continue;
         }
@@ -1305,7 +1565,7 @@ void FileManagerApp::PumpJobs(kui::Window* w){
             fm_close_fd(g_jobs.fd_r); g_jobs.fd_r=-1;
             fm_close_fd(g_jobs.fd_w); g_jobs.fd_w=-1;
             kui::Fs::Remove(j->dst);
-            g_jobs.failed=true; j->done=true; g_jobs.next++;
+            fm_job_fail(j); j->done=true; g_jobs.next++;
             changed=true;
             continue;
         }
@@ -1316,11 +1576,18 @@ void FileManagerApp::PumpJobs(kui::Window* w){
     if(g_jobs.next >= g_jobs.count && g_jobs.fd_r<0){
         bool failed=g_jobs.failed;
         bool moving=g_jobs.moving;
+        char fname[FM_NAME_MAX]; scpy(fname,g_jobs.failed_name,FM_NAME_MAX);
+        if(!failed) for(int i=0;i<g_restore_meta_n;i++) kui::Fs::Remove(g_restore_meta[i]);   // copy succeeded
+        g_restore_meta_n=0;
         fm_jobs_reset();
         RefreshBoth();
         if(w){
-            w->Notify(failed?3:1, failed?"Files":"Files",
-                      failed?"Some items could not be copied":(moving?"Move complete":"Copy complete"));
+            char msg[FM_NAME_MAX+64];
+            if(failed){
+                scpy(msg,"Could not copy ",sizeof(msg)); sapp(msg,fname,sizeof(msg));
+                sapp(msg,". The originals stayed.",sizeof(msg));
+            } else scpy(msg,moving?"Move complete":"Copy complete",sizeof(msg));
+            w->Notify(failed?3:1, "Files", msg);
         }
         return;
     }
@@ -1343,7 +1610,7 @@ void FileManagerApp::MoveToTrash(const char* full_path){
         g_jobs.count=0; g_jobs.files_total=0; g_jobs.bytes_total=0; g_jobs.bytes_done=0;
         fm_jobs_begin(cur,true);
     }
-    fm_enqueue_tree(full_path,dst,true,0);
+    if(fm_enqueue_tree(full_path,dst,true,0)<0) g_jobs.failed=true;
     fm_log_event("trash",full_path);
     if(!g_jobs.active) RefreshBoth();
 }
@@ -1369,13 +1636,13 @@ void FileManagerApp::RestoreFromTrash(const char* trash_name){
 }
 
 void FileManagerApp::StartRestore(const char* path){
+    g_undo_off=true;   // a restore is not a move to undo
     char origin[FM_MAX_PATH];
     if(!fm_read_trashinfo(path,origin,FM_MAX_PATH) || !origin[0]){
         char nm[FM_NAME_MAX]; scpy(nm,fm_basename(path),FM_NAME_MAX);
         fm_join(origin,FM_MAX_PATH,"/home/user",nm);
     }
     char ip[FM_MAX_PATH]; fm_trashinfo_path(path,ip,FM_MAX_PATH);
-    kui::Fs::Remove(ip);
     char dst[FM_MAX_PATH];
     const char* nm=fm_basename(origin);
     const char* dir;
@@ -1389,7 +1656,10 @@ void FileManagerApp::StartRestore(const char* path){
         g_jobs.count=0; g_jobs.files_total=0; g_jobs.bytes_total=0; g_jobs.bytes_done=0;
         fm_jobs_begin(cur,true);
     }
-    fm_enqueue_tree(path,dst,true,0);
+    int er=fm_enqueue_tree(path,dst,true,0);
+    if(er>=0 && g_restore_meta_n<FM_UNDO_MAX) scpy(g_restore_meta[g_restore_meta_n++],ip,FM_MAX_PATH);
+    if(er<0) g_jobs.failed=true;
+    g_undo_off=false;
     (void)cut;
     if(!g_jobs.active) RefreshBoth();
 }
@@ -1459,6 +1729,21 @@ void FileManagerApp::CloseTab(int idx){
 }
 
 // action helpers
+// a video that is not kvid plays its transcoded sibling "<name>.kvid" when there is one; all
+// else goes by kind through the desktop's table.
+static void fm_open_any(const char* full){
+    char e[12]; OpenWith::ext_of(full,e,sizeof(e));
+    const char* m=OpenWith::mime_by_name(full);
+    if(m && OpenWith::starts(m,"video/") && !OpenWith::eq(e,"kvid") && !OpenWith::eq(e,"kvd")){
+        char kv[FM_MAX_PATH]; int n=0, dot=-1;
+        while(full[n] && n<FM_MAX_PATH-6){ kv[n]=full[n]; if(full[n]=='.') dot=n; n++; }
+        if(dot>0) n=dot;
+        const char* suf=".kvid"; for(int i=0;i<6;i++) kv[n+i]=suf[i];
+        if(kui::Fs::Exists(kv)){ fm_open_default(kv); return; }
+    }
+    fm_open_default(full);
+}
+
 void FileManagerApp::OpenEntryPane(int pane,int idx){
     FMTab* t = Active(pane);
     FMEntry* e = EntriesOf(pane);
@@ -1470,7 +1755,7 @@ void FileManagerApp::OpenEntryPane(int pane,int idx){
     fm_log_event("open-entry",full);
     if(is_kcl_file(e[idx].name)){
         // double-click a .kcl script: open the terminal and run it through the
-        // kcl interpreter so its output (and any errors) are visible. (satoru)
+        // kcl interpreter so its output (and any errors) are visible.
         fm_log_event("run-kcl",full);
         char cmd[FM_MAX_PATH+8];
         int ci=0; const char* pfx="kcl ";
@@ -1480,28 +1765,7 @@ void FileManagerApp::OpenEntryPane(int pane,int idx){
         fm_run_kcl(cmd);
         return;
     }
-    if(is_video_file(e[idx].name)){
-        // play through the native kvid player. real-time h264 decode isn't
-        // feasible on a freestanding kernel, so a non-kvid video plays its
-        // host-transcoded sibling "<name>.kvid" if one exists; otherwise we
-        // fall back to the media player's (audio) view. (satoru)
-        const char* dot=nullptr; for(const char* p=full;*p;++p) if(*p=='.') dot=p;
-        if(dot && (istricmp(dot+1,"kvid")==0 || istricmp(dot+1,"kvd")==0)){
-            fm_open_with(FO_KVID,full);
-        } else {
-            char kv[FM_MAX_PATH];
-            int blen = dot ? (int)(dot-full) : 0;
-            if(!dot){ while(full[blen]) blen++; }
-            int k=0; while(k<blen && k<FM_MAX_PATH-6){ kv[k]=full[k]; k++; }
-            const char* suf=".kvid"; for(int s=0; suf[s] && k<FM_MAX_PATH-1; s++) kv[k++]=suf[s];
-            kv[k]=0;
-            if(kui::Fs::Exists(kv)) fm_open_with(FO_KVID,kv);
-            else fm_open_with(FO_PLAYER,full);
-        }
-    }
-    else if(is_media_file(e[idx].name))      fm_open_with(FO_PLAYER,full);
-    else if(is_image_file(e[idx].name)) fm_open_with(FO_PLAYER,full);
-    else                                 fm_open_with(FO_TEXT,full);
+    fm_open_any(full);
 }
 
 void FileManagerApp::DeleteEntryPane(int pane,int idx,bool permanent){
@@ -1511,7 +1775,7 @@ void FileManagerApp::DeleteEntryPane(int pane,int idx,bool permanent){
     if(idx<0||idx>=n) return;
     bool multi = HasSel(pane,idx) && t->sel_count>1;
     if(permanent){
-        // permanent delete has no progress bar; do it now, multi included (satoru)
+        // permanent delete has no progress bar; do it now, multi included
         for(int i=0;i<n;i++){
             if(multi ? !t->sel[i] : i!=idx) continue;
             char full[FM_MAX_PATH]; JoinPath(full,FM_MAX_PATH,t->path,e[i].name);
@@ -1599,11 +1863,12 @@ void FileManagerApp::PastePane(int pane){
     bool started=false;
     for(int i=0;i<clipboard_count;i++){
         const char* nm=fm_basename(clipboard_paths[i]);
-        // pasting a cut item into its own folder is a no-op (satoru)
+        // pasting a cut item into its own folder is a no-op
         char parent[FM_MAX_PATH]; scpy(parent,clipboard_paths[i],FM_MAX_PATH);
         int last=-1; for(int k=0;parent[k];k++) if(parent[k]=='/') last=k;
         if(last>0) parent[last]=0; else parent[0]=0;
         if(clipboard_cut && seq(parent,t->path)) continue;
+        if(clipboard_cut && fm_path_in_or_same(t->path,clipboard_paths[i])) continue;   // nor into itself
         fm_unique_name(t->path,nm,clipboard_cut?nullptr:" - copy",dst);
         if(!started){
             fm_jobs_begin(cur,clipboard_cut);
@@ -1624,7 +1889,7 @@ static int fm_sidebar_drives(FMInst* in,FmDrive** out);
 // drag and drop
 // the drop target is recomputed from the same geometry the render and input
 // passes use. empty pane space means "this folder", a folder row means that
-// folder, and the sidebar means the place or drive under the pointer. (satoru)
+// folder, and the sidebar means the place or drive under the pointer.
 static bool fm_drag_target(FMInst* in,int mx,int my,char* out,bool* on_item){
     out[0]=0; *on_item=false;
     int main_x=SIDEBAR_W;
@@ -1644,7 +1909,7 @@ static bool fm_drag_target(FMInst* in,int mx,int my,char* out,bool* on_item){
         return false;
     }
     int cw=in?0:0; (void)cw;
-    // panes: width comes from the window, passed in through the last layout (satoru)
+    // panes: width comes from the window, passed in through the last layout
     int main_w = in->s_last_left_pane_w + (in->dual_pane ? in->s_last_right_pane_w : 0);
     if(main_w<=0) return false;
     int half = in->dual_pane ? main_w/2 : main_w;
@@ -1681,7 +1946,7 @@ static bool fm_drag_target(FMInst* in,int mx,int my,char* out,bool* on_item){
 }
 
 // move or copy every dragged item into dest. dest == the trash folder routes
-// through MoveToTrash so the sidecar keeps the original path. (satoru)
+// through MoveToTrash so the sidecar keeps the original path.
 static void fm_drag_drop(FMInst* in,const char* dest,bool copy){
     if(!dest || !*dest) return;
     FMTab* t = &in->tabs[in->drag_pane==1?in->active_tab_right:in->active_tab];
@@ -1694,22 +1959,16 @@ static void fm_drag_drop(FMInst* in,const char* dest,bool copy){
         bool take = (t->sel_count>0) ? (t->sel[i]!=0) : (i==in->drag_idx);
         if(!take) continue;
         char src[FM_MAX_PATH]; fm_join(src,FM_MAX_PATH,t->path,e[i].name);
-        // dropping an item into its own parent is a no-op (satoru)
+        // dropping an item into its own parent is a no-op
         char parent[FM_MAX_PATH]; scpy(parent,t->path,FM_MAX_PATH);
         if(seq(dest,parent)) continue;
-        // a folder cannot be dropped into itself or below itself (satoru)
-        int dl=slen(dest), sl=slen(src);
-        bool inside=false;
-        if(dl>sl && sl>0){
-            int k=0; while(k<sl && src[k]==dest[k]) k++;
-            if(k==sl && dest[sl]=='/') inside=true;
-        }
-        if(inside) continue;
+        // a folder cannot be dropped into itself or below itself
+        if(fm_path_in_or_same(dest,src)) continue;
         if(is_trash){ FileManagerApp::MoveToTrash(src); moved++; continue; }
         char dst[FM_MAX_PATH];
         fm_unique_name(dest,e[i].name,copy?" - copy":nullptr,dst);
         if(!started){ fm_jobs_begin(in,copy?false:true); started=true; }
-        fm_enqueue_tree(src,dst,!copy,0);
+        if(fm_enqueue_tree(src,dst,!copy,0)<0) g_jobs.failed=true;
         moved++;
     }
     if(started && moved>0) in->tabs[in->drag_pane==1?in->active_tab_right:in->active_tab].selected=-1;
@@ -1717,7 +1976,31 @@ static void fm_drag_drop(FMInst* in,const char* dest,bool copy){
 
 // init / open
 // the toolkit handler of one Files window: it owns a slot of g_fm and points cur at it around every
-// callback, so the helpers above keep working through cur. (satoru)
+// callback, so the helpers above keep working through cur.
+// ctrl-z: put back what the last move, trash or rename moved, newest first. a name that is taken
+// again, or a file that is gone, is left alone.
+static void fm_undo(FMInst* in){
+    if(g_jobs.active || !g_undo_n) return;
+    g_undo_off=true;
+    bool started=false;
+    for(int i=g_undo_n-1;i>=0;i--){
+        const char* from=g_undo[i].from; const char* to=g_undo[i].to;
+        if(!kui::Fs::Exists(to) || kui::Fs::Exists(from)) continue;
+        char dir[FM_MAX_PATH]; scpy(dir,from,FM_MAX_PATH);
+        int last=-1; for(int k=0;dir[k];k++) if(dir[k]=='/') last=k;
+        if(last>0){ dir[last]=0; kui::Fs::Mkdirs(dir); }
+        if(!started){ g_jobs.count=0; g_jobs.files_total=0; g_jobs.bytes_total=0; g_jobs.bytes_done=0; fm_jobs_begin(in,true); started=true; }
+        if(fm_enqueue_tree(to,from,true,0)<0){ g_jobs.failed=true; break; }
+        char ip[FM_MAX_PATH]; fm_trashinfo_path(to,ip,FM_MAX_PATH);
+        if(kui::Fs::Exists(ip)) kui::Fs::Remove(ip);
+        fm_log_event("undo",from);
+        notify_desktop_path_changed(from);
+        notify_desktop_path_changed(to);
+    }
+    g_undo_off=false;
+    g_undo_n=0;
+}
+
 class FMApp : public kui::AppHandler {
 public:
     explicit FMApp(FMInst* i) : inst(i) {}
@@ -1738,14 +2021,18 @@ public:
     }
     void OnFrame(kui::Window& w, kui::Canvas& c, uint32_t now_ms) override;
     bool OnEvent(kui::Window& w, const kui::Event& e) override;
+    void OnCreate(kui::Window& w) override { kui::DrawDiff(w, true); }
     void OnTick(kui::Window& w, uint32_t now_ms) override;
+    int  SaveState(char* out, int max) override;             // kos swap
+    void RestoreState(kui::Window& w, const char* s) override;
+    bool CanSwap(char* why, int max) override;
     FMInst* inst;
 };
 
-// content size = the old 920 x 560 window minus the 1 px borders and the 36 px title bar (satoru)
+// the 920 x 560 window minus the 1 px borders and the 36 px title bar gives the content size.
 static const kui::WindowSpec kFilesSpec = { "Files", "files", 918, 523, 480, 320, -1, -1, true, true, 0, -1 };
 
-// a fresh window state in a free slot, nullptr when all slots are taken. (satoru)
+// a fresh window state in a free slot, nullptr when all slots are taken.
 kui::AppHandler* FileManagerApp::Make(const char* nav){
     if(!g_fm){
         g_fm = (FMInst*)FM_TABLE_ALLOC(sizeof(FMInst)*FM_MAX_INST);
@@ -1759,7 +2046,7 @@ kui::AppHandler* FileManagerApp::Make(const char* nav){
         return nullptr;
     }
     FMInst* saved=cur;
-    // fresh state for the new window; the slot is live from here on. (satoru)
+    // fresh state for the new window; the slot is live from here on.
     for(unsigned char* p=(unsigned char*)f, *e=p+sizeof(FMInst); p<e; p++) *p=0;
     f->wid=-1;
     f->context_menu_idx=-1;
@@ -1769,7 +2056,7 @@ kui::AppHandler* FileManagerApp::Make(const char* nav){
     cur=f;
     NewTab("/home/user");
     if(nav && *nav) NavigateToPane(0, nav, true);
-    cur=saved;    // Open can run inside another window's handler (satoru)
+    cur=saved;    // Open can run inside another window's handler
     return new FMApp(f);
 }
 static kui::AppHandler* MakeFiles(){ return FileManagerApp::Make(nullptr); }
@@ -1781,25 +2068,21 @@ void FileManagerApp::Init(){
 #if !defined(KUI_BACKEND_WAYLAND)
 int FileManagerApp::Open(){ return OpenAt(nullptr); }
 int FileManagerApp::OpenAt(const char* path){
-    TaskMem::AppScope _tms(TaskMem::APP_FILES);   // kurono.taskmem=1: charge to the app (satoru)
+    TaskMem::AppScope _tms(TaskMem::APP_FILES);   // kurono.taskmem=1: charge to the app
     Init();
     kui::AppHandler* a = FileManagerApp::Make(path);
     if(!a) return -1;
     kui::Window* w = kui::OpenWindow(kFilesSpec, a);
     if(!w){ delete a; return -1; }
-    win_id = 1;   // the toolkit hides the kernel window id; settings only resets this to -1 (satoru)
+    win_id = 1;   // the toolkit hides the kernel window id; settings only resets this to -1
     fm_log_event("open","");
     return 1;
 }
 #endif
 
-// rendering
-// modern chrome (ui.style modern)
-// the same surfaces and accent as the settings app, light or dark from
-// ui.appearance: a quiet toolbar of rounded icon buttons, a sidebar with an
-// accent pill on the current place, list rows with drawn folder/document
-// icons and a rounded selection. geometry (hit boxes) is unchanged. (satoru)
-struct FmPal { uint32_t bg, side, bar, line, text, dim, hover, sel, sel_text, folder, folder2, doc, doc_line; bool dark; };
+// the modern chrome uses the same surfaces and accent as settings, light or dark
+// from ui.appearance. the toolbar, sidebar pill and rows are drawn; hit boxes are unchanged.
+struct FmPal { uint32_t bg, side, bar, line, text, dim, hover, sel, sel_text, folder, folder2, doc, doc_line; bool dark; int soft; };
 static FmPal fm_pal(){
     const kui::Palette& P = kui::CurrentTheme().pal;
     FmPal f;
@@ -1814,33 +2097,41 @@ static FmPal fm_pal(){
         f.folder = 0xFF6CB4FF; f.folder2 = 0xFF4A92EC; f.doc = 0xFFFFFFFF; f.doc_line = 0xFFC2C6D0;
     }
     f.sel = P.accent; f.sel_text = 0xFFFFFFFF;
+    f.soft = 0;
+    if (kui::Themed(kui::CurrentTheme())) {
+        const kui::AppColors& A = kui::CurrentTheme().app;
+        f.bg = A.win; f.side = f.bar = A.win2; f.line = A.line;
+        f.text = A.text; f.dim = A.text2; f.hover = A.hover;
+        f.sel = A.sel; f.sel_text = A.text; f.soft = 255;
+        f.doc = A.card; f.doc_line = A.text2;
+    }
     return f;
 }
 static bool fm_hot(int x,int y,int w,int h){
     return g_mx>=x && g_mx<x+w && g_my>=y && g_my<y+h;
 }
-// small vector glyphs for the toolbar (satoru)
+// small vector glyphs for the toolbar
 static void fm_glyph(int kind,int cx,int cy,uint32_t c){
     switch(kind){
-    case 0: case 1: { // back / forward chevrons (satoru)
+    case 0: case 1: { // back / forward chevrons
         int d = kind==0 ? -1 : 1;
         for(int k=0;k<5;k++){ g_cv->RoundRect(cx + d*2 - d*k - 1, cy - k - 1, 2, 2, 1, c, 255);
                               g_cv->RoundRect(cx + d*2 - d*k - 1, cy + k - 1, 2, 2, 1, c, 255); }
         break; }
-    case 2: // up arrow (satoru)
+    case 2: // up arrow
         g_cv->RoundRect(cx-1, cy-4, 2, 10, 1, c, 255);
         for(int k=0;k<5;k++){ g_cv->RoundRect(cx-k-1, cy-5+k, 2, 2, 1, c, 255); g_cv->RoundRect(cx+k-1, cy-5+k, 2, 2, 1, c, 255); }
         break;
-    case 3: // home (satoru)
+    case 3: // home
         for(int k=0;k<6;k++){ g_cv->RoundRect(cx-k-1, cy-6+k, 2, 2, 1, c, 255); g_cv->RoundRect(cx+k-1, cy-6+k, 2, 2, 1, c, 255); }
         g_cv->RoundOutline(cx-4, cy-1, 9, 7, 1, c, 255);
         g_cv->RoundOutline(cx-3, cy, 7, 5, 1, c, 120);
         break;
-    case 4: { // refresh: an open ring with a head (satoru)
+    case 4: { // refresh: an open ring with a head
         for(int a=0;a<28;a++){
             if(a>22) continue;
             float t = (float)a/28.0f*6.2832f;
-            float sx = 0, cxx = 1; // sin/cos via a small series (satoru)
+            float sx = 0, cxx = 1; // sin/cos via a small series
             float t2 = t; while(t2>3.14159f) t2-=6.28318f;
             float x2 = t2*t2;
             sx = t2*(1-x2/6*(1-x2/20*(1-x2/42)));
@@ -1851,8 +2142,9 @@ static void fm_glyph(int kind,int cx,int cy,uint32_t c){
         break; }
     }
 }
-// drawn folder / document icons (satoru)
+// drawn folder / document icons
 static void fm_icon(int x,int y,int sz,bool dir,const FmPal& P){
+    if (dir && kui::CurrentTheme().tiles.style) return g_cv->AppTile(TileArt::folder,x,y,sz);
     if(dir){
         int r = sz/6 > 2 ? sz/6 : 2;
         g_cv->RoundRect(x, y + sz/8, sz/2, sz/4, r/2+1, P.folder2, P.folder2, 255);
@@ -1937,12 +2229,12 @@ void FileManagerApp::RenderToolbar(int x,int y,int w){
         for(int i=0;i<12;i++){
             int bx=x+b[i].x, by=y+4, bw=b[i].w, bh=TOOLBAR_H-8;
             bool hot = fm_hot(bx,by,bw,bh);
-            if(b[i].on) g_cv->RoundRect(bx,by,bw,bh,7,P.sel,P.sel,P.dark?70:45);
+            if(b[i].on) g_cv->RoundRect(bx,by,bw,bh,7,P.sel,P.sel,P.soft?P.soft:P.dark?70:45);
             else if(hot) g_cv->RoundRect(bx,by,bw,bh,7,P.hover,P.hover,255);
-            uint32_t ink = b[i].on ? P.sel : P.text;
+            uint32_t ink = b[i].on && !P.soft ? P.sel : P.text;
             if(b[i].glyph>=0) fm_glyph(b[i].glyph, bx+bw/2, by+bh/2, ink);
             else {
-                // labels shrink to fit the classic hit box (satoru)
+                // labels shrink to fit the classic hit box
                 float px = 13.0f;
                 while(px > 10.0f && fm_mw(px,b[i].label) > bw-8) px -= 0.5f;
                 int tw = fm_mw(px,b[i].label);
@@ -1955,7 +2247,7 @@ void FileManagerApp::RenderToolbar(int x,int y,int w){
     g_cv->DrawLine(x,y+TOOLBAR_H,x+w,y+TOOLBAR_H,FM_BORDER);
     struct Btn { int x; int w; const char* label; unsigned int color; };
     // neutral labels on surface buttons; the active "Dual" toggle takes the
-    // single accent to signal its on-state. (satoru)
+    // single accent to signal its on-state.
     Btn btns[] = {
         {  4,28,"<",FM_TEXT},    // back
         { 36,28,">",FM_TEXT},    // fwd
@@ -1977,7 +2269,7 @@ void FileManagerApp::RenderToolbar(int x,int y,int w){
 }
 
 // the sidebar drives rescan on a slow clock, so a mount made in another
-// app shows up without rebuilding the window. (satoru)
+// app shows up without rebuilding the window.
 static int fm_sidebar_drives(FMInst* in,FmDrive** out){
     uint32_t now=kui::NowMs();
     if(in->drives_stamp==0 || now-in->drives_stamp>2000){
@@ -2005,7 +2297,7 @@ void FileManagerApp::RenderSidebar(int x,int y,int w,int h){
     for(int i=0;i<BOOKMARK_COUNT;i++){
         bool current = seq(a->path, BOOKMARKS[i].path);
         if(modern){
-            if(current) g_cv->RoundRect(x+6,by,w-12,22,6,P.sel,P.sel,P.dark?60:38);
+            if(current) g_cv->RoundRect(x+6,by,w-12,22,6,P.sel,P.sel,P.soft?P.soft:P.dark?60:38);
             else if(fm_hot(x+6,by,w-12,22)) g_cv->RoundRect(x+6,by,w-12,22,6,P.hover,P.hover,255);
             fm_icon(x+12,by+4,14,true,P);
             char lbl[20]; scpy(lbl,BOOKMARKS[i].label,18);
@@ -2018,7 +2310,7 @@ void FileManagerApp::RenderSidebar(int x,int y,int w,int h){
         }
         by += 22;
     }
-    // drives: every mounted volume we can browse (satoru)
+    // drives: every mounted volume we can browse
     FmDrive* dv=nullptr; int dn=fm_sidebar_drives(cur,&dv);
     by += 8;
     if(modern){
@@ -2031,7 +2323,7 @@ void FileManagerApp::RenderSidebar(int x,int y,int w,int h){
     for(int i=0;i<dn;i++){
         bool current = seq(a->path, dv[i].path);
         if(modern){
-            if(current) g_cv->RoundRect(x+6,by,w-12,22,6,P.sel,P.sel,P.dark?60:38);
+            if(current) g_cv->RoundRect(x+6,by,w-12,22,6,P.sel,P.sel,P.soft?P.soft:P.dark?60:38);
             else if(fm_hot(x+6,by,w-12,22)) g_cv->RoundRect(x+6,by,w-12,22,6,P.hover,P.hover,255);
             int gx=x+12, gy=by+4;
             g_cv->RoundRect(gx,gy+2,14,11,2,P.dim,P.dim,220);
@@ -2072,8 +2364,8 @@ void FileManagerApp::RenderSidebar(int x,int y,int w,int h){
 
 // breadcrumb geometry
 // the render pass and the click hit test both build the same crumb list, so
-// a segment is clickable exactly where it is drawn. (satoru)
-struct FmCrumb { int x, w, a, b; };   // path[0..b) is the target of this crumb (satoru)
+// a segment is clickable exactly where it is drawn.
+struct FmCrumb { int x, w, a, b; };   // path[0..b) is the target of this crumb
 static int fm_crumbs(FMTab* t,int x,bool modern,FmCrumb* out,int max){
     int n=0, cx=x+(modern?10:8);
     int px = modern?13.5f:FM_BODY_PX;
@@ -2106,7 +2398,7 @@ static int fm_crumbs(FMTab* t,int x,bool modern,FmCrumb* out,int max){
     }
     return n;
 }
-// -1 when the click is in the blank part (address edit), else nav prefix length. (satoru)
+// -1 when the click is in the blank part (address edit), else nav prefix length.
 static int fm_crumb_hit(FMTab* t,int x,int w,int mx,bool modern,char* nav,int navmax){
     (void)w;
     FmCrumb cr[24];
@@ -2152,7 +2444,7 @@ void FileManagerApp::RenderPathBar(int pane,int x,int y,int w){
         }
         if(show_search){
             g_cv->RoundRect(search_left,y+3,sw,PATH_BAR_H-6,8,t->search_edit?P.hover:P.bg,P.bg,255);
-            if(t->search_edit) g_cv->RoundOutline(search_left,y+3,sw,PATH_BAR_H-6,8,P.sel,150);
+            if(t->search_edit) g_cv->RoundOutline(search_left,y+3,sw,PATH_BAR_H-6,8,P.soft?P.text:P.sel,150);
             g_cv->DrawCircle(search_left+13,y+PATH_BAR_H/2,5,P.dim);
             g_cv->FillRect(search_left+17,y+PATH_BAR_H/2+3,5,2,P.dim);
             const char* shown = t->search[0]?t->search:(t->search_edit?"Search":"");
@@ -2163,7 +2455,7 @@ void FileManagerApp::RenderPathBar(int pane,int x,int y,int w){
                 for(int k=0;k<cn;k++) cur[k]=t->search[k];
                 cur[cn]=0;
                 int cx2=search_left+26+fm_mw(13.0f,cur);
-                g_cv->FillRect(cx2,y+5,1,PATH_BAR_H-10,P.sel);
+                g_cv->FillRect(cx2,y+5,1,PATH_BAR_H-10,P.soft?P.text:P.sel);
             }
         }
         return;
@@ -2174,8 +2466,8 @@ void FileManagerApp::RenderPathBar(int pane,int x,int y,int w){
         // show editable buffer with text cursor
         g_cv->DrawRect(x+2,y+2,w-4,PATH_BAR_H-4,FM_BORDER_HI);
         fm_ds(x+8,y+5,t->address_buf,FM_TEXT);
-        // cursor - measure the text up to the caret rather than assuming 8px
-        // glyphs (the old fixed-font math drifted under fontttf). (satoru)
+        // cursor: measure the text up to the caret rather than assuming 8px glyphs,
+        // which drifts under fontttf.
         char acur[FM_MAX_PATH];
         int an=t->address_cursor; if(an>FM_MAX_PATH-1) an=FM_MAX_PATH-1;
         for(int k=0;k<an;k++) acur[k]=t->address_buf[k];
@@ -2210,7 +2502,7 @@ void FileManagerApp::RenderPathBar(int pane,int x,int y,int w){
     }
     g_cv->DrawLine(x,y+PATH_BAR_H,x+w,y+PATH_BAR_H,FM_BORDER);
     if(!t->address_edit && t->search_edit){
-        // caret in the classic search box (satoru)
+        // caret in the classic search box
         char cur[FM_SEARCH_MAX]; int cn=t->search_cursor;
         if(cn>FM_SEARCH_MAX-1) cn=FM_SEARCH_MAX-1;
         for(int k=0;k<cn;k++) cur[k]=t->search[k];
@@ -2221,10 +2513,11 @@ void FileManagerApp::RenderPathBar(int pane,int x,int y,int w){
 }
 
 void FileManagerApp::RenderEntryIcon(int x,int y,int sz,FMEntry* e){
+    if (e->is_dir && kui::CurrentTheme().tiles.style) return g_cv->AppTile(TileArt::folder,x,y,sz);
     unsigned int c = icon_color_for(e);
     if(e->is_dir){
         g_cv->FillRoundedRect(x,y+sz/4,sz,(sz*3)/4,3,c);
-        // folder tab: a subtle darker token instead of the old orange. (satoru)
+        // the folder tab uses a subtle darker token from the theme.
         g_cv->FillRect(x,y+sz/4,sz/2,sz/8,FM_BORDER);
     } else {
         g_cv->FillRoundedRect(x+sz/8,y,(sz*3)/4,sz,2,c);
@@ -2257,7 +2550,7 @@ void FileManagerApp::RenderFileList(int pane,int x,int y,int w,int h){
         FmPal P; if(modern) P = fm_pal();
         bool selected = (idx==t->selected) || t->sel[idx];
         if(modern){
-            // rounded selection inset from the edges, a soft hover, no zebra (satoru)
+            // rounded selection inset from the edges, a soft hover, no zebra
             if(selected) g_cv->RoundRect(x+4,ry+1,w-8,ROW_H-2,6, focused?P.sel:P.hover, focused?P.sel:P.hover, 255);
             else if(fm_hot(x+4,ry+1,w-8,ROW_H-2)) g_cv->RoundRect(x+4,ry+1,w-8,ROW_H-2,6,P.hover,P.hover,255);
         } else if(selected){
@@ -2269,7 +2562,7 @@ void FileManagerApp::RenderFileList(int pane,int x,int y,int w,int h){
             // draw editable name
             g_cv->FillRect(x+30,ry+2,w-160,ROW_H-4,FM_HOVER);
             fm_ds(x+34,ry+5,cur->rename_buf,FM_TEXT);
-            // caret position measured through fontttf, not rename_cursor*8. (satoru)
+            // the caret position comes from the font metrics (fontttf), not rename_cursor*8.
             char rcur[FM_NAME_MAX];
             int rn=cur->rename_cursor; if(rn>FM_NAME_MAX-1) rn=FM_NAME_MAX-1;
             for(int k=0;k<rn;k++) rcur[k]=cur->rename_buf[k];
@@ -2300,7 +2593,6 @@ void FileManagerApp::RenderFileList(int pane,int x,int y,int w,int h){
         if(ent->is_dir) scpy(sz,"--",16);
         else size_to_human(ent->size,sz,16);
         fm_ds(x+w-130,ry+5,sz,FM_DIM);
-        // ext column
         fm_ds(x+w-70,ry+5,fname_ext(ent->name),FM_DIM);
         // perms
         char perm[4];
@@ -2347,7 +2639,7 @@ void FileManagerApp::RenderFileGrid(int pane,int x,int y,int w,int h){
         }
         DrawEntryIcon(pane,i,gx+(GRID_CELL-8)/2-20, gy+8, 40);
         char lbl[14]; scpy(lbl,ent->name,12);
-        // center using the measured label width, not len*8. (satoru)
+        // center the label by its rendered width, not len*8.
         int tw = fm_mw(FM_BODY_PX, lbl);
         int tx = gx + (GRID_CELL-8)/2 - tw/2;
         if(modern) fm_dt(tx, gy+GRID_CELL-22, 13.0f, lbl, selected?P.sel_text:P.text);
@@ -2356,13 +2648,13 @@ void FileManagerApp::RenderFileGrid(int pane,int x,int y,int w,int h){
 }
 
 void FileManagerApp::RenderFileColumns(int pane,int x,int y,int w,int h){
-    // single-column for now (data: name + size). Wider columns view.
+    // one column only, showing the name and the size. Wider column views are not written yet.
     RenderFileList(pane,x,y,w,h);
 }
 
 void FileManagerApp::RenderPane(int pane,int x,int y,int w,int h){
     bool focused = (pane==cur->focused_pane);
-    // modern: the focus bar only marks the active side of a dual pane (satoru)
+    // modern: the focus bar only marks the active side of a dual pane
     bool bar = focused && (!fm_modern() || cur->dual_pane);
     if(bar) g_cv->FillRect(x,y,w,2,FM_FOCUS_BAR);
     int top = bar ? y+2 : y;
@@ -2406,9 +2698,18 @@ void FileManagerApp::RenderStatusBar(int x,int y,int w){
         }
     }
     if(t->search[0]){ sapp(info,"  |  search: ",192); sapp(info,t->search,192); }
+    {
+        uint64_t st_free=0;
+        if(fm_fs_space(t->path,nullptr,&st_free)){
+            char fb[24]; fm_human(st_free,fb,24);
+            sapp(info,"  |  ",192); sapp(info,fb,192); sapp(info," free",192);
+        }
+    }
+    bool show_msg = cur->rename_msg[0] && (int32_t)(kui::NowMs() - cur->rename_msg_until) < 0;
+    if(!show_msg) cur->rename_msg[0] = 0;
     if(modern){
         FmPal P = fm_pal();
-        fm_dt(x+10,y+2,12.5f,info,P.dim);
+        fm_dt(x+10,y+2,12.5f,show_msg ? cur->rename_msg : info,show_msg ? P.sel : P.dim);
         if(clipboard_has_item){
             char cb[96]; cb[0]=0;
             sapp(cb,clipboard_cut?"Cut: ":"Copied: ",96);
@@ -2418,7 +2719,7 @@ void FileManagerApp::RenderStatusBar(int x,int y,int w){
         }
         return;
     }
-    fm_ds(x+8,y+3,info,FM_DIM);
+    fm_ds(x+8,y+3,show_msg ? cur->rename_msg : info,show_msg ? FM_ACCENT : FM_DIM);
     if(clipboard_has_item){
         const char* lbl = clipboard_cut?"[CUT] ":"[COPY] ";
         fm_ds(x+w-260,y+3,lbl,FM_AMBER);
@@ -2427,19 +2728,28 @@ void FileManagerApp::RenderStatusBar(int x,int y,int w){
     }
 }
 
-// context menu items. the input handler switches on these indices. (satoru)
+// context menu items. the input handler switches on these indices.
 static const char* const FM_CTX_ITEMS[] = {
     "Open","Open With...","---","Copy","Cut","Paste","Rename","Move to Trash",
     "Delete Permanently","---","Properties","New Folder","New File","---",
-    "Select All","Restore","Empty Trash","Refresh"
+    "Select All","Restore","Empty Trash","Refresh","Print..."
 };
-static const int FM_CTX_N = 18;
+static const int FM_CTX_N = 19;
 static const int FM_CTX_ITEM_H = 22;
 static const int FM_CTX_W = 186;
 static const int FM_CTX_MARGIN = 2;
 
+// the whole menu has to fit the window, so a short window gets shorter rows
+static int fm_ctx_ih(int ch){
+    int ih=FM_CTX_ITEM_H;
+    int avail=ch-8;
+    if(FM_CTX_N*ih > avail) ih=avail/FM_CTX_N;
+    if(ih<14) ih=14;
+    return ih;
+}
 static void fm_menu_place(FMInst* in,int mx,int my,int cw,int ch){
-    int mh=FM_CTX_N*FM_CTX_ITEM_H+FM_CTX_MARGIN*2;
+    in->context_menu_ih=fm_ctx_ih(ch);
+    int mh=FM_CTX_N*in->context_menu_ih+FM_CTX_MARGIN*2;
     if(mx+FM_CTX_W > cw-4) mx = cw-4-FM_CTX_W;
     if(my+mh > ch-4) my = ch-4-mh;
     if(mx<4) mx=4;
@@ -2457,31 +2767,34 @@ void FileManagerApp::RenderContextMenu(int ox,int oy){
     int py = oy + cur->context_menu_y;
     bool modern=fm_modern();
     FmPal P; if(modern) P=fm_pal();
-    int mh=FM_CTX_N*FM_CTX_ITEM_H+FM_CTX_MARGIN*2;
     int chh=g_cv->Height();
+    int ih=cur->context_menu_ih>0 ? cur->context_menu_ih : fm_ctx_ih(chh);
+    int mh=FM_CTX_N*ih+FM_CTX_MARGIN*2;
     if(py<0) py=0;
-    if(py+mh > oy+chh) py = oy+chh-mh;   // the menu is clamped when opened (satoru)
+    if(py+mh > oy+chh) py = oy+chh-mh;   // the menu is clamped when opened
     if(modern) g_cv->RoundRect(px,py,FM_CTX_W,mh,8,P.bar,P.bar,250);
     else g_cv->FillRect(px,py,FM_CTX_W,mh,fm_tok().surface);
     g_cv->DrawRect(px,py,FM_CTX_W,mh,FM_BORDER);
     bool has_item = cur->context_menu_idx>=0;
     bool in_trash = fm_in_trash(Active(cur->context_menu_pane)->path);
     for(int i=0;i<FM_CTX_N;i++){
-        int iy = py + FM_CTX_MARGIN + i*FM_CTX_ITEM_H;
+        int iy = py + FM_CTX_MARGIN + i*ih;
         if(FM_CTX_ITEMS[i][0]=='-'){
-            g_cv->FillRect(px+8,iy+FM_CTX_ITEM_H/2,FM_CTX_W-16,1,FM_BORDER);
+            g_cv->FillRect(px+8,iy+ih/2,FM_CTX_W-16,1,FM_BORDER);
             continue;
         }
         bool enabled=true;
         if(i==0||i==1||i==3||i==4||i==6||i==7||i==8||i==10) enabled=has_item;
         if(i==5) enabled=clipboard_has_item && !g_jobs.active;
         if(i==15) enabled=in_trash && has_item;
+        if(i==18) enabled=has_item;
         if(i==16) enabled=in_trash;
-        if(enabled && fm_hot(px+4,iy,FM_CTX_W-8,FM_CTX_ITEM_H-2)){
-            if(modern) g_cv->RoundRect(px+4,iy,FM_CTX_W-8,FM_CTX_ITEM_H-2,5,P.hover,P.hover,255);
-            else g_cv->FillRect(px+4,iy,FM_CTX_W-8,FM_CTX_ITEM_H-2,FM_HOVER);
+        if(enabled && fm_hot(px+4,iy,FM_CTX_W-8,ih-2)){
+            if(modern) g_cv->RoundRect(px+4,iy,FM_CTX_W-8,ih-2,5,P.hover,P.hover,255);
+            else g_cv->FillRect(px+4,iy,FM_CTX_W-8,ih-2,FM_HOVER);
         }
-        fm_ds(px+14,iy+4,FM_CTX_ITEMS[i],enabled?FM_TEXT:fm_tok().off);
+        if(ih>=20) fm_ds(px+14,iy+4,FM_CTX_ITEMS[i],enabled?FM_TEXT:fm_tok().off);
+        else fm_dt(px+14,iy+(ih-13)/2,13.0f*(float)kui::CurrentTheme().ui_scale/100.0f,FM_CTX_ITEMS[i],enabled?FM_TEXT:fm_tok().off);
     }
 }
 
@@ -2509,9 +2822,9 @@ void FileManagerApp::RenderSortMenu(int ox,int oy){
     }
 }
 
-// the imported ssstik video carries a creator credit shown in its properties
-// for attribution (tiktok @neitux.vfx). detect it by path so the render and the
-// close-button hit-test agree on the (taller) dialog height. (satoru)
+// the imported ssstik video carries a creator credit in its properties, shown for
+// attribution. detect it by path so the render and the close-button hit-test agree on the
+// taller dialog height.
 static bool fm_path_has_ssstik(const char* path){
     for (const char* a = path; *a; ++a) {
         const char* b = "ssstik"; const char* c = a;
@@ -2562,7 +2875,7 @@ void FileManagerApp::RenderProperties(int cx,int cy,int cw,int ch){
         char tb[16]; int_to_str((int)n->modified,tb,16); sapp(line,tb,160);
         fm_ds(dx+12,dy+152,line,FM_TEXT);
         if(credited){
-            // creator attribution for the imported tiktok video. (satoru)
+            // creator attribution for the imported tiktok video.
             g_cv->DrawLine(dx+12,dy+166,dx+dw-12,dy+166,FM_BORDER);
             fm_ds(dx+12,dy+172,"Credit: neitux.vfx",FM_WHITE);
             fm_ds(dx+12,dy+190,"Source: tiktok.com/@neitux.vfx",FM_TEXT);
@@ -2574,26 +2887,67 @@ void FileManagerApp::RenderProperties(int cx,int cy,int cw,int ch){
     fm_ds(dx+dw-60,dy+dh-26,"Close",FM_WHITE);
 }
 
-// small overlay listing the built-in apps a file can be handed to. (satoru)
-static const char* const FM_OPEN_WITH[] = { "Text Editor", "Media Player", "Video Player", "Terminal", "Cancel" };
-static const int FM_OPEN_WITH_N = 5;
+// the open with overlay: the programs that can show this kind, plus a choice to remember.
+struct FmOwList { const char* id[8]; const char* label[8]; const char* who[8]; int n; char mime[96]; };
+static bool g_ow_always;
+static void fm_ow_add(FmOwList& l,const char* id,const char* label,const char* who){
+    for(int i=0;i<l.n;i++) if(OpenWith::eq(l.id[i],id)) return;
+    if(l.n<8){ l.id[l.n]=id; l.label[l.n]=label; l.who[l.n]=who; l.n++; }
+}
+static void fm_ow_list(const char* path,FmOwList& l){
+    static char cached[FM_MAX_PATH]; static char mime[96];
+    if(!seq(cached,path)){   // the file is read once per overlay, not once per frame
+        uint8_t* head=(uint8_t*)kui::Alloc(4096);
+        int n=head ? kui::Fs::ReadFile(path,head,4096) : 0;
+        const char* m=OpenWith::mime_of(head,n>0?(uint32_t)n:0,path);
+        scpy(mime,m,sizeof(mime)); scpy(cached,path,FM_MAX_PATH);
+        kui::Free(head);
+    }
+    l.n=0; scpy(l.mime,mime,sizeof(l.mime));
+    const char* b[4]; int nb=OpenWith::builtins(l.mime,b,4);
+    for(int i=0;i<nb;i++){
+        const char* who=OpenWith::eq(b[i],OW_EDITOR)?"openwith-editor":OpenWith::eq(b[i],OW_MEDIA)?"openwith-media":
+            OpenWith::eq(b[i],OW_VIDEO)?"openwith-video":OpenWith::eq(b[i],OW_FILES)?"openwith-files":"openwith-browser";
+        fm_ow_add(l,b[i],OpenWith::builtin_label(b[i]),who);
+    }
+    fm_ow_add(l,OW_EDITOR,"Text Editor","openwith-editor");
+    if(is_kcl_file(path)) fm_ow_add(l,"terminal","Terminal","");
+}
+static void fm_ow_remember(const char* mime,const char* id){
+    const int CAP=8192;
+    char* in=(char*)kui::Alloc(CAP); char* out=(char*)kui::Alloc(CAP);
+    if(in && out){
+        int n=kui::Fs::ReadFile("/home/user/.config/mimeapps.list",in,CAP-1);
+        in[n>0?n:0]=0;
+        int len=OpenWith::mimeapps_set(in,mime,id,out,CAP);
+        if(len>=0){ kui::Fs::Mkdirs("/home/user/.config"); kui::Fs::WriteFile("/home/user/.config/mimeapps.list",out,len); }
+    }
+    kui::Free(in); kui::Free(out);
+}
+// rows: the programs, "always", "cancel"
+static const int FM_OW_W=290, FM_OW_ROW=34;
 
 void FileManagerApp::RenderOpenWith(int cx,int cy,int cw,int ch){
-    const int dw=270, item_h=34, dh=44+FM_OPEN_WITH_N*item_h;
+    FmOwList l; fm_ow_list(cur->open_with_path,l);
+    const int rows=l.n+2, dw=FM_OW_W, dh=44+rows*FM_OW_ROW;
     int dx=cx+(cw-dw)/2, dy=cy+(ch-dh)/2;
     g_cv->FillRectAlpha(cx,cy,cw,ch,150,0xFF000000);
     g_cv->FillRoundedRect(dx,dy,dw,dh,8,fm_tok().surface);
     g_cv->DrawRect(dx,dy,dw,dh,FM_BORDER);
     fm_ds(dx+14,dy+12,"Open With",FM_TEXT);
-    char nm[FM_NAME_MAX]; scpy(nm,fm_basename(cur->open_with_path),FM_NAME_MAX);
+    char nm[28]; scpy(nm,fm_basename(cur->open_with_path),28);
     fm_ds(dx+dw-14-fm_mw(FM_BODY_PX,nm),dy+12,nm,FM_DIM);
     g_cv->DrawLine(dx,dy+38,dx+dw,dy+38,FM_BORDER);
-    for(int i=0;i<FM_OPEN_WITH_N;i++){
-        int iy=dy+44+i*item_h;
-        bool hot=fm_hot(dx+8,iy,dw-16,item_h-4);
-        if(i==FM_OPEN_WITH_N-1) g_cv->DrawLine(dx+12,iy-2,dx+dw-12,iy-2,FM_BORDER);
-        if(hot) g_cv->FillRoundedRect(dx+8,iy,dw-16,item_h-6,5,FM_HOVER);
-        fm_ds(dx+20,iy+8,FM_OPEN_WITH[i],i==FM_OPEN_WITH_N-1?FM_DIM:FM_TEXT);
+    for(int i=0;i<rows;i++){
+        int iy=dy+44+i*FM_OW_ROW;
+        if(fm_hot(dx+8,iy,dw-16,FM_OW_ROW-4)) g_cv->FillRoundedRect(dx+8,iy,dw-16,FM_OW_ROW-6,5,FM_HOVER);
+        if(i<l.n) fm_ds(dx+20,iy+8,l.label[i],FM_TEXT);
+        else if(i==l.n){
+            g_cv->DrawLine(dx+12,iy-2,dx+dw-12,iy-2,FM_BORDER);
+            g_cv->DrawRect(dx+20,iy+8,13,13,FM_DIM);
+            if(g_ow_always) g_cv->FillRect(dx+23,iy+11,7,7,fm_tok().accent);
+            fm_ds(dx+42,iy+8,"Always open this kind with it",FM_TEXT);
+        } else fm_ds(dx+20,iy+8,"Cancel",FM_DIM);
     }
 }
 
@@ -2630,13 +2984,13 @@ void FileManagerApp::RenderProgress(int cx,int cy,int cw,int ch){
 
 void FileManagerApp::Render(kui::Window& win, kui::Canvas& c){
     g_cv = &c;
-    g_thumb_budget = 2;   // at most two decodes per frame (satoru)
+    g_thumb_budget = 2;   // at most two decodes per frame
     g_thumb_pending = false;
     const int cx=0, cy=0, cw=c.Width(), ch=c.Height();
     if(fm_modern()){
-        // the window body (and so the unified titlebar) takes the app surface (satoru)
+        // the window body (and so the unified titlebar) takes the app surface
         FmPal P = fm_pal();
-        if(cur->bg_set != P.bar){ cur->bg_set = P.bar; win.SetBackground(P.bar); }   // only on a theme change (satoru)
+        if(cur->bg_set != P.bar){ cur->bg_set = P.bar; win.SetBackground(P.bar); }   // only on a theme change
         g_cv->FillRect(cx,cy,cw,ch,P.bg);
     } else
     g_cv->FillRect(cx,cy,cw,ch,FM_BG);
@@ -2650,7 +3004,7 @@ void FileManagerApp::Render(kui::Window& win, kui::Canvas& c){
     if(cur->dual_pane){
         int half = main_w/2;
         RenderPane(0, main_x, main_y, half, main_h);
-        // split between panes is structural chrome -> hairline border. (satoru)
+        // split between panes is structural chrome -> hairline border.
         g_cv->DrawLine(main_x+half, main_y, main_x+half, main_y+main_h, FM_BORDER);
         RenderPane(1, main_x+half, main_y, main_w-half, main_h);
     } else {
@@ -2683,16 +3037,30 @@ void FileManagerApp::Render(kui::Window& win, kui::Canvas& c){
         fm_ds(gx+8,gy+4,lbl,FM_TEXT);
     }
     RenderProgress(cx,cy,cw,ch);
-    if(g_thumb_pending) win.RequestAnimationFrame();   // finish the visible thumbnails (satoru)
+    if(g_thumb_pending) win.RequestAnimationFrame();   // finish the visible thumbnails
 }
 
 // input
+static void fm_rename_message(kui::Window& w,FMInst* c,int r){
+    const char* msg = nullptr;
+    if(r == FM_RENAME_INVALID) msg = "That name can't be used on this drive.";
+    else if(r == FM_RENAME_EXISTS) msg = "A file with that name already exists.";
+    else if(r == FM_RENAME_BUSY) msg = "This file is in use.";
+    else if(r == FM_RENAME_FULL) msg = "There is no room for that name.";
+    else if(r != FM_RENAME_OK) msg = "The file couldn't be renamed.";
+    if(!msg || !c) return;
+    scpy(c->rename_msg, msg, (int)sizeof(c->rename_msg));
+    c->rename_msg_until = kui::NowMs() + 4000u;
+    w.RequestFrameAt(c->rename_msg_until);
+    w.Notify(2, "Files", msg);
+}
+
 bool FileManagerApp::Input(kui::Window& w,int mx,int my,bool clicked,int key){
     const kui::Size cs = w.ContentSize();
     int cw_local = cs.w;
     int ch_local = cs.h;
 
-    // progress overlay cancel button is the topmost control while a job runs (satoru)
+    // progress overlay cancel button is the topmost control while a job runs
     if(g_jobs.active && g_jobs.owner==cur){
         if(clicked){
             int dw=330, dh=64;
@@ -2705,24 +3073,24 @@ bool FileManagerApp::Input(kui::Window& w,int mx,int my,bool clicked,int key){
     // open with chooser
     if(cur->open_with_open){
         if(clicked){
-            const int dw=270, item_h=34, dh=44+FM_OPEN_WITH_N*item_h;
+            FmOwList l; fm_ow_list(cur->open_with_path,l);
+            const int dw=FM_OW_W, dh=44+(l.n+2)*FM_OW_ROW;
             int dx=(cw_local-dw)/2, dy=(ch_local-dh)/2;
-            if(mx>=dx && mx<dx+dw && my>=dy+44 && my<dy+dh-20){
-                int it=(my-dy-44)/item_h;
-                if(it==FM_OPEN_WITH_N-1){ cur->open_with_open=false; return true; }
+            if(mx>=dx && mx<dx+dw && my>=dy+44 && my<dy+dh){
+                int it=(my-dy-44)/FM_OW_ROW;
+                if(it==l.n){ g_ow_always=!g_ow_always; return true; }
                 const char* path=cur->open_with_path;
-                bool is_dir=kui::Fs::IsDir(path);
-                if(!is_dir){
-                    if(it==0) fm_open_with(FO_TEXT,path);
-                    else if(it==1) fm_open_with(FO_PLAYER,path);
-                    else if(it==2) fm_open_with(FO_KVID,path);
-                    else {
+                if(it<l.n && !kui::Fs::IsDir(path)){
+                    if(!l.who[it][0]){
                         char cmd[FM_MAX_PATH+8]; int ci=0;
                         const char* pfx="kcl ";
                         for(int q=0;pfx[q]&&ci<(int)sizeof(cmd)-1;q++) cmd[ci++]=pfx[q];
                         for(int q=0;path[q]&&ci<(int)sizeof(cmd)-1;q++) cmd[ci++]=path[q];
                         cmd[ci]=0;
                         fm_run_kcl(cmd);
+                    } else {
+                        if(g_ow_always) fm_ow_remember(l.mime,l.id[it]);
+                        fm_open_in(l.who[it],path);
                     }
                     PushRecent(path);
                 }
@@ -2774,10 +3142,11 @@ bool FileManagerApp::Input(kui::Window& w,int mx,int my,bool clicked,int key){
     if(cur->context_menu_open && clicked){
         const int N=FM_CTX_N;
         int px = cur->context_menu_x, py = cur->context_menu_y;
-        int mh=N*FM_CTX_ITEM_H+FM_CTX_MARGIN*2;
-        g_mx=0; // no hover while a menu owns the click (satoru)
+        int ih=cur->context_menu_ih>0 ? cur->context_menu_ih : FM_CTX_ITEM_H;
+        int mh=N*ih+FM_CTX_MARGIN*2;
+        g_mx=0; // no hover while a menu owns the click
         if(mx>=px && mx<px+FM_CTX_W && my>=py && my<py+mh){
-            int it = (my-py-FM_CTX_MARGIN)/FM_CTX_ITEM_H;
+            int it = (my-py-FM_CTX_MARGIN)/ih;
             cur->context_menu_open=false;
             int pane=cur->context_menu_pane;
             int idx=cur->context_menu_idx;
@@ -2790,7 +3159,7 @@ bool FileManagerApp::Input(kui::Window& w,int mx,int my,bool clicked,int key){
                 case 0: if(has_item) OpenEntryPane(pane,idx); break;
                 case 1: if(has_item && !EntriesOf(pane)[idx].is_dir){
                             scpy(cur->open_with_path,fp,FM_MAX_PATH);
-                            cur->open_with_open=true;
+                            cur->open_with_open=true; g_ow_always=false;
                         } break;
                 case 3: if(has_item) CopyEntryPane(pane,idx,false); break;
                 case 4: if(has_item) CopyEntryPane(pane,idx,true);  break;
@@ -2815,6 +3184,14 @@ bool FileManagerApp::Input(kui::Window& w,int mx,int my,bool clicked,int key){
                 case 15: if(has_item && in_trash) StartRestore(fp); break;
                 case 16: if(in_trash){ EmptyTrash(); RefreshBoth(); } break;
                 case 17: RefreshBoth(); break;
+                case 18: if(has_item && !EntriesOf(pane)[idx].is_dir){   // print dialog in Settings
+                            static char req[FM_MAX_PATH+FM_NAME_MAX+2];
+                            scpy(req,fp,FM_MAX_PATH);
+                            int n=slen(req);
+                            req[n++]='\n';
+                            scpy(req+n,EntriesOf(pane)[idx].name,FM_NAME_MAX);
+                            if(kui::Fs::WriteFile("/system/run/kprint/request",req,slen(req))) kui::Launch::App("settings");
+                        } break;
             }
             return true;
         }
@@ -2834,6 +3211,16 @@ bool FileManagerApp::Input(kui::Window& w,int mx,int my,bool clicked,int key){
                 t->address_edit=false; return true;
             }
             if(key==27){ t->address_edit=false; return true; }
+            if(const int a=FieldClip::Action(key,(kui::ModsHeld()&kui::M_CTRL)!=0,(kui::ModsHeld()&kui::M_SHIFT)!=0,kui::K_INS)){
+                if(a!=FieldClip::PASTE) kui::Clipboard::SetText(t->address_buf);
+                if(a==FieldClip::CUT){ t->address_cursor=0; t->address_buf[0]=0; }
+                if(a==FieldClip::PASTE){
+                    if(t->address_fresh){ t->address_cursor=0; t->address_buf[0]=0; }
+                    t->address_cursor=FieldClip::Append(t->address_buf,FM_MAX_PATH,t->address_cursor,kui::Clipboard::GetText());
+                }
+                t->address_fresh=false;
+                return true;
+            }
             if(key==8){
                 t->address_fresh=false;
                 if(t->address_cursor>0){ t->address_buf[--t->address_cursor]=0; }
@@ -2853,13 +3240,14 @@ bool FileManagerApp::Input(kui::Window& w,int mx,int my,bool clicked,int key){
     // rename inline
     if(cur->rename_mode){
         if(key=='\n'||key=='\r'){
-            // reject invalid names (empty, contains '/' or '..')
-            if(cur->rename_buf[0]==0){ cur->rename_mode=false; return true; }
+            // invalid names are refused with a short message
+            if(cur->rename_buf[0]==0){ fm_rename_message(w, cur, FM_RENAME_INVALID); return true; }
+            bool bad_name = (cur->rename_buf[0]=='.' && cur->rename_buf[1]=='.' &&
+                             (cur->rename_buf[2]==0 || cur->rename_buf[2]=='/'));
             for(int ri=0;cur->rename_buf[ri];ri++){
-                if(cur->rename_buf[ri]=='/'){ cur->rename_mode=false; return true; }
+                if(cur->rename_buf[ri]=='/'){ bad_name=true; break; }
             }
-            if(cur->rename_buf[0]=='.' && cur->rename_buf[1]=='.' && (cur->rename_buf[2]==0 || cur->rename_buf[2]=='/'))
-                { cur->rename_mode=false; return true; }
+            if(bad_name){ fm_rename_message(w, cur, FM_RENAME_INVALID); return true; }
             if(cur->rename_target<0 || cur->rename_target>=EntryCount(cur->rename_pane)){
                 cur->rename_mode=false; return true;
             }
@@ -2868,7 +3256,11 @@ bool FileManagerApp::Input(kui::Window& w,int mx,int my,bool clicked,int key){
             char old_p[FM_MAX_PATH], new_p[FM_MAX_PATH];
             JoinPath(old_p,FM_MAX_PATH,t->path,e->name);
             JoinPath(new_p,FM_MAX_PATH,t->path,cur->rename_buf);
-            fm_rename(old_p,new_p,cur->rename_buf);
+            if(seq(old_p,new_p)){ cur->rename_mode=false; return true; }
+            cur->rename_msg[0]=0;
+            int rr = fm_rename(old_p,new_p,cur->rename_buf);
+            if(rr != FM_RENAME_OK){ fm_rename_message(w, cur, rr); return true; }
+            if(kui::Fs::Exists(new_p)){ g_undo_n=0; fm_undo_add(old_p,new_p); }
             cur->rename_mode=false;
             RefreshBoth();
             notify_desktop_path_changed(old_p);
@@ -2876,7 +3268,17 @@ bool FileManagerApp::Input(kui::Window& w,int mx,int my,bool clicked,int key){
             return true;
         }
         if(key==27){ cur->rename_mode=false; return true; }
-        if(key==8){ if(cur->rename_cursor>0){ cur->rename_buf[--cur->rename_cursor]=0; } return true; }
+        // the name's clipboard: copy takes it whole, paste adds (or replaces the fresh name)
+        if(const int a=FieldClip::Action(key,(kui::ModsHeld()&kui::M_CTRL)!=0,(kui::ModsHeld()&kui::M_SHIFT)!=0,kui::K_INS)){
+            if(a!=FieldClip::PASTE) kui::Clipboard::SetText(cur->rename_buf);
+            if(a==FieldClip::CUT){ cur->rename_cursor=0; cur->rename_buf[0]=0; }
+            if(a==FieldClip::PASTE){
+                if(cur->rename_fresh){ cur->rename_fresh=false; cur->rename_cursor=0; cur->rename_buf[0]=0; }
+                cur->rename_cursor=FieldClip::Append(cur->rename_buf,FM_NAME_MAX,cur->rename_cursor,kui::Clipboard::GetText());
+            }
+            return true;
+        }
+        if(key==8){ cur->rename_cursor=FieldClip::Back(cur->rename_buf,cur->rename_cursor); return true; }
         if(key>=32 && key<127 && cur->rename_cursor<FM_NAME_MAX-1){
             cur->rename_buf[cur->rename_cursor++]=key;
             cur->rename_buf[cur->rename_cursor]=0;
@@ -2885,12 +3287,19 @@ bool FileManagerApp::Input(kui::Window& w,int mx,int my,bool clicked,int key){
         return true;
     }
 
-    // search field editing: live filter of the active pane (satoru)
+    // search field editing: live filter of the active pane
     {
         FMTab* t = Active(cur->focused_pane);
         if(t->search_edit){
             if(key=='\n'||key=='\r'){ t->search_edit=false; return true; }
             if(key==27){ t->search_edit=false; t->search[0]=0; t->search_cursor=0; RefreshPane(cur->focused_pane); return true; }
+            if(const int a=FieldClip::Action(key,(kui::ModsHeld()&kui::M_CTRL)!=0,(kui::ModsHeld()&kui::M_SHIFT)!=0,kui::K_INS)){
+                if(a!=FieldClip::PASTE) kui::Clipboard::SetText(t->search);
+                if(a==FieldClip::CUT){ t->search_cursor=0; t->search[0]=0; }
+                if(a==FieldClip::PASTE) t->search_cursor=FieldClip::Append(t->search,FM_SEARCH_MAX,t->search_cursor,kui::Clipboard::GetText());
+                RefreshPane(cur->focused_pane);
+                return true;
+            }
             if(key==8){
                 if(t->search_cursor>0){ t->search[--t->search_cursor]=0; RefreshPane(cur->focused_pane); }
                 return true;
@@ -2993,7 +3402,8 @@ bool FileManagerApp::Input(kui::Window& w,int mx,int my,bool clicked,int key){
             by += 8+6+18;
             for(int i=0;i<dn;i++){
                 if(my>=by && my<by+22){
-                    NavigateToPane(cur->focused_pane, dv[i].path, true);
+                    if(dv[i].kind[0]=='d') fm_mount_drive(dv[i].path+6);
+                    else NavigateToPane(cur->focused_pane, dv[i].path, true);
                     return true;
                 }
                 by += 22;
@@ -3003,9 +3413,8 @@ bool FileManagerApp::Input(kui::Window& w,int mx,int my,bool clicked,int key){
             for(int i=0;i<recent_count && i<6;i++){
                 if(my>=by && my<by+20){
                     if(kui::Fs::Exists(recent[i]) && !kui::Fs::IsDir(recent[i])){
-                        if(is_media_file(recent[i])||is_image_file(recent[i])||is_video_file(recent[i])) fm_open_with(is_video_file(recent[i])?FO_KVID:FO_PLAYER,recent[i]);
-                        else if(is_kcl_file(recent[i])) { char cmd[FM_MAX_PATH+8]; int ci=0; const char* pfx="kcl "; for(int q=0;pfx[q]&&ci<(int)sizeof(cmd)-1;q++) cmd[ci++]=pfx[q]; for(int q=0;recent[i][q]&&ci<(int)sizeof(cmd)-1;q++) cmd[ci++]=recent[i][q]; cmd[ci]=0; fm_run_kcl(cmd); }
-                        else fm_open_with(FO_TEXT,recent[i]);
+                        if(is_kcl_file(recent[i])) { char cmd[FM_MAX_PATH+8]; int ci=0; const char* pfx="kcl "; for(int q=0;pfx[q]&&ci<(int)sizeof(cmd)-1;q++) cmd[ci++]=pfx[q]; for(int q=0;recent[i][q]&&ci<(int)sizeof(cmd)-1;q++) cmd[ci++]=recent[i][q]; cmd[ci]=0; fm_run_kcl(cmd); }
+                        else fm_open_any(recent[i]);
                     }
                     return true;
                 }
@@ -3013,7 +3422,7 @@ bool FileManagerApp::Input(kui::Window& w,int mx,int my,bool clicked,int key){
             }
             return true;
         }
-        // path bar click → enter address-edit mode for whichever pane
+        // a click on the path bar switches that pane into address edit mode.
         int main_x = SIDEBAR_W;
         int main_w = cw_local - SIDEBAR_W;
         int main_y = TAB_BAR_H+TOOLBAR_H;
@@ -3078,7 +3487,7 @@ bool FileManagerApp::Input(kui::Window& w,int mx,int my,bool clicked,int key){
             }
             uint8_t mods = kui::ModsHeld();
             if(row_idx>=0){
-                uint32_t now = kui::NowMs();
+                uint32_t now = g_click_ms;
                 if((mods & kui::M_CTRL) && (mods & kui::M_SHIFT)){
                     SelRange(pane,t->sel_anchor>=0?t->sel_anchor:row_idx,row_idx);
                     return true;
@@ -3088,7 +3497,7 @@ bool FileManagerApp::Input(kui::Window& w,int mx,int my,bool clicked,int key){
                     SelRange(pane,t->sel_anchor>=0?t->sel_anchor:row_idx,row_idx);
                     return true;
                 }
-                if(row_idx==cur->last_click_idx[pane] && (now-cur->last_click_time[pane])<DOUBLE_CLICK_MS){
+                if(row_idx==cur->last_click_idx[pane] && (now-cur->last_click_time[pane])<CLICK_DOUBLE_MS){
                     OpenEntryPane(pane,row_idx);
                     cur->last_click_idx[pane]=-1; cur->last_click_time[pane]=0;
                     cur->drag_armed=false;
@@ -3156,6 +3565,7 @@ bool FileManagerApp::Input(kui::Window& w,int mx,int my,bool clicked,int key){
             if(key=='x'||key=='X'){ CopySelection(pane,t->selected,true);  return true; }
             if(key=='v'||key=='V'){ PastePane(pane); return true; }
             if(key=='a'||key=='A'){ SelAll(pane); return true; }
+            if(key=='z'||key=='Z'){ fm_undo(cur); RefreshBoth(); return true; }
             if(key=='h'||key=='H'){ t->show_hidden=!t->show_hidden; RefreshBoth(); return true; }
             if(key=='t'||key=='T'){ NewTab(t->path); return true; }
             if(key=='w'||key=='W'){ CloseTab(pane==1?cur->active_tab_right:cur->active_tab); return true; }
@@ -3174,19 +3584,19 @@ bool FileManagerApp::Input(kui::Window& w,int mx,int my,bool clicked,int key){
             cur->rename_fresh=true;
             return true;
         }
-        if(key==kui::K_F1+2){ t->view_mode=(FMViewMode)(((int)t->view_mode+1)%3); return true; }   // f3 cycles list/grid (satoru)
+        if(key==kui::K_F1+2){ t->view_mode=(FMViewMode)(((int)t->view_mode+1)%3); return true; }   // f3 cycles list/grid
         if(key==kui::K_F1+4){ RefreshBoth(); return true; }
-        if(key==kui::K_F1+7 && t->selected>=0 && fm_in_trash(t->path)){   // f8 restore (satoru)
+        if(key==kui::K_F1+7 && t->selected>=0 && fm_in_trash(t->path)){   // f8 restore
             char fp[FM_MAX_PATH]; JoinPath(fp,FM_MAX_PATH,t->path,EntriesOf(pane)[t->selected].name);
             StartRestore(fp);
             return true;
         }
-        if(key==kui::K_F1+8 && t->selected>=0){   // f9 open with (satoru)
+        if(key==kui::K_F1+8 && t->selected>=0){   // f9 open with
             char fp[FM_MAX_PATH]; JoinPath(fp,FM_MAX_PATH,t->path,EntriesOf(pane)[t->selected].name);
-            if(!EntriesOf(pane)[t->selected].is_dir){ scpy(cur->open_with_path,fp,FM_MAX_PATH); cur->open_with_open=true; }
+            if(!EntriesOf(pane)[t->selected].is_dir){ scpy(cur->open_with_path,fp,FM_MAX_PATH); cur->open_with_open=true; g_ow_always=false; }
             return true;
         }
-        if(key==kui::K_F1+9){   // f10 opens the context menu on the cursor row (satoru)
+        if(key==kui::K_F1+9){   // f10 opens the context menu on the cursor row
             if(t->selected>=0){
                 cur->context_menu_open=true;
                 cur->context_menu_pane=pane;
@@ -3285,19 +3695,28 @@ bool FMApp::OnEvent(kui::Window& w, const kui::Event& e){
         }
         break; }
     case EventType::PointerLeave: g_mx = -1;  g_my = -1;  redraw = true; break;
-    case EventType::Click:        // left press, the old wm event 1 (satoru)
-        g_mx = e.x; g_my = e.y;
+    case EventType::Click:        // left button press
+        g_mx = e.x; g_my = e.y; g_click_ms = e.time_ms;
         FileManagerApp::Input(w, e.x, e.y, true, 0); redraw = true; break;
-    case EventType::PointerDown:  // right press, the old wm event 4 (satoru)
+    case EventType::PointerDown:  // right press, the old wm event 4
         if(e.button == kui::Button::Right){ inst->drag_armed=false; inst->dragging=false; FileManagerApp::Input(w, e.x, e.y, false, FM_RCLICK); redraw = true; }
         break;
-    case EventType::Scroll:       // the old event 3 passed notches, positive = wheel up, the same sign kui uses (satoru)
+    case EventType::Scroll:       // wheel notches; positive is wheel up, the sign kui uses too
+        // a notch is three rows; under two fingers each row comes when its part of the way is done
+        if (e.finger) {
+            static float part = 0;
+            if (e.scroll_end) { part = 0; break; }
+            part += e.dy * 3.0f;
+            int rows = (int)part; part -= (float)rows;
+            if (!rows) break;
+            FileManagerApp::ScrollRows(rows); redraw = true; break;
+        }
         FileManagerApp::Scroll(e.scroll_steps); redraw = true; break;
     case EventType::KeyDown: {
         int k = e.key;
-        if(k==kui::K_SHIFT || k==kui::K_CTRL || k==kui::K_ALT || k==kui::K_SUPER) break;   // modifiers alone are not keys (satoru)
+        if(k==kui::K_SHIFT || k==kui::K_CTRL || k==kui::K_ALT || k==kui::K_SUPER) break;   // modifiers alone are not keys
         if(k==kui::K_ENTER) k = '\n';
-        else if((e.mods & kui::M_CTRL) && k>=1 && k<=26) k = 'a' + k - 1;   // ctrl-c may arrive as 3 (satoru)
+        else if((e.mods & kui::M_CTRL) && k>=1 && k<=26) k = 'a' + k - 1;   // ctrl-c may arrive as 3
         FileManagerApp::Input(w, 0, 0, false, k);
         redraw = true;
         break; }
@@ -3311,6 +3730,49 @@ bool FMApp::OnEvent(kui::Window& w, const kui::Event& e){
     return redraw;
 }
 
+// kos swap: the tabs (folder and scroll), which one is active, dual pane
+static void sw_put(char* o, int& n, int max, const char* s){ while(*s && n < max - 1) o[n++] = *s++; }
+static void sw_num(char* o, int& n, int max, int v){ char t[12]; int k=0; if(v<0) v=0; do{ t[k++]=(char)('0'+v%10); v/=10; }while(v && k<11); while(k && n < max - 1) o[n++]=t[--k]; }
+static int sw_int(const char*& p){ int v=0; while(*p==' ') p++; while(*p>='0'&&*p<='9'&&v<1000000){ v=v*10+(*p-'0'); p++; } return v; }
+int FMApp::SaveState(char* out, int max){
+    int n=0;
+    sw_put(out,n,max,"F "); sw_num(out,n,max,inst->tab_count); sw_put(out,n,max," "); sw_num(out,n,max,inst->active_tab);
+    sw_put(out,n,max," "); sw_num(out,n,max,inst->active_tab_right); sw_put(out,n,max," "); sw_num(out,n,max,inst->dual_pane?1:0);
+    sw_put(out,n,max,"\n");
+    for(int i=0;i<inst->tab_count;i++){ sw_put(out,n,max,inst->tabs[i].path); sw_put(out,n,max,"\n"); sw_num(out,n,max,inst->tabs[i].scroll); sw_put(out,n,max,"\n"); }
+    return n;
+}
+void FMApp::RestoreState(kui::Window& w, const char* s){
+    if(s[0]!='F') return;
+    const char* p=s+1;
+    int tabs=sw_int(p), act=sw_int(p), actr=sw_int(p), dual=sw_int(p);
+    while(*p && *p!='\n') p++;
+    FMInst* saved=FileManagerApp::cur;
+    FileManagerApp::cur=inst;
+    int scroll[FM_MAX_TABS]={0};
+    for(int i=0;i<tabs && i<FM_MAX_TABS && *p;i++){
+        p++;
+        char path[FM_MAX_PATH]; int k=0;
+        while(*p && *p!='\n' && k<FM_MAX_PATH-1) path[k++]=*p++;
+        path[k]=0;
+        if(*p) p++;
+        scroll[i]=sw_int(p);
+        if(i>=inst->tab_count) FileManagerApp::NewTab(path);
+        if(i<inst->tab_count){ inst->active_tab=i; if(kui::Fs::IsDir(path)) FileManagerApp::NavigateToPane(0,path,false); }
+    }
+    if(act>=0 && act<inst->tab_count) inst->active_tab=act;
+    if(actr>=0 && actr<inst->tab_count) inst->active_tab_right=actr;
+    inst->dual_pane = dual!=0;
+    FileManagerApp::RefreshBoth();
+    for(int i=0;i<inst->tab_count;i++) inst->tabs[i].scroll=scroll[i];
+    FileManagerApp::cur=saved;
+    w.Invalidate();
+}
+bool FMApp::CanSwap(char* why, int max){
+    if(!g_jobs.active || g_jobs.owner!=inst) return true;
+    int n=0; sw_put(why,n,max,"a file operation is still running"); why[n]=0;
+    return false;
+}
 void FMApp::OnTick(kui::Window& w, uint32_t){
     if(!g_jobs.active || g_jobs.owner!=inst) return;
     FMInst* saved = FileManagerApp::cur;
@@ -3319,5 +3781,12 @@ void FMApp::OnTick(kui::Window& w, uint32_t){
     FileManagerApp::cur = saved;
 }
 
+#if defined(KUI_BACKEND_WAYLAND)
+// the folder to start in comes as argv[1] (kapp passes it through)
+static const char* g_start_dir;
+static kui::AppHandler* MakeFilesAt(){ return FileManagerApp::Make(g_start_dir); }
+int main(int argc,char** argv){ if(argc>1 && argv[1] && argv[1][0]) g_start_dir=argv[1]; return kui::Run(kFilesSpec,MakeFilesAt); }
+#else
 KUI_APP(files, kFilesSpec, MakeFiles)
+#endif
 

@@ -1,18 +1,7 @@
-//  kurono os - virtual serial port (8250/16550a uart) implementation
-//  full register-accurate emulation for guest vm serial console.
-//
-//  features implemented:
-//    - full 8250/16450/16550a register set
-//    - 16-byte tx/rx fifos with configurable trigger levels
-//    - interrupt generation (rx available, tx empty, line status, modem)
-//    - dlab mode for baud rate divisor configuration
-//    - loopback mode (mcr bit 4)
-//    - character timeout indication (16550)
-//    - guest output capture buffer for host-side logging
-//    - rx injection from host for input to guest
-//
-//  reference: national semiconductor pc16550d datasheet
-//  reference: osdev wiki - serial ports
+// kurono os: virtual serial port (8250/16550a uart) implementation emulates the 8250, 16450 and 16550a
+// registers for the guest's serial console. it has 16-byte tx and rx fifos with configurable trigger
+// levels, and interrupts for rx data, tx empty, line status and modem status. dlab mode sets the baud
+// rate divisor, loopback is mcr bit 4, and it reports the 16550 character timeout.
 #include "vserial.h"
 #include "../drivers/serial.h"
 #include "../kernel/types.h"
@@ -274,7 +263,7 @@ void VirtualSerial::InjectRxByte(uint8_t byte) {
     } else {
         // non-fifo: only 1-byte buffer
         if (lsr & LSR_DR) {
-            lsr |= LSR_OE; // previous byte not read → overrun
+            lsr |= LSR_OE; // the previous byte was not read, so this is an overrun.
         }
         rx_fifo.Reset();
         rx_fifo.Push(byte);
@@ -417,9 +406,9 @@ void VirtualSerial::Tick(uint32_t elapsed_us) {
         return;
     }
 
-    // character timeout: triggers when fifo has data but level < trigger,
-    // and no new data received for 4 character times.
-    // at 115200 baud, 8n1: 1 char ~= 87us → 4 chars ~= 348us
+    // character timeout fires when the fifo holds data below the trigger level and no new data
+    // has arrived for 4 character times. at 115200 baud, 8n1, one char is about 87 us, so 4
+    // chars is about 348 us.
     uint32_t char_time_us = 1;
     if (divisor > 0) {
         // baud rate = 115200 / divisor

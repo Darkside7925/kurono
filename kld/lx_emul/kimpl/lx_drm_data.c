@@ -1,9 +1,5 @@
-// lx_emul: the data symbols the drm core references but never owns at link
-// time. a generated [kld-stub] is a zero-arg FUNCTION; reading one of these as
-// data would interpret its code bytes as a value, which is silent corruption.
-// they must be real objects. (satoru)
-//
-// end (satoru)
+// data symbols the drm core references but never owns. a generated stub is a
+// function, so reading it as data would read code bytes.
 
 #include <linux/kernel.h>
 #include <linux/device/bus.h>
@@ -11,22 +7,19 @@
 #include <linux/kstrtox.h>
 #include <linux/mm.h>
 
-// x86's uaccess range check: the container's pointers live below the 47-bit
-// user boundary, the same value a 4-level kernel bakes in. (satoru)
-unsigned long USER_PTR_MAX = (1ul << 47) - PAGE_SIZE;
-
-// kernel/sys.c. (satoru)
+// USER_PTR_MAX lives in lx_data.c: it is x86 uaccess machinery, not drm data, and
+// every family that calls access_ok() needs it.
 int oops_in_progress;
 int overflowuid = 65534;
 
-// arch/x86/mm/init_64.c: the mask for kernel pte attributes. the container
-// never installs a kernel pte through these helpers, so ~0 is the configured
-// default and keeps every attribute legal. (satoru)
-pteval_t __default_kernel_pte_mask __read_mostly = ~0;
+// arch/x86/mm/init_64.c: the mask for kernel pte attributes. it moved to
+// lx_data.c, which every family compiles (the sound core's memalloc reads it
+// too); a second copy here collided on the i915 link.
 
 // module parameter ops the drm core references from its __param section.
 // nothing parses module parameters in the container, but if the debugfs param
-// files are ever read these do the real conversion. (satoru)
+// files are ever read these do the real conversion. param_ops_ulong moved to
+// lx_data.c for the same reason as the pte mask.
 int lx_param_set_bool(const char *val, const struct kernel_param *kp)
 {
     if (!val)
@@ -45,19 +38,4 @@ const struct kernel_param_ops param_ops_bool = {
     .get = lx_param_get_bool,
 };
 
-int lx_param_set_ulong(const char *val, const struct kernel_param *kp)
-{
-    return kstrtoul(val, 0, (unsigned long *)kp->arg);
-}
-
-int lx_param_get_ulong(char *buffer, const struct kernel_param *kp)
-{
-    return scnprintf(buffer, PAGE_SIZE, "%lu\n", *(unsigned long *)kp->arg);
-}
-
-const struct kernel_param_ops param_ops_ulong = {
-    .set = lx_param_set_ulong,
-    .get = lx_param_get_ulong,
-};
-
-// end (satoru)
+// end of file.

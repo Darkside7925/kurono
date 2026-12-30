@@ -1,0 +1,17 @@
+# virtio-blk family properties, read by kld/tools/gen_match_table.sh and baked
+# into the generated match table the kernel embeds.
+name virtio_blk
+# virtio-pci's own id table is a vendor wildcard (1af4:PCI_ANY_ID) shared by
+# every virtio driver, and the driver matches the concrete device on the virtio
+# BUS, not by pci id. so the family's pci ids cannot come from --kld-ids (they
+# would be "any 1af4 device", which would steal virtio-net). list the concrete
+# QEMU/Linux virtio-blk pci ids instead: 0x1042 modern (what this rig's
+# disable-legacy=on device presents, verified against `info pci`) and 0x1001 the
+# transitional id.
+pci_ids 0x1af4:0x1042 0x1af4:0x1001
+# virtio-pci exposes MSI-X for the request queue and the config vector; the
+# table sits in a BAR page the broker lets a grant for this family map.
+needs_msix_table_page 1
+# the INTx fallback takes a pci line through the broker (vp_find_vqs_intx).
+line_irq pci
+# end

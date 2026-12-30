@@ -1,0 +1,10 @@
+# rtl8139 family properties, read by kld/tools/gen_match_table.sh and baked
+# into the generated match table the kernel embeds.
+name rtl8139
+# the RTL8139 has no MSI/MSI-X capability: its registers share no page with a
+# table, so the dangerous-page exception does not apply.
+needs_msix_table_page 0
+# the driver takes a pci INTx line through the broker (request_irq with the
+# pci dev's irq); QEMU's rtl8139 raises it.
+line_irq pci
+# end

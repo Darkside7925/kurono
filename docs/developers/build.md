@@ -28,13 +28,13 @@ make clean
 `make iso` builds the kernel, both EFI loaders (normal and emergency), packs everything
 and runs `grub-mkrescue`.
 
-### Why `KURONO_KERNEL_BASE=0x14000000`
+### What `KURONO_KERNEL_BASE` does now
 
-By default the kernel links at 1 MB. Some big prebuilt Linux binaries are fixed-address
-(ET_EXEC) executables that want to live in the low part of the address space, and the
-default kernel base collides with them. `KURONO_KERNEL_BASE=0x14000000` links the kernel
-above that range. I build with it every time, and every boot-tested build mentioned in
-the docs used it.
+Some big prebuilt Linux programs are fixed-address (ET_EXEC) files that want to live in
+the low part of the address space. Claude Code is 302 MB from 0x200000 up. The first 448 MB
+of addresses (up to 0x1C000000, `src/boot/kurono_linker.ld`) belong to them. The kernel
+itself links in the high half. `KURONO_KERNEL_BASE` only moves the end of that window, and
+only upwards. Some scripts set it to 0x14000000, which changes nothing.
 
 ## Outputs
 
@@ -68,18 +68,6 @@ Some builds embed binary assets (`src/assets_fonts.tar`, `src/assets_xkb.tar`,
 build treats missing ones as weak symbols. Without the NSS libs, for example, Firefox
 can't do HTTPS.
 
-## Files on the KURONO partition
-
-Some programs are not built into the kernel. They are root files on the KURONO partition,
-read at boot or on first use:
-
-- `OPENCODE`, `LIBSTDC.SO`, `LIBGCCS.SO` and `OPENCODE.ENV` for OpenCode, see `linux/OPENCODE.md`
-- `CLAUDE` for Claude Code, and `CLAUDE.ENV` for its login
-- `ALPINE.IMG` and `DEBIAN.IMG` for the VM guests, `DEBKERN.BIN` and `DEBINIT.BIN` for the Debian
-  kernel and initramfs. `DEBIAN.IMG` must be one contiguous file
-
-The build does not produce these. Copy them onto the partition yourself.
-
 ## Testing in QEMU
 
 ```bash
@@ -90,7 +78,7 @@ qemu-system-x86_64 -enable-kvm -cpu host -m 4G -smp 4 \
   -serial file:serial.log
 ```
 
-Things I learned the hard way:
+A few things that cost me time:
 
 - Read the serial log first. A black screen nearly always explains itself there.
 - `-boot d` once there's a second disk. Otherwise QEMU boots the blank disk.

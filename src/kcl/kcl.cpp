@@ -1,14 +1,9 @@
-//  kurono os - kcl (kurono command language) interpreter
-//
-//  a complete tree-walking scripting language. pipeline:
-//    source text -> lexer (token stream w/ line numbers)
-//                -> recursive-descent parser/evaluator over the token stream
-//  values are a tagged union (int / float / string / bool / list / none),
-//  modelled on the in-kernel python_interp value system (owned heap strings,
-//  dynamic lists, real doubles). everything is freestanding: no libc, no stl,
-//  no exceptions. script errors are captured into an output buffer and never
-//  crash the os. (satoru)
+// kurono os - kcl (kurono command language) interpreter a tree-walking scripting language. a lexer
+// turns the source text into a token stream with line numbers, and a recursive-descent parser and
+// evaluator runs over those tokens. values are a tagged union (int, float, string, bool, list, none),
+// modelled on the in-kernel python_interp value system: owned heap strings, dynamic lists and doubles.
 
+#include "../fs/pathbuf.h"
 #include "kcl.h"
 #include "../shell/shell.h"
 #include "../fs/kvfs.h"
@@ -16,9 +11,7 @@
 #include "../drivers/timer.h"
 #include "../kernel/heap.h"
 
-// ────────────────────────────────────────────────────────────────────────
 //  static state
-// ────────────────────────────────────────────────────────────────────────
 KuronoShell* KCL::shell = nullptr;
 
 namespace {
@@ -64,7 +57,7 @@ static void swi(Sink& s, long long v) {
     while (v > 0) { t[ti++] = (char)('0' + (int)(v % 10)); v /= 10; }
     while (ti > 0) swc(s, t[--ti]);
 }
-// float -> text with 6 fractional digits (matches python_interp swd). (satoru)
+// float -> text with 6 fractional digits (matches python_interp swd).
 static void swd(Sink& s, double d) {
     if (d != d) { sw(s, "nan"); return; }
     if (d < 0) { swc(s, '-'); d = -d; }
@@ -89,9 +82,9 @@ struct Value {
     int type;
     long long i;
     double f;
-    char* s;        // owned for V_STR (satoru)
+    char* s;        // owned for V_STR
     int slen;
-    Value* items;   // owned for V_LIST (satoru)
+    Value* items;   // owned for V_LIST
     int item_count;
     int item_cap;
 };
@@ -194,7 +187,7 @@ static bool vtruthy(const Value& v) {
     return true;
 }
 
-// render a value into a sink (program output / str() / list contents). (satoru)
+// render a value into a sink (program output, str() or list contents).
 static void vprint(Sink& s, const Value& v) {
     switch (v.type) {
         case V_NONE:  sw(s, "none"); break;
@@ -217,7 +210,7 @@ static void vprint(Sink& s, const Value& v) {
 }
 
 // render a value to a freshly heap-allocated c string (caller frees). used for
-// string concatenation / str(). (satoru)
+// string concatenation / str().
 static char* vto_cstr(const Value& v) {
     char tmp[1024];
     Sink s; s.buf = tmp; s.cap = (int)sizeof(tmp); s.len = 0; s.overflow = false;
@@ -277,7 +270,7 @@ static void tok_simple(KCLToken& t, KCLTok type, int line) {
 
 // tokenise the whole source. comments (#) drop to end of line. newlines become
 // explicit KT_NEWLINE tokens (statement separators). shebang `#!...` on line 1
-// is skipped like any comment. (satoru)
+// is skipped like any comment.
 static void lex(const char* src, Lexer& lx) {
     lx.toks = (KCLToken*)KernelHeap::Alloc(sizeof(KCLToken) * KCL_MAX_TOKENS);
     lx.count = 0; lx.ok = true;
@@ -288,7 +281,7 @@ static void lex(const char* src, Lexer& lx) {
         char c = src[i];
 
         if (c == '\n') {
-            // collapse runs of blank lines but keep one separator. (satoru)
+            // collapse runs of blank lines but keep one separator.
             if (lx.count > 0 && lx.toks[lx.count - 1].type != KT_NEWLINE)
                 tok_simple(lx.toks[lx.count++], KT_NEWLINE, line);
             line++; i++; continue;
@@ -296,11 +289,11 @@ static void lex(const char* src, Lexer& lx) {
         if (c == ' ' || c == '\t' || c == '\r') { i++; continue; }
         if (c == '#') { while (src[i] && src[i] != '\n') i++; continue; }
 
-        // numbers (int or float) (satoru)
+        // numbers (int or float)
         if (kis_digit(c) || (c == '.' && kis_digit(src[i + 1]))) {
             long long iv = 0; bool isf = false; double fv = 0; int startline = line;
             while (kis_digit(src[i])) { iv = iv * 10 + (src[i] - '0'); i++; }
-            // disambiguate `.` (decimal point) from `..` (range). (satoru)
+            // disambiguate `.` (decimal point) from `..` (range).
             if (src[i] == '.' && src[i + 1] != '.') {
                 isf = true; fv = (double)iv; i++;
                 double scale = 0.1;
@@ -312,10 +305,9 @@ static void lex(const char* src, Lexer& lx) {
             continue;
         }
 
-        // strings (heap-owned, supports escapes) (satoru)
+        // strings (heap-owned, supports escapes)
         if (c == '"' || c == '\'') {
             char q = c; i++; int startline = line;
-            // gather into a growable temp first to size the heap copy. (satoru)
             int cap = 32, n = 0;
             char* buf = (char*)KernelHeap::Alloc((unsigned)cap);
             if (!buf) { lx.ok = false; return; }
@@ -346,7 +338,7 @@ static void lex(const char* src, Lexer& lx) {
             continue;
         }
 
-        // identifiers / keywords (satoru)
+        // identifiers / keywords
         if (kis_alpha(c)) {
             int startline = line; int o = 0;
             KCLToken& t = lx.toks[lx.count];
@@ -358,7 +350,7 @@ static void lex(const char* src, Lexer& lx) {
             continue;
         }
 
-        // operators / punctuation (satoru)
+        // operators / punctuation
         int startline = line; i++;
         KCLToken& t = lx.toks[lx.count];
         switch (c) {
@@ -394,23 +386,23 @@ static void lex(const char* src, Lexer& lx) {
                 else tok_simple(t, KT_GT, startline);
                 break;
             default:
-                // unknown char: skip silently (treated as separator). (satoru)
+                // unknown char: skip silently (treated as separator).
                 continue;
         }
         lx.count++;
     }
     tok_simple(lx.toks[lx.count], KT_EOF, line);
-    // count excludes the eof sentinel (it's at index lx.count). (satoru)
+    // count excludes the eof sentinel (it's at index lx.count).
 }
 
 // environment: variable + function bindings, lexically scoped
 struct FuncDef {
     char params[KCL_MAX_PARAMS][KCL_MAX_NAME];
     int  param_count;
-    int  body_start;   // token index of first body token (satoru)
+    int  body_start;   // token index of first body token
     // a func body is addressed by index INTO ITS OWN token stream. imports use
     // separate streams, so we remember which stream this body lives in and swap
-    // the interpreter onto it for the duration of the call. (satoru)
+    // the interpreter onto it for the duration of the call.
     KCLToken* toks;
     int       count;
 };
@@ -419,14 +411,14 @@ struct Binding {
     char name[KCL_MAX_NAME];
     bool used;
     bool is_func;
-    Value val;       // for variables (satoru)
-    FuncDef fn;      // for functions (satoru)
+    Value val;       // for variables
+    FuncDef fn;      // for functions
 };
 
 struct Env {
     Binding slots[KCL_ENV_SLOTS];
     Env* parent;
-    bool overflow;   // ran out of binding slots (satoru)
+    bool overflow;   // ran out of binding slots
 };
 
 static void env_init(Env& e, Env* parent) {
@@ -450,7 +442,7 @@ static Binding* env_find(Env* e, const char* name) {
     return nullptr;
 }
 // assign a variable in the nearest scope that already has it, else define it
-// in the current (top-most) scope. (satoru)
+// in the current (top-most) scope.
 static void env_set(Env& e, const char* name, const Value& v) {
     for (Env* p = &e; p; p = p->parent) {
         Binding* b = env_find_local(*p, name);
@@ -482,24 +474,24 @@ static void env_set_local(Env& e, const char* name, const Value& v) {
 
 // retained import: an imported file's lexer + source buffer must outlive the
 // import statement, because functions it defines reference its token stream by
-// index. they're chained here and all freed together when the run ends. (satoru)
+// index. they're chained here and all freed together when the run ends.
 struct RetainedLex;
 
 // interpreter context threaded through the whole walk
 struct Interp {
     KCLToken* toks;
     int count;
-    Sink* out;        // program output (print, etc.) (satoru)
-    Sink* err;        // error messages (with line numbers) (satoru)
-    Env* globals;     // funcs live here so they're visible everywhere (satoru)
-    bool failed;      // hard error - unwind everything (satoru)
-    bool ret_flag;    // a return fired (satoru)
+    Sink* out;        // program output (print, etc.)
+    Sink* err;        // error messages (with line numbers)
+    Env* globals;     // funcs live here so they're visible everywhere
+    bool failed;      // hard error - unwind everything
+    bool ret_flag;    // a return fired
     Value ret_val;
     bool break_flag;
     bool continue_flag;
     int recursion;
     int import_depth;
-    RetainedLex** retained;  // head of the retained-import list (shared) (satoru)
+    RetainedLex** retained;  // head of the retained-import list (shared)
 };
 
 struct RetainedLex {
@@ -529,12 +521,12 @@ static void raise_err2(Interp& it, int line, const char* msg, const char* extra)
     it.failed = true;
 }
 
-// should we stop walking statements right now? (satoru)
+// should we stop walking statements right now?
 static bool unwinding(Interp& it) {
     return it.failed || it.ret_flag || it.break_flag || it.continue_flag;
 }
 
-// forward decls (satoru)
+// forward decls
 static Value eval_expr(Interp& it, Env& env, int& pos);
 static Value eval_or(Interp& it, Env& env, int& pos);
 static void exec_block(Interp& it, Env& env, int& pos);
@@ -561,16 +553,9 @@ static int cur_line(Interp& it, int pos) {
     return (pos >= 0 && pos <= it.count) ? it.toks[pos].line : 0;
 }
 
-// recursive-descent depth guard. kcl parses-and-evaluates in one pass, so the
-// same call chain (eval_expr -> ... -> eval_atom -> eval_expr for nested parens,
-// eval_unary -> eval_unary for ---x / not not x, and exec_if -> exec_block ->
-// exec_stmt -> exec_if for nested if/while/for) recurses ~9 c++ frames per level
-// with no natural bound - deeply nested input would overflow the 64kb kernel
-// stack. an raii guard bumps a file-local counter on entry (safe: the
-// cooperative scheduler runs one script to completion at a time) and the
-// recursive entry points (eval_expr / eval_unary / exec_block) fail closed past
-// the cap, raising a normal script error instead of crashing. file-local so
-// editing this file does not force a `make clean`. (satoru)
+// recursive-descent depth guard for the kcl interpreter. deeply nested input would
+// overflow the 64kb kernel stack, so recursive entry points fail with a normal script
+// error past the cap.
 static const int KCL_MAX_DEPTH = 64;
 static int g_kcl_depth = 0;
 struct KclDepthGuard {
@@ -603,7 +588,7 @@ static Value eval_atom(Interp& it, Env& env, int& pos) {
             return inner;
         }
         case KT_LBRACKET: {
-            // list literal (satoru)
+            // list literal
             pos++;
             v.type = V_LIST; v.item_cap = 4; v.items = alloc_items(v.item_cap); v.item_count = 0;
             if (cur(it, pos) == KT_RBRACKET) { pos++; return v; }
@@ -621,7 +606,7 @@ static Value eval_atom(Interp& it, Env& env, int& pos) {
             int line = t.line;
             pos++;
             if (cur(it, pos) == KT_LPAREN) {
-                // function/builtin call (satoru)
+                // function/builtin call
                 pos++;
                 Value args[KCL_MAX_PARAMS]; for (int k = 0; k < KCL_MAX_PARAMS; k++) vinit(args[k]);
                 int argc = 0;
@@ -652,7 +637,7 @@ static Value eval_atom(Interp& it, Env& env, int& pos) {
                 for (int k = 0; k < KCL_MAX_PARAMS; k++) vfree(args[k]);
                 return result;
             }
-            // variable reference (satoru)
+            // variable reference
             Binding* b = env_find(&env, name);
             if (b && !b->is_func) { vcopy(v, b->val); return v; }
             raise_err2(it, line, "undefined variable: ", name);
@@ -665,7 +650,7 @@ static Value eval_atom(Interp& it, Env& env, int& pos) {
     }
 }
 
-// index a string/list with [n] (negative wraps from end). (satoru)
+// index a string/list with [n] (negative wraps from end).
 static Value index_value(Interp& it, const Value& base, const Value& idx, int line) {
     Value out; vinit(out);
     long long n = vnumi(idx);
@@ -701,7 +686,7 @@ static Value eval_postfix(Interp& it, Env& env, int& pos) {
 }
 
 static Value eval_unary(Interp& it, Env& env, int& pos) {
-    KclDepthGuard depth(it, pos);                 // bounds ---x / not not x chains (satoru)
+    KclDepthGuard depth(it, pos);                 // bounds ---x / not not x chains
     if (!depth.ok) { Value v; vinit(v); return v; }
     if (cur(it, pos) == KT_MINUS) {
         pos++;
@@ -734,20 +719,20 @@ static Value eval_mul(Interp& it, Env& env, int& pos) {
         Value out; vinit(out);
         bool isf = (left.type == V_FLOAT) || (right.type == V_FLOAT);
         if (op == KT_STAR) {
-            // string * int repeats. (satoru)
+            // string * int repeats.
             if (left.type == V_STR && right.type == V_INT) {
                 // compute the repeat count in 64-bit and reject overflow/oversize
-                // BEFORE allocating so the fill loop can never outrun the buffer (satoru)
+                // BEFORE allocating so the fill loop can never outrun the buffer
                 long long reps = right.i; if (reps < 0) reps = 0;
                 long long per = left.slen; if (per < 0) per = 0;
-                long long total64 = per * reps;          // can't wrap: both <= 2^31 (satoru)
-                const long long REPEAT_CAP = 8 * 1024 * 1024; // a few MB sanity cap (satoru)
+                long long total64 = per * reps;          // can't wrap: both <= 2^31
+                const long long REPEAT_CAP = 8 * 1024 * 1024; // a few MB sanity cap
                 if (total64 > REPEAT_CAP) {
                     raise_err(it, line, "string repeat too large");
                 } else {
                     int total = (int)total64;
                     char* buf = (char*)KernelHeap::Alloc((unsigned)(total + 1));
-                    // bound the loop by total so it never exceeds the alloc (satoru)
+                    // bound the loop by total so it never exceeds the alloc
                     if (buf) { int o = 0; for (long long r = 0; r < reps && o < total; r++) for (int k = 0; k < per && o < total; k++) buf[o++] = left.s[k]; buf[o] = 0; vfree(out); out.type = V_STR; out.s = buf; out.slen = total; }
                 }
             } else if (isf) vset_float(out, vnumf(left) * vnumf(right));
@@ -776,7 +761,7 @@ static Value eval_add(Interp& it, Env& env, int& pos) {
         Value right = eval_mul(it, env, pos);
         Value out; vinit(out);
         if (op == KT_PLUS) {
-            // string concat: either side a string. list concat: both lists. (satoru)
+            // string concat: either side a string. list concat: both lists.
             if (left.type == V_STR || right.type == V_STR) {
                 char* ls = vto_cstr(left); char* rs = vto_cstr(right);
                 int ln = kstrlen(ls), rn = kstrlen(rs);
@@ -802,7 +787,7 @@ static Value eval_add(Interp& it, Env& env, int& pos) {
     return left;
 }
 
-// value equality across types (satoru)
+// value equality across types
 static bool value_eq(const Value& a, const Value& b) {
     if (a.type == V_STR && b.type == V_STR) return kstreq(a.s ? a.s : "", b.s ? b.s : "");
     if (a.type == V_STR || b.type == V_STR) return false;
@@ -815,7 +800,7 @@ static bool value_eq(const Value& a, const Value& b) {
     if (a.type == V_LIST || b.type == V_LIST) return false;
     return vnumf(a) == vnumf(b);
 }
-// ordered comparison; returns -1/0/1, sets ok=false if uncomparable. (satoru)
+// ordered comparison; returns -1/0/1, sets ok=false if uncomparable.
 static int value_cmp(const Value& a, const Value& b, bool& ok) {
     ok = true;
     if (a.type == V_STR && b.type == V_STR) {
@@ -882,7 +867,7 @@ static Value eval_or(Interp& it, Env& env, int& pos) {
 }
 
 static Value eval_expr(Interp& it, Env& env, int& pos) {
-    KclDepthGuard depth(it, pos);                 // bounds nested parens / call args / list elems (satoru)
+    KclDepthGuard depth(it, pos);                 // bounds nested parens / call args / list elems
     if (!depth.ok) { Value v; vinit(v); return v; }
     return eval_or(it, env, pos);
 }
@@ -890,7 +875,7 @@ static Value eval_expr(Interp& it, Env& env, int& pos) {
 // block skipping (used for not-taken branches and func bodies)
 // advances pos to the matching 'end' (and optionally 'else'/'elif' at depth 0).
 // depth tracks nested block openers (if/while/for/func). stops *before* the
-// terminator so the caller decides what to do with it. (satoru)
+// terminator so the caller decides what to do with it.
 static void skip_to_terminators(Interp& it, int& pos, bool stop_on_else) {
     int depth = 0;
     while (cur(it, pos) != KT_EOF) {
@@ -904,13 +889,13 @@ static void skip_to_terminators(Interp& it, int& pos, bool stop_on_else) {
         pos++;
     }
 }
-// skip an entire block including its 'end'. (satoru)
+// skip an entire block including its 'end'.
 static void skip_block(Interp& it, int& pos) {
     skip_to_terminators(it, pos, false);
     if (cur(it, pos) == KT_END) pos++;
 }
 
-// skip leading statement separators. (satoru)
+// skip leading statement separators.
 static void skip_seps(Interp& it, int& pos) {
     while (cur(it, pos) == KT_NEWLINE || cur(it, pos) == KT_SEMI) pos++;
 }
@@ -918,9 +903,9 @@ static void skip_seps(Interp& it, int& pos) {
 // statement executors
 static void exec_stmt(Interp& it, Env& env, int& pos);
 
-// run statements until a block terminator (end/else/elif/eof). (satoru)
+// run statements until a block terminator (end/else/elif/eof).
 static void exec_block(Interp& it, Env& env, int& pos) {
-    KclDepthGuard depth(it, pos);                 // bounds nested if/while/for blocks (satoru)
+    KclDepthGuard depth(it, pos);                 // bounds nested if/while/for blocks
     if (!depth.ok) return;
     while (!unwinding(it)) {
         skip_seps(it, pos);
@@ -964,7 +949,7 @@ static void exec_print(Interp& it, Env& env, int& pos) {
 
 static void exec_if(Interp& it, Env& env, int& pos) {
     pos++; // 'if'
-    bool done = false;          // a branch already ran (satoru)
+    bool done = false;          // a branch already ran
     while (!unwinding(it)) {
         Value c = eval_expr(it, env, pos);
         bool take = vtruthy(c);
@@ -978,7 +963,7 @@ static void exec_if(Interp& it, Env& env, int& pos) {
         } else {
             skip_to_terminators(it, pos, true);
         }
-        // now at else / elif / end (satoru)
+        // now at else / elif / end
         if (cur(it, pos) == KT_ELIF) { pos++; continue; }
         if (cur(it, pos) == KT_ELSE) {
             pos++; skip_seps(it, pos);
@@ -1011,14 +996,14 @@ static void exec_while(Interp& it, Env& env, int& pos) {
     }
     if (end_pos >= 0) pos = end_pos;
     else {
-        // condition errored - leave pos just past the block. (satoru)
+        // condition errored - leave pos just past the block.
         pos = cond_pos; Value c = eval_expr(it, env, pos); vfree(c);
         if (cur(it, pos) == KT_DO) pos++;
         skip_block(it, pos);
     }
 }
 
-// for x in a..b ... end   OR   for x in <list/string> ... end (satoru)
+// for x in a..b ... end   OR   for x in <list/string> ... end
 static void exec_for(Interp& it, Env& env, int& pos) {
     int line = cur_line(it, pos);
     pos++; // 'for'
@@ -1079,12 +1064,12 @@ static void exec_for(Interp& it, Env& env, int& pos) {
         raise_err(it, line, "for-loop expects a range (a..b), list, or string");
     }
     vfree(start); vfree(endv);
-    // position after the body's matching end (satoru)
+    // position after the body's matching end
     pos = body_pos;
     skip_block(it, pos);
 }
 
-// func name(params) ... end - register the body; do not execute. (satoru)
+// func name(params) ... end - register the body; do not execute.
 static void exec_func_def(Interp& it, Env& env, int& pos) {
     int line = cur_line(it, pos);
     pos++; // 'func'
@@ -1092,7 +1077,7 @@ static void exec_func_def(Interp& it, Env& env, int& pos) {
     char name[KCL_MAX_NAME]; kstrcpy(name, it.toks[pos].text, KCL_MAX_NAME);
     pos++;
     FuncDef fn; fn.param_count = 0; fn.body_start = 0;
-    fn.toks = it.toks; fn.count = it.count;  // body lives in the current stream (satoru)
+    fn.toks = it.toks; fn.count = it.count;  // body lives in the current stream
     if (cur(it, pos) == KT_LPAREN) {
         pos++;
         while (cur(it, pos) != KT_RPAREN && cur(it, pos) != KT_EOF) {
@@ -1106,10 +1091,10 @@ static void exec_func_def(Interp& it, Env& env, int& pos) {
     if (cur(it, pos) == KT_DO) pos++;
     skip_seps(it, pos);
     fn.body_start = pos;
-    // skip body to its end so top-level execution continues after the func (satoru)
+    // skip body to its end so top-level execution continues after the func
     skip_block(it, pos);
 
-    // register in globals so it's callable from anywhere. (satoru)
+    // register in globals so it's callable from anywhere.
     Env* g = it.globals;
     Binding* b = env_find_local(*g, name);
     if (!b) {
@@ -1128,21 +1113,21 @@ static void exec_return(Interp& it, Env& env, int& pos) {
         vfree(it.ret_val); vinit(it.ret_val);
     } else {
         Value v = eval_expr(it, env, pos);
-        vfree(it.ret_val); it.ret_val = v;  // move (satoru)
+        vfree(it.ret_val); it.ret_val = v;  // move
     }
     it.ret_flag = true;
 }
 
-static void exec_import(Interp& it, Env& env, int& pos); // fwd (satoru)
+static void exec_import(Interp& it, Env& env, int& pos); // fwd
 
-// assignment / bare call / indexed assignment starting with an ident. (satoru)
+// assignment / bare call / indexed assignment starting with an ident.
 static void exec_ident_stmt(Interp& it, Env& env, int& pos) {
     int line = cur_line(it, pos);
     char name[KCL_MAX_NAME]; kstrcpy(name, it.toks[pos].text, KCL_MAX_NAME);
     int save = pos;
     pos++;
 
-    // indexed assignment: x[i] = expr (satoru)
+    // indexed assignment: x[i] = expr
     if (cur(it, pos) == KT_LBRACKET) {
         pos++;
         Value idx = eval_expr(it, env, pos);
@@ -1162,7 +1147,7 @@ static void exec_ident_stmt(Interp& it, Env& env, int& pos) {
             }
             vfree(rhs); vfree(idx); return;
         }
-        // not an assignment - it was an expression statement; rewind & eval. (satoru)
+        // not an assignment - it was an expression statement; rewind & eval.
         vfree(idx);
         pos = save;
         Value v = eval_expr(it, env, pos);
@@ -1170,7 +1155,7 @@ static void exec_ident_stmt(Interp& it, Env& env, int& pos) {
         return;
     }
 
-    // plain assignment: x = expr (satoru)
+    // plain assignment: x = expr
     if (cur(it, pos) == KT_ASSIGN) {
         pos++;
         Value v = eval_expr(it, env, pos);
@@ -1179,7 +1164,7 @@ static void exec_ident_stmt(Interp& it, Env& env, int& pos) {
         return;
     }
 
-    // otherwise it's an expression statement (e.g. a function call). (satoru)
+    // otherwise it's an expression statement (e.g. a function call).
     pos = save;
     Value v = eval_expr(it, env, pos);
     vfree(v);
@@ -1203,16 +1188,16 @@ static void exec_stmt(Interp& it, Env& env, int& pos) {
         case KT_CONTINUE: pos++; it.continue_flag = true; break;
         case KT_IDENT:  exec_ident_stmt(it, env, pos); break;
         case KT_END: case KT_ELSE: case KT_ELIF:
-            // stray terminator - let the enclosing block handle it. (satoru)
+            // stray terminator - let the enclosing block handle it.
             return;
         default: {
-            // bare expression statement (satoru)
+            // bare expression statement
             Value v = eval_expr(it, env, pos);
             vfree(v);
             break;
         }
     }
-    // consume the statement separator if present (satoru)
+    // consume the statement separator if present
     if (cur(it, pos) == KT_NEWLINE || cur(it, pos) == KT_SEMI) pos++;
 }
 
@@ -1223,10 +1208,10 @@ static Value call_func(Interp& it, const char* name, FuncDef& fn, Value* args, i
     it.recursion++;
 
     // heap-allocate the call scope - an Env is ~47kb, which would overflow the
-    // 64kb kernel stack instantly on any recursion. (satoru)
+    // 64kb kernel stack instantly on any recursion.
     Env* local = (Env*)KernelHeap::Alloc(sizeof(Env));
     if (!local) { raise_err(it, line, "out of memory (call scope)"); it.recursion--; return rv; }
-    env_init(*local, it.globals);  // params/locals; funcs come from globals (satoru)
+    env_init(*local, it.globals);  // params/locals; funcs come from globals
     for (int p = 0; p < fn.param_count; p++) {
         Value a; vinit(a);
         if (p < argc) vcopy(a, args[p]);
@@ -1241,13 +1226,13 @@ static Value call_func(Interp& it, const char* name, FuncDef& fn, Value* args, i
 
     // the body may live in a different token stream (an imported file), so swap
     // the interpreter onto the function's stream for the call and restore it
-    // after - otherwise body_start indexes the wrong (or freed) array. (satoru)
+    // after - otherwise body_start indexes the wrong (or freed) array.
     KCLToken* saved_toks = it.toks; int saved_count = it.count;
     if (fn.toks) { it.toks = fn.toks; it.count = fn.count; }
 
     // a function body is a fresh nesting context: reset the parse/eval depth
     // counter for the call so a recursive chain doesn't accumulate it and trip
-    // the cap. the call chain itself is bounded by it.recursion above. (satoru)
+    // the cap. the call chain itself is bounded by it.recursion above.
     int saved_depth = g_kcl_depth; g_kcl_depth = 0;
     exec_block(it, *local, pos);
     g_kcl_depth = saved_depth;
@@ -1255,7 +1240,7 @@ static Value call_func(Interp& it, const char* name, FuncDef& fn, Value* args, i
     it.toks = saved_toks; it.count = saved_count;
 
     if (it.ret_flag) { vcopy(rv, it.ret_val); }
-    // restore caller's control flags; consume the callee's return. (satoru)
+    // restore caller's control flags; consume the callee's return.
     vfree(it.ret_val); it.ret_val = saved_retval;
     it.ret_flag = saved_ret; it.break_flag = saved_brk; it.continue_flag = saved_cont;
 
@@ -1267,7 +1252,7 @@ static Value call_func(Interp& it, const char* name, FuncDef& fn, Value* args, i
 }
 
 // builtin functions (stdlib)
-// software square root via newton's method on a double (no fpu intrinsic). (satoru)
+// software square root via newton's method on a double (no fpu intrinsic).
 static double dsqrt(double x) {
     if (x <= 0.0) return 0.0;
     double g = x > 1.0 ? x : 1.0;
@@ -1277,12 +1262,12 @@ static double dsqrt(double x) {
 
 static unsigned long long g_rng = 0x2545F4914F6CDD1DULL;
 static unsigned long long rng_next() {
-    // xorshift64* - deterministic, no fpu. (satoru)
+    // xorshift64* - deterministic, no fpu.
     g_rng ^= g_rng >> 12; g_rng ^= g_rng << 25; g_rng ^= g_rng >> 27;
     return g_rng * 0x2545F4914F6CDD1DULL;
 }
 
-// run a shell command string; capture its output. (satoru)
+// run a shell command string; capture its output.
 static Value bi_exec(Interp& it, const char* cmd) {
     Value out; vinit(out);
     KuronoShell* sh = KCL::GetShell();
@@ -1297,7 +1282,7 @@ static Value bi_exec(Interp& it, const char* cmd) {
     return out;
 }
 
-// returns a value; sets handled=true if 'name' is a recognised builtin. (satoru)
+// returns a value; sets handled=true if 'name' is a recognised builtin.
 static Value call_builtin(Interp& it, Env& env, const char* name, Value* args, int argc, bool& handled, int line) {
     (void)env;
     Value r; vinit(r);
@@ -1310,7 +1295,7 @@ static Value call_builtin(Interp& it, Env& env, const char* name, Value* args, i
     }
     if (kstreq(name, "input")) {
         // headless kernel: no interactive stdin. echo the prompt and return an
-        // empty string so scripts stay deterministic under automation. (satoru)
+        // empty string so scripts stay deterministic under automation.
         if (argc >= 1) vprint(*it.out, args[0]);
         vset_str(r, "", 0);
         return r;
@@ -1363,7 +1348,7 @@ static Value call_builtin(Interp& it, Env& env, const char* name, Value* args, i
         return r;
     }
     if (kstreq(name, "rand")) {
-        // rand() -> int [0,32767]; rand(n) -> [0,n); rand(a,b) -> [a,b]. (satoru)
+        // rand() -> int [0,32767]; rand(n) -> [0,n); rand(a,b) -> [a,b].
         unsigned long long x = rng_next();
         if (argc >= 2) { long long a = vnumi(args[0]), b = vnumi(args[1]); if (b < a) { long long t = a; a = b; b = t; } long long span = b - a + 1; vset_int(r, a + (long long)(x % (span > 0 ? (unsigned long long)span : 1ULL))); }
         else if (argc >= 1) { long long n = vnumi(args[0]); if (n <= 0) vset_int(r, 0); else vset_int(r, (long long)(x % (unsigned long long)n)); }
@@ -1392,13 +1377,13 @@ static Value call_builtin(Interp& it, Env& env, const char* name, Value* args, i
     }
     if (kstreq(name, "append")) {
         // append(list, value) -> the grown list (lists are value types here, so
-        // callers do `x = append(x, v)`). (satoru)
+        // callers do `x = append(x, v)`).
         if (argc < 2 || args[0].type != V_LIST) { raise_err(it, line, "append() needs (list, value)"); return r; }
         vcopy(r, args[0]); list_push(r, args[1]);
         return r;
     }
     if (kstreq(name, "remove")) {
-        // remove(list, index) -> the list without that index. (satoru)
+        // remove(list, index) -> the list without that index.
         if (argc < 2 || args[0].type != V_LIST) { raise_err(it, line, "remove() needs (list, index)"); return r; }
         long long idx = vnumi(args[1]);
         r.type = V_LIST; r.item_cap = 4; r.items = alloc_items(r.item_cap); r.item_count = 0;
@@ -1460,15 +1445,15 @@ static Value call_builtin(Interp& it, Env& env, const char* name, Value* args, i
 static void exec_import(Interp& it, Env& env, int& pos) {
     int line = cur_line(it, pos);
     pos++; // 'import'
-    char path[KVFS_MAX_PATH];
+    PathBuf path;
     if (cur(it, pos) == KT_STRING) {
         kstrcpy(path, it.toks[pos].str ? it.toks[pos].str : "", KVFS_MAX_PATH);
         pos++;
     } else if (cur(it, pos) == KT_IDENT) {
-        // import foo[.kcl] -> /kurono/lib/foo.kcl then ./foo.kcl. (satoru)
+        // import foo[.kcl] -> /kurono/lib/foo.kcl then ./foo.kcl.
         char base[KCL_MAX_NAME]; kstrcpy(base, it.toks[pos].text, KCL_MAX_NAME);
         pos++;
-        // allow dotted: foo.kcl (ident '.' ident) (satoru)
+        // allow dotted: foo.kcl (ident '.' ident)
         if (cur(it, pos) == KT_DOT && cur(it, pos + 1) == KT_IDENT) {
             kstrcpy(path, base, KVFS_MAX_PATH);
             int pl = kstrlen(path); if (pl < KVFS_MAX_PATH - 1) path[pl++] = '.'; path[pl] = 0;
@@ -1488,10 +1473,10 @@ static void exec_import(Interp& it, Env& env, int& pos) {
         path[pl] = 0;
     }
 
-    char resolved[KVFS_MAX_PATH];
+    PathBuf resolved;
     if (KVFS::Exists(path)) kstrcpy(resolved, path, KVFS_MAX_PATH);
     else {
-        // try /kurono/lib/<name> (satoru)
+        // try /kurono/lib/<name>
         kstrcpy(resolved, "/kurono/lib/", KVFS_MAX_PATH);
         int rl = kstrlen(resolved);
         for (int k = 0; path[k] && rl < KVFS_MAX_PATH - 1; k++) resolved[rl++] = path[k];
@@ -1508,19 +1493,19 @@ static void exec_import(Interp& it, Env& env, int& pos) {
     src[n] = 0;
 
     // lex + execute the imported source into the SAME globals so its funcs and
-    // top-level vars become visible to the importing script. (satoru)
+    // top-level vars become visible to the importing script.
     Lexer lx; lex(src, lx);
     if (!lx.ok) { lex_free(lx); KernelHeap::Free(src); raise_err(it, line, "import: lexer failure"); return; }
 
     // retain the imported token stream + source for the rest of the run - any
-    // function it defines references this stream by index. (satoru)
+    // function it defines references this stream by index.
     RetainedLex* rl = (RetainedLex*)KernelHeap::Alloc(sizeof(RetainedLex));
     if (!rl) { lex_free(lx); KernelHeap::Free(src); raise_err(it, line, "import: out of memory"); return; }
     rl->toks = lx.toks; rl->count = lx.count; rl->src = src;
     if (it.retained) { rl->next = *it.retained; *it.retained = rl; }
     else rl->next = nullptr;
 
-    Interp sub = it;          // share globals/out/err/retained (satoru)
+    Interp sub = it;          // share globals/out/err/retained
     sub.toks = lx.toks; sub.count = lx.count;
     sub.ret_flag = false; sub.break_flag = false; sub.continue_flag = false;
     vinit(sub.ret_val);
@@ -1533,8 +1518,8 @@ static void exec_import(Interp& it, Env& env, int& pos) {
         skip_seps(sub, sp);
     }
     vfree(sub.ret_val);
-    it.failed = sub.failed;   // propagate hard errors (satoru)
-    // do NOT free lx/src here - retained above and freed at end of run. (satoru)
+    it.failed = sub.failed;   // propagate hard errors
+    // do NOT free lx/src here - retained above and freed at end of run.
     (void)env;
 }
 
@@ -1547,12 +1532,12 @@ static int run_source(const char* source, char* output, int max_output) {
     if (!lx.ok) { lex_free(lx); sw(out, "kcl: out of memory tokenising script\n"); return out.len; }
 
     // Env is ~47kb (96 binding slots), far too big for the 64kb kernel stack - 
-    // heap-allocate it (and every callee scope) so deep recursion stays cheap. (satoru)
+    // heap-allocate it (and every callee scope) so deep recursion stays cheap.
     Env* globals = (Env*)KernelHeap::Alloc(sizeof(Env));
     if (!globals) { lex_free(lx); sw(out, "kcl: out of memory (env)\n"); return out.len; }
     env_init(*globals, nullptr);
 
-    RetainedLex* retained = nullptr;  // imported streams, freed below (satoru)
+    RetainedLex* retained = nullptr;  // imported streams, freed below
 
     Interp it;
     it.toks = lx.toks; it.count = lx.count;
@@ -1569,7 +1554,7 @@ static int run_source(const char* source, char* output, int max_output) {
         int before = pos;
         exec_stmt(it, *globals, pos);
         skip_seps(it, pos);
-        if (pos == before) { pos++; }     // never spin (satoru)
+        if (pos == before) { pos++; }     // never spin
         if (++guard > KCL_MAX_TOKENS * 4) { sw(out, "kcl: aborted (statement limit)\n"); break; }
     }
 
@@ -1579,7 +1564,7 @@ static int run_source(const char* source, char* output, int max_output) {
     env_clear(*globals);
     KernelHeap::Free(globals);
     lex_free(lx);
-    // free every retained import stream + its source. (satoru)
+    // free every retained import stream + its source.
     while (retained) {
         RetainedLex* nx = retained->next;
         Lexer tmp; tmp.toks = retained->toks; tmp.count = retained->count; tmp.ok = true;
@@ -1615,12 +1600,10 @@ static int cmd_kcl(KuronoShell* sh, int argc, const char** argv, char* out, int 
 
 } // anonymous namespace
 
-// ────────────────────────────────────────────────────────────────────────
 //  public api
-// ────────────────────────────────────────────────────────────────────────
 void KCL::Init(KuronoShell* sh) {
     shell = sh;
-    // seed the rng from the timer so rand() differs across boots. (satoru)
+    // seed the rng from the timer so rand() differs across boots.
     g_rng ^= ((unsigned long long)Timer::GetRealMs() << 16) | 0x9E3779B97F4A7C15ULL;
     if (g_rng == 0) g_rng = 0x2545F4914F6CDD1DULL;
     if (sh) {
@@ -1655,4 +1638,4 @@ int KCL::ExecFile(const char* path, char* output, int max_output) {
     KernelHeap::Free(buf);
     return r;
 }
-// end (satoru)
+// end of file.

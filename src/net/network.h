@@ -10,8 +10,8 @@
 #define NET_RX_RING_SIZE   32
 #define NET_TX_RING_SIZE   16
 #define NET_MAX_SOCKETS    16
-#define NET_MAX_SSID       32
-#define NET_MAX_WIFI_NETS  16
+#define NET_MAX_SSID       33   // 32 characters plus the terminating nul
+#define NET_MAX_WIFI_NETS  96
 
 struct MACAddress {
     unsigned char bytes[6];
@@ -165,7 +165,7 @@ public:
     static bool SendPacket(const char* ifname, const unsigned char* data, int len);
     static int  RecvPacket(const char* ifname, unsigned char* data, int max_len);
     // re-read the physical link of eth0 and update its up/down state, so a link
-    // that comes up late (autoneg takes seconds on real hardware) is noticed. (satoru)
+    // that comes up late (autoneg takes seconds on real hardware) is noticed.
     static void RefreshLink();
 
     // ip helpers
@@ -177,6 +177,7 @@ public:
     // arp
     static MACAddress* ARPLookup(IPv4Address ip);
     static void ARPAdd(IPv4Address ip, MACAddress mac);
+    static void ClearARP();   // active uplink changed
 
     // /proc-style dumps (used by RuntimeLayout::RefreshProc).
     // Both write a NUL-terminated, human-readable table into buf and
@@ -196,7 +197,7 @@ public:
 
     // dns
     static bool Resolve(const char* hostname, IPv4Address* out);
-    // lease-provided resolver pair, tried primary then secondary. (satoru)
+    // lease-provided resolver pair, tried primary then secondary.
     static void SetDNSServers(uint32_t primary, uint32_t secondary);
     static void GetDNSServers(uint32_t* primary, uint32_t* secondary);
 
@@ -217,7 +218,7 @@ public:
     };
 
     static void Init();
-    // the KLD iwlwifi container owns the radio: skip the native probe (satoru)
+    // the KLD iwlwifi container owns the radio: skip the native probe
     static void SetKldOwned(bool on);
 
     static bool Enable();
@@ -226,20 +227,26 @@ public:
     static bool Connect(const char* ssid, const char* password);
     static bool Disconnect();
     // auto-rejoin after a lost/deauthenticated link, with capped backoff. called
-    // from the network process loop. (satoru)
+    // from the network process loop.
     static void Tick();
     static void SetAutoReconnect(bool on);
     static bool AutoReconnect();
 
     // saved (known) networks, kept encrypted by net/wifi_store. the settings
     // page and the control center read them through here, so the ring-3 build
-    // can serve the same calls over the settings service. (satoru)
+    // can serve the same calls over the settings service.
     static int  SavedCount();
     static bool SavedAt(int i, char* ssid, int cap, int* security, bool* autojoin);
     static bool Forget(const char* ssid);
     static bool SetAutoJoin(const char* ssid, bool on);
-    // true while the KLD linux driver container owns the radio. (satoru)
+    // true while the KLD linux driver container owns the radio.
     static bool KldBridge();
+    static void SetRecover(bool on);     // kurono.wifi.recover=0
+    static bool Recovering();            // the link is down or stuck and comes back by itself
+    static int  JoinResult(const char** why);   // 1 connected, 0 on the way, -1 not (why: auth, notfound, ...)
+    static bool FirmwareMissing();   // the kld card found no firmware
+    static bool FirmwareRestartNeeded(); // fetched; the driver needs a restart
+    static void NoteFirmwareFetched();   // the download job stored the files
 
     static WiFiState GetState();
     static WiFiNetwork* GetNetworks();
@@ -249,12 +256,17 @@ public:
     static int GetSignalStrength();  // current connected signal
     static const char* StateString();
 
-    // Real link inspection (no stubs).  Walks PCI bus once and caches
-    // result.  Used by the taskbar indicator and Settings panel.
+    // detects the link kind by walking the PCI bus once and caching the result.
+    // Used by the taskbar indicator and the Settings panel.
     static LinkKind DetectedLink();
     static const char* LinkKindString();   // "ethernet", "wifi", "offline"
     static const char* WirelessChipName(); // e.g. "Intel iwlwifi 8260" or ""
     static bool        IsLinkUp();         // true if either NIC has carrier
+    static bool        WiredUp();          // a wired NIC with a live cable, even
+                                           // when a radio is also present: the
+                                           // probe reports LINK_WIFI as soon as
+                                           // it finds one, so DetectedLink()
+                                           // alone cannot tell.
     static int         SignalBars();       // 0..4 bars for the icon
 
     // shell integration
@@ -264,6 +276,16 @@ public:
     static int cmd_nmcli(void* sh, int argc, const char** argv, char* out, int mx);
 
 private:
+    static void RecoverTick(uint32_t ms);      // stall recovery steps
+    static void RecoverRejoin(uint32_t ms);
+    static void RecoverAfterRejoin(uint32_t ms);
+    static void RecoverRestartDriver(uint32_t ms);
+    static void RecoverPause(uint32_t ms);
+    // the link of the kld radio: what its service says, and the joins that follow
+    static void LinkConnected(uint32_t ms, const char* what, bool fixing);
+    static void LinkLost(uint32_t ms, const char* why);
+    static void LinkFailed(uint32_t ms, const char* why, bool fixing);
+    static void JoinTick(uint32_t ms);
     static WiFiState state;
     static WiFiNetwork networks[NET_MAX_WIFI_NETS];
     static int network_count;

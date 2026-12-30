@@ -1,0 +1,85 @@
+--- a/kexec/arch/i386/kexec-mb2-x86.c
++++ b/kexec/arch/i386/kexec-mb2-x86.c
+@@ -59,6 +59,11 @@
+ /* Static storage */
+ static char headerbuf[MULTIBOOT_SEARCH];
+ static struct multiboot_header *mbh = NULL;
++/* offset of the cmdline string inside the mbi, so purgatory can append
++ * kexec_jump_back_entry= to it for --load-preserve-context */
++static uint64_t mbi_cmdline_off = 0;
++/* room for " kexec_jump_back_entry=0x" + 16 hex digits + nul */
++#define MB2_JUMP_BACK_PAD 64
+ struct multiboot2_header_info {
+ 	struct multiboot_header_tag_information_request *request_tag;
+ 	struct multiboot_header_tag_address *addr_tag;
+@@ -287,6 +292,7 @@
+ 		tag->type = MULTIBOOT_TAG_TYPE_CMDLINE;
+ 		tag->size = sizeof (struct multiboot_tag_string) + cmdline_len;
+ 		memcpy(tag->string, cmdline, cmdline_len);
++		mbi_cmdline_off = (uint64_t)((char *)tag->string - (char *)mbi_buf); /* */
+ 		ptrorig += ALIGN_UP (tag->size, MULTIBOOT_TAG_ALIGN) / sizeof (*ptrorig);
+ 	}
+ 
+@@ -420,6 +426,7 @@
+ 	struct entry32_regs regs;
+ 	char *command_line = NULL, *tmp_cmdline = NULL;
+ 	int command_line_len;
++	int cmdline_str_len; /* strlen of the cmdline before padding */
+ 	char *imagename, *cp, *append = NULL;;
+ 	int opt;
+ 	int modules, mod_command_line_space;
+@@ -493,6 +500,19 @@
+ 	}
+ 
+ 	command_line_len = strlen(command_line) + 1;
++	cmdline_str_len = command_line_len - 1;
++
++	/* kexec jump: zero pad the cmdline so purgatory has room to append
++	 * kexec_jump_back_entry=, like the bzImage loader does */
++	if (info->kexec_flags & KEXEC_PRESERVE_CONTEXT) {
++		char *padded = xmalloc(command_line_len + MB2_JUMP_BACK_PAD);
++
++		memset(padded, 0, command_line_len + MB2_JUMP_BACK_PAD);
++		memcpy(padded, command_line, command_line_len);
++		free(command_line);
++		command_line = padded;
++		command_line_len += MB2_JUMP_BACK_PAD;
++	}
+ 
+ 	/* Load the ELF executable */
+ 	if (mhi.rel_tag) {
+@@ -612,5 +632,14 @@
+ 	regs.eip = ehdr.e_entry;
+ 	elf_rel_set_symbol(&info->rhdr, "entry32_regs", &regs, sizeof(regs));
+ 
++	/* point purgatory at the nul that ends the cmdline string in the
++	 * placed mbi; it writes kexec_jump_back_entry= there */
++	if (info->kexec_flags & KEXEC_PRESERVE_CONTEXT) {
++		unsigned long cmdline_end = addr + mbi_cmdline_off + cmdline_str_len;
++
++		elf_rel_set_symbol(&info->rhdr, "cmdline_end", &cmdline_end,
++				   sizeof(unsigned long));
++	}
++
+ 	return 0;
+ }
+--- a/kexec/kexec.c
++++ b/kexec/kexec.c
+@@ -968,8 +968,15 @@
+ 		ret = xen_kexec_exec(kexec_flags);
+ 		if ((kexec_flags & KEXEC_LIVE_UPDATE) && !ret)
+ 			return 0;
+-	} else
+-		reboot(LINUX_REBOOT_CMD_KEXEC);
++	} else {
++		/* a kexec jump (--load-preserve-context) image that jumps
++		 * back makes reboot() return 0; errno is stale then, so do
++		 * not report it as a failure */
++		if (reboot(LINUX_REBOOT_CMD_KEXEC) == 0) {
++			printf("kexec: jumped image returned\n");
++			return 0;
++		}
++	}
+ 	/* I have failed if I make it here */
+ 	fprintf(stderr, "kexec failed: %s\n", 
+ 		strerror(errno));

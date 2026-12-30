@@ -1,9 +1,6 @@
-// spawntest - posix_spawn() of a static x86_64 ELF from ring-3 (kurono.spawntest=1). (satoru)
-//
-// musl's posix_spawn() is clone(CLONE_VM|CLONE_VFORK|SIGCHLD) on a child stack,
-// then execve() in the child; any exec error comes back through a CLOEXEC pipe.
-// fork()+execve() of /system/bin/busybox works, so this isolates the vfork
-// child's execve path. one [spawntest] line per case, then DONE pass/fail. (satoru)
+// tests posix_spawn of a static x86_64 binary from a user program, enabled by
+// kurono.spawntest=1. musl's spawn uses a shared-memory clone then exec in the child,
+// and this isolates that path.
 
 #include <errno.h>
 #include <spawn.h>
@@ -24,7 +21,7 @@ static void logi(long v) {
 static int g_pass;
 static int g_fail;
 
-// one spawn case: rc is posix_spawn's return, status the raw waitpid status. (satoru)
+// one spawn case: rc is posix_spawn's return, status the raw waitpid status.
 static void report(const char* name, int rc, int wp, int status) {
     logs("[spawntest] case="); logs(name);
     logs(" rc="); logi(rc);
@@ -38,7 +35,7 @@ int main(void) {
     char* argv[] = { (char*)"busybox", (char*)"true", 0 };
     char* envp[] = { (char*)"PATH=/system/bin", 0 };
 
-    // case=spawn: posix_spawn with the absolute path, no libc path search. (satoru)
+    // case=spawn: posix_spawn with the absolute path, no libc path search.
     {
         pid_t pid = -1;
         int rc = posix_spawn(&pid, "/system/bin/busybox", 0, 0, argv, envp);
@@ -48,7 +45,7 @@ int main(void) {
         report("spawn", rc, wp, status);
     }
 
-    // case=spawnp: posix_spawnp does the PATH search inside the vfork child. (satoru)
+    // case=spawnp: posix_spawnp does the PATH search inside the vfork child.
     {
         pid_t pid = -1;
         int rc = posix_spawnp(&pid, "busybox", 0, 0, argv, envp);

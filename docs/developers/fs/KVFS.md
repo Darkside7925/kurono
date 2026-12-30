@@ -76,22 +76,6 @@ max. So a later `Mkdirs("/system/lib/x")` or `WriteFile("/etc/hostname")` lands 
 Shell commands, the desktop icons, the config system, ld-kurono (it searches `/system/lib`)
 and logging (`/kurono/var/log`) all lean on this layout.
 
-## Directories, times and links
-
-- A directory holds up to 65,536 entries (`KVFS_DIR_LIMIT`). The child array and its hash grow
-  on demand. Before, every directory had a 512-slot array. `KVFS_MAX_CHILDREN` is still 512, but
-  that is only the buffer size callers pass to `KVFS::Listdir`. A directory itself is not limited
-  by it.
-- Nodes no longer carry the fixed child arrays, so a file node is about 6 KB smaller.
-- File times are wall-clock unix seconds: the realtime base plus uptime. Before, every file read
-  as 1970 unless `utimensat` had set it. `utimensat`, `touch`, `tar` and `cp -p` keep the times
-  they are given.
-- Symlinks are followed in intermediate components and in the final component for opens. A
-  relative target resolves from the directory the link is in. A chain stops after 16 hops.
-  `lstat` and `readlink` see the link itself.
-- Paths may use `.` and `..`. A Linux program's `getdents` listing includes `.` and `..` as
-  well. `kurono.getdents=nodots` leaves them out.
-
 ## Persistence
 
 Across reboots it goes through KFS (see [KFS.md](KFS.md)), via `PersistStore::SaveTree` and
@@ -101,13 +85,12 @@ mirrors the user-data subtrees (`/home`, `/etc`, `/root`) into it as real files 
 directories. At boot, `LoadTree` mounts the volume and walks it back into KVFS, before the
 boot seeding refills the big `/usr` binaries.
 
-KFS v2, the extent-based one, killed the old per-file cap (`KFS_MAX_FILE`). `SaveTree` now
-mirrors whatever KVFS holds, limited only by free disk space (see [KFS.md](KFS.md)). The
-re-seeded `/usr` binaries are still skipped on save because boot seeding recreates them, not
-because of a size limit. Since the snapshot is a real filesystem, a future `kfs-fuse` driver
-could mount the volume on Linux and browse the files directly. (The older opaque raw-sector
-blob store still exists as `PersistStore::Save` and `Load`, but nothing takes that path any
-more.)
+KFS v2 is the extent-based format and has no per-file size cap. `SaveTree` mirrors whatever KVFS
+holds, limited only by free disk space (see [KFS.md](KFS.md)). The re-seeded `/usr` binaries are
+still skipped on save, because boot seeding recreates them, not because of a size limit. Since the
+snapshot is a real filesystem, a future `kfs-fuse` driver could mount the volume on Linux and browse
+the files directly. The raw sector blob store, `PersistStore::Save` and `PersistStore::Load`, is
+still in the tree, but nothing calls it.
 
 ## Limitations
 

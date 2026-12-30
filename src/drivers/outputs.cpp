@@ -1,11 +1,15 @@
 #include "outputs.h"
 
-// display output list. pure bookkeeping: no hardware access here. (satoru)
+// display output list. pure bookkeeping: no hardware access here.
+
+// an output that takes part in the virtual desktop: lit, and not a setup mirror
+static inline bool in_layout(const Output& o) { return o.connected && !o.mirror; }
 
 Output Outputs::list[OUTPUT_MAX] = {};
 int    Outputs::total = 0;
 bool   Outputs::vertical = false;
 bool   Outputs::custom = false;
+int    Outputs::setup_mirror = 0;
 int    Outputs::scale_pct = 100;
 int    Outputs::inset_top = 0;
 int    Outputs::inset_bottom = 0;
@@ -15,6 +19,7 @@ void Outputs::Reset() {
     total = 0;
     vertical = false;
     custom = false;
+    setup_mirror = 0;
     scale_pct = 100;
 }
 
@@ -89,7 +94,7 @@ bool Outputs::Remove(int i) {
 void Outputs::PlaceCustom(int i, int ax, int ay) {
     if (i < 0 || i >= total) return;
     // the other slots already have ax/ay from the last layout; enable custom
-    // and move only this one. (satoru)
+    // and move only this one.
     custom = true;
     list[i].ax = ax;
     list[i].ay = ay;
@@ -140,7 +145,8 @@ void Outputs::Layout(bool vert) {
     if (custom) { LayoutCustom(); return; }
     int cx = 0, cy = 0, px = 0, py = 0;
     for (int i = 0; i < total; i++) {
-        if (!list[i].connected) continue;
+        if (list[i].mirror) { list[i].x = 0; list[i].y = 0; list[i].ax = 0; list[i].ay = 0; }
+        if (!in_layout(list[i])) continue;
         list[i].x = cx;
         list[i].y = cy;
         list[i].ax = px;
@@ -152,21 +158,21 @@ void Outputs::Layout(bool vert) {
 // free arrangement: physical placement -> logical px. rounding at a ui scale
 // could open a 1 px seam (or overlap) between outputs that touch, so edges
 // that touch in physical px are re-joined in logical px, then the union is
-// moved back to the origin. (satoru)
+// moved back to the origin.
 void Outputs::LayoutCustom() {
     int pct = scale_pct < 100 ? 100 : scale_pct;
     for (int i = 0; i < total; i++) {
-        if (!list[i].connected) continue;
+        if (!in_layout(list[i])) continue;
         list[i].x = (int)((long long)list[i].ax * 100 / pct);
         list[i].y = (int)((long long)list[i].ay * 100 / pct);
     }
     for (int pass = 0; pass < 2; pass++) {
         for (int i = 0; i < total; i++) {
             Output& a = list[i];
-            if (!a.connected) continue;
+            if (!in_layout(a)) continue;
             for (int j = 0; j < total; j++) {
                 const Output& b = list[j];
-                if (j == i || !b.connected) continue;
+                if (j == i || !in_layout(b)) continue;
                 if (a.ax == b.ax + b.pw) a.x = b.x + b.w;
                 if (a.ay == b.ay + b.ph) a.y = b.y + b.h;
                 if (a.ax == b.ax) a.x = b.x;
@@ -177,13 +183,13 @@ void Outputs::LayoutCustom() {
     int mx = 0, my = 0;
     bool first = true;
     for (int i = 0; i < total; i++) {
-        if (!list[i].connected) continue;
+        if (!in_layout(list[i])) continue;
         if (first || list[i].x < mx) mx = list[i].x;
         if (first || list[i].y < my) my = list[i].y;
         first = false;
     }
     for (int i = 0; i < total; i++) {
-        if (!list[i].connected) continue;
+        if (!in_layout(list[i])) continue;
         list[i].x -= mx;
         list[i].y -= my;
     }
@@ -201,7 +207,7 @@ bool Outputs::Custom() { return custom; }
 void Outputs::Bounds(int* w, int* h) {
     int mw = 0, mh = 0;
     for (int i = 0; i < total; i++) {
-        if (!list[i].connected) continue;
+        if (!in_layout(list[i])) continue;
         if (list[i].x + list[i].w > mw) mw = list[i].x + list[i].w;
         if (list[i].y + list[i].h > mh) mh = list[i].y + list[i].h;
     }
@@ -210,7 +216,7 @@ void Outputs::Bounds(int* w, int* h) {
 }
 
 // the largest buffer either layout (or any on/off subset) can need, so the
-// virtual framebuffer can be allocated once and re-pitched later. (satoru)
+// virtual framebuffer can be allocated once and re-pitched later.
 void Outputs::CapacityBytes(size_t* bytes) {
     long long sw = 0, sh = 0, mw = 0, mh = 0;
     for (int i = 0; i < total; i++) {
@@ -222,6 +228,17 @@ void Outputs::CapacityBytes(size_t* bytes) {
     if (a < b) a = b;
     *bytes = (size_t)(a * 4);
 }
+
+void Outputs::SetSetupMirror(int mode) {
+    setup_mirror = mode;
+    for (int i = 0; i < total; i++) {
+        list[i].mirror = mode != 0 && i > 0 && list[i].present && list[i].connected;
+        list[i].native = list[i].mirror && mode == 2;
+    }
+    if (mode) custom = false;   // the layout guess is not used while the setup is up
+    Layout(vertical);
+}
+int Outputs::SetupMirror() { return setup_mirror; }
 
 bool Outputs::SetConnected(int i, bool on) {
     if (i <= 0 || i >= total) return false;
@@ -236,7 +253,7 @@ bool Outputs::MakePrimary(int i) {
     Output t = list[0];
     list[0] = list[i];
     list[i] = t;
-    custom = false;   // a swapped slot 0 is no longer at its arranged origin (satoru)
+    custom = false;   // after a swap, slot 0 is not at its arranged origin.
     Layout(vertical);
     return true;
 }
@@ -247,7 +264,7 @@ bool Outputs::Swap(int a, int b) {
     Output t = list[a];
     list[a] = list[b];
     list[b] = t;
-    custom = false;   // swap means strip order (satoru)
+    custom = false;   // swap means strip order
     Layout(vertical);
     return true;
 }
@@ -255,7 +272,7 @@ bool Outputs::Swap(int a, int b) {
 int Outputs::At(int px, int py) {
     for (int i = 0; i < total; i++) {
         const Output& o = list[i];
-        if (!o.connected) continue;
+        if (!in_layout(o)) continue;
         if (px >= o.x && px < o.x + o.w && py >= o.y && py < o.y + o.h) return i;
     }
     return -1;
@@ -272,7 +289,7 @@ int Outputs::Nearest(int px, int py) {
     int best = 0;
     long long bd = -1;
     for (int i = 0; i < total; i++) {
-        if (!list[i].connected) continue;
+        if (!in_layout(list[i])) continue;
         long long d = dist2_to_rect(list[i], px, py);
         if (bd < 0 || d < bd) { bd = d; best = i; }
     }
@@ -280,7 +297,9 @@ int Outputs::Nearest(int px, int py) {
 }
 
 void Outputs::Constrain(int* px, int* py) {
-    if (Connected() < 2) return;
+    int lit = 0;
+    for (int i = 0; i < total; i++) if (in_layout(list[i])) lit++;
+    if (lit < 2 && !setup_mirror) return;
     if (At(*px, *py) >= 0) return;
     const Output& o = list[Nearest(*px, *py)];
     if (*px < o.x) *px = o.x; else if (*px >= o.x + o.w) *px = o.x + o.w - 1;
@@ -303,4 +322,4 @@ void Outputs::WorkArea(int i, int* x, int* y, int* w, int* h) {
         if (*h < 1) *h = o.h;
     }
 }
-// end (satoru)
+// end of file.

@@ -46,16 +46,16 @@ address space is cloned, so the window is globally coherent.
 
 When the CPU walks off a buffer into a guard page:
 
-1. `#PF` → `isr_common_handler` (hal.cpp). For a **kernel-mode** fault, before the
-   panic path, it calls `KDF::HandleGuardFault(cr2, rip)`.
-2. If `cr2` is in the KDF window, KDF **quarantines** the region (unmaps its pages,
-   frees its frames), dumps a regdump to serial, logs it, and calls
-   `KDF::ReportCrash` → `KInit::NotifyDriverCrash`.
-3. If a `RunGuarded` sandbox is armed on this CPU, KDF `__builtin_longjmp`s back to
-   it (the op returns `false`); otherwise it returns `true` to the fault handler so
-   the kernel still does not panic.
-4. kinit schedules a backoff restart; its monitor re-runs the driver's init entry
-   via `KDF::Start`, re-initializing the hardware.
+1. A page fault (`#PF`) is handled by `isr_common_handler` (hal.cpp). For a **kernel-mode** fault,
+   before the panic path, it calls `KDF::HandleGuardFault(cr2, rip)`.
+2. If `cr2` is in the KDF window, KDF **quarantines** the region (unmaps its pages, frees its
+   frames), dumps a regdump to serial, logs it, and calls `KDF::ReportCrash`, which calls
+   `KInit::NotifyDriverCrash`.
+3. If a `RunGuarded` sandbox is armed on this CPU, KDF `__builtin_longjmp`s back to it (the op
+   returns `false`). Otherwise it returns `true` to the fault handler, so the kernel still does not
+   panic.
+4. kinit schedules a backoff restart. Its monitor re-runs the driver's init entry via `KDF::Start`,
+   re-initializing the hardware.
 
 ## Using it from a driver
 
@@ -80,13 +80,12 @@ KInit::RegisterKdfDriver("mydrv", &MyDriver::Init, KInit::KTGT_KERNEL,
 
 ## Migrated drivers
 
-- **NVMe** (`src/drivers/nvme.cpp`), first migration. The admin SQ/CQ, the identify
-  scratch, and the per-core I/O SQ/CQ pairs are `KDF::AllocDMA` (guard-fenced); the
-  controller is programmed with `KDF::PhysOf` of each. BAR0 is `KDF::MapMMIO`. The
-  hot Read/Write path is unchanged (data buffers are ordinary identity-mapped
-  kernel memory, the queues are set up once), so steady-state throughput is
-  unaffected, measured **879 MB/s seq write, 1082 MB/s seq read, 35.5k 4K IOPS**
-  under KDF, with `verify=OK`.
+- **NVMe** (`src/drivers/nvme.cpp`) is the first driver moved to KDF. The admin SQ/CQ, the identify
+  scratch, and the per-core I/O SQ/CQ pairs are `KDF::AllocDMA` (guard-fenced). The controller is
+  programmed with `KDF::PhysOf` of each. BAR0 is `KDF::MapMMIO`. The hot Read/Write path is
+  unchanged: data buffers are ordinary identity-mapped kernel memory, and the queues are set up once.
+  Measured under KDF: 879 MB/s sequential write, 1082 MB/s sequential read, 35.5k 4K IOPS, with
+  `verify=OK`.
 
 ## The `kurono.kdf.test` gate
 
@@ -105,7 +104,7 @@ PASS`, with the serial log showing the guard fault caught, the region quarantine
 the kinit crash + restart, the driver back to running, and the kernel executing
 after the fault.
 
-## Honest scope / limits
+## Scope and limits
 
 - KDF isolation is **VMM guard pages, NOT full address-space separation.** A KDF
   driver shares the kernel page tables; a wild write to an arbitrary *in-range*

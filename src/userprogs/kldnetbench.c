@@ -1,20 +1,17 @@
-// kldnetbench - the KLD phase-C network A/B instrument (kurono.kld.bench=1).
+// kldnetbench - the KLD network A/B instrument (kurono.kld.bench=1).
 //
-// Runs the same measurements against whichever driver backs eth0, from ring 3,
-// through Kurono's ordinary linux socket layer:
-//   --spawn PATH   first start the KLD driver container as a child (KLD mode);
-//                  without it the native driver is measured.
+// It runs the same measurements against whichever driver backs eth0, from ring 3,
+// through kurono's ordinary linux socket layer:
+//   --spawn PATH   first starts the KLD driver container as a child (KLD mode);
+//                  without it the native driver is measured
 //   readiness      time until the first HTTP GET to the host succeeds
-//   latency        N sequential HTTP/1.0 GETs of a small file, one TCP
-//                  connection each (connect + request + full response)
-//   throughput     GET of a large file, bytes / wall time
+//   latency        N sequential HTTP/1.0 GETs of a small file, one TCP connection
+//                  each (connect, request and the full response)
+//   throughput     GET of a large file, bytes over wall time
 //   https          busybox wget of an https url (TLS through the same nic)
 //
-// Kurono sockets are NON-BLOCKING (connect -> EINPROGRESS, recv -> EAGAIN), so
-// every call here goes through poll(). Output is [kldbench] lines on stderr
-// (com1). (satoru)
-//
-// end (satoru)
+// kurono sockets are non blocking (connect gives EINPROGRESS, recv gives EAGAIN), so
+// every call here goes through poll(). Output is [kldbench] lines on stderr (com1).
 
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -34,7 +31,7 @@
 #include <netdb.h>
 
 #include <bearssl.h>
-#include "ds_tas.h"   // the 5 trimmed ca roots dsai uses (isrg x1 among them) (satoru)
+#include "ds_tas.h"   // the 5 trimmed ca roots dsai uses (isrg x1 among them)
 
 extern char **environ;
 
@@ -65,7 +62,7 @@ static int wait_fd(int fd, short ev, int ms)
     return poll(&p, 1, ms);
 }
 
-// GET http://ip:port/path. returns body bytes (>= 0) or -1. (satoru)
+// GET http://ip:port/path. returns body bytes (>= 0) or -1.
 static long http_get(const char *ip, int port, const char *path, int timeout_ms)
 {
     int s = socket(AF_INET, SOCK_STREAM, 0);
@@ -97,7 +94,7 @@ static long http_get(const char *ip, int port, const char *path, int timeout_ms)
     }
     static char buf[65536];
     long total = 0, body = -1;
-    int hdr_state = 0;   // matches "\r\n\r\n" across reads (satoru)
+    int hdr_state = 0;   // matches "\r\n\r\n" across reads
     for (;;) {
         if (now_ms() > t_end) { close(s); return -1; }
         ssize_t r = recv(s, buf, sizeof(buf), 0);
@@ -136,7 +133,7 @@ static int cmp_d(const void *a, const void *b)
 
 // fork + execve: the path Kurono's Linux layer exercises most (firefox's
 // content processes). musl's posix_spawn clone(CLONE_VFORK) path returned
-// ECHILD here. (satoru)
+// ECHILD here.
 static pid_t spawn(char *const argv[])
 {
     pid_t pid = fork();
@@ -150,7 +147,7 @@ static pid_t spawn(char *const argv[])
 // https: bearssl with full chain validation (the dsai client's setup)
 static int bs_fd;
 // what the last failing socket call returned, printed with a lost GET so the
-// failure reads as EOF vs error vs timeout. (satoru)
+// failure reads as EOF vs error vs timeout.
 static long bs_rd_bytes;
 static int bs_rd_last, bs_rd_errno, bs_wr_errno, bs_wait_to;
 static int bs_read(void *ctx, unsigned char *b, size_t len)
@@ -183,7 +180,7 @@ static int bs_write(void *ctx, const unsigned char *b, size_t len)
     }
 }
 
-// returns body+header bytes read, sets *status. -1 on failure, -2 tls error. (satoru)
+// returns body+header bytes read, sets *status. -1 on failure, -2 tls error.
 static long https_get_range(const char *host, const char *path, const char *range,
                             int *status, int *tls_err, double *t_dns)
 {
@@ -354,7 +351,7 @@ int main(int argc, char **argv)
                 say("https GET 60/60 fail i=%d r=%ld status=%d tls=%d dns=%.0f ms=%.0f rd_bytes=%ld rd_last=%d rd_errno=%d wr_errno=%d wait_timeout=%d",
                     i, r, status, terr, tdns, e0, bs_rd_bytes, bs_rd_last, bs_rd_errno, bs_wr_errno, bs_wait_to);
                 // one retry, counted separately: a single lost connection is not
-                // a driver verdict. (satoru)
+                // a driver verdict.
                 retried++;
                 status = 0; terr = 0;
                 s0 = now_ms();
@@ -393,7 +390,7 @@ int main(int argc, char **argv)
         return rc_gets;
     }
 
-    // readiness: dhcp + link + first successful http round trip. (satoru)
+    // readiness: dhcp + link + first successful http round trip.
     double t0 = now_ms();
     long b = -1;
     while (now_ms() - t0 < 120000.0) {
@@ -408,7 +405,7 @@ int main(int argc, char **argv)
     }
     say("ready: first http GET ok after %.0f ms (%ld body bytes)", now_ms() - t0, b);
 
-    // latency. (satoru)
+    // latency.
     enum { N = 30 };
     double lat[N];
     int ok = 0;
@@ -427,7 +424,7 @@ int main(int argc, char **argv)
             N, ok, lat[0], lat[ok / 2], lat[(ok * 95) / 100 >= ok ? ok - 1 : (ok * 95) / 100], lat[ok - 1], sum / ok);
     }
 
-    // throughput. (satoru)
+    // throughput.
     for (int i = 0; i < 3; i++) {
         double s = now_ms();
         long r = http_get(host, port, "/big.bin", 120000);
@@ -439,7 +436,7 @@ int main(int argc, char **argv)
     }
 
     // https through the same nic: dns + tcp + tls 1.2 with the certificate
-    // chain validated against ISRG Root X1 (bearssl, trust anchors as dsai). (satoru)
+    // chain validated against ISRG Root X1 (bearssl, trust anchors as dsai).
     {
         int status = 0, terr = 0;
         double tdns = 0, t1 = now_ms();
@@ -453,4 +450,4 @@ int main(int argc, char **argv)
     return 0;
 }
 
-// end (satoru)
+// end of file.

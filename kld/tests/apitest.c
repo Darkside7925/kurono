@@ -1,12 +1,7 @@
-// apitest: the KLD shim's self-test family (no device, no broker grant).
-//
-// Every line is [apitest] <name>: PASS|FAIL <detail>; the last line is
-// [apitest] N/N PASS only when every compiled-in test passed. run it with the
-// boot flag kurono.kld=apitest (regress_apitest.sh does that).
-//
-// The concurrency tests use real kthreads from lx_sched.c and the real shim
-// locks/timers/workqueues; nothing here fakes a return value to look green.
-// end (satoru)
+// apitest: the KLD shim's self-test family (no device, no broker grant). Every line is [apitest]
+// <name>: PASS|FAIL <detail>. The last line is [apitest] N/N PASS only when every test passed. Run it
+// with kurono.kld=apitest (regress_apitest.sh does that). The concurrency tests use real kthreads from
+// lx_sched.c and the real shim locks, timers and workqueues.
 
 #include <linux/kernel.h>
 #include <linux/kthread.h>
@@ -23,6 +18,11 @@
 #include <linux/notifier.h>
 #include <linux/device.h>
 #include <linux/kobject.h>
+#include <linux/sysfs.h>
+#include <linux/kernfs.h>
+#include <linux/debugfs.h>
+#include <linux/nvmem-consumer.h>
+#include <linux/nvmem-provider.h>
 #include <linux/rcupdate.h>
 #include <linux/srcu.h>
 #include <linux/rwsem.h>
@@ -32,6 +32,8 @@
 #include <linux/jiffies.h>
 #include <linux/timer.h>
 #include <asm/processor.h>
+#include <asm/page.h>
+#include <asm/pgtable_types.h>
 #include <linux/interrupt.h>
 #include <linux/workqueue.h>
 #include <linux/firmware.h>
@@ -41,14 +43,32 @@
 #include <linux/preempt.h>
 #include <linux/spinlock.h>
 #include <linux/netdevice.h>
+#include <linux/skbuff.h>
 #include <linux/timer.h>
+#include <linux/mutex.h>
+#include <linux/module.h>
+#include <linux/timekeeping.h>
+#include <linux/io.h>
+#include <linux/ioport.h>
+#include <linux/overflow.h>
+#include <linux/uaccess.h>
+#include <linux/property.h>
+#include <linux/vmalloc.h>
+#include <linux/fs.h>
+#include <linux/poll.h>
+#include <linux/signal.h>
+#include <drm/drm_panel.h>
 
 #include "kimpl/lx_kshim.h"
 #include "kimpl/lx_broker.h"
 
-// separate test files keep the crypto and wpa corpora out of this one. (satoru)
+// separate test files keep the crypto and wpa corpora out of this one.
 extern void apitest_crypto_run(int *pass, int *total);
 extern void apitest_wpa_run(int *pass, int *total);
+extern void apitest_irq_run(int *pass, int *total);
+extern void apitest_net_run(int *pass, int *total);
+extern void apitest_pci_run(int *pass, int *total);
+extern void apitest_lib_run(int *pass, int *total);
 
 #define TMAX 64
 static int g_total, g_pass;
@@ -211,6 +231,98 @@ static void test_kfifo(void)
     T("kfifo", ok, "16 in/out");
 }
 
+// scatterlist: the sg_alloc_table/sg_copy_buffer providers
+// sg_init_table/sg_init_one/sg_alloc_table/sg_copy_* were auto stubs until
+// lx_dma.c got the upstream bodies. Exercise each on a real page-backed list:
+// every page holds a recognizable pattern, sg_pcopy_to_buffer() must reproduce
+// the concatenation (with and without a skip), and sg_pcopy_from_buffer() must
+// put a buffer back into the same pages. A table longer than one allocation
+// chunk proves the SG_CHAIN walk, and sg_alloc_table_from_pages_segment()
+// proves the page squashing.
+static void test_scatterlist_pcopy(void)
+{
+    const unsigned int npages = 3;
+    const unsigned int chunk = SG_MAX_SINGLE_ALLOC + 4;  /* forces SG_CHAIN */
+    struct page **pages;
+    struct sg_table t;
+    char buf[3 * PAGE_SIZE], back[3 * PAGE_SIZE];
+    struct scatterlist one;
+    unsigned int i, j;
+    int ok = 1;
+
+    /* the last entry of each SG_MAX_SINGLE_ALLOC chunk carries the chain
+     * pointer; sg_nents()/sg_last() have to follow it to the real end. */
+    if (sg_alloc_table(&t, chunk, GFP_KERNEL) || t.orig_nents != chunk ||
+        sg_nents(t.sgl) != (int)chunk || !sg_is_last(sg_last(t.sgl, chunk)))
+        ok = 0;
+    sg_free_table(&t);
+    T("scatterlist/alloc_chain", ok, "nents=%u", chunk);
+
+    pages = kmalloc_array(npages, sizeof(*pages), GFP_KERNEL);
+    if (!pages) {
+        T("scatterlist/pcopy", 0, "kmalloc_array failed");
+        return;
+    }
+    for (i = 0; i < npages; i++) {
+        pages[i] = alloc_page(GFP_KERNEL);
+        if (!pages[i]) { ok = 0; break; }
+        memset(page_address(pages[i]), 'a' + i, PAGE_SIZE);
+    }
+    if (!ok) {
+        for (j = 0; j < i; j++)
+            __free_page(pages[j]);
+        kfree(pages);
+        T("scatterlist/pcopy", 0, "alloc_page failed");
+        return;
+    }
+
+    ok = sg_alloc_table_from_pages_segment(&t, pages, npages, 0,
+                                           3 * PAGE_SIZE, 3 * PAGE_SIZE,
+                                           GFP_KERNEL) == 0;
+    /* three contiguous pages, max_segment 3*PAGE_SIZE: one squashed entry */
+    if (ok && (t.nents != 1 || t.sgl->length != 3 * PAGE_SIZE))
+        ok = 0;
+
+    memset(buf, 0, sizeof(buf));
+    if (sg_pcopy_to_buffer(t.sgl, t.nents, buf, sizeof(buf), 0) != 3 * PAGE_SIZE)
+        ok = 0;
+    for (i = 0; i < npages && ok; i++)
+        for (j = 0; j < PAGE_SIZE; j++)
+            if (buf[i * PAGE_SIZE + j] != (char)('a' + i)) ok = 0;
+
+    /* skip PAGE_SIZE: the copy starts at page 1 */
+    memset(back, 0, sizeof(back));
+    if (sg_pcopy_to_buffer(t.sgl, t.nents, back, PAGE_SIZE, PAGE_SIZE) !=
+        PAGE_SIZE)
+        ok = 0;
+    for (j = 0; j < PAGE_SIZE && ok; j++)
+        if (back[j] != 'b') ok = 0;
+
+    /* write a fresh pattern back through the same list */
+    memset(buf, 'z', sizeof(buf));
+    if (sg_pcopy_from_buffer(t.sgl, t.nents, buf, sizeof(buf), 0) !=
+        3 * PAGE_SIZE)
+        ok = 0;
+    for (i = 0; i < npages && ok; i++)
+        if (((char *)page_address(pages[i]))[0] != 'z' ||
+            ((char *)page_address(pages[i]))[PAGE_SIZE - 1] != 'z')
+            ok = 0;
+
+    sg_free_table(&t);
+    T("scatterlist/pcopy", ok, "pages=%u skip=PAGE_SIZE", npages);
+
+    /* sg_init_one() sets exactly one entry and marks it last */
+    one.page_link = 0;
+    sg_init_one(&one, buf, 64);
+    T("scatterlist/init_one",
+      sg_is_last(&one) && one.length == 64 && sg_nents(&one) == 1,
+      "len=%u", one.length);
+
+    for (i = 0; i < npages; i++)
+        __free_page(pages[i]);
+    kfree(pages);
+}
+
 // scatterlist
 static void test_scatterlist(void)
 {
@@ -228,6 +340,12 @@ static void test_scatterlist(void)
     }
     if (n != 3 || sg_nents(sg) != 3) ok = 0;
     T("scatterlist", ok, "nents=%d", n);
+
+    // the kimpl providers (lx_dma.c) behind the auto stubs: a page-backed table
+    // is walked page by page and copied through, the way xhci's bounce copies
+    // use them. sg_alloc_table() chains past SG_MAX_SINGLE_ALLOC, so the same
+    // walk has to follow SG_CHAIN.
+    test_scatterlist_pcopy();
 }
 
 // netlink attribute round trip
@@ -324,6 +442,152 @@ static void test_kobject(void)
     T("kobject_release_once", g_kobj_release == 1, "release=%d", g_kobj_release);
 }
 
+// driver core: driver_attach() and bus_rescan_devices()
+// hid-core calls driver_attach() from __hid_register_driver and
+// bus_rescan_devices() from hid_bus_type.rescan (HIDIOCRESCAN); both used to
+// be generated aborts. the container binds through plain lists, so this drives
+// the real match/probe/remove callbacks on a bus of its own.
+static int g_tbus_probe, g_tbus_remove, g_tbus_match_ok = 1;
+
+static int tbus_match(struct device *dev, const struct device_driver *drv)
+{
+    return g_tbus_match_ok && dev->platform_data == (void *)drv;
+}
+
+static int tbus_probe(struct device *dev)
+{
+    (void)dev;
+    g_tbus_probe++;
+    return 0;
+}
+
+static void tbus_remove(struct device *dev)
+{
+    (void)dev;
+    g_tbus_remove++;
+}
+
+static void test_driver_core(void)
+{
+    struct bus_type bus;
+    struct device dev, dev2;
+    struct device_driver drv, drv2;
+    int add2;
+
+    memset(&bus, 0, sizeof(bus));
+    bus.name = "apitest-bus";
+    bus.match = tbus_match;
+    bus.probe = tbus_probe;
+    bus.remove = tbus_remove;
+    T("driver_core/bus_register", bus_register(&bus) == 0, "registered");
+
+    memset(&drv, 0, sizeof(drv));
+    drv.name = "apitest-drv";
+    drv.bus = &bus;
+
+    memset(&dev, 0, sizeof(dev));
+    device_initialize(&dev);
+    dev_set_name(&dev, "apitest-dev");
+    dev.bus = &bus;
+    dev.platform_data = &drv;
+    int add1 = device_add(&dev);
+    int attach = driver_attach(&drv);
+    int bound = dev.driver == &drv;
+    int probed = g_tbus_probe;
+
+    T("driver_core/driver_attach",
+      add1 == 0 && attach == 0 && bound && probed == 1,
+      "probe=%d bound=%d", probed, bound);
+
+    // upstream's __driver_attach returns before match for a dev that already
+    // has a driver: a second walk must not probe it again.
+    T("driver_core/driver_attach_bound_once",
+      driver_attach(&drv) == 0 && g_tbus_probe == 1, "probe=%d", g_tbus_probe);
+
+    // driver_register()/device_add() bind eagerly, so the rescan path is only
+    // reachable with a device that did not match when it was added.
+    memset(&drv2, 0, sizeof(drv2));
+    drv2.name = "apitest-drv2";
+    drv2.bus = &bus;
+    int reg2 = driver_register(&drv2);
+
+    memset(&dev2, 0, sizeof(dev2));
+    device_initialize(&dev2);
+    dev_set_name(&dev2, "apitest-dev2");
+    dev2.bus = &bus;
+    dev2.platform_data = &drv2;
+    g_tbus_match_ok = 0;
+    add2 = device_add(&dev2);
+    T("driver_core/rescan_unbound_before",
+      reg2 == 0 && add2 == 0 && dev2.driver == NULL, "no match yet");
+    g_tbus_match_ok = 1;
+    T("driver_core/bus_rescan_devices",
+      bus_rescan_devices(&bus) == 0 && dev2.driver == &drv2 &&
+      g_tbus_probe == 2, "probe=%d bound=%d", g_tbus_probe,
+      dev2.driver == &drv2);
+
+    // driver_unregister() runs the bus remove for every device it held.
+    driver_unregister(&drv2);
+    T("driver_core/driver_unregister_remove",
+      dev2.driver == NULL && g_tbus_remove == 1, "remove=%d", g_tbus_remove);
+
+    device_del(&dev2);
+    device_del(&dev);
+    put_device(&dev2);
+    put_device(&dev);
+    bus_unregister(&bus);
+}
+
+// lib/kobject_uevent.c add_uevent_var(): the string lands in env->buf and
+// envp[] points at it; a full buffer or a full envp[] is -ENOMEM, unrecorded.
+static void test_uevent_env(void)
+{
+    struct kobj_uevent_env env;
+    int r1, r2;
+
+    memset(&env, 0, sizeof(env));
+    r1 = add_uevent_var(&env, "MODALIAS=%s", "hid:b0003");
+    r2 = add_uevent_var(&env, "ACTION=%s", "add");
+    T("uevent/add_var",
+      r1 == 0 && r2 == 0 && env.envp_idx == 2 &&
+      !strcmp(env.envp[0], "MODALIAS=hid:b0003") &&
+      !strcmp(env.envp[1], "ACTION=add") &&
+      env.envp[1] == env.envp[0] + strlen(env.envp[0]) + 1,
+      "idx=%d '%s' '%s'", env.envp_idx, env.envp[0], env.envp[1]);
+
+    // 10 bytes of "ACTION=add" do not fit in 3 bytes left: -ENOMEM and the
+    // index does not move, exactly upstream's bounds check.
+    env.buflen = sizeof(env.buf) - 3;
+    env.envp_idx = 0;
+    T("uevent/add_var_overflow",
+      add_uevent_var(&env, "ACTION=%s", "add") == -ENOMEM &&
+      env.envp_idx == 0 && env.buflen == sizeof(env.buf) - 3,
+      "idx=%d", env.envp_idx);
+
+    env.envp_idx = ARRAY_SIZE(env.envp);
+    T("uevent/add_var_full_envp",
+      add_uevent_var(&env, "X=%d", 1) == -ENOMEM &&
+      env.envp_idx == (int)ARRAY_SIZE(env.envp), "idx=%d", env.envp_idx);
+}
+
+// the wakeup half of the device model is the config-off answer in lx_pm.c:
+// the capability is bookkeeping and there is no wakeup source to create.
+static void test_device_wakeup(void)
+{
+    struct device dev;
+    int on, off;
+
+    memset(&dev, 0, sizeof(dev));
+    device_initialize(&dev);
+    device_set_wakeup_capable(&dev, true);
+    on = dev.power.can_wakeup;
+    device_set_wakeup_capable(&dev, false);
+    off = dev.power.can_wakeup;
+    device_wakeup_disable(&dev);
+    T("device/wakeup_capable", on == 1 && off == 0, "on=%d off=%d", on, off);
+    put_device(&dev);
+}
+
 // RCU
 static atomic_t g_rcu_held;
 static int rcu_reader_fn(void *arg)
@@ -399,7 +663,7 @@ static void test_rcu_overlap(void)
         return;
     }
     // wait until both readers have actually entered once, then keep a small
-    // gap between syncs so the readers get scheduled on this guest. (satoru)
+    // gap between syncs so the readers get scheduled on this guest.
     for (int guard = 0; guard < 2000; guard++) {
         if (__atomic_load_n(&g_ro_enter[0], __ATOMIC_ACQUIRE) &&
             __atomic_load_n(&g_ro_enter[1], __ATOMIC_ACQUIRE))
@@ -618,7 +882,7 @@ static void test_seqlock(void)
             s = read_seqbegin(&g_sl);
             a = g_sl_a;
             // force one race: the writer updates while this read section is
-            // open, so read_seqretry() must reject it. (satoru)
+            // open, so read_seqretry() must reject it.
             if (!injected) {
                 injected = 1;
                 msleep(2);
@@ -724,7 +988,7 @@ static void test_hrtimer(void)
     memset(c, 0, sizeof(c));
     atomic_set(&g_hrt_n, 0);
     // spawn the timer thread before measuring: its first creation must not
-    // consume the 1 ms timer's tolerance. (satoru)
+    // consume the 1 ms timer's tolerance.
     {
         static struct hrt_ctx warmctx;
         warmctx.idx = 99;
@@ -775,7 +1039,7 @@ static void test_hrtimer(void)
 // jiffies freshness without a periodic timer wake
 // the timer thread blocks until the next deadline now, so a jiffies reader
 // must see it advance through the blocking/busy primitives themselves.
-// (satoru)
+//
 static struct timer_list g_jif_timer;
 static volatile int g_jif_hit;
 static volatile unsigned long long g_jif_at_us;
@@ -790,7 +1054,7 @@ static void test_jiffies(void)
 {
     // 1: a 50 ms sleep with no timer armed; jiffies advances ~50 (HZ=1000).
     // the 1 ms sleep refreshes jiffies so the baseline is current (a direct
-    // read of the data symbol cannot hook a refresh). (satoru)
+    // read of the data symbol cannot hook a refresh).
     msleep(1);
     unsigned long j0 = jiffies;
     msleep(50);
@@ -811,7 +1075,7 @@ static void test_jiffies(void)
     g_jif_hit = 0;
     g_jif_at_us = 0;
     timer_setup(&g_jif_timer, jif_timer_cb, 0);
-    msleep(1);   // current jiffies baseline for the relative arm (satoru)
+    msleep(1);   // current jiffies baseline for the relative arm
     unsigned long long a0 = lx_uptime_ns();
     mod_timer(&g_jif_timer, jiffies + 30);
     msleep(80);
@@ -916,7 +1180,7 @@ static void test_firmware(void)
     int missing_ok = (rc == -ENOENT && fw == NULL);
 
     // a name that tries to leave the store must be refused as a plain-name
-    // violation, not resolved anywhere. (satoru)
+    // violation, not resolved anywhere.
     fw = NULL;
     rc = request_firmware(&fw, "../../../etc/passwd", NULL);
     int escape_ok = (rc == -ENOENT && fw == NULL);
@@ -1222,7 +1486,7 @@ static void test_genl(void)
 // hweight register contract
 // arch/x86/include/asm/arch_hweight.h calls __sw_hweight32/64 from inline asm
 // that declares only rdi input and rax output: the kernel contract is that
-// every register except rax is preserved. exercise it directly. (satoru)
+// every register except rax is preserved. exercise it directly.
 static void test_hweight_regs(void)
 {
     const unsigned long c0 = 0x1111111111111111ul;
@@ -1316,12 +1580,8 @@ static int yf_wanted(void)
     return 0;
 }
 
-// yield/fairness reproducer (no device, no driver specifics)
-// N1d: one thread sleeps 1 ms in a loop, one waits on a futex a third wakes
-// every 10 ms, and optionally one spins on lx_os_yield. the numbers are the
-// sleeper's oversleep and the waiter's wake-to-run latency. run with and
-// without the spinner at 2 and 4 vcpus to separate shim loops from the
-// kernel's yield hand-off. (satoru)
+// a yield and fairness test: one thread sleeps 1 ms, one waits on a futex and one
+// may spin on lx_os_yield. it reports oversleep and wake-to-run latency.
 static volatile int yf_stop;
 static volatile unsigned int yf_word;
 static volatile unsigned long long yf_stamp;
@@ -1502,7 +1762,7 @@ static void test_preempt(void)
 // softirq context contract
 // NAPI polls, tasklets and timer callbacks are softirq context in Linux:
 // softirq_count() != 0, in_serving_softirq() true, in_task() false, and the
-// thread's count is back to 0 after the callback. (satoru)
+// thread's count is back to 0 after the callback.
 extern struct net_device *alloc_netdev_dummy(int sizeof_priv);
 static atomic_t g_softirq_ok;
 static atomic_t g_softirq_poll_done;
@@ -1588,7 +1848,7 @@ static void test_softirq_ctx(void)
     free_netdev(dev);
 }
 
-// temporary diagnostic for the report: is the user gs base ever nonzero?
+// checks whether the user gs base is ever nonzero.
 struct gs_arg {
     unsigned int bad;
     unsigned long long first;
@@ -1648,7 +1908,7 @@ static void yf_case(const char* name, int spin)
     __atomic_add_fetch(&yf_word, 1, __ATOMIC_RELEASE);
     lx_os_futex_wake(&yf_word, 1);
     lx_os_sleep_ns(150000000ull);
-    lx_os_sleep_ns(0);   // no-op: keep both path epochs (satoru)
+    lx_os_sleep_ns(0);   // no-op: keep both path epochs
     unsigned long long sp50 = yf_pct(yf_sleep_h, yf_sleep_runs, 50);
     unsigned long long sp99 = yf_pct(yf_sleep_h, yf_sleep_runs, 99);
     unsigned long long wp50 = yf_pct(yf_wake_h, yf_wake_runs, 50);
@@ -1719,7 +1979,7 @@ static void test_upstream(void)
 // default apitest boot the attach is REFUSED: that refusal is the first test.
 // regress_e1000e.sh with KLD_INTX=1 re-runs this same container under
 // kurono.kld.family=e1000e (test-only override) to exercise the positive path,
-// the pic-mask refusals and the storm guard. (satoru)
+// the pic-mask refusals and the storm guard.
 static void test_line_irq(void)
 {
     if (!lx_broker_available()) {
@@ -1762,9 +2022,9 @@ static void test_line_irq(void)
         lx_broker_call(LX_KLD_OP_IRQ_LINE_DETACH, (unsigned long)again, 0, 0, 0);
 }
 
-// C5.4 gates: platform mmio and acpi services are family-gated. this container
-// has neither key; regress_e1000e.sh with the family override checks the e1000e
-// case, and the real touchpad family is the positive path. (satoru)
+// platform mmio and acpi services are family-gated. this container has neither key;
+// regress_e1000e.sh with the family override checks the e1000e case, and the touchpad
+// family is the positive path.
 static void test_platform_gates(void)
 {
     if (!lx_broker_available()) {
@@ -1775,6 +2035,834 @@ static void test_platform_gates(void)
     T("plat/manifest_gate", p == -1, "ioapic page rc=%ld", p);
     long v = lx_broker_call(LX_KLD_OP_ACPI_PORT_IN, 0x70, 8, 0, 0);
     T("acpi/not_granted", v == -1, "cmos port rc=%ld", v);
+}
+
+// generic kernel-library helpers that lx_lib.c provides for every family
+// (memchr_inv, kmemdup_array, mutex_is_locked, __ioread32_copy,
+// ktime_get_coarse_with_offset, kernel_param_lock/unlock). host-runnable: no
+// device and no broker.
+static void test_lib_helpers(void)
+{
+    // memchr_inv: the <=16 byte path, the word path, an all-match, and a scan
+    // that starts unaligned.
+    u8 buf[64];
+    memset(buf, 0xAB, sizeof(buf));
+    T("lib/memchr_inv_all", memchr_inv(buf, 0xAB, sizeof(buf)) == NULL, "no mismatch");
+    T("lib/memchr_inv_short", memchr_inv(buf, 0xAB, 16) == NULL, "short all-match");
+    buf[3] = 0xCD;
+    T("lib/memchr_inv_short_hit", memchr_inv(buf, 0xAB, 16) == &buf[3], "short hit at 3");
+    T("lib/memchr_inv_long_hit", memchr_inv(buf, 0xAB, sizeof(buf)) == &buf[3], "long hit at 3");
+    buf[3] = 0xAB;
+    buf[17] = 0x00;
+    T("lib/memchr_inv_unaligned", memchr_inv(buf + 1, 0xAB, 20) == &buf[17],
+      "hit 16 into an unaligned scan");
+
+    // kmemdup_array: a real copy, and the overflow refusal size_mul gives.
+    u32 src[5] = { 1, 2, 3, 4, 5 };
+    u32 *dup = kmemdup_array(src, 5, sizeof(u32), GFP_KERNEL);
+    T("lib/kmemdup_array_copy", dup && !memcmp(dup, src, sizeof(src)), "5 words");
+    kfree(dup);
+    void *ov = kmemdup_array(src, SIZE_MAX / 2, 4, GFP_KERNEL);
+    T("lib/kmemdup_array_overflow", ov == NULL, "count*size saturates, refused");
+    kfree(ov);
+
+    // mutex_is_locked reflects the shim futex mutex's owner word.
+    DEFINE_MUTEX(lib_mtx);
+    T("lib/mutex_fresh", !mutex_is_locked(&lib_mtx), "fresh");
+    mutex_lock(&lib_mtx);
+    T("lib/mutex_held", mutex_is_locked(&lib_mtx), "held");
+    mutex_unlock(&lib_mtx);
+    T("lib/mutex_released", !mutex_is_locked(&lib_mtx), "released");
+
+    // __ioread32_copy reads 32-bit units, the same access ioread32 makes.
+    u32 mm[4] = { 0x11223344, 0x55667788, 0x99aabbcc, 0xddeeff00 };
+    u32 out[4] = { 0 };
+    __ioread32_copy(out, (const void __iomem *)mm, 4);
+    T("lib/ioread32_copy", !memcmp(out, mm, sizeof(mm)), "4 words");
+
+    // the 16-bit repeated accessors round-trip through ordinary memory.
+    u16 words[5] = { 0x0102, 0x0304, 0x0506, 0x0708, 0x090a };
+    u16 wcopy[5] = { 0 };
+    ioread16_rep((const void __iomem *)words, wcopy, 5);
+    T("lib/ioread16_rep", !memcmp(wcopy, words, sizeof(words)), "5 words in");
+    u16 wdst[5] = { 0 };
+    iowrite16_rep((void __iomem *)wdst, words, 5);
+    T("lib/iowrite16_rep", !memcmp(wdst, words, sizeof(words)), "5 words out");
+
+    // the sysfs/uevent/probe helpers are common to every family.
+    char attr[64] = { 0 };
+    int n1 = sysfs_emit(attr, "%u-%s", 42u, "x");
+    T("lib/sysfs_emit", n1 == 4 && !memcmp(attr, "42-x", 5), "n=%d '%s'", n1, attr);
+    n1 = sysfs_emit_at(attr, 1, "%u", 7u);
+    T("lib/sysfs_emit_at", n1 == 1 && attr[1] == '7', "n=%d", n1);
+    struct kobject uev_kobj;
+    memset(&uev_kobj, 0, sizeof(uev_kobj));
+    T("lib/kobject_uevent", kobject_uevent_env(&uev_kobj, KOBJ_CHANGE, NULL) == 0,
+      "no udev, success");
+    T("lib/kobject_uevent_short", kobject_uevent(&uev_kobj, KOBJ_CHANGE) == 0,
+      "short form, success");
+    T("lib/dev_err_probe", dev_err_probe(NULL, -EPROBE_DEFER, "x") == -EPROBE_DEFER,
+      "returns the error");
+
+    // the no-sysfs answer set (lx_sysfs.c): success and no filesystem, which is
+    // what a driver's error-tolerant sysfs code expects. kobj.sd stays NULL.
+    struct kobject skobj;
+    memset(&skobj, 0, sizeof(skobj));
+    T("sysfs/create_dir", sysfs_create_dir_ns(&skobj, NULL) == 0 && !skobj.sd,
+      "accepted, no dentry");
+    T("sysfs/rename_move",
+      sysfs_rename_dir_ns(&skobj, "n", NULL) == 0 &&
+      sysfs_move_dir_ns(&skobj, &uev_kobj, NULL) == 0, "both accepted");
+    T("sysfs/groups",
+      sysfs_create_groups(&skobj, NULL) == 0 &&
+      sysfs_create_files(&skobj, NULL) == 0 &&
+      sysfs_create_file_ns(&skobj, NULL, NULL) == 0, "create path");
+    sysfs_remove_groups(&skobj, NULL);
+    sysfs_remove_file_ns(&skobj, NULL, NULL);
+    T("sysfs/remove", 1, "remove path did not touch a filesystem");
+    T("sysfs/link", sysfs_create_link(&skobj, &uev_kobj, "l") == 0, "link accepted");
+    sysfs_remove_link(&skobj, "l");
+    struct kernfs_node kn;
+    kernfs_get(&kn);
+    kernfs_put(&kn);
+    T("sysfs/kernfs_ref", 1, "get/put are no-ops");
+
+    // debugfs: create_* answer like a kernel built without it, callers check
+    // IS_ERR and carry on.
+    struct dentry *dfl = debugfs_create_file_unsafe("x", 0400, NULL, NULL, NULL);
+    T("lib/debugfs_unsafe", IS_ERR(dfl) && PTR_ERR(dfl) == -ENODEV, "rc=%ld",
+      (long)PTR_ERR(dfl));
+    bool dfb = false;
+    debugfs_create_bool("b", 0400, NULL, &dfb);
+    char *dfs = NULL;
+    debugfs_create_str("s", 0400, NULL, &dfs);
+    T("lib/debugfs_bool_str", !dfb && !dfs, "values untouched");
+
+    // the rest of the create_* surface answers the same way.
+    u8 dfu8 = 7;
+    u32 dfu32 = 9;
+    struct debugfs_blob_wrapper dfblob = { .data = &dfu8, .size = 1 };
+    debugfs_create_u8("u8", 0400, NULL, &dfu8);
+    debugfs_create_u32("u32", 0400, NULL, &dfu32);
+    T("lib/debugfs_u8_u32_blob",
+      debugfs_create_blob("blob", 0400, NULL, &dfblob) == NULL &&
+      dfu8 == 7 && dfu32 == 9, "blob NULL, values untouched");
+    debugfs_create_devm_seqfile(NULL, "seq", NULL, NULL);
+    debugfs_lookup_and_remove("nope", NULL);
+    T("lib/debugfs_seq_remove", 1, "absent debugfs: no-op");
+
+    // fs/libfs.c simple_read_from_buffer: offset arithmetic, the past-the-end
+    // zero, the capped count and the updated position.
+    {
+        const char data[] = "0123456789";
+        char rb[16];
+        loff_t pos = 0;
+        ssize_t got = simple_read_from_buffer(rb, 4, &pos, data, 10);
+        T("lib/simple_read_from_buffer", got == 4 && pos == 4 &&
+          !memcmp(rb, "0123", 4), "got=%ld pos=%lld", (long)got, (long long)pos);
+        got = simple_read_from_buffer(rb, 16, &pos, data, 10);
+        T("lib/simple_read_from_buffer_cap", got == 6 && pos == 10 &&
+          !memcmp(rb, "456789", 6), "got=%ld pos=%lld", (long)got, (long long)pos);
+        got = simple_read_from_buffer(rb, 4, &pos, data, 10);
+        T("lib/simple_read_from_buffer_end", got == 0 && pos == 10, "at end");
+    }
+
+    // coarse clock: real and monotonic against the ordinary clock.
+    ktime_t c1 = ktime_get_coarse_with_offset(TK_OFFS_BOOT);
+    ktime_t c2 = ktime_get_coarse_with_offset(TK_OFFS_REAL);
+    T("lib/ktime_coarse", c1 > 0 && c2 >= c1, "boot=%lld real=%lld",
+      (long long)c1, (long long)c2);
+
+    // param lock with no module and with this module: must not deadlock.
+    kernel_param_lock(NULL);
+    kernel_param_unlock(NULL);
+    T("lib/kernel_param_lock_null", 1, "global lock taken and released");
+    kernel_param_lock(&__this_module);
+    kernel_param_unlock(&__this_module);
+    T("lib/kernel_param_lock_mod", 1, "module param_lock taken and released");
+}
+
+// kernel/resource.c: the busy-range registry request_region() and
+// pci_request_region() claim through. host-runnable: no device needed, the
+// registry is pure bookkeeping. The overlap and exact-release answers are the
+// contract bochs/cirrus probe paths depend on.
+static void test_resource_regions(void)
+{
+    struct resource *r1, *r2, *r3;
+
+    // a claim succeeds, an overlapping one does not, an adjacent one does.
+    r1 = request_region(0x1000, 16, "apitest-a");
+    T("res/io_claim", r1 != NULL && r1->start == 0x1000 && r1->end == 0x100f,
+      "start=%lx end=%lx",
+      r1 ? (unsigned long)r1->start : 0ul, r1 ? (unsigned long)r1->end : 0ul);
+    T("res/io_flags", r1 && (r1->flags & IORESOURCE_BUSY) &&
+      (r1->flags & IORESOURCE_IO), "IO|BUSY");
+
+    r2 = request_region(0x1008, 16, "apitest-overlap");
+    T("res/io_overlap_refused", r2 == NULL, "0x1008+16 inside 0x1000+16");
+    r2 = request_region(0xff8, 16, "apitest-overlap2");
+    T("res/io_overlap_low_refused", r2 == NULL, "partial lower overlap");
+    r3 = request_region(0x1010, 8, "apitest-adjacent");
+    T("res/io_adjacent_ok", r3 != NULL, "0x1010+8");
+
+    // mem is a separate tree with its own flags.
+    struct resource *m1 = request_mem_region(0x10000000, 0x1000, "apitest-mem");
+    struct resource *m2 = request_mem_region(0x10000800, 0x1000, "apitest-mem2");
+    T("res/mem_claim", m1 && (m1->flags & IORESOURCE_MEM) &&
+      (m1->flags & IORESOURCE_BUSY), "MEM|BUSY");
+    T("res/mem_overlap_refused", m1 != NULL && m2 == NULL, "inside claim");
+
+    // freezing must make the range claimable again.
+    release_region(0x1000, 16);
+    r2 = request_region(0x1000, 16, "apitest-again");
+    T("res/io_released", r2 != NULL, "same range claimed again");
+    release_region(0x1000, 16);
+
+    // a release of a non-matching range must not free the claim.
+    r2 = request_region(0x1000, 16, "apitest-still");
+    T("res/io_reclaim", r2 != NULL, "claimed before the bad release");
+    release_region(0x1000, 8);
+    T("res/io_partial_release_kept",
+      request_region(0x1000, 16, "apitest-still2") == NULL,
+      "wrong-size release freed nothing");
+    release_region(0x1000, 16);
+
+    release_region(0x1010, 8);
+    T("res/io_after_cleanup", request_region(0x1000, 0x18, "apitest-all") != NULL,
+      "whole span free");
+    release_region(0x1000, 0x18);
+
+    release_mem_region(0x10000000, 0x1000);
+}
+
+// lib/devres.c's managed-resource path calls these: __devm_request_region
+// backs devm_ioremap_resource (the ordinary "claim the BAR" step of a drm
+// probe), and ioport_map / arch_io_reserve_memtype_wc back the managed ioport
+// and WC wrappers. Host-runnable: the registry and devres are bookkeeping and
+// the arch parts have no PAT/port state here.
+static void test_devm_resources(void)
+{
+    struct device dev;
+    struct resource *r;
+    int ok;
+
+    memset(&dev, 0, sizeof(dev));
+    device_initialize(&dev);
+
+    // the range is claimed through devres and a plain claim must see it.
+    r = __devm_request_region(&dev, &iomem_resource, 0x20000000, 0x1000,
+                              "apitest-devm");
+    T("res/devm_claim", r != NULL && r->start == 0x20000000 &&
+      r->end == 0x20000fff, "start=%lx end=%lx",
+      r ? (unsigned long)r->start : 0ul, r ? (unsigned long)r->end : 0ul);
+    T("res/devm_blocks_plain_claim",
+      request_mem_region(0x20000000, 0x1000, "apitest-plain") == NULL,
+      "same range refused while the managed claim lives");
+
+    // the devres release frees the range again.
+    __devm_release_region(&dev, &iomem_resource, 0x20000000, 0x1000);
+    r = request_mem_region(0x20000000, 0x1000, "apitest-after");
+    T("res/devm_release", r != NULL, "range claimable after devm release");
+    if (r)
+        release_mem_region(0x20000000, 0x1000);
+
+    // ioport_map: a 16-bit port is a valid cookie, anything above is not;
+    // unmapping is a no-op.
+    ok = ioport_map(0x3f8, 8) != NULL && ioport_map(0x10000, 1) == NULL;
+    ioport_unmap(ioport_map(0x3f8, 8));
+    T("res/ioport_map", ok, "0x3f8 valid, 0x10000 refused");
+
+    // no PAT state exists in the container, so the WC reservation succeeds
+    // and its release is a no-op.
+    ok = arch_io_reserve_memtype_wc(0x20000000, 0x1000) == 0;
+    arch_io_free_memtype_wc(0x20000000, 0x1000);
+    T("res/arch_io_wc", ok, "reserve returns 0, free is a no-op");
+
+    devres_release_all(&dev);
+}
+
+// x86 page/cache primitives TTM calls directly. clear_page() compiles to a
+// call to clear_page_orig (the alternative patching that could pick rep/erms
+// does not run in the container), copy_page is a plain page copy, and there is
+// no PAT state so the WB/UC transitions succeed without touching anything.
+//
+static void test_arch_page(void)
+{
+    u8 *a = kmalloc(PAGE_SIZE, GFP_KERNEL);
+    u8 *b = kmalloc(PAGE_SIZE, GFP_KERNEL);
+    int ok = 1, i;
+
+    if (!a || !b) {
+        kfree(a);
+        kfree(b);
+        T("arch/page_alloc", 0, "kmalloc failed");
+        return;
+    }
+
+    memset(a, 0xaa, PAGE_SIZE);
+    clear_page_orig(a);
+    for (i = 0; i < PAGE_SIZE; i++)
+        if (a[i]) {
+            ok = 0;
+            break;
+        }
+    T("arch/clear_page_orig", ok, "page zeroed");
+
+    // copy_page copies exactly PAGE_SIZE bytes and does not touch the rest.
+    memset(a, 0x55, PAGE_SIZE);
+    memset(b, 0, PAGE_SIZE);
+    copy_page(b, a);
+    ok = memcmp(a, b, PAGE_SIZE) == 0;
+    T("arch/copy_page", ok, "PAGE_SIZE copied");
+
+    ok = cachemode2protval(_PAGE_CACHE_MODE_WB) == 0 &&
+         cachemode2protval(_PAGE_CACHE_MODE_UC) == (_PAGE_PWT | _PAGE_PCD);
+    T("arch/cachemode2protval", ok, "WB=0, UC=PWT|PCD");
+
+    ok = set_pages_wb(NULL, 0) == 0 && set_pages_array_uc(NULL, 0) == 0;
+    T("arch/set_pages_noop", ok, "no PAT state: succeeds");
+
+    kfree(a);
+    kfree(b);
+}
+
+// mm/vmalloc.c's page query and the gup unpin path: a container has no vmalloc
+// arena, so only the DMA arena has struct pages. The answers below are the real
+// upstream contracts (NULL / false / drop one reference), not zero fill.
+static void test_vmalloc_pages(void)
+{
+    u8 *heap = kmalloc(PAGE_SIZE, GFP_KERNEL);
+    struct page *p, *back;
+    void *va;
+    int ok;
+
+    if (!heap) {
+        T("vmalloc/pages", 0, "kmalloc failed");
+        return;
+    }
+
+    ok = !is_vmalloc_or_module_addr(heap) && !is_vmalloc_addr(heap);
+    T("vmalloc/is_vmalloc_or_module_addr", ok, "heap is not vmalloc/module");
+
+    ok = vmalloc_to_page(heap) == NULL;
+    T("vmalloc/vmalloc_to_page_unknown", ok, "non-arena address -> NULL");
+
+    // an arena page is the one address class with a struct page here
+    p = alloc_pages(GFP_KERNEL, 0);
+    va = p ? page_address(p) : NULL;
+    back = va ? vmalloc_to_page(va) : NULL;
+    T("vmalloc/vmalloc_to_page_arena", p && back == p,
+      "arena page round-trips (%s)", va ? "va ok" : "no va");
+
+    // pin adds a reference; unpin drops exactly one and keeps the page alive
+    if (p) {
+        get_page(p);
+        unpin_user_page(p);
+        ok = page_ref_count(p) == 1;
+        T("vmalloc/unpin_user_page", ok, "refcount back to 1");
+        __free_pages(p, 0);
+    } else {
+        T("vmalloc/unpin_user_page", 0, "alloc_pages failed");
+    }
+
+    kfree(heap);
+}
+
+// mm/maccess.c's copy_from_kernel_nofault(), the stub every driver references.
+// The copy test is unaligned and short, which is the case the nofault loop
+// exists for. (file_path is tested in seqtest: it is a d_path wrapper and only
+// that family links the real fs/d_path.c.)
+static void test_copy_from_kernel_nofault(void)
+{
+    u8 src[16], dst[16];
+    long rc;
+    int i;
+
+    for (i = 0; i < (int)sizeof(src); i++)
+        src[i] = (u8)(0x10 + i);
+    memset(dst, 0, sizeof(dst));
+    rc = copy_from_kernel_nofault(dst + 1, src + 3, 7);
+    T("mm/copy_from_kernel_nofault",
+      rc == 0 && !memcmp(dst + 1, src + 3, 7) && !dst[0] && !dst[8],
+      "unaligned 7-byte copy, rc %ld", rc);
+    rc = copy_from_kernel_nofault(dst, src, 0);
+    T("mm/copy_from_kernel_nofault_0", rc == 0, "zero-length copy, rc %ld", rc);
+}
+
+// kthread_park/unpark: the cooperative park a driver uses around a firmware
+// reload (mt76's mcu does). The thread must stop making progress while parked
+// and resume after unpark; the test watches its counter.
+struct parker {
+    struct task_struct *task;
+    volatile int count;
+};
+
+static int parker_fn(void *arg)
+{
+    struct parker *p = arg;
+
+    while (!kthread_should_stop()) {
+        kthread_parkme();
+        if (kthread_should_stop())
+            break;
+        p->count++;
+        msleep(1);
+    }
+    return 0;
+}
+
+static void test_kthread_park(void)
+{
+    struct parker *p = kzalloc(sizeof(*p), GFP_KERNEL);
+    int before, after, parked_count;
+
+    if (!p) {
+        T("kthread/park", 0, "alloc failed");
+        return;
+    }
+    p->task = kthread_run(parker_fn, p, "apitest-park");
+    T("kthread/park_create", !IS_ERR_OR_NULL(p->task), "thread started");
+    if (IS_ERR_OR_NULL(p->task)) {
+        kfree(p);
+        return;
+    }
+    msleep(20);
+    before = p->count;
+    T("kthread/park_runs", before > 0, "count=%d", before);
+
+    T("kthread/park_rc", kthread_park(p->task) == 0, "park returned 0");
+    parked_count = p->count;
+    msleep(20);
+    after = p->count;
+    T("kthread/park_stopped", after == parked_count,
+      "count %d -> %d while parked", parked_count, after);
+
+    kthread_unpark(p->task);
+    msleep(30);
+    T("kthread/unpark_resumed", p->count > after, "count %d -> %d", after, p->count);
+
+    kthread_stop(p->task);
+    kfree(p);
+}
+
+// mm/util.c memdup_user/memdup_user_nul: a checked copy of the caller's buffer,
+// and the empty-name refusal.
+static void test_memdup_user(void)
+{
+    const char src[8] = { 'a', 'b', 'c', 0, 'd', 0, 0, 0 };
+    char *p;
+
+    p = memdup_user(src, 4);
+    T("memdup/copy", !IS_ERR(p) && !memcmp(p, src, 4), "4 bytes copied");
+    kfree(p);
+
+    p = memdup_user_nul(src, 3);
+    T("memdup_nul/terminator", !IS_ERR(p) && !memcmp(p, "abc", 3) && p[3] == '\0',
+      "'abc' + NUL");
+    kfree(p);
+
+    p = memdup_user_nul(src, 0);
+    T("memdup_nul/empty_refused", IS_ERR(p) && PTR_ERR(p) == -EINVAL,
+      "len 0 is -EINVAL");
+}
+
+// get_user()/put_user() are inline asm with their own ABI (address in rax or
+// rcx, value in rdx or rax, error in rax or rcx); lx_uaccess.c supplies the
+// entry points for every size. the pointers below are ordinary userspace
+// addresses, which is exactly the container's situation.
+static void test_uaccess(void)
+{
+    u8 b1 = 0, g1 = 0;
+    u16 b2 = 0, g2 = 0;
+    u32 b4 = 0, g4 = 0;
+    u64 b8 = 0, g8 = 0;
+    s8 sb = 0, sg = 0;
+    int err;
+
+    err = put_user((u8)0xa5, &b1);
+    err |= put_user((u16)0xbeef, &b2);
+    err |= put_user((u32)0xdeadbeef, &b4);
+    err |= put_user((u64)0x0123456789abcdefULL, &b8);
+    // put_user's asm carries no memory clobber (it cannot: Linux's uaccess.h
+    // is unchanged), so tell the compiler the stack slots changed before it
+    // builds the detail string from them.
+    barrier();
+    T("uaccess/put_user",
+      err == 0 && b1 == 0xa5 && b2 == 0xbeef && b4 == 0xdeadbeef &&
+      b8 == 0x0123456789abcdefULL,
+      "1/2/4/8 bytes: %02x %04x %08x %016llx", b1, b2, b4,
+      (unsigned long long)b8);
+
+    err = get_user(g1, &b1);
+    err |= get_user(g2, &b2);
+    err |= get_user(g4, &b4);
+    err |= get_user(g8, &b8);
+    T("uaccess/get_user",
+      err == 0 && g1 == 0xa5 && g2 == 0xbeef && g4 == 0xdeadbeef &&
+      g8 == 0x0123456789abcdefULL,
+      "1/2/4/8 bytes: %02x %04x %08x %016llx", g1, g2, g4,
+      (unsigned long long)g8);
+
+    sb = -5;
+    err = get_user(sg, &sb);
+    T("uaccess/get_user_sign", err == 0 && sg == -5, "s8 -5 read back %d", sg);
+
+    err = __put_user((u32)0x5a5a5a5a, &b4);
+    err |= __get_user(g4, &b4);
+    T("uaccess/nocheck", err == 0 && g4 == 0x5a5a5a5a, "u32 round trip %08x", g4);
+}
+
+// the fwnode core: the generic dispatchers call fwnode->ops (and then
+// fwnode->secondary), exactly like drivers/base/property.c. the tree below is
+// built with the container's software nodes, so this also covers the swnode
+// parent/children ops and the property_entry lookup rules.
+static void test_fwnode(void)
+{
+    static const struct property_entry root_props[] = {
+        PROPERTY_ENTRY_U32("index", 41),
+        PROPERTY_ENTRY_STRING("label", "root"),
+        {}
+    };
+    static const struct property_entry child_props[] = {
+        PROPERTY_ENTRY_STRING("label", "child"),
+        {}
+    };
+    struct fwnode_handle *root, *a, *b, *it;
+    struct device dev;
+    const char *s = NULL;
+    u32 v = 0;
+    int rc;
+
+    root = fwnode_create_software_node(root_props, NULL);
+    T("fwnode/create_root", !IS_ERR(root), "root=%p", root);
+    if (IS_ERR(root))
+        return;
+    a = fwnode_create_software_node(child_props, root);
+    b = fwnode_create_software_node(NULL, root);
+    T("fwnode/create_children", !IS_ERR(a) && !IS_ERR(b), "a=%p b=%p", a, b);
+
+    T("fwnode/get_parent", fwnode_get_parent(a) == root,
+       "child parent is root");
+    T("fwnode/get_parent_root", fwnode_get_parent(root) == NULL,
+       "root has no parent");
+
+    it = fwnode_get_next_child_node(root, NULL);
+    T("fwnode/child_first", it == a, "first child is a");
+    it = fwnode_get_next_child_node(root, it);
+    T("fwnode/child_next", it == b, "second child is b");
+    T("fwnode/child_end", fwnode_get_next_child_node(root, b) == NULL,
+       "after the last child");
+    T("fwnode/child_none", fwnode_get_next_child_node(a, NULL) == NULL,
+       "a has no children");
+
+    memset(&dev, 0, sizeof(dev));
+    device_set_node(&dev, root);
+    T("fwnode/device_child", device_get_next_child_node(&dev, NULL) == a,
+       "device_get_next_child_node follows dev->fwnode");
+
+    T("fwnode/handle_get", fwnode_handle_get(a) == a,
+       "no get op: the node is its own reference");
+
+    T("fwnode/present",
+      fwnode_property_present(root, "index") &&
+      !fwnode_property_present(root, "absent"),
+      "index present, absent not");
+    rc = fwnode_property_read_u32_array(root, "index", &v, 1);
+    T("fwnode/read_u32", rc == 0 && v == 41, "rc=%d v=%u", rc, v);
+    rc = fwnode_property_read_u32_array(root, "index", NULL, 0);
+    T("fwnode/count_u32", rc == 1, "val=NULL returns the count: %d", rc);
+    rc = fwnode_property_read_string(root, "label", &s);
+    T("fwnode/read_string", rc == 0 && s && !strcmp(s, "root"),
+       "rc=%d s=%s", rc, s ? s : "(null)");
+    rc = fwnode_property_read_string_array(root, "label", NULL, 0);
+    T("fwnode/count_string", rc == 1, "val=NULL returns the count: %d", rc);
+    rc = fwnode_property_match_string(root, "label", "root");
+    T("fwnode/match_string", rc == 0, "index of \"root\": %d", rc);
+    rc = fwnode_property_read_u32_array(a, "index", &v, 1);
+    T("fwnode/missing_u32", rc == -EINVAL, "absent property -> %d", rc);
+
+    fwnode_handle_put(a);
+    T("fwnode/swnode_gpio",
+      swnode_gpio_count(root, "reset") == -ENOENT &&
+      IS_ERR(swnode_find_gpio(root, "reset", 0, NULL)),
+      "a container software node has no GPIO references");
+
+    fwnode_remove_software_node(a);
+    fwnode_remove_software_node(b);
+    fwnode_remove_software_node(root);
+    T("fwnode/remove", 1, "tree removed");
+}
+
+// fasync (fs/fcntl.c semantics): one entry per file, the FASYNC flag tracks
+// list membership, an add for a file already on the list only updates its fd,
+// and kill_fasync walks the list without the writer's lock. no f_owner exists
+// for a container file, so the walk's delivery step is inert but the
+// bookkeeping is real.
+static int fasync_count(struct fasync_struct *fa)
+{
+    int n = 0;
+
+    for (; fa; fa = fa->fa_next)
+        n++;
+    return n;
+}
+
+static void test_fasync(void)
+{
+    struct file *f1 = kzalloc(sizeof(*f1), GFP_KERNEL);
+    struct file *f2 = kzalloc(sizeof(*f2), GFP_KERNEL);
+    struct fasync_struct *fa = NULL;
+    int r;
+
+    if (!f1 || !f2) {
+        T("fasync/alloc_file", 0, "kzalloc failed");
+        kfree(f1);
+        kfree(f2);
+        return;
+    }
+    spin_lock_init(&f1->f_lock);
+    spin_lock_init(&f2->f_lock);
+
+    r = fasync_helper(7, f1, 1, &fa);
+    T("fasync/add",
+      r == 1 && fa && fa->fa_file == f1 && fa->fa_fd == 7 &&
+      fa->magic == FASYNC_MAGIC && (f1->f_flags & FASYNC),
+      "r=%d count=%d fd=%d", r, fasync_count(fa), fa ? fa->fa_fd : -1);
+
+    r = fasync_helper(9, f1, 1, &fa);
+    T("fasync/update",
+      r == 0 && fasync_count(fa) == 1 && fa->fa_fd == 9,
+      "same file again: r=%d count=%d fd=%d", r, fasync_count(fa),
+      fa ? fa->fa_fd : -1);
+
+    r = fasync_helper(3, f2, 1, &fa);
+    T("fasync/add_second",
+      r == 1 && fasync_count(fa) == 2 && fa->fa_file == f2,
+      "r=%d count=%d head=%s", r, fasync_count(fa),
+      fa && fa->fa_file == f2 ? "f2" : "?");
+
+    kill_fasync(&fa, SIGIO, POLL_IN);
+    T("fasync/kill", fasync_count(fa) == 2, "walked %d entries",
+      fasync_count(fa));
+
+    r = fasync_helper(9, f1, 0, &fa);
+    T("fasync/remove",
+      r == 1 && fasync_count(fa) == 1 && !(f1->f_flags & FASYNC),
+      "r=%d count=%d", r, fasync_count(fa));
+
+    r = fasync_helper(9, f1, 0, &fa);
+    T("fasync/remove_again", r == 0, "not on the list: r=%d", r);
+
+    r = fasync_helper(3, f2, 0, &fa);
+    T("fasync/empty", r == 1 && fa == NULL && !(f2->f_flags & FASYNC),
+      "last entry gone: r=%d", r);
+
+    kfree(f1);
+    kfree(f2);
+}
+
+// i2c-hid registers its touchscreen as a panel follower only through a DT
+// "panel" phandle. without device tree, drm_panel_add_follower() must answer
+// -ENODEV (upstream's "this device does not follow a panel").
+static void test_panel_follower(void)
+{
+    struct drm_panel_follower fol;
+
+    memset(&fol, 0, sizeof(fol));
+    int rc = drm_panel_add_follower(NULL, &fol);
+
+    T("panel/not_following", rc == -ENODEV,
+       "no DT panel phandle -> %d", rc);
+    drm_panel_remove_follower(&fol);
+    T("panel/remove_noop", 1, "nothing was on a panel's follower list");
+}
+
+// drivers/nvmem/core.c, the unmodified upstream consumer core. What matters
+// for every network driver is the no-provider answer: device_get_mac_address()
+// falls through to nvmem_get_mac_address() and must get -ENOENT, not an abort.
+// The positive path registers a tiny provider (a 16-byte array), a cell at
+// offset 0, and a lookup entry, exactly as a board file would.
+static int lx_nvmem_test_read(void *priv, unsigned int off, void *val,
+                              size_t bytes)
+{
+    memcpy(val, (const u8 *)priv + off, bytes);
+    return 0;
+}
+
+static void test_nvmem(void)
+{
+    static const u8 eeprom[16] = {
+        0x02, 0x00, 0x11, 0x22, 0x33, 0x44, 'h', 'e', 'l', 'l', 'o', 0, 1, 2, 3, 4
+    };
+    struct device dev;
+
+    memset(&dev, 0, sizeof(dev));
+    device_initialize(&dev);
+    dev_set_name(&dev, "nvmem-test-consumer");
+
+    // no lookup registered yet: the exact answer eth.c's fallback needs.
+    struct nvmem_cell *cell = nvmem_cell_get(&dev, "mac-address");
+    T("nvmem/no_provider", IS_ERR(cell) && PTR_ERR(cell) == -ENOENT,
+      "rc=%ld", IS_ERR(cell) ? (long)PTR_ERR(cell) : 0);
+    T("nvmem/null_id", PTR_ERR(nvmem_cell_get(&dev, NULL)) == -EINVAL,
+      "NULL id is only valid with a firmware node");
+
+    // provider: one 6-byte cell at offset 0 of a read-only 16-byte array.
+    struct nvmem_cell_info ci;
+    memset(&ci, 0, sizeof(ci));
+    ci.name = "mac-address";
+    ci.offset = 0;
+    ci.raw_len = 6;
+    ci.bytes = 6;
+
+    struct nvmem_config cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.dev = &dev;
+    cfg.name = "test-nvmem";
+    cfg.id = NVMEM_DEVID_NONE;
+    cfg.cells = &ci;
+    cfg.ncells = 1;
+    cfg.reg_read = lx_nvmem_test_read;
+    cfg.priv = (void *)eeprom;
+    cfg.size = sizeof(eeprom);
+    cfg.read_only = true;
+
+    struct nvmem_device *nvmem = nvmem_register(&cfg);
+    T("nvmem/register", !IS_ERR(nvmem), "provider '%s' rc=%ld", "test-nvmem",
+      IS_ERR(nvmem) ? (long)PTR_ERR(nvmem) : 0);
+    if (IS_ERR(nvmem))
+        return;
+
+    struct nvmem_cell_lookup lookup;
+    memset(&lookup, 0, sizeof(lookup));
+    lookup.dev_id = "nvmem-test-consumer";
+    lookup.con_id = "mac-address";
+    lookup.nvmem_name = "test-nvmem";
+    lookup.cell_name = "mac-address";
+    nvmem_add_cell_lookups(&lookup, 1);
+
+    cell = nvmem_cell_get(&dev, "mac-address");
+    T("nvmem/cell_get", !IS_ERR(cell), "lookup by dev/con id rc=%ld",
+      IS_ERR(cell) ? (long)PTR_ERR(cell) : 0);
+    if (!IS_ERR(cell)) {
+        size_t len = 0;
+        u8 *mac = nvmem_cell_read(cell, &len);
+        T("nvmem/cell_read", !IS_ERR(mac) && len == 6 &&
+          !memcmp(mac, eeprom, 6), "len=%zu", len);
+        kfree(mac);
+
+        // a second read still works: the cell cookie is not consumed.
+        mac = nvmem_cell_read(cell, &len);
+        T("nvmem/cell_read_again", !IS_ERR(mac) && len == 6, "len=%zu", len);
+        kfree(mac);
+        nvmem_cell_put(cell);
+    }
+
+    // the path the network drivers actually take: no firmware-node MAC, so
+    // device_get_mac_address() falls through to the nvmem cell.
+    {
+        char addr[6] = { 0 };
+        int rc = device_get_mac_address(&dev, addr);
+        T("nvmem/device_get_mac_address",
+          rc == 0 && !memcmp(addr, eeprom, 6), "rc=%d", rc);
+    }
+
+    nvmem_del_cell_lookups(&lookup, 1);
+    cell = nvmem_cell_get(&dev, "mac-address");
+    T("nvmem/lookup_removed", PTR_ERR(cell) == -ENOENT, "back to -ENOENT");
+    nvmem_unregister(nvmem);
+}
+
+// net/core/skbuff.c helpers the shim now provides (skb_copy, skb_copy_expand,
+// skb_ensure_writable, skb_unlink). host-runnable: the shim's sk_buff is the
+// real 6.12 layout over a heap buffer, no device needed.
+static void test_net_skb(void)
+{
+    u8 payload[100];
+    u8 back[100];
+
+    for (int i = 0; i < (int)sizeof(payload); i++)
+        payload[i] = (u8)(i * 7 + 1);
+
+    struct sk_buff *skb = alloc_skb(256, GFP_KERNEL);
+    int built = 0;
+    if (skb) {
+        skb_reserve(skb, 32);
+        u8 *p = skb_put(skb, sizeof(payload));
+        memcpy(p, payload, sizeof(payload));
+        built = 1;
+    }
+    T("net/skb_alloc", built, "skb with 32 headroom, 100 data");
+
+    struct sk_buff *c = built ? skb_copy(skb, GFP_KERNEL) : NULL;
+    int ok = c && c->len == skb->len && skb_headroom(c) == skb_headroom(skb) &&
+             skb_copy_bits(c, 0, back, sizeof(back)) == 0 &&
+             memcmp(back, payload, sizeof(payload)) == 0;
+    T("net/skb_copy", ok, "copied len=%u headroom=%u",
+      c ? c->len : 0, c ? (unsigned)skb_headroom(c) : 0);
+    consume_skb(c);
+
+    struct sk_buff *e = built ? skb_copy_expand(skb, 64, 40, GFP_KERNEL) : NULL;
+    ok = e && e->len == skb->len && skb_headroom(e) == 64 &&
+         skb_copy_bits(e, 0, back, sizeof(back)) == 0 &&
+         memcmp(back, payload, sizeof(payload)) == 0;
+    T("net/skb_copy_expand", ok, "len=%u headroom=%d",
+      e ? e->len : 0, e ? (int)skb_headroom(e) : -1);
+    consume_skb(e);
+
+    T("net/skb_ensure_writable", built && skb_ensure_writable(skb, 64) == 0,
+      "linear skb stays writable");
+
+    // a real sk_buff_head: queue two, unlink the first, the second stays.
+    struct sk_buff_head q;
+    skb_queue_head_init(&q);
+    struct sk_buff *a = alloc_skb(64, GFP_KERNEL);
+    struct sk_buff *b = alloc_skb(64, GFP_KERNEL);
+    if (a && b) {
+        skb_queue_tail(&q, a);
+        skb_queue_tail(&q, b);
+        skb_unlink(a, &q);
+        T("net/skb_unlink", q.qlen == 1 && skb_peek(&q) == b && a->next == NULL,
+          "qlen=%u first_is_b=%d", q.qlen, skb_peek(&q) == b);
+        consume_skb(a);
+        consume_skb(b);
+    } else {
+        consume_skb(a);
+        consume_skb(b);
+        T("net/skb_unlink", 0, "alloc failed");
+    }
+
+    // queue narrowing and napi deletion, on a bare net_device (no driver).
+    struct net_device nd;
+    memset(&nd, 0, sizeof(nd));
+    nd.num_tx_queues = 4;
+    T("net/set_real_tx_queues",
+      netif_set_real_num_tx_queues(&nd, 2) == 0 && nd.real_num_tx_queues == 2 &&
+      netif_set_real_num_tx_queues(&nd, 0) == -EINVAL &&
+      netif_set_real_num_tx_queues(&nd, 5) == -EINVAL,
+      "narrow to 2, refuse 0 and >num");
+    T("net/set_real_rx_queues",
+      netif_set_real_num_rx_queues(&nd, 0) == -EINVAL &&
+      netif_set_real_num_rx_queues(&nd, 1) == 0 && nd.real_num_rx_queues == 1,
+      "refuse 0, accept 1");
+
+    INIT_LIST_HEAD(&nd.napi_list);
+    struct napi_struct nap;
+    memset(&nap, 0, sizeof(nap));
+    INIT_LIST_HEAD(&nap.poll_list);
+    INIT_LIST_HEAD(&nap.dev_list);
+    list_add_tail(&nap.dev_list, &nd.napi_list);
+    __netif_napi_del(&nap);
+    T("net/napi_del", list_empty(&nd.napi_list) && list_empty(&nap.dev_list),
+      "removed from dev napi_list");
+
+    struct device d;
+    memset(&d, 0, sizeof(d));
+    int rr = device_rename(&d, "lxnew");
+    T("net/device_rename", rr == 0 && dev_name(&d) && !strcmp(dev_name(&d), "lxnew"),
+      "dev_name follows rename");
+
+    consume_skb(skb);
 }
 
 int kld_test_main(int argc, char **argv)
@@ -1789,6 +2877,10 @@ int kld_test_main(int argc, char **argv)
         lx_log_u((unsigned long)g_total);
         lx_log(g_pass == g_total ? " PASS\n" : " FAIL\n");
         return g_pass == g_total ? 0 : 1;
+    }
+    if (argc > 2 && argv[1] && argv[2] && strcmp(argv[1], "link") == 0) {
+        extern int kld_link_case(const char *name);
+        return kld_link_case(argv[2]);
     }
     lx_log("[apitest] shim self-test starting\n");
 
@@ -1812,6 +2904,12 @@ int kld_test_main(int argc, char **argv)
     test_devres();
     lx_log("[apitest] start test_kobject\n");
     test_kobject();
+    lx_log("[apitest] start test_driver_core\n");
+    test_driver_core();
+    lx_log("[apitest] start test_uevent_env\n");
+    test_uevent_env();
+    lx_log("[apitest] start test_device_wakeup\n");
+    test_device_wakeup();
     lx_log("[apitest] start test_rcu\n");
     test_rcu();
     lx_log("[apitest] start test_rcu_overlap\n");
@@ -1858,10 +2956,46 @@ int kld_test_main(int argc, char **argv)
     apitest_crypto_run(&g_pass, &g_total);
     lx_log("[apitest] start test_wpa\n");
     apitest_wpa_run(&g_pass, &g_total);
+    lx_log("[apitest] start test_irq\n");
+    apitest_irq_run(&g_pass, &g_total);
+    lx_log("[apitest] start test_net\n");
+    apitest_net_run(&g_pass, &g_total);
+    lx_log("[apitest] start test_pci\n");
+    apitest_pci_run(&g_pass, &g_total);
+    lx_log("[apitest] start test_lib\n");
+    apitest_lib_run(&g_pass, &g_total);
     lx_log("[apitest] start test_softirq_ctx\n");
     test_softirq_ctx();
     lx_log("[apitest] start test_upstream\n");
     test_upstream();
+    lx_log("[apitest] start test_lib_helpers\n");
+    test_lib_helpers();
+    lx_log("[apitest] start test_resource_regions\n");
+    test_resource_regions();
+    lx_log("[apitest] start test_devm_resources\n");
+    test_devm_resources();
+    lx_log("[apitest] start test_arch_page\n");
+    test_arch_page();
+    lx_log("[apitest] start test_vmalloc_pages\n");
+    test_vmalloc_pages();
+    lx_log("[apitest] start test_copy_from_kernel_nofault\n");
+    test_copy_from_kernel_nofault();
+    lx_log("[apitest] start test_kthread_park\n");
+    test_kthread_park();
+    lx_log("[apitest] start test_memdup_user\n");
+    test_memdup_user();
+    lx_log("[apitest] start test_uaccess\n");
+    test_uaccess();
+    lx_log("[apitest] start test_fwnode\n");
+    test_fwnode();
+    lx_log("[apitest] start test_fasync\n");
+    test_fasync();
+    lx_log("[apitest] start test_panel_follower\n");
+    test_panel_follower();
+    lx_log("[apitest] start test_nvmem\n");
+    test_nvmem();
+    lx_log("[apitest] start test_net_skb\n");
+    test_net_skb();
     lx_log("[apitest] start test_line_irq\n");
     test_line_irq();
     lx_log("[apitest] start test_platform_gates\n");
@@ -1875,4 +3009,4 @@ int kld_test_main(int argc, char **argv)
     return g_pass == g_total ? 0 : 1;
 }
 
-// end (satoru)
+// end of file.

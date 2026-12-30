@@ -28,12 +28,11 @@ static bool try_load_from_disk() {
 
     if (!KVFS::Exists(DEBIAN_DISK_PATH)) return false;
 
-    // probe size by reading into a small buffer first to query length;
-    // KVFS::ReadFile returns bytes read, but we need the file size up
-    // front to allocate.  We resolve the node directly.
-    KVFSNode* n = KVFS::Resolve(DEBIAN_DISK_PATH);
-    if (!n) return false;
-    uint32_t sz = n->size;
+    // StatInfo gives the size for a KVFS file and for a file on a mounted
+    // volume alike (ReadFile below is forwarded too).
+    KVFSStatInfo si;
+    if (KVFS::StatInfo(DEBIAN_DISK_PATH, &si, false) != KVFS_OK || si.type != KVFS_FILE) return false;
+    uint32_t sz = (uint32_t)si.size;
     if (sz == 0) return false;
 
     uint8_t* buf = (uint8_t*)KernelHeap::Alloc(sz);

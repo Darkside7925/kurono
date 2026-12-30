@@ -1,24 +1,28 @@
 #include "rtc.h"
 
-RTC::Time RTC::Read() {
-    for (int g = 0; (ReadReg(0x0A) & 0x80) && g < 100000; g++) { }  // bounded: a stuck UIP bit must not hang under the input lock (satoru)
-    uint8_t sec = ReadReg(0x00);
-    uint8_t min = ReadReg(0x02);
-    uint8_t hour = ReadReg(0x04);
-    uint8_t b = ReadReg(0x0B);
+RTC::Time RTC::DecodeTime(uint8_t sec, uint8_t min, uint8_t hour, uint8_t b) {
     bool bcd = ((b & 0x04) == 0);
     bool h24 = ((b & 0x02) != 0);
+    bool pm = (hour & 0x80) != 0;
+    hour &= 0x7F;   // bit 7 is the PM flag in 12-hour mode, not BCD data
     if (bcd) { sec = Bcd(sec); min = Bcd(min); hour = Bcd(hour); }
     if (!h24) {
-        bool pm = (hour & 0x80) != 0;
-        hour &= 0x7F;
         if (hour == 12) hour = pm ? 12 : 0; else if (pm) hour = (uint8_t)(hour + 12);
     }
     Time t; t.h = hour; t.m = min; t.s = sec; return t;
 }
 
+RTC::Time RTC::Read() {
+    for (int g = 0; (ReadReg(0x0A) & 0x80) && g < 100000; g++) { }  // bounded: a stuck UIP bit must not hang under the input lock
+    uint8_t sec = ReadReg(0x00);
+    uint8_t min = ReadReg(0x02);
+    uint8_t hour = ReadReg(0x04);
+    uint8_t b = ReadReg(0x0B);
+    return DecodeTime(sec, min, hour, b);
+}
+
 RTC::Date RTC::ReadDate() {
-    for (int g = 0; (ReadReg(0x0A) & 0x80) && g < 100000; g++) { }  // bounded: a stuck UIP bit must not hang under the input lock (satoru)
+    for (int g = 0; (ReadReg(0x0A) & 0x80) && g < 100000; g++) { }  // bounded: a stuck UIP bit must not hang under the input lock
     uint8_t dow = ReadReg(0x06);
     uint8_t dom = ReadReg(0x07);
     uint8_t mon = ReadReg(0x08);

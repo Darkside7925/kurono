@@ -1,19 +1,18 @@
 #!/bin/bash
-# iwlwifi M2 bring-up rig: build the unmodified iwlwifi family into a KLD
-# container, embed it and the firmware, boot with the real BE200 (0000:82:00.0)
-# passed through by VFIO, and capture the container log.
+# iwlwifi bring-up rig: build the unmodified iwlwifi family into a KLD container, embed it and
+# the firmware, boot with the real BE200 (0000:82:00.0) passed through by VFIO, and capture the
+# container log.
 #
 #   REGRESS iwlwifi: PASS
 #   REGRESS iwlwifi: FAIL <reason>
 #
-# only 0000:82:00.0 is ever passed. qemu runs under sudo and is killed by its
-# own pid. KLD slot rule: -smp 4 -m 2G (accepted), MemAvailable >= 8 GiB.
-# end (satoru)
+# only 0000:82:00.0 is ever passed. qemu runs under sudo and is killed by its own pid. KLD slot
+# rule: -smp 4 -m 2G (accepted), MemAvailable >= 8 GiB.
 set -u
 
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 KVER=$(cat "$ROOT/kld/KLD_KERNEL_VERSION")
-SCRATCH_ROOT=${KLD_SCRATCH:-/mnt/windows/Users/ibrah/kw/scratch/kld}
+SCRATCH_ROOT=${KLD_SCRATCH:-$HOME/kw/scratch/kld}
 STAMP=$(date -u +%Y%m%d_%H%M%S)_$$
 SCRATCH="$SCRATCH_ROOT/regress_iwlwifi_$STAMP"
 LOG="$SCRATCH/serial.log"
@@ -39,7 +38,7 @@ cleanup() {
     rm -f "$ISO"
 }
 # a [kld-warn] line is a FAIL unless it matches warn_allowlist.txt. after a
-# merge, a new warn is the most valuable line in the log. (satoru)
+# merge, a new warn is the most valuable line in the log.
 check_kld_warns() {
     local allow="$ROOT/kld/tests/warn_allowlist.txt" bad=0 w a key ok
     [ -f "$LOG" ] || return 0
@@ -73,7 +72,7 @@ fail() {
 if [ -z "${LINUX:-}" ]; then
     for c in "$ROOT/../third_party/linux-$KVER" \
              "$SCRATCH_ROOT/linux-$KVER" \
-             "/mnt/windows/Users/ibrah/Downloads/OS/third_party/linux-$KVER"; do
+             "$HOME/kurono/third_party/linux-$KVER"; do
         if [ -d "$c/include/linux" ]; then LINUX="$c"; break; fi
     done
 fi
@@ -100,7 +99,7 @@ cp "$ROOT/kld/build/iwlwifi/kld-iwlwifi.elf" "$SCRATCH/kld-iwlwifi.elf" || fail 
 echo "[iwlwifi] building the ISO with the firmware" >&2
 make -C "$ROOT/src" iso -j"$(nproc)" KURONO_KERNEL_BASE=0x14000000 \
     KURONO_KLD_EMBED=1 KURONO_KLD_FW=1 \
-    KURONO_EXTRA_CMDLINE='kurono.kld=iwlwifi kurono.sched=2' \
+    KURONO_EXTRA_CMDLINE='kurono.kld.iommu=0 kurono.kld=iwlwifi kurono.sched=2' \
     >"$SCRATCH/iso.log" 2>&1 || fail "iso build (see $SCRATCH/iso.log)"
 [ -f "$ROOT/build/kurono.iso" ] || fail "iso missing after build"
 cp "$ROOT/build/kurono.iso" "$ISO" || fail "copy iso"
@@ -145,4 +144,4 @@ if [ -f "$LOG" ] && grep -q '\[kld-iwlwifi\] container exited' "$LOG"; then
 fi
 fail "timeout waiting for the success marker"
 
-# end (satoru)
+# end

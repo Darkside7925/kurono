@@ -13,12 +13,11 @@ RSS-style: its mapped regions plus its `brk` heap, not a made-up per-process num
 
 Live CPU and memory graphs with history, plus uptime, core count and network I/O.
 
-Memory here is real. `PMM::GetTotalMemory()` and `GetFreeMemory()` give total, used
-and free, with a separate kernel-heap sub-total from
-`KernelHeap::GetTotal/Used/Free`. Not a sum of per-process `mem_kb`.
+Memory figures come from the physical memory manager. `PMM::GetTotalMemory()` and
+`GetFreeMemory()` give total, used and free, with a separate kernel-heap sub-total from
+`KernelHeap::GetTotal/Used/Free`. They are not a sum of the per-process `mem_kb` values.
 
-Uptime is monotonic off `Scheduler::NowMs()` (boot-relative). The old wall-clock
-version produced a nonsense "899 hour" uptime and is gone.
+Uptime is monotonic, taken from `Scheduler::NowMs()` and counted from boot.
 
 ## Details
 
@@ -30,26 +29,16 @@ Kurono services with name, PID, type (kernel/system/user) and running status.
 
 ## Windows
 
-Open WM windows get their own tab now, they are no longer listed as processes. A
-window is a WM record plus a framebuffer, not a scheduler task. Rows here can be closed
-or restarted from the action menu, which lands on `WindowManager::CloseWindow`.
+Open WM windows have their own tab. They are not listed as processes, because a window is a
+WM record plus a framebuffer, not a scheduler task. Rows here can be closed or restarted from
+the action menu, which lands on `WindowManager::CloseWindow`.
 
 ## The process list
 
-`RefreshProcesses()` fills it from the kernel scheduler/process table, plus the Linux
-process records for better command names and `brk` size. Windows are excluded on
-purpose, they live in the Windows tab. Sort by Name, PID, CPU or Memory, click the
-header to flip direction. Column geometry got reworked to fix the old column
-collisions, and the window is taller now (560x500) so the Performance panes and process
-rows fit without clipping.
-
-## Virtual Machine row
-
-The background guest shows up as a row named "Virtual Machine" (process `vmhost`). Its memory
-is the guest's real RAM: the low RAM it has backed, plus the lazy high RAM chunks that are
-resident now. The row used to show the VM host task's own heap, about 128 KB. The guest's
-figure comes from the `KuronoGuestRam` line in `/proc/<pid>/status`. `KuronoTaskFrames` is the
-task's total, which includes the guest RAM. In one test a booted Alpine guest showed 349 MB.
+`RefreshProcesses()` fills it from the kernel scheduler and process table, plus the Linux process
+records for better command names and `brk` size. Windows are left out on purpose, since they live
+in the Windows tab. Sort by Name, PID, CPU or Memory, and click the header to flip the direction.
+The window is 560x500, so the Performance panes and process rows fit without clipping.
 
 ## Kill and restart
 

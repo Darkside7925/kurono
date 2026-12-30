@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # host side reader/editor for the kcrash files on a test disk image (gpt, first
 # partition fat32 KURONO). formats: src/kernel/kcrash.h. edits are in place in
-# the file's own clusters, never a fat or directory write. (satoru)
+# the file's own clusters, never a fat or directory write.
 #
 #   kcrash_tool.py IMG PART_OFF size NAME83        -> byte size from the dir entry
 #   kcrash_tool.py IMG PART_OFF log                -> header + every record
@@ -139,7 +139,7 @@ def main():
             b[o:o + len(fam)] = fam
         b[o + 16] = pol
         struct.pack_into('<I', b, 8, fnv(bytes(b[16:4096])))
-        # one cluster run (the kernel refuses fragmented files anyway) (satoru)
+        # one cluster run (the kernel refuses fragmented files anyway)
         fs.wr(fs.coff(first), bytes(b))
         print('set %s policy=%d' % (fam.decode(), pol))
     fs.f.close()
@@ -147,4 +147,4 @@ def main():
 
 main()
 
-# end (satoru)
+# end

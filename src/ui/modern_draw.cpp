@@ -1,16 +1,21 @@
 #include "modern_draw.h"
+#include "theme.h"
 #include "app_icons.h"
+#include "theme_tiles.h"
+#include "../kui/tile_paint.h"
 #include "../drivers/graphics.h"
+#include "blit_simd.h"   // kurono.gfx.fastblit SSE2 body/shadow spans
 #include "../kernel/heap.h"
 #include "style.h"
 #include "font.h"
 #include "wm_motion.h"
 #include "../system/ui_config.h"
 #include "../drivers/timer.h"
+#include "gfx_trace.h"   // kurono.gfxtrace: modern-draw fx time
 
 // the modern icon artwork: 128x128 premultiplied argb bitmaps, one per
 // AppIcons::Id (Makefile objcopy of assets/icons/modern_icons.bin, built from
-// the svg sources by tools/icons). (satoru)
+// the svg sources by tools/icons).
 extern "C" {
     extern const uint8_t _binary_modern_icons_bin_start[] __attribute__((weak));
     extern const uint8_t _binary_modern_icons_bin_end[]   __attribute__((weak));
@@ -19,7 +24,7 @@ extern "C" {
 namespace MDraw {
 
 // the drawable box is [g_bx0, sw) x [g_by0, sh): the screen, or the damage
-// scissor while a compositor pass runs (kurono.gfx.scissor=1). (satoru)
+// scissor while a compositor pass runs (kurono.gfx.scissor=1).
 static int g_bx0 = 0, g_by0 = 0;
 static inline bool target(uint32_t*& buf, int& pitch, int& sw, int& sh) {
     if (Graphics::GetBpp() != 32 || !Graphics::GetBuffer()) return false;
@@ -27,6 +32,23 @@ static inline bool target(uint32_t*& buf, int& pitch, int& sw, int& sh) {
     pitch = (int)(Graphics::GetPitch() / 4);
     Graphics::ScissorBounds(g_bx0, g_by0, sw, sh);
     return true;
+}
+
+Within::Within(int rx, int ry, int rw, int rh) : x(0), y(0), w(0), h(0) {
+    had = Graphics::GetScissor(x, y, w, h);
+    int x1 = rx + rw, y1 = ry + rh;
+    if (had) {
+        if (rx < x) rx = x;
+        if (ry < y) ry = y;
+        if (x1 > x + w) x1 = x + w;
+        if (y1 > y + h) y1 = y + h;
+    }
+    if (x1 > rx && y1 > ry) Graphics::SetScissor(rx, ry, x1 - rx, y1 - ry);
+    else Graphics::SetScissor(0, 0, 0, 0);
+}
+Within::~Within() {
+    if (had) Graphics::SetScissor(x, y, w, h);
+    else Graphics::ClearScissor();
 }
 
 static inline uint32_t blend(uint32_t src, uint32_t dst, int a256) {
@@ -91,6 +113,7 @@ static int corner_cov(int i, int j, int r) {
 
 static void put(uint32_t* buf, int pitch, int sw, int sh, int px, int py, uint32_t c, int a256) {
     if ((unsigned)(px - g_bx0) >= (unsigned)(sw - g_bx0) || (unsigned)(py - g_by0) >= (unsigned)(sh - g_by0) || a256 <= 0) return;
+    if (!Graphics::ClipRegionHit(px, py)) return;
     uint32_t* d = buf + (size_t)py * pitch + px;
     *d = blend(c, *d, a256);
 }
@@ -104,6 +127,7 @@ static void round_rect(int x, int y, int w, int h, int r, uint32_t top, uint32_t
     if (w <= 0 || h <= 0 || alpha <= 0) return;
     uint32_t* buf; int pitch, sw, sh;
     if (!target(buf, pitch, sw, sh)) return;
+    if (!Graphics::ClipRegionIntersects(x, y, w, h)) return;
     if (r * 2 > w) r = w / 2;
     if (r * 2 > h) r = h / 2;
     if (r < 0) r = 0;
@@ -134,21 +158,53 @@ static void round_rect(int x, int y, int w, int h, int r, uint32_t top, uint32_t
             hx0 = mid ? hole.x0 : hole.x0 + hole.r;
             hx1 = mid ? hole.x1 : hole.x1 - hole.r;
             if (hx0 < x0) hx0 = x0;
-            if (hx0 > x1) hx0 = x1;   // a hole starting past the right edge (the scissor box, or the screen) must not extend the first span (satoru)
+            if (hx0 > x1) hx0 = x1;   // a hole starting past the right edge (the scissor box, or the screen) must not extend the first span
             if (hx1 > x1) hx1 = x1;
             if (hx1 < hx0) hx1 = hx0;
         }
-        for (int px = x0; px < hx0; px++) row[px] = blend(c, row[px], a256);
-        for (int px = hx1; px < x1; px++) row[px] = blend(c, row[px], a256);
+        // kurono.gfx.fastblit: the interior spans are the bulk of every window
+        // body / shadow fill. the SSE2 weight blend is bit-identical to blend().
+        //
+        if (Graphics::ClipRegionOn()) {
+            // region clip: only the parts of the two spans inside the boxes
+            int rn = Graphics::ClipRegionCount();
+            for (int rb = 0; rb < rn; rb++) {
+                Graphics::Rect b = Graphics::ClipRegionBox(rb);
+                if (py < b.y || py >= b.y + b.h) continue;
+                int a0 = x0 > b.x ? x0 : b.x, a1 = hx0 < b.x + b.w ? hx0 : b.x + b.w;
+                if (a1 > a0) {
+                    if (Graphics::FastBlit()) BlitSIMD::BlendWeight256(row + a0, (size_t)(a1 - a0), c, a256);
+                    else for (int px = a0; px < a1; px++) row[px] = blend(c, row[px], a256);
+                }
+                int c0 = hx1 > b.x ? hx1 : b.x, c1 = x1 < b.x + b.w ? x1 : b.x + b.w;
+                if (c1 > c0) {
+                    if (Graphics::FastBlit()) BlitSIMD::BlendWeight256(row + c0, (size_t)(c1 - c0), c, a256);
+                    else for (int px = c0; px < c1; px++) row[px] = blend(c, row[px], a256);
+                }
+            }
+        } else if (Graphics::FastBlit()) {
+            if (hx0 > x0) BlitSIMD::BlendWeight256(row + x0, (size_t)(hx0 - x0), c, a256);
+            if (x1 > hx1) BlitSIMD::BlendWeight256(row + hx1, (size_t)(x1 - hx1), c, a256);
+        } else {
+            for (int px = x0; px < hx0; px++) row[px] = blend(c, row[px], a256);
+            for (int px = hx1; px < x1; px++) row[px] = blend(c, row[px], a256);
+        }
     }
 }
 
 void RoundRect(int x, int y, int w, int h, int r, uint32_t top, uint32_t bottom, int alpha) {
+    GfxTrace::Scope _ft(GfxTrace::PH_FX);   // rounded corners
     Hole none = {0, 0, 0, 0, 0, false};
     round_rect(x, y, w, h, r, top, bottom, alpha, none);
 }
 
+void RoundRectAround(int x, int y, int w, int h, int r, uint32_t c, int hx0, int hy0, int hx1, int hy1) {
+    GfxTrace::Scope _ft(GfxTrace::PH_FX);
+    round_rect(x, y, w, h, r, c, c, 255, Hole{ hx0, hy0, hx1, hy1, 0, hx1 > hx0 && hy1 > hy0 });
+}
+
 void RoundOutline(int x, int y, int w, int h, int r, uint32_t c, int alpha) {
+    GfxTrace::Scope _ft(GfxTrace::PH_FX);   // rounded corners
     if (w <= 2 || h <= 2 || alpha <= 0) return;
     uint32_t* buf; int pitch, sw, sh;
     if (!target(buf, pitch, sw, sh)) return;
@@ -179,6 +235,7 @@ void RoundOutline(int x, int y, int w, int h, int r, uint32_t c, int alpha) {
 }
 
 void Shadow(int x, int y, int w, int h, int r, int spread, int dy, int alpha) {
+    GfxTrace::Scope _ft(GfxTrace::PH_FX);   // soft shadow
     if (spread <= 0 || alpha <= 0) return;
     // stacked rounded rects, each a little larger and fainter: the overlaps add
     // up to a soft falloff that is darkest under the shape. every layer covers
@@ -211,7 +268,24 @@ void Shadow(int x, int y, int w, int h, int r, int spread, int dy, int alpha) {
         if (x0 < g_bx0) x0 = g_bx0;
         if (x1 > sw) x1 = sw;
         uint32_t* row = buf + (size_t)py * pitch;
-        for (int px = x0; px < x1; px++) row[px] = blend(0xFF000000u, row[px], a);
+        // a window fully left of the scissor clamps x0 up past x1; the scalar
+        // loop is empty then, so the span length must not go negative.
+        if (x1 > x0) {
+            if (Graphics::ClipRegionOn()) {
+                int rn = Graphics::ClipRegionCount();
+                for (int rb = 0; rb < rn; rb++) {
+                    Graphics::Rect b = Graphics::ClipRegionBox(rb);
+                    if (py < b.y || py >= b.y + b.h) continue;
+                    int a0 = x0 > b.x ? x0 : b.x, a1 = x1 < b.x + b.w ? x1 : b.x + b.w;
+                    if (a1 <= a0) continue;
+                    if (Graphics::FastBlit()) BlitSIMD::BlendWeight256(row + a0, (size_t)(a1 - a0), 0xFF000000u, a);
+                    else for (int px = a0; px < a1; px++) row[px] = blend(0xFF000000u, row[px], a);
+                }
+            } else if (Graphics::FastBlit())
+                BlitSIMD::BlendWeight256(row + x0, (size_t)(x1 - x0), 0xFF000000u, a);
+            else
+                for (int px = x0; px < x1; px++) row[px] = blend(0xFF000000u, row[px], a);
+        }
     }
 }
 
@@ -240,11 +314,16 @@ static TilePalette palette(int id) {
         case AppIcons::MEDIA:      return { 0xFFFF7096, 0xFFE02A62 };
         case AppIcons::HOME:       return { 0xFF86B4FF, 0xFF4B5CF2 };
         case AppIcons::FIREFOX:    return { 0xFFFFA25A, 0xFF8B4FE6 };
+        case AppIcons::CLOCK:      return { 0xFF4A4F63, 0xFF1B1D29 };
+        case AppIcons::STORE:      return { 0xFF4DA3FF, 0xFF0A5FD6 };
+        case AppIcons::CAMERA:     return { 0xFF5E6478, 0xFF2B2E3B };
+        case AppIcons::DEBUGMODE:  return { 0xFF7C5CFF, 0xFF3A1FB8 };
         default:                   return { 0xFF9AA4BA, 0xFF566078 };
     }
 }
 
 uint32_t AppTileColor(int id) {
+    if (Theme::Active()) return Theme::Cur().app_color[TileArt::slot(id)];
     if (UIStyle::MinimalIcons()) return 0xFF202128;   // the minimal set's glass
     TilePalette p = palette(id);
     return mix(p.top, p.bottom, 128);
@@ -308,14 +387,29 @@ struct IconCacheEntry { int id, size; uint32_t* px; uint32_t used; };
 static IconCacheEntry g_icache[48];
 static uint32_t g_iclock = 0;
 
+static_assert(TileArt::folder > (int)AppIcons::DEBUGMODE, "the folder tile needs an id no app icon uses");
 static const uint32_t* icon_scaled(int id, int size) {
+    static uint32_t generation;
+    if (generation != Theme::Generation()) {
+        generation = Theme::Generation();
+        for (auto& e : g_icache) {
+            if (e.px) KernelHeap::Free(e.px);
+            e = {};
+        }
+    }
     for (int i = 0; i < 48; i++)
         if (g_icache[i].px && g_icache[i].id == id && g_icache[i].size == size) {
             g_icache[i].used = ++g_iclock;
             return g_icache[i].px;
         }
     int n;
-    const uint32_t* src = icon_src(id, n);
+    const uint32_t* src;
+    if (Theme::Active()) {
+        static uint32_t master[TileArt::side * TileArt::side];
+        TileArt::paint(master,id,ThemeTiles(),Theme::Dark());
+        src = master;
+        n = TileArt::side;
+    } else src = icon_src(id, n);
     if (!src) return nullptr;
     int slot = 0;
     for (int i = 0; i < 48; i++) {
@@ -344,6 +438,7 @@ static void blit_premul(const uint32_t* px, int s, int x, int y, int alpha) {
         for (int i = 0; i < s; i++) {
             int qx = x + i;
             if ((unsigned)(qx - g_bx0) >= (unsigned)(sw - g_bx0)) continue;
+            if (!Graphics::ClipRegionHit(qx, py)) continue;
             uint32_t p = srow[i];
             uint32_t a = p >> 24;
             if (!a) continue;
@@ -361,10 +456,17 @@ static void blit_premul(const uint32_t* px, int s, int x, int y, int alpha) {
 
 void AppTile(int id, int x, int y, int size) {
     if (size < 8) return;
+    if (Theme::Active() && size <= 256) {
+        if (const auto* art = icon_scaled(id,size)) {
+            blit_premul(art,size,x,y,255);
+            return;
+        }
+    }
     int r = (size * 23) / 100;                       // squircle-ish corner
     // the blob holds the colourful set, then the minimal set.
     int set_ofs = UIStyle::MinimalIcons() ? AppIcons::GENERIC + 1 : 0;
-    const uint32_t* art = size <= 256 ? icon_scaled(id + set_ofs, size) : nullptr;
+    // ids past GENERIC are not in the blob: they are drawn in code.
+    const uint32_t* art = (size <= 256 && id <= AppIcons::GENERIC) ? icon_scaled(id + set_ofs, size) : nullptr;
     if (art) {
         Shadow(x + size / 16, y, size - size / 8, size, r, size >= 40 ? 4 : 2, size >= 40 ? 3 : 1, 80);
         blit_premul(art, size, x, y, 255);
@@ -381,12 +483,26 @@ void AppTile(int id, int x, int y, int size) {
     AppIcons::Draw(id, x + pad, y + pad, size - pad * 2);
 }
 
-// shared shell surfaces (satoru)
+// shared shell surfaces
 static Palette g_pal;
 static uint32_t g_pal_ms = 0;
 static bool g_pal_ok = false;
 
 const Palette& Pal() {
+    if (Theme::Active()) {
+        const Theme::Colors& c = Theme::C();
+        g_pal.dark = Theme::Dark();
+        g_pal.accent = Theme::Opaque(c.accent);
+        g_pal.panel = Theme::Opaque(c.panel);
+        g_pal.panel2 = Theme::Opaque(c.panel2);
+        g_pal.line = Theme::Opaque(c.text);
+        g_pal.text = Theme::Opaque(c.text);
+        g_pal.text2 = Theme::Opaque(c.text2);
+        g_pal.hover = g_pal.accent;
+        g_pal.danger = Theme::Opaque(c.danger);
+        g_pal_ok = false;
+        return g_pal;
+    }
     uint32_t now = Timer::GetRealMs();
     if (!g_pal_ok || now - g_pal_ms > 250u) {
         g_pal_ms = now;
@@ -414,7 +530,7 @@ void Menu(int x, int y, int w, int top, int item_h, const char* const* items, in
     if (t > 1.0f) t = 1.0f;
     int h = top * 2 + n * item_h;
     for (int i = 0; i < n; i++) if (items[i][0] == '-' && items[i][1] == 0) h -= item_h - 9;
-    // grows from its anchor corner: 94% -> 100% with the fade (satoru)
+    // grows from its anchor corner: 94% -> 100% with the fade
     float sc = 0.94f + 0.06f * t;
     int dw = (int)(w * sc + 0.5f), dh = (int)(h * sc + 0.5f);
     int a = (int)(255.0f * t);
@@ -422,7 +538,7 @@ void Menu(int x, int y, int w, int top, int item_h, const char* const* items, in
     WMMotion::SoftShadow((float)x, (float)y, (float)dw, (float)dh, 10.0f, 18.0f, 8.0f, (P.dark ? 110 : 60) * a / 255, false);
     RoundRect(x, y, dw, dh, 10, P.panel, P.panel2, (P.dark ? 238 : 245) * a / 255);
     RoundOutline(x, y, dw, dh, 10, P.line, (P.dark ? 34 : 22) * a / 255);
-    if (t < 0.55f) return;   // rows appear once the panel has nearly opened (satoru)
+    if (t < 0.55f) return;   // rows appear once the panel has nearly opened
     int ta = (int)(255.0f * (t - 0.55f) / 0.45f);
     int iy = y + top;
     for (int i = 0; i < n; i++) {
@@ -446,14 +562,14 @@ void Menu(int x, int y, int w, int top, int item_h, const char* const* items, in
     }
 }
 
-// small vector badge glyphs for toasts (satoru)
+// small vector badge glyphs for toasts
 static void badge(int cx, int cy, int r, int kind, uint32_t c, int alpha) {
     Circle(cx, cy, r, c, alpha);
     uint32_t w = 0xFFFFFFFFu;
-    if (kind == 1) {          // check (satoru)
+    if (kind == 1) {          // check
         for (int k = 0; k < 4; k++) RoundRect(cx - 5 + k, cy + k - 1, 2, 2, 1, w, alpha);
         for (int k = 0; k < 7; k++) RoundRect(cx - 1 + k, cy + 2 - k, 2, 2, 1, w, alpha);
-    } else if (kind == 2 || kind == 3) {   // exclamation / cross as a bar + dot (satoru)
+    } else if (kind == 2 || kind == 3) {   // exclamation / cross as a bar + dot
         if (kind == 2) {
             RoundRect(cx - 1, cy - 6, 3, 8, 1, w, alpha);
             RoundRect(cx - 1, cy + 4, 3, 3, 1, w, alpha);
@@ -463,7 +579,7 @@ static void badge(int cx, int cy, int r, int kind, uint32_t c, int alpha) {
                 RoundRect(cx + k - 1, cy - k - 1, 3, 3, 1, w, alpha);
             }
         }
-    } else {                  // info (satoru)
+    } else {                  // info
         RoundRect(cx - 1, cy - 6, 3, 3, 1, w, alpha);
         RoundRect(cx - 1, cy - 2, 3, 9, 1, w, alpha);
     }
@@ -482,7 +598,37 @@ void Toast(int x, int y, int w, int h, int kind, const char* title, const char* 
     int tx = x + 54;
     if (body && body[0]) {
         FontTTF::DrawText(tx, y + h / 2 - 20, 15.0f, title, tc, true);
-        FontTTF::DrawText(tx, y + h / 2 + 1, 14.0f, body, bc);
+        int maxw = w - 54 - 12;
+        if (maxw < 40) maxw = 40;
+        if (FontTTF::MeasureText(14.0f, body) <= maxw) {
+            FontTTF::DrawText(tx, y + h / 2 + 1, 14.0f, body, bc);
+        } else {
+            // long body: two lines, split at the space nearest the middle, shrink to fit
+            int len = 0; while (body[len]) len++;
+            int best = -1, bestd = 100000;
+            for (int i = 1; i < len - 1; i++) {
+                if (body[i] != ' ') continue;
+                int d = i * 2 - len; if (d < 0) d = -d;
+                if (d < bestd) { bestd = d; best = i; }
+            }
+            char l1[140], l2[140];
+            int p1 = 0, p2 = 0;
+            if (best < 0) {
+                for (int i = 0; i < len && i < 139; i++) l1[p1++] = body[i];
+                l1[p1] = 0; l2[0] = 0;
+            } else {
+                for (int i = 0; i < best && i < 139; i++) l1[p1++] = body[i];
+                l1[p1] = 0;
+                int j = best + 1;
+                while (body[j] == ' ') j++;
+                for (; body[j] && p2 < 139; j++) l2[p2++] = body[j];
+                l2[p2] = 0;
+            }
+            float px = 12.0f;
+            while (px > 8.0f && (FontTTF::MeasureText(px, l1) > maxw || FontTTF::MeasureText(px, l2) > maxw)) px -= 0.5f;
+            FontTTF::DrawText(tx, y + h / 2 - 4, px, l1, bc);
+            if (l2[0]) FontTTF::DrawText(tx, y + h / 2 + 10, px, l2, bc);
+        }
     } else {
         FontTTF::DrawText(tx, y + (h - 18) / 2, 15.0f, title, tc, true);
     }
@@ -490,4 +636,4 @@ void Toast(int x, int y, int w, int h, int kind, const char* title, const char* 
 
 }
 
-// end (satoru)
+// end of file.

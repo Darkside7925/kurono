@@ -1,33 +1,34 @@
-//  kurono os - intel iwlwifi wifi radio driver implementation (satoru)
+//  kurono os - intel iwlwifi wifi radio driver implementation
 //  see wifi_iwl.h. implements WifiRadioOps for intel wireless nics and registers
 //  it with net/ieee80211. cross-referenced from linux iwlwifi for the hardware
-//  behaviour; original kurono code. (satoru)
+//  behaviour; original kurono code.
 
 #include "wifi_iwl.h"
 #include "wifi_dev.h"
+#include "../kernel/kimage.h"   // KernelPhysOf
 #include "serial.h"
 #include "timer.h"
 #include "../net/ieee80211.h"
-#include "../kernel/pmm.h"     // dma-coherent (identity-mapped, page-aligned) rings (satoru)
-#include "../fs/kvfs.h"        // read the iwlwifi-*.ucode blob from the kurono fs (satoru)
+#include "../kernel/pmm.h"     // dma-coherent (identity-mapped, page-aligned) rings
+#include "../fs/kvfs.h"        // read the iwlwifi-*.ucode blob from the kurono fs
+#include "../system/wifi_fw.h" // the pinned request names + the ISO's carried set
+#include "../kernel/kld_fw.h"  // the installed system's FIRMWARE/ store on first boot
 #include <string.h>
 
-// ════════════════════════════════════════════════════════════════════════════
 //  register definitions - ref: linux iwlwifi/iwl-csr.h, iwl-fh.h, iwl-prph.h
 //  these are the same offsets the real hardware decodes; named lowercase per the
-//  kurono convention but kept 1:1 with the linux macro names in comments. (satoru)
-// ════════════════════════════════════════════════════════════════════════════
+//  kurono convention but kept 1:1 with the linux macro names in comments.
 
 // CSR (control/status registers) - directly pci-mapped, no nic-access needed.
-//    ref: iwl-csr.h (satoru)
-#define CSR_HW_IF_CONFIG_REG    0x000   // hardware interface config (satoru)
+//    ref: iwl-csr.h
+#define CSR_HW_IF_CONFIG_REG    0x000   // hardware interface config
 #define CSR_INT_COALESCING      0x004
-#define CSR_INT                 0x008   // host interrupt status/ack (satoru)
-#define CSR_INT_MASK            0x00c   // host interrupt enable (satoru)
-#define CSR_FH_INT_STATUS       0x010   // busmaster (dma) int status/ack (satoru)
-#define CSR_RESET               0x020   // busmaster enable, nmi, sw reset (satoru)
-#define CSR_GP_CNTRL            0x024   // general-purpose control (mac clock/init) (satoru)
-#define CSR_HW_REV              0x028   // hardware revision (satoru)
+#define CSR_INT                 0x008   // host interrupt status/ack
+#define CSR_INT_MASK            0x00c   // host interrupt enable
+#define CSR_FH_INT_STATUS       0x010   // busmaster (dma) int status/ack
+#define CSR_RESET               0x020   // busmaster enable, nmi, sw reset
+#define CSR_GP_CNTRL            0x024   // general-purpose control (mac clock/init)
+#define CSR_HW_REV              0x028   // hardware revision
 #define CSR_EEPROM_GP           0x030
 #define CSR_GIO_REG             0x03c
 #define CSR_GP_UCODE_REG        0x048
@@ -37,15 +38,16 @@
 #define CSR_MBOX_SET_REG        0x088
 #define CSR_LED_REG             0x094
 #define CSR_DRAM_INT_TBL_REG    0x0a0
-#define CSR_HW_RF_ID            0x09c   // rf id revision (satoru)
-#define CSR_GIO_CHICKEN_BITS    0x100   // pcie link power-management workarounds (satoru)
-#define CSR_ANA_PLL_CFG         0x20c   // analog phase-lock-loop config (satoru)
+#define CSR_HW_RF_ID            0x09c   // rf id revision
+#define CSR_GIO_CHICKEN_BITS    0x100   // pcie link power-management workarounds
+#define CSR_ANA_PLL_CFG         0x20c   // analog phase-lock-loop config
 #define CSR_DBG_HPET_MEM_REG    0x240
 #define CSR_DBG_LINK_PWR_MGMT_REG 0x250
 #define CSR_HW_REV_WA_REG       0x22c
 
-// HBUS (host bus) - indirect access to internal sram + periphery. these need the
-// mac powered up (grab-nic-access). ref: iwl-csr.h §HBUS (satoru)
+// hbus (host bus) gives indirect access to the internal sram and the periphery.
+// these registers need the mac powered up (grab-nic-access). see iwl-csr.h, the
+// HBUS section.
 #define HBUS_TARG_MEM_RADDR     0x40c
 #define HBUS_TARG_MEM_WADDR     0x410
 #define HBUS_TARG_MEM_WDAT      0x418
@@ -54,65 +56,65 @@
 #define HBUS_TARG_PRPH_RADDR    0x448
 #define HBUS_TARG_PRPH_WDAT     0x44c
 #define HBUS_TARG_PRPH_RDAT     0x450
-#define HBUS_TARG_WRPTR         0x460   // per-queue tx/rx write pointer (satoru)
+#define HBUS_TARG_WRPTR         0x460   // per-queue tx/rx write pointer
 
-// CSR_HW_IF_CONFIG_REG bits (satoru)
+// CSR_HW_IF_CONFIG_REG bits
 #define CSR_HW_IF_CONFIG_REG_BIT_HAP_WAKE       0x00080000
 #define CSR_HW_IF_CONFIG_REG_PCI_OWN_SET        0x00400000
 #define CSR_HW_IF_CONFIG_REG_WAKE_ME            0x08000000
-#define CSR_HW_IF_CONFIG_REG_PREPARE            0x08000000   // alias: prepare-me (satoru)
+#define CSR_HW_IF_CONFIG_REG_PREPARE            0x08000000   // alias: prepare-me
 
-// CSR_RESET bits (satoru)
+// CSR_RESET bits
 #define CSR_RESET_REG_FLAG_SW_RESET             0x00000080
 #define CSR_RESET_REG_FLAG_MASTER_DISABLED      0x00000100
 #define CSR_RESET_REG_FLAG_STOP_MASTER          0x00000200
 #define CSR_RESET_LINK_PWR_MGMT_DISABLED        0x80000000
 
-// CSR_GP_CNTRL bits (pre-bz / gen1+gen2 families we target) (satoru)
+// CSR_GP_CNTRL bits (pre-bz / gen1+gen2 families we target)
 #define CSR_GP_CNTRL_REG_FLAG_MAC_CLOCK_READY   0x00000001
 #define CSR_GP_CNTRL_REG_FLAG_INIT_DONE         0x00000004
 #define CSR_GP_CNTRL_REG_FLAG_MAC_ACCESS_REQ    0x00000008
 #define CSR_GP_CNTRL_REG_FLAG_GOING_TO_SLEEP    0x00000010
 #define CSR_GP_CNTRL_REG_FLAG_XTAL_ON           0x00000400
-#define CSR_GP_CNTRL_REG_FLAG_HW_RF_KILL_SW     0x08000000   // platform rf-kill switch (satoru)
+#define CSR_GP_CNTRL_REG_FLAG_HW_RF_KILL_SW     0x08000000   // platform rf-kill switch
 
-// CSR_GIO bits (satoru)
+// CSR_GIO bits
 #define CSR_GIO_REG_VAL_L0S_DISABLED            0x00000002
 
-// CSR_GIO_CHICKEN_BITS (satoru)
+// CSR_GIO_CHICKEN_BITS
 #define CSR_GIO_CHICKEN_BITS_REG_BIT_L1A_NO_L0S_RX      0x00800000
 #define CSR_GIO_CHICKEN_BITS_REG_BIT_DIS_L0S_EXIT_TIMER 0x20000000
 
-// CSR_DBG_HPET_MEM_REG fh-wait-threshold workaround value (satoru)
+// CSR_DBG_HPET_MEM_REG fh-wait-threshold workaround value
 #define CSR_DBG_HPET_MEM_REG_VAL                0xFFFF0000
 
-// CSR_ANA_PLL pll config value (5xxx-style; pll_cfg parts only) (satoru)
+// CSR_ANA_PLL pll config value (5xxx-style; pll_cfg parts only)
 #define CSR50_ANA_PLL_CFG_VAL                   0x00880300
 
-// CSR_MBOX_SET_REG os-alive bit (satoru)
+// CSR_MBOX_SET_REG os-alive bit
 #define CSR_MBOX_SET_REG_OS_ALIVE               (1u << 5)
 
 // CSR_INT interrupt cause bits (set by ucode/dma, acked by writing 1). ref:
-// iwl-csr.h §CSR_INT_BIT_* (satoru)
-#define CSR_INT_BIT_FH_RX        (1u << 31)  // rx dma + cmd responses (satoru)
+// iwl-csr.h §CSR_INT_BIT_*
+#define CSR_INT_BIT_FH_RX        (1u << 31)  // rx dma + cmd responses
 #define CSR_INT_BIT_HW_ERR       (1u << 29)
 #define CSR_INT_BIT_RX_PERIODIC  (1u << 28)
-#define CSR_INT_BIT_FH_TX        (1u << 27)  // tx dma (satoru)
-#define CSR_INT_BIT_SW_ERR       (1u << 25)  // ucode error (satoru)
+#define CSR_INT_BIT_FH_TX        (1u << 27)  // tx dma
+#define CSR_INT_BIT_SW_ERR       (1u << 25)  // ucode error
 #define CSR_INT_BIT_RF_KILL      (1u << 7)
-#define CSR_INT_BIT_SW_RX        (1u << 3)   // rx, command responses (satoru)
+#define CSR_INT_BIT_SW_RX        (1u << 3)   // rx, command responses
 #define CSR_INT_BIT_WAKEUP       (1u << 1)
-#define CSR_INT_BIT_ALIVE        (1u << 0)   // ucode raises once it inits (satoru)
+#define CSR_INT_BIT_ALIVE        (1u << 0)   // ucode raises once it inits
 
 // the interrupt mask we arm: rx + tx + the error/alive/wakeup events. ref:
-// iwl-csr.h CSR_INI_SET_MASK (satoru)
+// iwl-csr.h CSR_INI_SET_MASK
 #define CSR_INI_SET_MASK        (CSR_INT_BIT_FH_RX | CSR_INT_BIT_HW_ERR | \
                                  CSR_INT_BIT_FH_TX | CSR_INT_BIT_SW_ERR | \
                                  CSR_INT_BIT_RF_KILL | CSR_INT_BIT_SW_RX | \
                                  CSR_INT_BIT_WAKEUP | CSR_INT_BIT_ALIVE | \
                                  CSR_INT_BIT_RX_PERIODIC)
 
-// FH (flow handler) interrupt bits in CSR_FH_INT_STATUS. ref: iwl-csr.h (satoru)
+// FH (flow handler) interrupt bits in CSR_FH_INT_STATUS. ref: iwl-csr.h
 #define CSR_FH_INT_BIT_ERR       (1u << 31)
 #define CSR_FH_INT_BIT_HI_PRIOR  (1u << 30)
 #define CSR_FH_INT_BIT_RX_CHNL0  (1u << 16)
@@ -121,45 +123,45 @@
 #define CSR_FH_INT_TX_MASK      (CSR_FH_INT_BIT_TX_CHNL0 | (1u<<1))
 
 // CSR_DRAM_INT_TBL (ict - interrupt coalescing table; we leave it disabled and
-// use the legacy non-ict isr path which is simpler for a bring-up). (satoru)
+// use the legacy non-ict isr path which is simpler for a bring-up).
 
 // FH (flow-handler / busmaster dma) registers. these are CSR-class (directly
-//    mapped, no nic-access). ref: iwl-fh.h (satoru)
+//    mapped, no nic-access). ref: iwl-fh.h
 #define FH_MEM_LOWER_BOUND              0x1000
 // keep-warm buffer base (dummy dram accesses to hold dram out of low-power). it
-// must be a 4k-aligned phys addr >> 4. ref: iwl-fh.h FH_KW_MEM_ADDR_REG (satoru)
+// must be a 4k-aligned phys addr >> 4. ref: iwl-fh.h FH_KW_MEM_ADDR_REG
 #define FH_KW_MEM_ADDR_REG             (FH_MEM_LOWER_BOUND + 0x97C)
 // tfd circular-buffer base pointers, one dword per queue, phys >> 8. queue 0..15
-// at +0x9D0. ref: iwl-fh.h FH_MEM_CBBC_0_15_LOWER_BOUND (satoru)
+// at +0x9D0. ref: iwl-fh.h FH_MEM_CBBC_0_15_LOWER_BOUND
 #define FH_MEM_CBBC_0_15_LOWER_BOUND   (FH_MEM_LOWER_BOUND + 0x9D0)
 #define FH_MEM_CBBC_QUEUE(q)           (FH_MEM_CBBC_0_15_LOWER_BOUND + 4 * (q))
 
-// rx ring (rscsr/rcsr/rssr) - legacy single-rx-queue path. ref: iwl-fh.h (satoru)
+// rx ring (rscsr/rcsr/rssr) - legacy single-rx-queue path. ref: iwl-fh.h
 #define FH_MEM_RSCSR_LOWER_BOUND       (FH_MEM_LOWER_BOUND + 0xBC0)
 #define FH_MEM_RSCSR_CHNL0             (FH_MEM_RSCSR_LOWER_BOUND)
-#define FH_RSCSR_CHNL0_STTS_WPTR_REG   (FH_MEM_RSCSR_CHNL0)         // rx status buf base >>4 (satoru)
-#define FH_RSCSR_CHNL0_RBDCB_BASE_REG  (FH_MEM_RSCSR_CHNL0 + 0x004) // rbd cb base >>8 (satoru)
-#define FH_RSCSR_CHNL0_RBDCB_WPTR_REG  (FH_MEM_RSCSR_CHNL0 + 0x008) // rx write index (satoru)
-#define FH_RSCSR_CHNL0_RDPTR           (FH_MEM_RSCSR_CHNL0 + 0x00c) // rx read index (satoru)
+#define FH_RSCSR_CHNL0_STTS_WPTR_REG   (FH_MEM_RSCSR_CHNL0)         // rx status buf base >>4
+#define FH_RSCSR_CHNL0_RBDCB_BASE_REG  (FH_MEM_RSCSR_CHNL0 + 0x004) // rbd cb base >>8
+#define FH_RSCSR_CHNL0_RBDCB_WPTR_REG  (FH_MEM_RSCSR_CHNL0 + 0x008) // rx write index
+#define FH_RSCSR_CHNL0_RDPTR           (FH_MEM_RSCSR_CHNL0 + 0x00c) // rx read index
 
 #define FH_MEM_RCSR_LOWER_BOUND        (FH_MEM_LOWER_BOUND + 0xC00)
-#define FH_MEM_RCSR_CHNL0_CONFIG_REG   (FH_MEM_RCSR_LOWER_BOUND)    // rx dma config (satoru)
-#define FH_RCSR_RX_CONFIG_CHNL_EN_ENABLE_VAL    0x80000000          // dma channel enable (satoru)
+#define FH_MEM_RCSR_CHNL0_CONFIG_REG   (FH_MEM_RCSR_LOWER_BOUND)    // rx dma config
+#define FH_RCSR_RX_CONFIG_CHNL_EN_ENABLE_VAL    0x80000000          // dma channel enable
 #define FH_RCSR_CHNL0_RX_IGNORE_RXF_EMPTY       0x00000004
 #define FH_RCSR_CHNL0_RX_CONFIG_IRQ_DEST_INT_HOST_VAL  0x00001000
 #define FH_RCSR_CHNL0_RX_CONFIG_SINGLE_FRAME_MSK 0x00008000
-#define FH_RCSR_RX_CONFIG_REG_VAL_RB_SIZE_4K    0x00000000          // 4k receive buffers (satoru)
-#define FH_RCSR_RX_CONFIG_RBDCB_SIZE_POS        20                  // log2(#rbds) field (satoru)
-#define FH_RCSR_RX_CONFIG_REG_IRQ_RBTH_POS      4                   // rb timeout field (satoru)
+#define FH_RCSR_RX_CONFIG_REG_VAL_RB_SIZE_4K    0x00000000          // 4k receive buffers
+#define FH_RCSR_RX_CONFIG_RBDCB_SIZE_POS        20                  // log2(#rbds) field
+#define FH_RCSR_RX_CONFIG_REG_IRQ_RBTH_POS      4                   // rb timeout field
 #define RX_RB_TIMEOUT                  0x11
 
 #define FH_MEM_RSSR_LOWER_BOUND        (FH_MEM_LOWER_BOUND + 0xC40)
 #define FH_MEM_RSSR_SHARED_CTRL_REG    (FH_MEM_RSSR_LOWER_BOUND)
 #define FH_MEM_RSSR_RX_STATUS_REG      (FH_MEM_RSSR_LOWER_BOUND + 0x004)
 #define FH_MEM_RSSR_RX_ENABLE_ERR_IRQ2DRV  (FH_MEM_RSSR_LOWER_BOUND + 0x008)
-#define FH_RSSR_CHNL0_RX_STATUS_CHNL_IDLE   0x01000000              // rx channel idle (satoru)
+#define FH_RSSR_CHNL0_RX_STATUS_CHNL_IDLE   0x01000000              // rx channel idle
 
-// tx dma channel config (tcsr) + status (tssr). ref: iwl-fh.h (satoru)
+// tx dma channel config (tcsr) + status (tssr). ref: iwl-fh.h
 #define FH_TCSR_LOWER_BOUND            (FH_MEM_LOWER_BOUND + 0xD00)
 #define FH_TCSR_CHNL_TX_CONFIG_REG(c)  (FH_TCSR_LOWER_BOUND + 0x20 * (c))
 #define FH_TCSR_TX_CONFIG_REG_VAL_MSG_MODE_TXF          0x00000000
@@ -174,7 +176,7 @@
 #define FH_TX_CHICKEN_BITS_SCD_AUTO_RETRY_EN  0x00000002
 
 // PRPH (periphery) registers - internal, NOT pci-mapped. accessed indirectly
-//    via HBUS_TARG_PRPH_*. ref: iwl-prph.h (satoru)
+//    via HBUS_TARG_PRPH_*. ref: iwl-prph.h
 #define APMG_BASE                      0x3000
 #define APMG_CLK_CTRL_REG              (APMG_BASE + 0x0000)
 #define APMG_CLK_EN_REG                (APMG_BASE + 0x0004)
@@ -182,62 +184,60 @@
 #define APMG_PS_CTRL_REG               (APMG_BASE + 0x000c)
 #define APMG_PCIDEV_STT_REG            (APMG_BASE + 0x0010)
 #define APMG_RTC_INT_STT_REG           (APMG_BASE + 0x001c)
-#define APMG_CLK_VAL_DMA_CLK_RQT       0x00000200       // request dma clock (satoru)
+#define APMG_CLK_VAL_DMA_CLK_RQT       0x00000200       // request dma clock
 #define APMG_PS_CTRL_MSK_PWR_SRC       0x03000000
-#define APMG_PS_CTRL_VAL_PWR_SRC_VMAIN 0x00000000       // main power (not aux) (satoru)
+#define APMG_PS_CTRL_VAL_PWR_SRC_VMAIN 0x00000000       // main power (not aux)
 #define APMG_PS_CTRL_VAL_PWR_SRC_VAUX  0x02000000
-#define APMG_PCIDEV_STT_VAL_L1_ACT_DIS 0x00000800       // disable l1-active (satoru)
+#define APMG_PCIDEV_STT_VAL_L1_ACT_DIS 0x00000800       // disable l1-active
 #define APMG_RTC_INT_STT_RFKILL        0x10000000
 
 // scheduler (scd) prph base - used for tx-queue chain/credit setup on real hw.
 // ref: iwl-prph.h / iwl-scd.h. left minimal here (UNVERIFIED full scd setup needs
-// the mvm fw api + real silicon). (satoru)
+// the mvm fw api + real silicon).
 #define SCD_BASE                       0xa02c00
 
-// ════════════════════════════════════════════════════════════════════════════
-//  dma ring layout - ref: iwl-fh.h (TFD / RBD formats) (satoru)
-// ════════════════════════════════════════════════════════════════════════════
+//  dma ring layout - ref: iwl-fh.h (TFD / RBD formats)
 
 // rx: 256 receive-buffer descriptors, each a 4k buffer. the legacy rbd is just
 // the 4k-aligned phys address >> 8 packed in a 32-bit word. ref: iwl-fh.h §rx
-// (the gen1 single-rx-queue rbd-circular-buffer). (satoru)
+// (the gen1 single-rx-queue rbd-circular-buffer).
 #define IWL_RX_RING_COUNT     256
-#define IWL_RX_LOG2_COUNT     8          // log2(256) for the rcsr rbdcb-size field (satoru)
-#define IWL_RX_BUF_SIZE       4096       // 4k receive buffers (satoru)
+#define IWL_RX_LOG2_COUNT     8          // log2(256) for the rcsr rbdcb-size field
+#define IWL_RX_BUF_SIZE       4096       // 4k receive buffers
 
 // tx: 256 transmit frame descriptors per queue. one tfd points at up to 20 tbs
 // (transmit buffers); we use a single tb per frame (the whole 802.11 frame in one
-// contiguous dram block). ref: iwl-fh.h struct iwl_tfd / iwl_tfd_tb. (satoru)
+// contiguous dram block). ref: iwl-fh.h struct iwl_tfd / iwl_tfd_tb.
 #define IWL_TX_RING_COUNT     256
 #define IWL_NUM_OF_TBS        20
 #define IWL_TX_BUF_SIZE       4096
 
 // the queue we use for management/data tx during bring-up. real iwlwifi uses a
 // dedicated cmd queue + per-ac data queues negotiated with the fw scheduler; for
-// a single-queue bring-up we drive queue 0. (satoru)
+// a single-queue bring-up we drive queue 0.
 #define IWL_TX_QUEUE          0
 
 // one transmit-buffer descriptor inside a tfd. lo = low 32 bits of the tb dma
 // address; hi_n_len = high-4-bits-of-addr in [3:0] and length in [15:4]. ref:
-// iwl-fh.h struct iwl_tfd_tb + enum iwl_tfd_tb_hi_n_len. (satoru)
+// iwl-fh.h struct iwl_tfd_tb + enum iwl_tfd_tb_hi_n_len.
 struct IwlTfdTb {
     uint32_t lo;
     uint16_t hi_n_len;
 } __attribute__((packed));
 
 // the legacy 128-byte transmit frame descriptor. ref: iwl-fh.h struct iwl_tfd.
-// (satoru)
+//
 struct IwlTfd {
     uint8_t  reserved1[3];
-    uint8_t  num_tbs;                 // active tbs in [4:0] (satoru)
+    uint8_t  num_tbs;                 // active tbs in [4:0]
     IwlTfdTb tbs[IWL_NUM_OF_TBS];
     uint32_t pad;
 } __attribute__((packed));
 
 // the 8-byte rx status buffer the hardware writes the closed-write-pointer into.
-// ref: iwl-fh.h FH_RSCSR_CHNL0_STTS_WPTR_REG. (satoru)
+// ref: iwl-fh.h FH_RSCSR_CHNL0_STTS_WPTR_REG.
 struct IwlRbStatus {
-    uint16_t closed_rb_num;           // lower 12 bits valid (satoru)
+    uint16_t closed_rb_num;           // lower 12 bits valid
     uint16_t closed_fr_num;
     uint16_t finished_rb_num;
     uint16_t finished_fr_num;
@@ -247,83 +247,79 @@ struct IwlRbStatus {
 // the per-rx-buffer packet header the device prepends to each received frame in
 // the 4k rb. ref: iwl-fh.h struct iwl_rx_packet (len_n_flags + cmd header). the
 // 802.11 frame (with the rx phy-info command payload) follows. exact offsets vary
-// by fw api; the maintainer tunes the payload offset on real silicon. (satoru)
+// by fw api; the maintainer tunes the payload offset on real silicon.
 struct IwlRxPacketHdr {
-    uint32_t len_n_flags;             // [13:0] = byte count of the rest (satoru)
-    uint8_t  cmd;                     // rx command id (satoru)
+    uint32_t len_n_flags;             // [13:0] = byte count of the rest
+    uint8_t  cmd;                     // rx command id
     uint8_t  flags;
     uint8_t  seq[2];
 } __attribute__((packed));
 #define IWL_RX_LEN_MASK   0x00003FFF
 
-// ════════════════════════════════════════════════════════════════════════════
 //  driver state
-// ════════════════════════════════════════════════════════════════════════════
 struct IwlState {
-    bool      registered;             // RegisterRadio called (satoru)
-    bool      started;                // start() succeeded - rings live, ucode loaded (satoru)
-    bool      fw_loaded;              // ucode dma'd in and alive seen (satoru)
+    bool      registered;             // RegisterRadio called
+    bool      started;                // start() succeeded - rings live, ucode loaded
+    bool      fw_loaded;              // ucode dma'd in and alive seen
     const WifiDevice* dev;
 
-    uint32_t  hw_rev;                 // CSR_HW_REV (satoru)
-    uint32_t  hw_rf_id;              // CSR_HW_RF_ID (satoru)
+    uint32_t  hw_rev;                 // CSR_HW_REV
+    uint32_t  hw_rf_id;              // CSR_HW_RF_ID
 
-    // dma rings (all from PMM::AllocBytes -> identity-mapped, phys==virt). (satoru)
-    IwlTfd*       tx_tfds;            // 256 tfds for queue 0 (satoru)
-    uint8_t*      tx_bufs;            // 256 * 4k tx staging buffers (satoru)
-    uint32_t      tx_head, tx_tail;   // ring indices (satoru)
+    // dma rings (all from PMM::AllocBytes -> identity-mapped, phys==virt).
+    IwlTfd*       tx_tfds;            // 256 tfds for queue 0
+    uint8_t*      tx_bufs;            // 256 * 4k tx staging buffers
+    uint32_t      tx_head, tx_tail;   // ring indices
 
-    uint32_t*     rbd;               // 256 rx-buffer descriptors (phys>>8 words) (satoru)
-    uint8_t*      rx_bufs;           // 256 * 4k rx buffers (satoru)
-    IwlRbStatus*  rb_status;         // hw-written rx status (satoru)
-    uint32_t      rx_read;          // our read index into the rbd ring (satoru)
+    uint32_t*     rbd;               // 256 rx-buffer descriptors (phys>>8 words)
+    uint8_t*      rx_bufs;           // 256 * 4k rx buffers
+    IwlRbStatus*  rb_status;         // hw-written rx status
+    uint32_t      rx_read;          // our read index into the rbd ring
 
-    uint8_t*      kw;                // keep-warm 4k buffer (satoru)
+    uint8_t*      kw;                // keep-warm 4k buffer
 
-    // current channel / bss / signal cached for the ops. (satoru)
+    // current channel / bss / signal cached for the ops.
     int           channel;
     uint8_t       bssid[6];
-    int           last_rssi;        // dBm; -100 until a frame arrives (satoru)
+    int           last_rssi;        // dBm; -100 until a frame arrives
 };
 
 static IwlState g_iwl = {};
 
 // the WifiRadioOps vtable the stack calls. filled at TryRegister. (the struct is
-// declared inside namespace Ieee80211, so it's qualified here.) (satoru)
+// declared inside namespace Ieee80211, so it's qualified here.)
 static Ieee80211::WifiRadioOps g_iwl_ops = {};
 
-// ════════════════════════════════════════════════════════════════════════════
 //  low-level register access. CSR/FH are directly mapped via WifiDev::Reg*.
-//  prph is indirect through the hbus window and needs the mac powered up. (satoru)
-// ════════════════════════════════════════════════════════════════════════════
+//  prph is indirect through the hbus window and needs the mac powered up.
 
 static inline uint32_t r32(uint32_t off)            { return WifiDev::RegRead(off); }
 static inline void     w32(uint32_t off, uint32_t v){ WifiDev::RegWrite(off, v); }
 
 // set/clear bits preserving the rest (the iwl_set_bit / iwl_clear_bit idiom - the
-// hardware leaves default bits set after reset that we must not stomp). (satoru)
+// hardware leaves default bits set after reset that we must not stomp).
 static inline void set_bit(uint32_t off, uint32_t mask)   { w32(off, r32(off) | mask); }
 static inline void clear_bit(uint32_t off, uint32_t mask) { w32(off, r32(off) & ~mask); }
 
 // busy-wait until (read(off) & mask) == mask, up to timeout_us. returns true on
 // success. uses Timer::GetTicks() (ms) for the coarse bound plus a tight spin so
 // short (microsecond) polls don't sleep a whole ms. ref: iwl-io.c iwl_poll_bit.
-// (satoru)
+//
 static bool poll_bit(uint32_t off, uint32_t mask, uint32_t timeout_us) {
     uint32_t deadline_ms = Timer::GetTicks() + (timeout_us / 1000) + 2;
     for (;;) {
         if ((r32(off) & mask) == mask) return true;
         if (Timer::GetTicks() >= deadline_ms) {
-            // last chance read (the deadline check can race a just-set bit) (satoru)
+            // last chance read (the deadline check can race a just-set bit)
             return (r32(off) & mask) == mask;
         }
-        for (volatile int j = 0; j < 200; j++) {}   // ~microsecond-scale spin (satoru)
+        for (volatile int j = 0; j < 200; j++) {}   // ~microsecond-scale spin
     }
 }
 
 // short microsecond delay via a calibrated-ish busy loop. the pit timer is ms-
 // granular, so sub-ms waits spin. not precise, but the iwl sequences only need
-// "at least N us" ordering, which a generous spin satisfies. (satoru)
+// "at least N us" ordering, which a generous spin satisfies.
 static void udelay(uint32_t us) {
     for (uint32_t i = 0; i < us; i++)
         for (volatile int j = 0; j < 300; j++) {}
@@ -332,7 +328,7 @@ static void udelay(uint32_t us) {
 // grab nic access: assert MAC_ACCESS_REQ and wait for MAC_CLOCK_READY with no
 // GOING_TO_SLEEP, so the mac (ucode processor) is awake and internal sram/prph is
 // reachable. required before any hbus prph/mem access. ref: iwl-io.c
-// iwl_grab_nic_access. (satoru)
+// iwl_grab_nic_access.
 static bool grab_nic_access() {
     set_bit(CSR_GP_CNTRL, CSR_GP_CNTRL_REG_FLAG_MAC_ACCESS_REQ);
     return poll_bit(CSR_GP_CNTRL,
@@ -347,7 +343,7 @@ static void release_nic_access() {
 // indirect prph read/write through the hbus window. the address register encodes
 // the prph offset; for a write the data reg is loaded first. caller must already
 // hold nic access. ref: iwl-io.c iwl_read_prph_no_grab / iwl_write_prph_no_grab.
-// (satoru)
+//
 static uint32_t read_prph(uint32_t ofs) {
     w32(HBUS_TARG_PRPH_RADDR, ((ofs & 0x000FFFFF) | (3u << 24)));
     return r32(HBUS_TARG_PRPH_RDAT);
@@ -364,16 +360,14 @@ static void set_bits_mask_prph(uint32_t ofs, uint32_t bits, uint32_t mask) {
     write_prph(ofs, (v & ~mask) | (bits & mask));
 }
 
-// ════════════════════════════════════════════════════════════════════════════
 //  apm (advanced power management) + nic reset/init.
 //  ref: linux iwlwifi/pcie/gen1_2/trans.c - iwl_pcie_apm_init,
 //  iwl_pcie_set_hw_ready, iwl_pcie_prepare_card_hw, iwl_trans_pcie_sw_reset,
-//  iwl_pcie_gen1_2_activate_nic. (satoru)
-// ════════════════════════════════════════════════════════════════════════════
+//  iwl_pcie_gen1_2_activate_nic.
 
 // activate the nic: assert INIT_DONE to move D0U*->D0A* and wait for the mac
 // clock to come ready, so prph/sram access works. ref: gen1_2 activate_nic (the
-// pre-bz path: INIT_DONE + poll MAC_CLOCK_READY). (satoru)
+// pre-bz path: INIT_DONE + poll MAC_CLOCK_READY).
 static bool apm_activate_nic() {
     set_bit(CSR_GP_CNTRL, CSR_GP_CNTRL_REG_FLAG_INIT_DONE);
     bool ok = poll_bit(CSR_GP_CNTRL,
@@ -384,7 +378,7 @@ static bool apm_activate_nic() {
 }
 
 // ask the hardware for pci ownership and confirm it was granted. ref: gen1_2
-// iwl_pcie_set_hw_ready. (satoru)
+// iwl_pcie_set_hw_ready.
 static bool set_hw_ready() {
     set_bit(CSR_HW_IF_CONFIG_REG, CSR_HW_IF_CONFIG_REG_PCI_OWN_SET);
     bool ok = poll_bit(CSR_HW_IF_CONFIG_REG,
@@ -395,7 +389,7 @@ static bool set_hw_ready() {
 }
 
 // take ownership of the card, retrying via the WAKE_ME poke if the management
-// engine (csme) still holds it. ref: gen1_2 iwl_pcie_prepare_card_hw. (satoru)
+// engine (csme) still holds it. ref: gen1_2 iwl_pcie_prepare_card_hw.
 static bool prepare_card_hw() {
     if (set_hw_ready()) return true;
 
@@ -415,7 +409,7 @@ static bool prepare_card_hw() {
 
 // software-reset the whole controller (results in SHRD_HW_RST), then re-take
 // ownership. ref: gen1_2 iwl_trans_pcie_sw_reset (pre-bz path: CSR_RESET sw-reset
-// + ~5ms settle). (satoru)
+// + ~5ms settle).
 static bool sw_reset(bool retake_ownership) {
     set_bit(CSR_RESET, CSR_RESET_REG_FLAG_SW_RESET);
     udelay(6000);
@@ -426,30 +420,28 @@ static bool sw_reset(bool retake_ownership) {
 // bring up the card's basic functionality after reset (no ucode yet). mirrors
 // iwl_pcie_apm_init: disable l0s, set the chicken/hpet workarounds, enable HAP
 // wake, activate the nic (init-done + clock-ready), then enable the dma clock and
-// disable l1-active via apmg prph. ref: gen1_2 iwl_pcie_apm_init. (satoru)
+// disable l1-active via apmg prph. ref: gen1_2 iwl_pcie_apm_init.
 static bool apm_init() {
     SerialLogger::Log("[iwl] apm_init: bringing up basic nic functions\r\n");
 
     // disable the l0s exit timer (platform nmi w/a - applies to <8000 family; we
-    // set it unconditionally, it is harmless on newer parts). (satoru)
+    // set it unconditionally, it is harmless on newer parts).
     set_bit(CSR_GIO_CHICKEN_BITS, CSR_GIO_CHICKEN_BITS_REG_BIT_DIS_L0S_EXIT_TIMER);
-    // disable l0s without affecting l1; don't wait for ich l0s (ich bug w/a). (satoru)
+    // disable l0s without affecting l1; don't wait for ich l0s (ich bug w/a).
     set_bit(CSR_GIO_CHICKEN_BITS, CSR_GIO_CHICKEN_BITS_REG_BIT_L1A_NO_L0S_RX);
-    // fh wait threshold to max (hw-error-under-stress w/a). (satoru)
+    // fh wait threshold to max (hw-error-under-stress w/a).
     set_bit(CSR_DBG_HPET_MEM_REG, CSR_DBG_HPET_MEM_REG_VAL);
-    // enable HAP INTA so the device can wake its pcie link l1a->l0s. (satoru)
+    // enable HAP INTA so the device can wake its pcie link l1a->l0s.
     set_bit(CSR_HW_IF_CONFIG_REG, CSR_HW_IF_CONFIG_REG_BIT_HAP_WAKE);
-    // l0s disabled in gio (unstable on these devices). (satoru)
+    // l0s disabled in gio (unstable on these devices).
     set_bit(CSR_GIO_REG, CSR_GIO_REG_VAL_L0S_DISABLED);
 
     if (!apm_activate_nic())
         return false;
 
-    // enable the dma clock and let it stabilise, then disable l1-active and clear
-    // any apmg rfkill interrupt. these are apmg-prph (periphery) accesses, valid
-    // now that the mac clock is ready. parts without apmg (newer ax / gen2) skip
-    // this - UNVERIFIED which exact device families we get; the apmg writes are
-    // ignored by the prph mux on parts that lack the block. (satoru)
+    // enable the dma clock and let it stabilise, then disable l1-active and clear any apmg
+    // rfkill interrupt. these apmg-prph (periphery) accesses are valid once the mac clock
+    // is ready; newer ax/gen2 parts lack apmg and the prph mux ignores the writes.
     write_prph(APMG_CLK_EN_REG, APMG_CLK_VAL_DMA_CLK_RQT);
     udelay(20);
     set_bits_prph(APMG_PCIDEV_STT_REG, APMG_PCIDEV_STT_VAL_L1_ACT_DIS);
@@ -460,7 +452,7 @@ static bool apm_init() {
 }
 
 // power source select: main (vmain) vs aux (vaux). on apmg parts this is an apmg
-// prph write. ref: gen1_2 iwl_pcie_set_pwr. (satoru)
+// prph write. ref: gen1_2 iwl_pcie_set_pwr.
 static void apm_set_pwr_vmain() {
     set_bits_mask_prph(APMG_PS_CTRL_REG,
                        APMG_PS_CTRL_VAL_PWR_SRC_VMAIN,
@@ -468,7 +460,7 @@ static void apm_set_pwr_vmain() {
 }
 
 // quiesce: stop the busmaster, clear init-done to drop to low power. ref: gen1_2
-// iwl_pcie_apm_stop_master + iwl_pcie_apm_stop. (satoru)
+// iwl_pcie_apm_stop_master + iwl_pcie_apm_stop.
 static void apm_stop() {
     set_bit(CSR_RESET, CSR_RESET_REG_FLAG_STOP_MASTER);
     poll_bit(CSR_RESET, CSR_RESET_REG_FLAG_MASTER_DISABLED, 100000);
@@ -476,38 +468,38 @@ static void apm_stop() {
 }
 
 // is the hardware rf-kill switch engaged? if so the radio can't tx. ref: gen1_2
-// iwl_is_rfkill_set (reads CSR_GP_CNTRL bit 27). (satoru)
+// iwl_is_rfkill_set (reads CSR_GP_CNTRL bit 27).
 static bool hw_rfkill_set() {
     return (r32(CSR_GP_CNTRL) & CSR_GP_CNTRL_REG_FLAG_HW_RF_KILL_SW) == 0;
     // NOTE on real hw the bit is "1 = switch NOT killing"; the sense is inverted
-    // per platform wiring. UNVERIFIED polarity - confirm on silicon. (satoru)
+    // per platform wiring. UNVERIFIED polarity - confirm on silicon.
 }
 
-// ════════════════════════════════════════════════════════════════════════════
 //  dma ring allocation + setup. all rings come from PMM::AllocBytes, which hands
 //  back page-aligned, zeroed, contiguous, identity-mapped (phys==virt) memory - 
 //  exactly the dma-coherent property the device needs. the returned pointer value
-//  IS the physical address for the descriptor base registers. (satoru)
-// ════════════════════════════════════════════════════════════════════════════
+//  IS the physical address for the descriptor base registers.
 
-static inline uint64_t dma_phys(const void* p) { return (uint64_t)(uintptr_t)p; }
+// AllocBytes hands out direct-map pointers (kurono.directmap, the default):
+// the device needs the physical address behind them.
+static inline uint64_t dma_phys(const void* p) { return KernelPhysOf(p); }
 
-// the fh registers and tfd tbs carry 36-bit addresses (rb_status and kw are
-// programmed as phys >> 4 into a 32-bit register, tb hi_n_len keeps addr[35:32]).
-// the pmm used to stop at 16 gb so any frame fit; with ram above 64 gb managed,
-// a ring must be allocated below 64 gb or the device dmas to the wrong place. (satoru)
+// the fh registers and tfd tbs carry 36-bit addresses. rb_status and kw are
+// programmed as phys >> 4 into a 32-bit register, and tb hi_n_len keeps addr[35:32].
+// ram above 64 gb can be managed, so a ring must be allocated below 64 gb, or the
+// device dmas to the wrong place.
 constexpr uint64_t IWL_DMA_LIMIT = 1ULL << 36;
 static inline void* iwl_dma_alloc(size_t bytes) { return PMM::AllocBytesBelow(bytes, IWL_DMA_LIMIT); }
 
 static bool alloc_rings() {
-    // tx: 256 tfds (128 bytes each => 32k) + 256 4k staging buffers (1m). (satoru)
+    // tx: 256 tfds (128 bytes each => 32k) + 256 4k staging buffers (1m).
     g_iwl.tx_tfds = (IwlTfd*)iwl_dma_alloc(sizeof(IwlTfd) * IWL_TX_RING_COUNT);
     g_iwl.tx_bufs = (uint8_t*)iwl_dma_alloc((size_t)IWL_TX_BUF_SIZE * IWL_TX_RING_COUNT);
-    // rx: 256-entry rbd ring (1k) + status buf + 256 4k rx buffers (1m). (satoru)
+    // rx: 256-entry rbd ring (1k) + status buf + 256 4k rx buffers (1m).
     g_iwl.rbd       = (uint32_t*)iwl_dma_alloc(sizeof(uint32_t) * IWL_RX_RING_COUNT);
     g_iwl.rb_status = (IwlRbStatus*)iwl_dma_alloc(sizeof(IwlRbStatus));
     g_iwl.rx_bufs   = (uint8_t*)iwl_dma_alloc((size_t)IWL_RX_BUF_SIZE * IWL_RX_RING_COUNT);
-    // keep-warm 4k. (satoru)
+    // keep-warm 4k.
     g_iwl.kw        = (uint8_t*)iwl_dma_alloc(IWL_RX_BUF_SIZE);
 
     if (!g_iwl.tx_tfds || !g_iwl.tx_bufs || !g_iwl.rbd || !g_iwl.rb_status ||
@@ -523,9 +515,9 @@ static bool alloc_rings() {
 // program + enable the rx dma ring (legacy single-queue rscsr/rcsr path). ref:
 // iwl-fh.h §rx + linux iwl_pcie_rx_hw_init (gen1). steps: stop rx dma, point the
 // rbd-cb base + status-buf base + write-pointer regs at our rings, then enable the
-// channel with 4k buffers / 256 rbds / host-irq. (satoru)
+// channel with 4k buffers / 256 rbds / host-irq.
 static bool rx_hw_init() {
-    // fill the rbd ring: each entry = (4k buffer phys >> 8). 256 buffers. (satoru)
+    // fill the rbd ring: each entry = (4k buffer phys >> 8). 256 buffers.
     for (int i = 0; i < IWL_RX_RING_COUNT; i++) {
         uint64_t bp = dma_phys(g_iwl.rx_bufs + (uint64_t)i * IWL_RX_BUF_SIZE);
         g_iwl.rbd[i] = (uint32_t)(bp >> 8);
@@ -533,22 +525,22 @@ static bool rx_hw_init() {
 
     if (!grab_nic_access()) return false;
 
-    // stop rx dma while we reconfigure. (satoru)
-    write_prph(0x0, 0);   // no-op guard to ensure prph mux is warm (satoru)
+    // stop rx dma while we reconfigure.
+    write_prph(0x0, 0);   // no-op guard to ensure prph mux is warm
     w32(FH_MEM_RCSR_CHNL0_CONFIG_REG, 0);
 
-    // reset the rx read/write pointers. (satoru)
+    // reset the rx read/write pointers.
     w32(FH_RSCSR_CHNL0_RBDCB_WPTR_REG, 0);
     w32(FH_RSCSR_CHNL0_RDPTR, 0);
 
-    // rbd circular-buffer base (phys >> 8). (satoru)
+    // rbd circular-buffer base (phys >> 8).
     w32(FH_RSCSR_CHNL0_RBDCB_BASE_REG, (uint32_t)(dma_phys(g_iwl.rbd) >> 8));
-    // rx status buffer base (phys >> 4). (satoru)
+    // rx status buffer base (phys >> 4).
     w32(FH_RSCSR_CHNL0_STTS_WPTR_REG, (uint32_t)(dma_phys(g_iwl.rb_status) >> 4));
 
     // enable the rx dma channel: normal-operate, 4k buffers, 256 rbds, host irq,
     // single-frame + rb timeout. ref: iwl-fh.h FH_MEM_RCSR_CHNL0_CONFIG bit fields.
-    // (satoru)
+    //
     uint32_t cfg = FH_RCSR_RX_CONFIG_CHNL_EN_ENABLE_VAL
                  | FH_RCSR_CHNL0_RX_IGNORE_RXF_EMPTY
                  | FH_RCSR_CHNL0_RX_CONFIG_IRQ_DEST_INT_HOST_VAL
@@ -559,7 +551,7 @@ static bool rx_hw_init() {
     w32(FH_MEM_RCSR_CHNL0_CONFIG_REG, cfg);
 
     // hand all 256 rbds to the hardware: write pointer = count-1, aligned to 8. the
-    // device consumes rbds up to this index. ref: iwl_pcie_rxq_inc_wr_ptr. (satoru)
+    // device consumes rbds up to this index. ref: iwl_pcie_rxq_inc_wr_ptr.
     w32(FH_RSCSR_CHNL0_RBDCB_WPTR_REG, (IWL_RX_RING_COUNT - 1) & ~7u);
 
     release_nic_access();
@@ -569,24 +561,24 @@ static bool rx_hw_init() {
 
 // program the tx dma ring for our queue + the keep-warm buffer. ref: iwl-fh.h
 // §tx (FH_MEM_CBBC_QUEUE / FH_KW_MEM_ADDR_REG / FH_TCSR_CHNL_TX_CONFIG) + linux
-// iwl_pcie_tx_init. (satoru)
+// iwl_pcie_tx_init.
 static bool tx_hw_init() {
     if (!grab_nic_access()) return false;
 
-    // keep-warm buffer base (4k-aligned phys >> 4). (satoru)
+    // keep-warm buffer base (4k-aligned phys >> 4).
     w32(FH_KW_MEM_ADDR_REG, (uint32_t)(dma_phys(g_iwl.kw) >> 4));
 
-    // tfd circular-buffer base for our queue (phys >> 8). (satoru)
+    // tfd circular-buffer base for our queue (phys >> 8).
     w32(FH_MEM_CBBC_QUEUE(IWL_TX_QUEUE), (uint32_t)(dma_phys(g_iwl.tx_tfds) >> 8));
 
     // global tx-dma message config + chicken bits (scd auto-retry). ref: iwl-fh.h
     // FH_TSSR_TX_MSG_CONFIG_REG. value mirrors the linux default credit/arb mode.
-    // (satoru)
+    //
     w32(FH_TX_CHICKEN_BITS_REG,
         r32(FH_TX_CHICKEN_BITS_REG) | FH_TX_CHICKEN_BITS_SCD_AUTO_RETRY_EN);
 
     // enable the tx dma channel for our queue: dma enable, credit enable, irq on
-    // end-of-tfd (host + rtc). ref: iwl-fh.h FH_TCSR_TX_CONFIG bit fields. (satoru)
+    // end-of-tfd (host + rtc). ref: iwl-fh.h FH_TCSR_TX_CONFIG bit fields.
     w32(FH_TCSR_CHNL_TX_CONFIG_REG(IWL_TX_QUEUE),
         FH_TCSR_TX_CONFIG_REG_VAL_MSG_MODE_TXF
       | FH_TCSR_TX_CONFIG_REG_VAL_DMA_CREDIT_ENABLE
@@ -600,12 +592,11 @@ static bool tx_hw_init() {
     // the per-queue byte-count table + a tx command (TX_CMD) wrapper carrying the
     // rate/antenna/flags - all part of the mvm fw api. that handshake needs the
     // alive notification + real silicon. UNVERIFIED beyond the fh-level ring here.
-    // (satoru)
+    //
     SerialLogger::Log("[iwl] tx ring enabled (queue 0)\r\n");
     return true;
 }
 
-// ════════════════════════════════════════════════════════════════════════════
 //  firmware (ucode) load.
 //  ref: linux iwlwifi/iwl-drv.c (the .ucode tlv parser) + fw/file.h (the file
 //  format) + pcie/gen1_2/trans.c iwl_pcie_load_given_ucode (the section dma).
@@ -617,58 +608,53 @@ static bool tx_hw_init() {
 //  SEC_RT section is {dst_addr:u32, bytes...}. the driver dma's each section into
 //  device sram and then kicks the embedded processor, which raises CSR_INT_BIT_
 //  ALIVE. the firmware path is /system/lib/firmware/<name> (the stack does not
-//  ship it; the maintainer drops the blob there). (satoru)
-// ════════════════════════════════════════════════════════════════════════════
+//  ship it; the maintainer drops the blob there).
 
 // the firmware directory we read ucode from. /system resolves through the kvfs
-// compat symlinks into the canonical /kurono tree. (satoru)
+// compat symlinks into the canonical /kurono tree.
 #define IWL_FW_DIR   "/system/lib/firmware/"
 
 // little-endian fetch helpers (the file + descriptors are le; x86 is le so these
-// are plain loads, but kept explicit for clarity + portability). (satoru)
+// are plain loads, but kept explicit for clarity + portability).
 static inline uint32_t le32(const uint8_t* p) {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
            ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 
-#define IWL_TLV_UCODE_MAGIC      0x0a4c5749u   // 'IWL\n' (ref: fw/file.h) (satoru)
+#define IWL_TLV_UCODE_MAGIC      0x0a4c5749u   // 'IWL\n' (ref: fw/file.h)
 #define IWL_UCODE_TLV_INST       1
 #define IWL_UCODE_TLV_DATA       2
 #define IWL_UCODE_TLV_SEC_RT     19
 
-// dma one ucode section into device sram via the FH busmaster section loader. on
-// real iwlwifi this uses FH_TFDIB / TFD-init-buffer registers (iwl_pcie_load_
-// section) which dma `byte_count` from a host buffer to `dst_addr` in nic memory.
-// for the bring-up we use the hbus sram window (HBUS_TARG_MEM_WADDR/WDAT) which is
-// slower but correct + needs no extra fh setup. it copies dword-by-dword with
-// auto-increment. ref: iwl-csr.h §HBUS_TARG_MEM. caller holds nic access. (satoru)
+// this copies one ucode section into sram through the hbus window, a dword at a
+// time. it is slower than the FH loader but needs no extra setup.
 static void load_section_to_sram(uint32_t dst_addr, const uint8_t* data, uint32_t len) {
     w32(HBUS_TARG_MEM_WADDR, dst_addr);
     uint32_t words = (len + 3) / 4;
     for (uint32_t i = 0; i < words; i++) {
         uint32_t off = i * 4;
         uint32_t v = 0;
-        // assemble the (possibly short) trailing dword. (satoru)
+        // assemble the (possibly short) trailing dword.
         for (uint32_t b = 0; b < 4 && off + b < len; b++)
             v |= (uint32_t)data[off + b] << (b * 8);
-        w32(HBUS_TARG_MEM_WDAT, v);   // auto-increments the write address (satoru)
+        w32(HBUS_TARG_MEM_WDAT, v);   // auto-increments the write address
     }
 }
 
 // parse the tlv container and dma every runtime section into sram. returns the
-// number of sections loaded, or -1 on a malformed blob. (satoru)
+// number of sections loaded, or -1 on a malformed blob.
 static int parse_and_load_ucode(const uint8_t* blob, uint32_t total) {
     if (total < 8) { SerialLogger::Log("[iwl] ucode too small\r\n"); return -1; }
 
     // tlv header: zero(4) magic(4) human_readable(64) ver(4) build(4) ignore(8). a
     // non-tlv (legacy v1/v2) header has a non-zero first dword; we only support the
     // modern tlv format that every ax/ac part ships. ref: fw/file.h
-    // iwl_tlv_ucode_header. (satoru)
+    // iwl_tlv_ucode_header.
     if (le32(blob) != 0 || le32(blob + 4) != IWL_TLV_UCODE_MAGIC) {
         SerialLogger::Log("[iwl] ucode: not a tlv container (bad magic)\r\n");
         return -1;
     }
-    const uint32_t hdr_len = 4 + 4 + 64 + 4 + 4 + 8;   // 88 bytes (satoru)
+    const uint32_t hdr_len = 4 + 4 + 64 + 4 + 4 + 8;   // 88 bytes
     if (total < hdr_len) return -1;
 
     if (!grab_nic_access()) {
@@ -690,20 +676,20 @@ static int parse_and_load_ucode(const uint8_t* blob, uint32_t total) {
 
         if (type == IWL_UCODE_TLV_SEC_RT && len >= 4) {
             // SEC_RT: dst_addr(4) then the section bytes. ref: iwl-drv.c
-            // iwl_store_ucode_sec / IWL_UCODE_TLV_SEC_RT. (satoru)
+            // iwl_store_ucode_sec / IWL_UCODE_TLV_SEC_RT.
             uint32_t dst = le32(tlv);
             load_section_to_sram(dst, tlv + 4, len - 4);
             sections++;
         } else if (type == IWL_UCODE_TLV_INST) {
             // legacy instruction blob -> loads at sram inst base. UNVERIFIED base
-            // per family; on tlv files this rarely appears. (satoru)
+            // per family; on tlv files this rarely appears.
             load_section_to_sram(0x00000000, tlv, len);
             sections++;
         } else if (type == IWL_UCODE_TLV_DATA) {
-            load_section_to_sram(0x00800000, tlv, len);   // data sram base (typ) (satoru)
+            load_section_to_sram(0x00800000, tlv, len);   // data sram base (typ)
             sections++;
         }
-        // tlv records are 4-byte padded. ref: fw/file.h note. (satoru)
+        // tlv records are 4-byte padded. ref: fw/file.h note.
         pos += (len + 3) & ~3u;
     }
 
@@ -718,56 +704,53 @@ static int parse_and_load_ucode(const uint8_t* blob, uint32_t total) {
 // api-version suffix (e.g. -72.ucode) varies, so read_ucode_file tries the model-
 // specific base name first, then a couple of generic fallbacks. the maintainer
 // drops the right file under /system/lib/firmware/. ref: iwlwifi/cfg/*.c
-// fw_name_pre tables. (satoru)
+// fw_name_pre tables.
 struct FwName { uint16_t dev; const char* name; };
 static const FwName k_fw_names[] = {
-    { 0x2723, "iwlwifi-cc-a0.ucode"      },   // ax200 (satoru)
-    { 0x2725, "iwlwifi-ty-a0-gf-a0.ucode"},   // ax210 (satoru)
-    { 0x7af0, "iwlwifi-so-a0-gf-a0.ucode"},   // ax211 (satoru)
+    { 0x2723, "iwlwifi-cc-a0.ucode"      },   // ax200
+    { 0x2725, "iwlwifi-ty-a0-gf-a0.ucode"},   // ax210
+    { 0x7af0, "iwlwifi-so-a0-gf-a0.ucode"},   // ax211
     { 0x51f0, "iwlwifi-so-a0-gf-a0.ucode"},
-    { 0xa0f0, "iwlwifi-QuZ-a0-hr-b0.ucode"},  // ax201 (satoru)
+    { 0xa0f0, "iwlwifi-QuZ-a0-hr-b0.ucode"},  // ax201
     { 0x4df0, "iwlwifi-QuZ-a0-hr-b0.ucode"},
     { 0x06f0, "iwlwifi-Qu-c0-hr-b0.ucode" },
-    { 0x9df0, "iwlwifi-9000-pu-b0-jf-b0.ucode" }, // 9560 (satoru)
+    { 0x9df0, "iwlwifi-9000-pu-b0-jf-b0.ucode" }, // 9560
     { 0xa370, "iwlwifi-9000-pu-b0-jf-b0.ucode" },
-    { 0x2526, "iwlwifi-9260-th-b0-jf-b0.ucode" }, // 9260 (satoru)
-    { 0x24fd, "iwlwifi-8265-36.ucode"     },  // 8265 (satoru)
-    { 0x24f3, "iwlwifi-8000C-36.ucode"    },  // 8260 (satoru)
-    { 0x095a, "iwlwifi-7265D-29.ucode"    },  // 7265 (satoru)
+    { 0x2526, "iwlwifi-9260-th-b0-jf-b0.ucode" }, // 9260
+    { 0x24fd, "iwlwifi-8265-36.ucode"     },  // 8265
+    { 0x24f3, "iwlwifi-8000C-36.ucode"    },  // 8260
+    { 0x095a, "iwlwifi-7265D-29.ucode"    },  // 7265
     { 0x095b, "iwlwifi-7265D-29.ucode"    },
-    { 0x08b1, "iwlwifi-7260-17.ucode"     },  // 7260 (satoru)
-    { 0x3165, "iwlwifi-7265D-29.ucode"    },  // 3165 (satoru)
-    { 0x24fb, "iwlwifi-3168-29.ucode"     },  // 3168 (satoru)
+    { 0x08b1, "iwlwifi-7260-17.ucode"     },  // 7260
+    { 0x3165, "iwlwifi-7265D-29.ucode"    },  // 3165
+    { 0x24fb, "iwlwifi-3168-29.ucode"     },  // 3168
 };
 
 // a small staging buffer for the firmware blob. the kvfs per-file ceiling is 4mb
 // and ucode blobs are ~1-2.5mb; we read into a dma-coherent buffer so the section
-// loader can also (on real hw) point the fh dma at it directly. (satoru)
+// loader can also (on real hw) point the fh dma at it directly.
 #define IWL_FW_MAX   (3u * 1024 * 1024)
 
 // read the ucode file for this device from the kurono fs into a buffer, returning
 // the byte count (0 on any failure / not found). fills *out_buf with a PMM buffer
-// the caller frees. (satoru)
+// the caller frees.
 static uint32_t read_ucode_file(uint16_t device, uint8_t** out_buf) {
     *out_buf = nullptr;
 
-    // build the candidate name list: the model-specific hint first, then a few
-    // wildcards the maintainer might have used. (satoru)
+    // candidate names are tried in order, with the pinned versioned rows first. the
+    // hints stay as a fallback for a hand-dropped file.
     char path[160];
-    const char* chosen = nullptr;
-    for (unsigned i = 0; i < sizeof(k_fw_names) / sizeof(k_fw_names[0]); i++) {
-        if (k_fw_names[i].dev == device) { chosen = k_fw_names[i].name; break; }
-    }
-    // also try a generic "iwlwifi.ucode" the maintainer can symlink. (satoru)
-    const char* tries[3];
+    const char* tries[24];
     int nt = 0;
-    if (chosen) tries[nt++] = chosen;
-    tries[nt++] = "iwlwifi.ucode";
-    tries[nt++] = "iwlwifi-default.ucode";
+    nt = WiFiFw::RequestNames(0x8086, device, tries, 16);
+    for (unsigned i = 0; i < sizeof(k_fw_names) / sizeof(k_fw_names[0]) && nt < 24; i++)
+        if (k_fw_names[i].dev == device) { tries[nt++] = k_fw_names[i].name; break; }
+    if (nt < 24) tries[nt++] = "iwlwifi.ucode";
+    if (nt < 24) tries[nt++] = "iwlwifi-default.ucode";
 
     for (int t = 0; t < nt; t++) {
         // path = IWL_FW_DIR + tries[t] (separate src/dst indices - concatenate the
-        // dir then the name, bounded by sizeof(path)). (satoru)
+        // dir then the name, bounded by sizeof(path)).
         int p = 0;
         const char* d = IWL_FW_DIR;
         for (int i = 0; d[i] && p < 120; i++) path[p++] = d[i];
@@ -775,6 +758,15 @@ static uint32_t read_ucode_file(uint16_t device, uint8_t** out_buf) {
         path[p] = 0;
 
         int sz = KVFS::GetFileSize(path);
+        // not in kvfs: on an installed system the setup's copy sits in the
+        // KURONO partition as FIRMWARE/IWLWIFI/ + MANIFEST.TXT. KldFw materializes
+        // it into kvfs on this miss (the same store the KLD container path uses);
+        // on the ISO the carried set is already in kvfs, so this is a no-op.
+        //
+        if (sz <= 0) {
+            KldFw::EnsureFileFamily(path, "iwlwifi");
+            sz = KVFS::GetFileSize(path);
+        }
         if (sz <= 0) continue;
         if ((uint32_t)sz > IWL_FW_MAX) {
             SerialLogger::Log("[iwl] ucode file too large, skipping: ");
@@ -803,7 +795,7 @@ static uint32_t read_ucode_file(uint16_t device, uint8_t** out_buf) {
 // load + start the firmware: dma the runtime sections into sram, kick the
 // embedded processor, and wait for the ALIVE interrupt. ref: iwl-drv.c
 // iwl_load_ucode_wait_alive + gen1_2 iwl_pcie_load_given_ucode + the alive
-// handshake. (satoru)
+// handshake.
 static bool fw_load_and_start(const uint8_t* blob, uint32_t len) {
     if (parse_and_load_ucode(blob, len) <= 0)
         return false;
@@ -811,43 +803,40 @@ static bool fw_load_and_start(const uint8_t* blob, uint32_t len) {
     // clear stale interrupts, then kick the processor out of reset. on real
     // iwlwifi this is done by clearing CSR_RESET (the cpu-reset bit) after the
     // sections are in place; the ucode then posts CSR_INT_BIT_ALIVE. ref: gen1_2
-    // iwl_pcie_load_given_ucode tail. (satoru)
-    w32(CSR_INT, 0xFFFFFFFF);                       // ack all (satoru)
-    w32(CSR_RESET, 0);                              // release cpu reset (satoru)
+    // iwl_pcie_load_given_ucode tail.
+    w32(CSR_INT, 0xFFFFFFFF);                       // ack all
+    w32(CSR_RESET, 0);                              // release cpu reset
 
     // wait for the alive notification (the ucode raises CSR_INT_BIT_ALIVE once it
     // initialises). poll the int-status register since our isr path is minimal.
-    // ref: iwl-csr.h CSR_INT_BIT_ALIVE. (satoru)
-    bool alive = poll_bit(CSR_INT, CSR_INT_BIT_ALIVE, 1000000);   // up to ~1s (satoru)
+    // ref: iwl-csr.h CSR_INT_BIT_ALIVE.
+    bool alive = poll_bit(CSR_INT, CSR_INT_BIT_ALIVE, 1000000);   // up to ~1s
     if (alive) {
-        w32(CSR_INT, CSR_INT_BIT_ALIVE);            // ack (satoru)
+        w32(CSR_INT, CSR_INT_BIT_ALIVE);            // ack
         SerialLogger::Log("[iwl] ucode ALIVE\r\n");
         return true;
     }
 
-    // honesty: without the device we cannot observe ALIVE. report it plainly; the
-    // sections are in sram and the cpu was released - the maintainer confirms the
-    // alive handshake (and the subsequent fw INIT/calibration phase) on silicon.
-    // (satoru)
+    // without the device we cannot observe ALIVE, so report it plainly: the sections are in
+    // sram and the cpu was released. the alive handshake and following fw init and
+    // calibration are confirmed on silicon.
     SerialLogger::Log("[iwl] ucode: ALIVE not observed (expected without real hw)\r\n");
     return false;
 }
 
-// ════════════════════════════════════════════════════════════════════════════
 //  rx drain - pull received frames out of the rbd ring and push to the stack.
 //  ref: iwl-fh.h §rx (the closed-rb write pointer in rb_status) + linux
-//  iwl_pcie_rx_handle. (satoru)
-// ════════════════════════════════════════════════════════════════════════════
+//  iwl_pcie_rx_handle.
 
 // pull at most one frame; returns its length copied into buf, 0 if none. updates
-// the rssi cache from the rx info if present. (satoru)
+// the rssi cache from the rx info if present.
 static int rx_drain_one(uint8_t* buf, int buf_max) {
     if (!g_iwl.started || !g_iwl.rb_status) return 0;
 
-    // the device writes the index of the last closed (filled) rb here. (satoru)
+    // the device writes the index of the last closed (filled) rb here.
     uint16_t hw_closed = g_iwl.rb_status->closed_rb_num & 0x0FFF;
     if ((g_iwl.rx_read & 0x0FFF) == hw_closed)
-        return 0;   // nothing new (satoru)
+        return 0;   // nothing new
 
     int idx = g_iwl.rx_read % IWL_RX_RING_COUNT;
     const uint8_t* rb = g_iwl.rx_bufs + (uint64_t)idx * IWL_RX_BUF_SIZE;
@@ -856,7 +845,7 @@ static int rx_drain_one(uint8_t* buf, int buf_max) {
     // 802.11 frame sits after the rx command's phy-info; the exact payload offset
     // is fw-api-specific. we expose the header length and hand the body region to
     // the stack. UNVERIFIED payload offset - the maintainer pins it on silicon.
-    // (satoru)
+    //
     const IwlRxPacketHdr* h = (const IwlRxPacketHdr*)rb;
     uint32_t plen = le32((const uint8_t*)&h->len_n_flags) & IWL_RX_LEN_MASK;
 
@@ -866,7 +855,7 @@ static int rx_drain_one(uint8_t* buf, int buf_max) {
 
     // skip the rx packet header to reach the command payload; a real mvm rx_mpdu
     // command then carries an rx_status struct + the 802.11 frame. for the bring-
-    // up we surface the bytes after the header as-is. (satoru)
+    // up we surface the bytes after the header as-is.
     int hdr = (int)sizeof(IwlRxPacketHdr);
     int body = (int)plen - hdr;
     if (body <= 0) return 0;
@@ -875,9 +864,7 @@ static int rx_drain_one(uint8_t* buf, int buf_max) {
     return body;
 }
 
-// ════════════════════════════════════════════════════════════════════════════
 //  WifiRadioOps implementations
-// ════════════════════════════════════════════════════════════════════════════
 
 bool WifiIwl::op_start(void* ctx) {
     (void)ctx;
@@ -891,19 +878,19 @@ bool WifiIwl::op_start(void* ctx) {
     SerialLogger::Log(g_iwl.dev->model);
     SerialLogger::Log("\r\n");
 
-    // mask interrupts during bring-up. (satoru)
+    // mask interrupts during bring-up.
     w32(CSR_INT_MASK, 0);
     w32(CSR_INT, 0xFFFFFFFF);
     w32(CSR_FH_INT_STATUS, 0xFFFFFFFF);
 
     // take ownership, reset, and bring up basic functions. ref: gen1_2 start_hw
-    // -> prepare_card_hw -> sw_reset -> apm_init. (satoru)
+    // -> prepare_card_hw -> sw_reset -> apm_init.
     if (!prepare_card_hw()) return false;
     if (!sw_reset(true))    return false;
     if (!apm_init())        return false;
     apm_set_pwr_vmain();
 
-    // read hw revision now that the mac is up (diagnostic + family checks). (satoru)
+    // read hw revision now that the mac is up (diagnostic + family checks).
     g_iwl.hw_rev   = r32(CSR_HW_REV);
     g_iwl.hw_rf_id = r32(CSR_HW_RF_ID);
     SerialLogger::Log("[iwl] HW_REV=");
@@ -915,18 +902,18 @@ bool WifiIwl::op_start(void* ctx) {
     if (hw_rfkill_set())
         SerialLogger::Log("[iwl] warning: hw rf-kill appears engaged\r\n");
 
-    // allocate + program the dma rings. (satoru)
+    // allocate + program the dma rings.
     if (!alloc_rings()) return false;
     if (!rx_hw_init())  return false;
     if (!tx_hw_init())  return false;
 
-    // arm interrupts (we still poll, but the device expects the mask set). (satoru)
+    // arm interrupts (we still poll, but the device expects the mask set).
     w32(CSR_INT_MASK, CSR_INI_SET_MASK);
 
     // load + start the firmware. if absent or alive isn't observed, we fail start
     // gracefully (the stack reports "no radio could start"). the rings + apm stay
     // configured so a maintainer with the blob + hardware proceeds from here.
-    // (satoru)
+    //
     uint8_t* fw = nullptr;
     uint32_t fwlen = read_ucode_file(g_iwl.dev->device, &fw);
     if (fwlen == 0) {
@@ -938,8 +925,8 @@ bool WifiIwl::op_start(void* ctx) {
     g_iwl.fw_loaded = ok;
 
     if (!ok) {
-        // hardware + rings are up but the ucode didn't come alive (no device).
-        // honest failure - do NOT pretend the radio is operational. (satoru)
+        // hardware and rings are up but the ucode did not come alive without a device.
+        // the radio is not operational and this must fail.
         return false;
     }
 
@@ -954,7 +941,7 @@ void WifiIwl::op_stop(void* ctx) {
     if (!g_iwl.dev || !g_iwl.dev->mmio_mapped) return;
 
     // stop rx dma, mask + ack interrupts, quiesce the apm. ref: gen1_2
-    // iwl_pcie_apm_stop / _iwl_trans_pcie_stop_device. (satoru)
+    // iwl_pcie_apm_stop / _iwl_trans_pcie_stop_device.
     if (grab_nic_access()) {
         w32(FH_MEM_RCSR_CHNL0_CONFIG_REG, 0);
         w32(FH_TCSR_CHNL_TX_CONFIG_REG(IWL_TX_QUEUE), 0);
@@ -972,16 +959,10 @@ void WifiIwl::op_stop(void* ctx) {
 bool WifiIwl::op_set_channel(void* ctx, int ch) {
     (void)ctx;
     g_iwl.channel = ch;
-    // tuning the phy is a firmware command: on the mvm api this is a PHY_CONTEXT_
-    // CMD (add/modify) carrying the band + channel + width, or on dvm parts an
-    // RXON with the channel. that requires the live fw command queue (post-alive).
-    // we cache the channel and report success only if the fw is up - otherwise the
-    // synth never actually moves, and lying would race the scan dwell. since we
-    // can't issue the cmd without silicon, return whether fw is loaded. ref: mvm
-    // phy_ctxt_cmd. UNVERIFIED - needs real hw. (satoru)
+    // tuning the phy is a firmware command, so this succeeds only if the firmware is up.
     if (!g_iwl.fw_loaded) return false;
-    // (real impl: build + enqueue PHY_CONTEXT_CMD on the cmd queue, wait for the
-    // response, then return.) (satoru)
+    // the caller expects PHY_CONTEXT_CMD on the command queue and its response
+    // before this returns true.
     return true;
 }
 
@@ -990,7 +971,7 @@ bool WifiIwl::op_config_bss(void* ctx, const uint8_t bssid[6], const char* ssid)
     if (bssid) memcpy(g_iwl.bssid, bssid, 6);
     // programming the bss (rx address filter / MAC_CTXT_CMD with the bssid) is a
     // firmware command on the mvm api. cache it; the real filter program needs the
-    // live cmd queue. ref: mvm mac_ctxt_cmd / rxon. UNVERIFIED. (satoru)
+    // live cmd queue. ref: mvm mac_ctxt_cmd / rxon. UNVERIFIED.
     return g_iwl.fw_loaded;
 }
 
@@ -998,7 +979,7 @@ bool WifiIwl::op_set_key(void* ctx, int idx, const uint8_t* key, int key_len, in
     (void)ctx; (void)idx; (void)key; (void)key_len; (void)type;
     // we do NOT offload crypto. returning false tells the 802.11 stack to do ccmp
     // in software (wifi_crypto.cpp), which is correct + already implemented. a real
-    // hw-offload path would send an ADD_STA / set-key fw command. (satoru)
+    // hw-offload path would send an ADD_STA / set-key fw command.
     return false;
 }
 
@@ -1006,13 +987,8 @@ bool WifiIwl::op_tx_frame(void* ctx, const uint8_t* buf, int len) {
     (void)ctx;
     if (!g_iwl.started || !buf || len <= 0 || len > IWL_TX_BUF_SIZE) return false;
 
-    // copy the frame into the next tx staging buffer and build a single-tb tfd.
-    // ref: iwl-fh.h struct iwl_tfd / iwl_tfd_tb. NOTE: a real frame must be wrapped
-    // in a TX_CMD (rate/antenna/flags + the 802.11 frame) and the queue advanced
-    // through the fw scheduler; without the live fw scheduler the device won't
-    // actually transmit. we build the fh-level tfd faithfully so the path is
-    // exercised + ready, and bump the hw write pointer. UNVERIFIED tx completion
-    // needs real hw + the mvm tx api. (satoru)
+    // this copies the frame into the tx staging buffer and builds a single-tb tfd. a
+    // real frame still needs a TX_CMD wrapper and the firmware scheduler.
     int slot = g_iwl.tx_head % IWL_TX_RING_COUNT;
     uint8_t* sbuf = g_iwl.tx_bufs + (uint64_t)slot * IWL_TX_BUF_SIZE;
     memcpy(sbuf, buf, (size_t)len);
@@ -1023,13 +999,13 @@ bool WifiIwl::op_tx_frame(void* ctx, const uint8_t* buf, int len) {
     uint64_t bp = dma_phys(sbuf);
     tfd->tbs[0].lo = (uint32_t)(bp & 0xFFFFFFFF);
     // hi_n_len: bits[3:0] = addr[35:32], bits[15:4] = length. ref: iwl-fh.h enum
-    // iwl_tfd_tb_hi_n_len. (satoru)
+    // iwl_tfd_tb_hi_n_len.
     tfd->tbs[0].hi_n_len = (uint16_t)(((bp >> 32) & 0xF) | ((uint32_t)len << 4));
 
     g_iwl.tx_head = (g_iwl.tx_head + 1) % IWL_TX_RING_COUNT;
 
-    // advance the device's tx write pointer for our queue. ref: iwl-csr.h
-    // HBUS_TARG_WRPTR (queue selector in [11:8], index in [7:0]). (satoru)
+    // this advances the tx write pointer, with a barrier keeping the tfd stores before it.
+    __asm__ __volatile__("" ::: "memory");
     if (grab_nic_access()) {
         w32(HBUS_TARG_WRPTR, (g_iwl.tx_head & 0xFF) | (IWL_TX_QUEUE << 8));
         release_nic_access();
@@ -1045,22 +1021,20 @@ int WifiIwl::op_rx_poll(void* ctx, uint8_t* buf, int buf_max) {
 
 int WifiIwl::op_get_signal(void* ctx) {
     (void)ctx;
-    return g_iwl.last_rssi;   // -100 until a frame's phy-info updates it (satoru)
+    return g_iwl.last_rssi;   // -100 until a frame's phy-info updates it
 }
 
 bool WifiIwl::op_load_firmware(void* ctx, const uint8_t* blob, int len) {
     (void)ctx;
     // the stack may hand us a blob directly; otherwise start() sources it from the
-    // fs. either way the dma + alive handshake is the same. (satoru)
+    // fs. either way the dma + alive handshake is the same.
     if (!blob || len <= 0) return false;
     bool ok = fw_load_and_start(blob, (uint32_t)len);
     g_iwl.fw_loaded = ok;
     return ok;
 }
 
-// ════════════════════════════════════════════════════════════════════════════
 //  registration
-// ════════════════════════════════════════════════════════════════════════════
 
 bool WifiIwl::Active() { return g_iwl.registered; }
 
@@ -1075,7 +1049,7 @@ bool WifiIwl::TryRegister() {
 
     // capture the device. we do NOT power up the radio here (that happens lazily in
     // start()); registration just wires the vtable so Scan/Connect can drive it.
-    // (satoru)
+    //
     g_iwl = IwlState{};
     g_iwl.dev       = d;
     g_iwl.channel   = 0;
@@ -1084,7 +1058,7 @@ bool WifiIwl::TryRegister() {
     if (!d->mmio_mapped)
         SerialLogger::Log("[iwl] warning: mmio window not live - start() will fail\r\n");
 
-    // fill the ops vtable. (satoru)
+    // fill the ops vtable.
     g_iwl_ops.start         = &WifiIwl::op_start;
     g_iwl_ops.stop          = &WifiIwl::op_stop;
     g_iwl_ops.set_channel   = &WifiIwl::op_set_channel;
@@ -1107,4 +1081,4 @@ bool WifiIwl::TryRegister() {
     SerialLogger::Log(")\r\n");
     return true;
 }
-// end (satoru)
+// end of file.

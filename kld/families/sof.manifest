@@ -1,0 +1,17 @@
+# sof family: the ASoC core + Intel Sound Open Firmware PCI glue (the DSP audio
+# path on modern laptops). It registers the per-generation SOF PCI drivers whose
+# id table holds the owner's Arrow Lake (8086:7728 HDA_ARL, 8086:7f50
+# HDA_ARL_S) and the MTL line (8086:7e28). This is a BUILD + CENSUS family:
+# the DSP firmware handshake needs ACPI NHLT, SoundWire, the DSP SRAM window and
+# a real machine, none of which a ring-3 container has, so the container proves
+# the ASoC core and the PCI registration (see kld/SOF-LAPTOP.md for the laptop
+# test recipe).
+name sof
+# the SOF PCI device is a standard PCI function; nothing here needs an MSI-X
+# table page in a BAR.
+needs_msix_table_page 0
+# the DSP raises its IPC replies by MSI after probe; the generic PCI line-irq
+# fallback the broker already supports is the right answer at registration.
+#
+line_irq pci
+# end

@@ -1,9 +1,5 @@
-// host unit test for the hardware cursor position maths (IgpuCalc::CursorPosVal,
-// CursorLocal). not part of the kernel build. run from src/drivers:
-//   g++ -std=c++17 -O1 -Wall -o /tmp/cursor_test intel_cursor_hosttest.cpp intel_modeset_calc.cpp && /tmp/cursor_test
-// expected values come from the linux register layout (i9xx_cursor_update_arm:
-// sign bit plus magnitude per axis) and from the compositor's rule that the plane
-// works in panel pixels, worked here by hand. (satoru)
+// host unit test for the cursor position maths, not part of the kernel build. run
+// it from src/drivers with g++; the expected values follow linux's layout.
 #include <cstdio>
 #include <cstdint>
 #include "intel_modeset_calc.h"
@@ -13,7 +9,7 @@ static int g_fail = 0, g_pass = 0;
 
 using namespace IgpuCalc;
 
-static uint32_t pos(int x, int y) {   // the linux encoding, written out independently (satoru)
+static uint32_t pos(int x, int y) {   // the linux encoding, written out independently
     uint32_t v = 0;
     uint32_t ax = (uint32_t)(x < 0 ? -x : x), ay = (uint32_t)(y < 0 ? -y : y);
     v |= ax & 0x7FFF;
@@ -36,7 +32,7 @@ static void test_pos_val() {
 }
 
 static void test_local_single_output() {
-    // the panel: 2560x1600 at the origin. ui scale 100: the plane follows the pointer 1:1. (satoru)
+    // the panel: 2560x1600 at the origin. ui scale 100: the plane follows the pointer 1:1.
     int lx = -1, ly = -1;
     CHECK(CursorLocal(100, false, 0, 0, 2560, 1600, 2560, 1600, 0, 0, &lx, &ly) && lx == 0 && ly == 0, "100%% origin");
     CHECK(CursorLocal(100, false, 0, 0, 2560, 1600, 2560, 1600, 2559, 1599, &lx, &ly) && lx == 2559 && ly == 1599, "100%% last pixel");
@@ -44,26 +40,26 @@ static void test_local_single_output() {
     CHECK(!CursorLocal(100, false, 0, 0, 2560, 1600, 2560, 1600, 2560, 10, &lx, &ly), "100%% one past the right edge");
     CHECK(!CursorLocal(100, false, 0, 0, 2560, 1600, 2560, 1600, 10, -1, &lx, &ly), "100%% above the top");
     // other scales: the compositor is smaller than the panel (2560*100/scale), the arrow is drawn
-    // in software in logical space; the plane must stay off whatever the pointer position is. (satoru)
+    // in software in logical space; the plane must stay off whatever the pointer position is.
     const int scales[] = { 125, 150, 200 };
     for (int s : scales) {
         int lw = 2560 * 100 / s, lh = 1600 * 100 / s;
         CHECK(!CursorLocal(s, false, 0, 0, lw, lh, 2560, 1600, lw / 2, lh / 2, &lx, &ly), "%d%% single output: plane off (mid)", s);
         CHECK(!CursorLocal(s, false, 0, 0, lw, lh, 2560, 1600, 0, 0, &lx, &ly), "%d%% single output: plane off (origin)", s);
-        // the same sizes even with the scale value lying 100 (a stale scale): the size check holds (satoru)
+        // the same sizes even with the scale value lying 100 (a stale scale): the size check holds
         CHECK(!CursorLocal(100, false, 0, 0, lw, lh, 2560, 1600, lw / 2, lh / 2, &lx, &ly), "%d%% sizes differ: plane off", s);
     }
 }
 
 static void test_local_multi() {
-    // two heads side by side: the second panel 1920x1080 at x=2560. local = pointer - output origin. (satoru)
+    // two heads side by side: the second panel 1920x1080 at x=2560. local = pointer - output origin.
     int lx = -1, ly = -1;
     CHECK(CursorLocal(100, true, 2560, 0, 1920, 1080, 1920, 1080, 2560, 0, &lx, &ly) && lx == 0 && ly == 0, "second head origin");
     CHECK(CursorLocal(100, true, 2560, 0, 1920, 1080, 1920, 1080, 4479, 1079, &lx, &ly) && lx == 1919 && ly == 1079, "second head last pixel: %d,%d", lx, ly);
     CHECK(!CursorLocal(100, true, 2560, 0, 1920, 1080, 1920, 1080, 2559, 500, &lx, &ly), "pointer on the first head is not on the second");
-    // multi output with a scaled output (compositor 1536x960 for a 2560x1600 panel at 166%): off (satoru)
+    // multi output with a scaled output (compositor 1536x960 for a 2560x1600 panel at 166%): off
     CHECK(!CursorLocal(125, true, 0, 0, 2048, 1280, 2560, 1600, 100, 100, &lx, &ly), "multi, scaled output: off");
-    // multi output, scale value 125 but output not scaled: allowed, the size check decides (satoru)
+    // multi output, scale value 125 but output not scaled: allowed, the size check decides
     CHECK(CursorLocal(125, true, 0, 0, 2560, 1600, 2560, 1600, 100, 100, &lx, &ly) && lx == 100, "multi, unscaled output on");
 }
 
@@ -75,4 +71,4 @@ int main() {
     return g_fail ? 1 : 0;
 }
 
-// end (satoru)
+// end of file.

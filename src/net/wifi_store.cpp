@@ -1,36 +1,3 @@
-// wifi_store: see wifi_store.h. (satoru)
-//
-// the KLD wi-fi container contract (for the KLD lead to wire)
-// the kernel side (this file plus WiFi:: in net/network.cpp) and the container
-// talk through four RAM-only KVFS files under /system/run/kld (the container
-// sees them as /run/kld/...). none of them is persisted.
-//
-//   wifi.conf   kernel -> container. "SSID=<name>\nPSK=<passphrase>\n", the
-//               format kld/tests/wifi_ctl.c already parses. written by
-//               HandoffToKld right before a connect request; removed by the
-//               kernel when the container reports a result in wifi_state, or
-//               after 30 s. the container should read it once and keep the
-//               psk only in memory (it already wipes its buffers).
-//   wifi_ctl    kernel -> container. one command per write, the whole file:
-//               "scan\n", "connect\n" (credentials in wifi.conf) or
-//               "disconnect\n". the container polls it (or the lead adds a
-//               broker doorbell), acts, and unlinks it.
-//   wifi_scan   container -> kernel. one line per bss, tab separated:
-//               "<ssid>\t<signal dbm>\t<security 0 open,1 wep,2 wpa,3 wpa2,
-//               4 wpa3>\t<channel>\t<bssid aa:bb:cc:dd:ee:ff>\n". rewritten
-//               after every scan. WiFi::Scan/Tick read it into the picker.
-//   wifi_state  container -> kernel. one line: "connected\t<ssid>\t<dbm>\n",
-//               "connecting\t<ssid>\n", "disconnected\n" or
-//               "failed\t<reason word>\n" (reason: auth, notfound, timeout,
-//               fw). WiFi::Tick turns it into the state the menu bar and
-//               Settings show.
-//
-// a broker op is the safer long-term channel for wifi.conf (any ring-3
-// process can read /run/kld while the file exists): add an op, check that the
-// caller is the registered wi-fi container, and return
-// WifiStore::TakeForContainer(pid, buf, cap); then HandoffToKld can stop
-// writing the file. the container side then only swaps lx_os_read_file for
-// that op. (satoru)
 #include "wifi_store.h"
 #include "../security/kcrypto.h"
 #include "../fs/kvfs.h"
@@ -38,16 +5,18 @@
 #include "../drivers/timer.h"
 #include "../drivers/nvme.h"
 #include "../system/platform_test.h"
+#include "../system/power.h"   // RequestSaveSoon after a store change
 
 namespace {
 
 const char* kPath = "/etc/kurono/wifi.kws";
+const char* kOtherPath = "/etc/kurono/wifi-other.kws";   // a store made on another computer or disk
 const char* kHandoffPath = "/system/run/kld/wifi.conf";
-const uint32_t kMagic = 0x3153574Bu;   // 'KWS1' (satoru)
+const uint32_t kMagic = 0x3153574Bu;   // 'KWS1'
 const uint32_t kKdfIters = 20000;
 const int kHdr = 64;
 const int kEnt = 160;
-const int kTagOff = 120;   // tag covers bytes 0..119 of an entry (satoru)
+const int kTagOff = 120;   // tag covers bytes 0..119 of an entry
 
 struct Ent {
     uint8_t  ssid_len;
@@ -68,7 +37,8 @@ uint8_t  g_enc[16], g_mac[32];
 bool     g_keyed = false;
 bool     g_loaded = false;
 bool     g_foreign = false;
-bool     g_test = false;       // self-test: fixed key, no disk (satoru)
+bool     g_laid_aside = false;   // told once, see TakeLaidAside
+bool     g_test = false;       // self-test: fixed key, no disk
 uint32_t g_clock = 0;
 
 char     g_pending[160];
@@ -92,9 +62,9 @@ void fingerprint(uint8_t out[32]) {
         uint32_t leaf = leaves[li];
         uint32_t a = leaf, b, cc = 0, d;
         __asm__ __volatile__("cpuid" : "+a"(a), "=b"(b), "+c"(cc), "=d"(d));
-        if (leaf == 1) b &= 0x0000FFFFu;   // drop the apic id + cpu count byte (differs per cpu) (satoru)
+        if (leaf == 1) b &= 0x0000FFFFu;   // drop the apic id + cpu count byte (differs per cpu)
         r[0] = a; r[1] = b; r[2] = cc; r[3] = d;
-        if (leaf == 1) r[3] = 0;   // feature bits can change with firmware settings (satoru)
+        if (leaf == 1) r[3] = 0;   // feature bits can change with firmware settings
         KCrypto::Sha256Update(&c, r, sizeof(r));
     }
     if (!g_test) {
@@ -191,6 +161,7 @@ void persist() {
     KVFS::Mkdirs("/etc/kurono", 0700);
     KVFS::WriteFile(kPath, buf, (uint32_t)(kHdr + n * kEnt));
     KVFS::Chmod(kPath, 0600);
+    PowerManager::RequestSaveSoon();   // a saved network reaches the disk soon
 }
 
 void load() {
@@ -200,20 +171,46 @@ void load() {
     static uint8_t buf[kHdr + kEnt * WifiStore::MAX_NETWORKS];
     int n = g_test ? 0 : KVFS::ReadFile(kPath, buf, sizeof(buf));
     if (n < kHdr || get32(buf) != kMagic) {
-        // fresh store: a new random salt. (satoru)
+        // fresh store: a new random salt.
         if (g_test) for (int i = 0; i < 16; i++) g_salt[i] = (uint8_t)i;
         else KCrypto::Random(g_salt, 16);
         derive();
         return;
     }
-    for (int i = 0; i < 16; i++) g_salt[i] = buf[8 + i];
-    derive();
-    uint8_t want[16];
-    kcv(want);
-    if (!KCrypto::Equal(want, buf + 24, 16)) {
-        g_foreign = true;
-        SerialLogger::Log("[wifistore] saved networks belong to another machine or disk; kept, not used\r\n");
-        return;
+    auto ours = [&]() -> bool {
+        for (int i = 0; i < 16; i++) g_salt[i] = buf[8 + i];
+        derive();
+        uint8_t want[16];
+        kcv(want);
+        return KCrypto::Equal(want, buf + 24, 16);
+    };
+    if (!ours()) {
+        // made on another computer or disk (a restore, a new ssd). it cannot be read, and as long
+        // as it was in the way no network could be saved, so none could be joined, without a word.
+        // it is laid aside, and taken back when its computer or disk is there again.
+        SerialLogger::Log("[wifistore] saved networks belong to another machine or disk; laid aside\r\n");
+        static uint8_t other[sizeof(buf)];
+        const int on = KVFS::ReadFile(kOtherPath, other, sizeof(other));
+        KVFS::WriteFile(kOtherPath, buf, (uint32_t)n);
+        KVFS::Chmod(kOtherPath, 0600);
+        bool back = false;
+        if (on >= kHdr && get32(other) == kMagic) {
+            for (int i = 0; i < on; i++) buf[i] = other[i];
+            n = on;
+            back = ours();
+        }
+        if (!back) {
+            KVFS::Unlink(kPath);
+            KCrypto::Random(g_salt, 16);
+            derive();
+            g_laid_aside = true;
+            PowerManager::RequestSaveSoon();
+            return;
+        }
+        KVFS::WriteFile(kPath, buf, (uint32_t)n);
+        KVFS::Chmod(kPath, 0600);
+        PowerManager::RequestSaveSoon();
+        SerialLogger::Log("[wifistore] the ones of this machine are back\r\n");
     }
     int cnt = buf[6];
     if (cnt > WifiStore::MAX_NETWORKS) cnt = WifiStore::MAX_NETWORKS;
@@ -222,7 +219,7 @@ void load() {
         Ent e;
         ent_from(e, buf + kHdr + i * kEnt);
         e.used = true;
-        if (!ent_ok(e)) continue;   // damaged entry: drop it (satoru)
+        if (!ent_ok(e)) continue;   // damaged entry: drop it
         g_ent[good++] = e;
         if (e.last_used > g_clock) g_clock = e.last_used;
     }
@@ -238,6 +235,7 @@ namespace WifiStore {
 
 void Init() { load(); }
 bool Foreign() { load(); return g_foreign; }
+bool TakeLaidAside() { const bool r = g_laid_aside; g_laid_aside = false; return r; }
 
 int Count() {
     load();
@@ -276,7 +274,7 @@ bool Save(const char* ssid, const char* psk, uint8_t security) {
         for (int k = 0; k < MAX_NETWORKS; k++) if (!g_ent[k].used) { i = k; break; }
     }
     if (i < 0) {
-        // full: replace the least recently used one. (satoru)
+        // full: replace the least recently used one.
         uint32_t lo = 0xFFFFFFFFu;
         for (int k = 0; k < MAX_NETWORKS; k++) if (g_ent[k].last_used < lo) { lo = g_ent[k].last_used; i = k; }
     }
@@ -404,7 +402,7 @@ bool HandoffToKld(const char* ssid) {
 
 void ClearHandoff() {
     if (g_file_live) {
-        // overwrite before unlink so the freed kvfs node holds no secret. (satoru)
+        // overwrite before unlink so the freed kvfs node holds no secret.
         char z[160];
         for (int i = 0; i < 160; i++) z[i] = 0;
         KVFS::WriteFile(kHandoffPath, z, (uint32_t)(g_pending_len > 0 ? g_pending_len : 1));
@@ -416,7 +414,7 @@ void ClearHandoff() {
 }
 
 int TakeForContainer(uint32_t pid, char* out, int cap) {
-    (void)pid;   // the broker op checks the caller; recorded here for the audit later (satoru)
+    (void)pid;   // the broker op checks the caller.
     if (g_pending_len <= 0 || cap < g_pending_len) return 0;
     for (int i = 0; i < g_pending_len; i++) out[i] = g_pending[i];
     int n = g_pending_len;
@@ -433,7 +431,7 @@ void Tick() {
 }
 
 void SelfTest() {
-    // private table: save the real state, run, restore. (satoru)
+    // private table: save the real state, run, restore.
     static Ent saved[MAX_NETWORKS];
     for (int i = 0; i < MAX_NETWORKS; i++) saved[i] = g_ent[i];
     bool s_loaded = g_loaded, s_keyed = g_keyed, s_foreign = g_foreign;
@@ -448,7 +446,7 @@ void SelfTest() {
     char pw[64];
     bool ok2 = Passphrase("HomeNet", pw, sizeof(pw)) && s_eq(pw, "correct horse battery");
     bool ok3 = Passphrase("Cafe", pw, sizeof(pw)) && pw[0] == 0;
-    // the ciphertext must not contain the passphrase. (satoru)
+    // the ciphertext must not contain the passphrase.
     int hn = find("HomeNet");
     bool ok4 = hn >= 0;
     if (ok4) for (int k = 0; k + 7 <= 64; k++) {
@@ -457,7 +455,7 @@ void SelfTest() {
         for (int q = 0; q < 7; q++) if ((char)g_ent[hn].ct[k + q] != w[q]) { m = false; break; }
         if (m) ok4 = false;
     }
-    // a flipped ciphertext bit fails the tag. (satoru)
+    // a flipped ciphertext bit fails the tag.
     bool ok5 = false;
     if (hn >= 0) {
         g_ent[hn].ct[3] ^= 1;
@@ -481,6 +479,18 @@ void SelfTest() {
     PlatformTest::Register("wifistore-autojoin-forget", ok6 && ok7);
 }
 
+void KeepTest(bool put) {
+    static const char* const ssid = "keep-test";
+    static const char* const psk = "made-up-pass-42";
+    char got[MAX_PSK + 1] = { 0 };
+    if (put) SerialLogger::Log(Save(ssid, psk, 2) ? "[wifikeep] saved\r\n" : "[wifikeep] FAIL to save\r\n");
+    else {
+        bool ok = Has(ssid) && Passphrase(ssid, got, (int)sizeof(got));
+        for (int i = 0; ok && (psk[i] || got[i]); i++) ok = psk[i] == got[i];
+        SerialLogger::Log(ok ? "[wifikeep] PASS, the network and its password came back\r\n" : "[wifikeep] FAIL, it is gone\r\n");
+    }
+}
+
 }  // namespace WifiStore
 
-// end (satoru)
+// end of file.

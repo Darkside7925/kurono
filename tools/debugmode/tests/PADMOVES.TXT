@@ -1,0 +1,23 @@
+title  Touchpad in ten moves
+
+group  Laptop
+why    The new touchpad code has only met a simulated pad. These ten moves show what it understood on yours.
+watch  [tp]
+watch  [tap]
+need   [tp] 1s reports
+
+open   terminal
+do     1. Move the pointer in slow small circles, then rest your finger still on the pad | 6s
+do     2. Flick the pointer across the whole screen and back, a few times | 5s
+do     3. Tap once with one finger, then with two, then with three | 6s
+do     4. Press the pad down with one finger, then with two | 6s
+do     5. Scroll with two fingers: up, down, then sideways. Flick at the end | 8s
+do     6. Rest your thumb at the bottom and move the pointer with your first finger | 6s
+do     7. Swipe three fingers left, then right, slowly and then fast | 8s
+do     8. Swipe three fingers up, then down | 6s
+do     9. Pinch two fingers apart and together | 5s
+do     10. Type a few words and brush the pad with your palm while you type | 8s
+rate   How good did the touchpad feel, next to Linux?
+ask    Did the pointer ever jump or freeze? | No, It jumped, It froze
+ask    Did anything click by itself? | No, Yes
+write  Anything else?

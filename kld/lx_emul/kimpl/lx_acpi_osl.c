@@ -15,9 +15,9 @@
 // arena; any other SystemMemory address is a zero page, exactly like the
 // standalone tool's file mode. port i/o and pci config have dispatcher hooks
 // (default: read 0, counted, logged once per address); with ACPI_NO_EVENT_INIT
-// and ACPI_NO_HANDLER_INIT no SCI or GPE reaches them. (satoru)
+// and ACPI_NO_HANDLER_INIT no SCI or GPE reaches them.
 //
-// end (satoru)
+// end
 
 #include <linux/kernel.h>
 #include <linux/slab.h>
@@ -62,7 +62,7 @@ unsigned long lx_acpi_pci_reads, lx_acpi_pci_writes;
 
 // the backing page is allocated OUTSIDE the spinlock: kzalloc may sleep. the
 // slot is filled under the lock and re-checked, so a racing second caller gets
-// the page the first one installed and frees its spare. (satoru)
+// the page the first one installed and frees its spare.
 static void *lx_acpi_sim_lookup(u64 addr, unsigned long len, int create)
 {
     void *r = NULL;
@@ -80,7 +80,7 @@ static void *lx_acpi_sim_lookup(u64 addr, unsigned long len, int create)
         }
     }
     if (!r && create && lx_acpi_npages < LX_ACPI_SIM_MAX) {
-        // page granular and persistent for the run, like the file-mode tool. (satoru)
+        // page granular and persistent for the run, like the file-mode tool.
         pb = addr & ~0xFFFull;
         pl = (unsigned long)(((addr + len + 0xFFF) & ~0xFFFull) - pb);
         want_page = true;
@@ -138,14 +138,8 @@ static u8 *lx_acpi_map(u64 addr, unsigned long len)
     return lx_acpi_provider_map(addr, len);
 }
 
-// operation-region write census
-// a write in blob mode disappears into a simulated page; the same write in
-// broker mode would hit real hardware. every distinct (space, address, width)
-// is logged once with the control method that was executing (the walk state's
-// method_pathname, plus the module-level parse flag), and the full list is
-// printed as a table at the end of the run. broker mode refuses every write
-// that is not on the allowlist, and the allowlist starts empty on purpose: the
-// owner fills it after reviewing this census. (satoru)
+// every operation-region write is logged once with its method and printed as a
+// table. broker mode refuses anything not on the allowlist, which starts empty.
 #define LX_ACPI_WR_CENSUS 192
 
 struct lx_acpi_wr_entry {
@@ -168,17 +162,16 @@ struct lx_acpi_wr_allow {
 };
 
 static const struct lx_acpi_wr_allow lx_acpi_wr_allow[] = {
-    // empty until the owner names an entry; the NULL row is the sentinel. (satoru)
+    // the table is empty until an entry is added. The NULL row marks the end.
     { NULL, 0, 0 },
 };
 
 static int lx_acpi_wr_is_allowed(const char *space, u64 addr, u32 width)
 {
-    // the kernel is the enforcement point: every broker-mode write is forwarded
-    // and the kernel refuses the hardware access (and shadows the value for the
-    // read-back) unless the owner's boot-time allowlist names it. this shim-side
-    // table is only the historical first filter; it no longer drops writes on
-    // its own. (satoru)
+    // the kernel is the enforcement point. Every write in broker mode is forwarded, and
+    // the kernel refuses the hardware access and keeps a shadow of the value for the
+    // read-back, unless the boot-time allowlist names it. The table on the shim side is
+    // only a first filter and does not drop writes by itself.
     if (!lx_acpi_broker_mode())
         return 1;
     return 1;
@@ -403,7 +396,7 @@ acpi_status acpi_os_write_memory(acpi_physical_address addr, u64 value,
 // object caches
 // acpi_cache_t is struct kmem_cache in kernel mode and acpi_os_acquire_object
 // is kmem_cache_zalloc (aclinuxex.h). purge is real work in SLUB; here every
-// object is independent, so there is nothing to purge. (satoru)
+// object is independent, so there is nothing to purge.
 acpi_status acpi_os_create_cache(char *name, u16 size, u16 depth,
                                  acpi_cache_t **ret)
 {
@@ -432,7 +425,7 @@ acpi_status acpi_os_release_object(acpi_cache_t *cache, void *object)
 
 // port i/o + pci config
 // the file/blob run has no live hardware: reads return 0 and every distinct
-// address is reported once so the log says what the AML actually touched. (satoru)
+// address is reported once so the log says what the AML actually touched.
 static void lx_acpi_note_addr(const char *what, unsigned long addr,
                               unsigned long *seen, int *nseen)
 {
@@ -539,7 +532,7 @@ acpi_status acpi_os_write_pci_configuration(struct acpi_pci_id *id, u32 reg,
 // synchronisation
 // ACPICA uses binary semaphores for its mutexes (ACPI_MUTEX_TYPE defaults to
 // ACPI_BINARY_SEMAPHORE, no ACPI_OSL_MUTEX in the linux port), so the four
-// semaphore calls are the whole mutex layer. (satoru)
+// semaphore calls are the whole mutex layer.
 acpi_status acpi_os_create_semaphore(u32 max_units, u32 initial_units,
                                      acpi_semaphore *out)
 {
@@ -595,7 +588,7 @@ acpi_status acpi_os_signal_semaphore(acpi_semaphore handle, u32 units)
 }
 
 // acpi_os_create_lock is a macro in aclinuxex.h (spin_lock_init over an
-// ACPI_ALLOCATE'd spinlock_t). delete/acquire/release are real calls. (satoru)
+// ACPI_ALLOCATE'd spinlock_t). delete/acquire/release are real calls.
 void acpi_os_delete_lock(acpi_spinlock handle)
 {
     if (handle)
@@ -676,14 +669,14 @@ void acpi_os_stall(u32 us)
 
 u64 acpi_os_get_timer(void)
 {
-    // 100 ns units, per the acpi spec. (satoru)
+    // 100 ns units, per the acpi spec.
     return ktime_get_mono_fast_ns() / 100ull;
 }
 
 // interrupts (SCI)
 // the blob run has no SCI. acpi_enable_subsystem is called with
 // ACPI_NO_HANDLER_INIT, so these are not reached; accepting the install keeps
-// the event paths initialised if a caller asks. (satoru)
+// the event paths initialised if a caller asks.
 acpi_status acpi_os_install_interrupt_handler(u32 irq,
                                               acpi_osd_handler handler,
                                               void *context)
@@ -702,12 +695,8 @@ acpi_status acpi_os_remove_interrupt_handler(u32 irq,
     return AE_OK;
 }
 
-// output
-// kernel ACPICA formats carry a KERN_ level prefix ("\0016ACPI: ...") and
-// compose one output line from several acpi_os_printf calls, so the emitter
-// keeps a partial line and reports it when the newline arrives. an immediately
-// repeated identical line is collapsed so a namespace walk cannot flood the
-// serial line; error text, including the method path, is kept. (satoru)
+// acpica builds one message from several calls, so the emitter holds a partial
+// line until the newline. an immediately repeated line is collapsed.
 static char lx_acpi_last[512];
 static unsigned long lx_acpi_repeat;
 static char lx_acpi_line[512];
@@ -736,7 +725,7 @@ static void lx_acpi_emit(const char *msg)
 {
     const char *p = msg;
 
-    // syslog level prefix, as KERN_* expands in the kernel. (satoru)
+    // syslog level prefix, as KERN_* expands in the kernel.
     if (*p == '\001') {
         p++;
         while (*p >= '0' && *p <= '7')
@@ -800,7 +789,7 @@ acpi_status acpi_os_enter_sleep(u8 state, u32 a, u32 b)
 
 // the global lock, for a machine that has no firmware peer
 // arch/x86/kernel/acpi/boot.c is not part of a container. the protocol is the
-// FACS global_lock word: bit 0 owner, bit 1 pending. (satoru)
+// FACS global_lock word: bit 0 owner, bit 1 pending.
 int __acpi_acquire_global_lock(unsigned int *lock)
 {
     unsigned int old, new, val;
@@ -828,4 +817,4 @@ int __acpi_release_global_lock(unsigned int *lock)
     return old & 1u;
 }
 
-// end (satoru)
+// end of file.

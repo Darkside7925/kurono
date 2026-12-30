@@ -1,0 +1,27 @@
+# virtio_gpu family properties, read by kld/tools/gen_match_table.sh and baked
+# into the generated match table the kernel embeds.
+#
+# The point of this family: QEMU cannot emulate Intel's 3D engine, so the only
+# GPU whose drawing path a QEMU boot can actually exercise is virtio-gpu. The
+# driver below is the UNMODIFIED upstream drivers/gpu/drm/virtio/virtio-gpu
+# (KMS + GEM + render node + the 3D submit ioctls), on the same upstream drm
+# core the cirrus/bochs/i915 families already prove.
+name virtio_gpu
+# virtio-gpu takes its command/cursor virtqueues over MSI-X (virtualisation) or
+# the shared INTx line; the MSI-X table lives in a BAR page the broker lets a
+# grant for this family map, exactly as virtio-net/blk.
+needs_msix_table_page 1
+# fallback INTx through the broker (vp_find_vqs_intx).
+line_irq pci
+# the family drives a display adapter through the kld bridge, so /dev/dri and
+# the kdrm display client attach to it exactly as for bochs/cirrus/i915.
+display 1
+# virtio-pci's own id table is a vendor wildcard (1af4:PCI_ANY_ID) shared by
+# every virtio driver, and the driver matches the concrete device on the virtio
+# BUS, not by pci id. Like virtio_blk, list the concrete modern id QEMU's
+# `-device virtio-gpu-pci,disable-legacy=on` presents (1af4:1050, verified with
+# `info pci`) so this family cannot claim virtio-net (1041) or virtio-blk
+# (1042). The transitional id 0x1010 is the same device without
+# disable-legacy=on.
+pci_ids 0x1af4:0x1050 0x1af4:0x1010
+# end

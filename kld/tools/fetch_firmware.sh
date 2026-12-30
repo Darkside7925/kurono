@@ -1,11 +1,11 @@
 #!/bin/bash
 # fetch the firmware named in kld/firmware.manifest from the host /lib/firmware
 # into kld/firmware/ (gitignored), verifying size and sha256. no blob is ever
-# committed. (satoru)
+# committed.
 #
 #   usage: kld/tools/fetch_firmware.sh [source_dir]
 #   default source_dir: /lib/firmware
-# end (satoru)
+# end
 set -u
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -39,4 +39,4 @@ done < "$MAN"
 
 exit "$rc"
 
-# end (satoru)
+# end

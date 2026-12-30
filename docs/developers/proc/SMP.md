@@ -8,18 +8,6 @@ multithreaded browser, using more than one core.
 The work is phased. Every phase is committed and verified to still boot the desktop under `-smp 4`.
 See also [SCHEDULER.md](SCHEDULER.md).
 
-## Default since part 3 of the major update
-
-The scheduler defaults to `kurono.sched=2`, so every CPU the firmware lists runs user tasks.
-The cap of 8 CPUs on EFI boots only applies under `kurono.sched=1`. `kurono.maxcpus=N` still
-sets a cap. The kernel supports up to 32 CPUs (`SMP_MAX_CPUS`).
-
-- Firmware that locks x2APIC on is handled. The APs come up through the MSR interrupt command
-  path and enable x2APIC themselves in `ap_entry`.
-- A wedge seen on 20-CPU machines came from the log lock being taken in the wrong order against
-  the file and heap locks. The log guard is a leaf lock now. `kurono.rtlogleaf=0` restores the
-  old hold-across-append behaviour.
-
 ## What runs where
 
 - the BSP (boot CPU, core 0) runs the kernel processes, the compositor, window manager, drivers and
@@ -34,13 +22,13 @@ retrofit is needed there, while letting CPU-bound user threads have the extra co
 
 | Phase | What |
 | --- | --- |
-| 1 | LAPIC enable; ACPI **MADT** parse (scan BIOS/EBDA for `RSD PTR ` → RSDT/XSDT → `APIC` table) to enumerate cores + APIC IDs (CPUID fallback). `PerCpu` blocks + an APIC-id→dense-index map. |
-| 2 | **AP trampoline** (`ap_trampoline.asm`): a flat blob copied to physical `0x8000` (SIPI vector `0x08`); real → 32-bit → 64-bit on the BSP's *shared* CR3+GDT; patch area at `0x9000` (CR3, GDT ptr, `&ap_entry`, per-AP stack). `SMP::StartAPs()` issues **INIT-SIPI-SIPI** serially. Reports `4/4 cpus online`. |
+| 1 | LAPIC enable; ACPI **MADT** parse (scan BIOS/EBDA for `RSD PTR ` -> RSDT/XSDT -> `APIC` table) to enumerate cores + APIC IDs (CPUID fallback). `PerCpu` blocks + an APIC-id->dense-index map. |
+| 2 | **AP trampoline** (`ap_trampoline.asm`): a flat blob copied to physical `0x8000` (SIPI vector `0x08`); real -> 32-bit -> 64-bit on the BSP's *shared* CR3+GDT; patch area at `0x9000` (CR3, GDT ptr, `&ap_entry`, per-AP stack). `SMP::StartAPs()` issues **INIT-SIPI-SIPI** serially. Reports `4/4 cpus online`. |
 | 3a | **Per-CPU SYSCALL path**: `syscall_entry.asm` does `swapgs` at entry (gs = `PerCpu`), stashes the user RSP at `gs:0`, loads this CPU's kernel stack from `gs:8`, `swapgs` back before `iretq`, so two cores can `syscall` at once without sharing a kernel stack. |
 | 3b | **Per-CPU GDT/TSS/IDT + SYSCALL MSRs** per AP (`HAL::SetupAPCpuState`): each AP `lgdt`s its own GDT (its own TSS descriptor + IST stack), `ltr`s its TSS, `lidt`s the shared IDT. |
 | 3c | **Per-CPU current task**: `Scheduler::GetCurrentProcess()` returns `PerCpu.current` on an AP / the global on the BSP; `SetCurrentForThisCpu()` routes the per-CPU write. |
 
-## The per-CPU rewrite (phase 3d)
+## The per-CPU rewrite
 
 Running ring-3 Linux user threads on the APs turned out to need more than a
 scheduler loop, because the user-execution layer was built around **one active
@@ -74,48 +62,38 @@ On the BSP all of this runs as slot 0, so behavior is **identical** to before,
 verified: boots `-smp 4`, 4/4 CPUs online, the desktop renders, Wayland + every
 kernel process up, zero faults.
 
-### APs run user processes: done (proven)
+### APs run user processes
 
-The secondary cores now execute real ring-3 Linux user **processes** in parallel
-with the BSP. **Proven**: with the gate enabled, an application processor (cpu3)
-claimed `/usr/bin/mhello` (a static-musl program), launched it via the now-per-CPU
-`RunProcessWithArgs`, ran its code + SYSCALLs on the per-CPU syscall path, printed
-its output, and **exited 0**, while the desktop rendered untouched (verified by
-screenshot).
+The secondary cores run ring-3 Linux user **processes** in parallel with the BSP. With the gate
+enabled, an application processor (cpu3) claimed `/usr/bin/mhello`, a static-musl program, and
+started it through the per-CPU `RunProcessWithArgs`. The program ran its code and SYSCALLs on the
+per-CPU syscall path, printed its output and **exited 0**, while the desktop kept rendering, as a
+screenshot confirmed.
 
-- `SMP::SetApUserSched` / `ApUserSched` is the gate (default **off**). The
-  `ap_entry()` dispatch loop, when the gate is on, calls `ClaimFreshUserForCpu`,
-  runs the claimed process with `RunProcessWithArgs`, drains its console output,
-  and loops; gate off → the AP parks (`hlt`) exactly as before.
-- `ClaimFreshUserForCpu` claims only a process **explicitly pinned** to that CPU
-  (an affinity bit set), atomically under the scheduler lock. The explicit pin
-  closes a load race to a process is enqueued `Ready` *before* its caller finishes
-  mapping the ELF segments, so a spinning AP must not grab a default-affinity
-  process mid-load; the launcher pins it to an AP only **after** it is fully
-  loaded.
-- Opt-in: the `kurono.apsched` cmdline token (or `./start.sh --apsched`) sets the
-  gate before AP bring-up. Without it the default boot is unchanged (APs park).
+- `SMP::SetApUserSched` / `ApUserSched` is the gate, and it is off by default. When the gate is on,
+  the `ap_entry()` dispatch loop calls `ClaimFreshUserForCpu`, runs the claimed process with
+  `RunProcessWithArgs`, drains its console output and loops. With the gate off, the AP parks in `hlt`.
+- `ClaimFreshUserForCpu` claims only a process **explicitly pinned** to that CPU (an affinity bit
+  set), atomically under the scheduler lock. The pin matters because a process is enqueued `Ready`
+  before its caller finishes mapping the ELF segments. A spinning AP must not grab a process with
+  default affinity mid-load, so the launcher pins it to an AP only after it is fully loaded.
+- Opt-in: the `kurono.apsched` cmdline token (or `./start.sh --apsched`) sets the gate before AP
+  bring-up. Without it the default boot is unchanged and the APs park.
 
-### Phase 4: preemption (part 1 done)
+### Preemption on the application processors
 
-AP execution started **cooperative** (a thread only yielded at a syscall/exit, so
-a compute-bound thread monopolized its core). Now each AP arms a **periodic LAPIC
-timer** (vector 0x40, ~100 Hz, calibrated against the TSC at bring-up) that drives
-`Scheduler::ApTimerPreempt` → `SaveUserFrame` + `ScheduleNextUser`, the *same*
-per-CPU switch the BSP's PIT-IRQ preempt uses (the threads of one process share
-cr3, so no address-space switch). So a user thread on an AP is now time-sliced,
-not just cooperative. A side benefit: with interrupts enabled, a parked AP wakes
-on each tick and re-checks the dispatch gate, so toggling the gate at runtime
-works without an IPI. Verified: boots `-smp 4` with the timer armed on every AP,
-desktop renders, no faults, and an AP ran a user program to exit 0 with the timer
-live. (The "resume an existing thread's frame" primitive turned out to be
-unnecessary, `ScheduleNextUser`'s IRQ-frame rewrite *is* the resume.)
+Each AP arms a periodic LAPIC timer (vector 0x40, about 100 Hz, calibrated against the TSC at
+bring-up). The timer drives `Scheduler::ApTimerPreempt`, which calls `SaveUserFrame` and
+`ScheduleNextUser`. That is the same per-CPU switch the BSP's PIT-IRQ preempt uses, and the threads
+of one process share cr3, so no address-space switch is needed. A user thread on an AP is
+time-sliced, so a compute-bound thread cannot hold its core. A parked AP also wakes on each tick and
+re-checks the dispatch gate, so toggling the gate at runtime needs no IPI.
 
 Still ahead: live-verifying multithreaded time-slicing on an AP (`pthread_test`),
 deciding `clone` **sibling-thread placement** (pin to the parent's core vs spread
 across cores), and **load balancing**.
 
-### Phase 4: SMP correctness fixes (from the Firefox bring-up)
+### SMP correctness fixes
 
 Running Firefox's threads across the APs surfaced three real SMP races, all fixed
 (see `src/proc/scheduler.cpp`, `src/proc/smp.cpp`, `src/linux/linux_syscall.cpp`):
@@ -145,15 +123,13 @@ Running Firefox's threads across the APs surfaced three real SMP races, all fixe
 
 ## Constraints that shape the design
 
-- The kernel scheduler for *kernel processes* is preemptive on the BSP (PIT IRQ0).
-  AP user scheduling *started* cooperative, but each AP now arms its own periodic
- LAPIC timer (Phase 4 part 1, ) that drives `ApTimerPreempt` → `ScheduleNextUser`,
-  so user threads on an AP are time-sliced. The remaining preemption work is
-  multithreaded `clone`-sibling placement and load balancing, not the timer itself.
-- Spinlocks are real `lock cmpxchg` atomics, so the existing global subsystem
-  locks are already SMP-safe.
-- `HAL::SetKernelStack` updates the per-CPU syscall stack (`gs:8`); each AP's
-  IRQ/fault stack is its own `ap_tss[cpu].rsp0`.
+- The kernel scheduler for *kernel processes* is preemptive on the BSP (PIT IRQ0). Each AP arms
+  its own periodic LAPIC timer, which drives `ApTimerPreempt` and `ScheduleNextUser`, so user
+  threads on an AP are time-sliced. What is still to do is multithreaded `clone`-sibling placement
+  and load balancing, not the timer itself.
+- Spinlocks use `lock cmpxchg`, so the existing global subsystem locks are SMP-safe.
+- `HAL::SetKernelStack` updates the per-CPU syscall stack (`gs:8`). Each AP's IRQ and fault stack
+  is its own `ap_tss[cpu].rsp0`.
 
 ## Verifying
 
@@ -167,7 +143,7 @@ regression gate for the per-CPU syscall path.
 
 ## Files
 - `src/proc/smp.{h,cpp}`, LAPIC, MADT, per-CPU blocks, AP bring-up
-- `src/boot/ap_trampoline.asm`, real→long-mode AP trampoline
+- `src/boot/ap_trampoline.asm`, real->long-mode AP trampoline
 - `src/proc/scheduler.{h,cpp}`, the cross-core lock, atomic claim, per-CPU pick
 - `src/kernel/userspace.{h,cpp}`, per-CPU user-execution context
 - `src/hal/hal.cpp`, `SetupAPCpuState`, per-CPU TSS/GDT, `EnterUserMode`

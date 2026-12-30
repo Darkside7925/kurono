@@ -113,79 +113,46 @@ enum TCPState {
 #define SOCK_DGRAM     2   // udp
 #define SOCK_RAW       3   // raw ip
 
-// firefox opens 6-200 concurrent connections for a single https page (parallel
-// tls handshakes + necko keep-alive pool); 16 starved that instantly and every
-// connection past the cap silently failed. 48 covers a real page. each socket's
-// 256kb rx ring dominates - 48*~260kb ~= 12mb static, fine on the 4gb vm. (satoru)
+// firefox opens 6-200 concurrent connections for one https page (parallel tls
+// handshakes and a keep-alive pool). 48 covers a page; each socket's 256kb rx ring
+// dominates, 48*~260kb ~= 12mb static, fine on the 4gb vm.
 #define MAX_SOCKETS    4096
 // the socket table now grows on demand in chunks of SOCK_CHUNK entries (never moved,
-// never freed), so pointers and indices into it stay valid; MAX_SOCKETS is only the cap. (satoru)
+// never freed), so pointers and indices into it stay valid; MAX_SOCKETS is only the cap.
 #define SOCK_CHUNK     64
-// 256 kb rx ring (was 64 kb, was 8 kb). a 16-bit tcp window field tops out at
-// 64 kb, which caps a bulk download at 64kb/rtt with no window scaling; a real
-// (non-zero-rtt) link then sits idle most of each round trip. with rfc 1323
-// window scaling negotiated in the handshake we advertise (rx_free >>
-// TCP_RCV_WSCALE), so a 256 kb buffer yields a 256 kb effective receive window
-// (4x past the legacy 16-bit ceiling) and keeps the pipe full between Recv()
-// drains. 16 sockets * 256 kb = 4 mb of rx bss, well within budget. (satoru)
-#define TCP_RX_BUFSIZE 262144
-#define TCP_TX_BUFSIZE 8192
+// stream buffers are per connection, allocated when data first arrives or leaves, doubled while
+// a connection uses them and given back after ten idle seconds, so an idle socket holds none.
+// the most one may grow to depends on the machine's memory, and all growth shares one budget.
+//
+#define TCP_BUF_MIN    65536u
+#define TCP_BUF_MAX    (4u << 20)
+#define TCP_UDP_MAX    262144u
+#define TCP_IDLE_FREE_MS 10000u
 #define TCP_MSS        1460
-// firefox opens 6-24 connections at once; the FIRST packet to an unresolved
-// next-hop sends the arp, the rest just queue on it (linux keeps one neighbour
-// per next-hop with a shared arp_queue - net/core/neighbour.c). 8 slots
-// overflowed instantly under that storm ("pending ARP queue full" -> SendTCP
-// SYN FALSE); 32 covers a real page's parallel connects. (satoru)
+// firefox opens 6-24 connections at once; the first packet to an unresolved
+// next-hop sends the arp, and the rest queue on it, like linux's one neighbour per
+// next-hop with a shared arp_queue. 32 covers a page's parallel connects.
 #define PENDING_IPV4_TX 32
 
-// rfc 1323 window scaling. TCP_RCV_WSCALE is the shift we advertise for OUR
-// receive window: 2^7 = 128, so a 256 kb buffer fits in the 16-bit window
-// field as 262144>>7 = 2048 units. scaling is only ever applied if the PEER
-// also sent a window scale option in its syn/syn-ack (negotiated, per rfc),
-// tracked per socket in wscale_ok/snd_wscale. the wscale option itself is
-// kind=3 len=3 { shift }. (satoru)
+// tcp options: window scale (rfc 7323) and selective acks (rfc 2018). the window shift we
+// offer is 7, so 16 bits reach 8 mb. both are used only when the peer offers them too.
+// kurono.net.wscale=0 offers neither and keeps every buffer at 64 kb.
 #define TCP_OPT_END    0
 #define TCP_OPT_NOP    1
 #define TCP_OPT_MSS    2
 #define TCP_OPT_WSCALE 3
+#define TCP_OPT_SACKOK 4
+#define TCP_OPT_SACK   5
 #define TCP_RCV_WSCALE 7
-#define TCP_WSCALE_MAX 14   // rfc 1323 caps the shift at 14 (satoru)
+#define TCP_WSCALE_MAX 14   // rfc 7323 caps the shift at 14
 
-// send window: how many full data segments may be outstanding (un-acked) at
-// once. the old send path was stop-and-wait - exactly one mss in flight per
-// rtt regardless of the peer's advertised window - which capped throughput on
-// every bulk transfer (curl/firefox). a small fixed ring of outstanding data
-// segments lets us keep ~N*mss bytes on the wire before blocking, each segment
-// independently retransmitted on its own rto. control segments (syn/fin/
-// keepalive) still use the legacy single-slot tx_pending machinery below, so
-// handshake/close correctness is untouched. (satoru)
-#define TCP_SND_WND_SEGS 8
-
-// out-of-order reassembly: real internet paths reorder segments constantly,
-// and a single lost/late segment leaves later ones "out of order". the old
-// stack DROPPED every out-of-order segment (buffered nothing, just dup-acked),
-// so a large transfer over a lossy/jittery link - a tls handshake, a real web
-// page - stalled the instant one segment arrived early and never recovered
-// (this is why http-to-local-mirror worked but https to the internet failed).
-// we now hold a bounded set of future segments and splice them in as the gap
-// before them fills. 32 * 1460 = ~47 kb/socket, well within budget. (satoru)
-#define TCP_OOO_SEGS 32
-struct TcpOooSeg {
-    bool     in_use;
-    uint32_t seq;            // first sequence number of the held payload (satoru)
-    int      len;            // held byte count (satoru)
-    uint8_t  data[TCP_MSS];  // the out-of-order payload (satoru)
-};
-
-// one outstanding data segment on the send scoreboard. payload is kept so the
-// segment can be retransmitted from tcp tick on rto without the caller. (satoru)
-struct TxDataSeg {
-    bool     in_use;
-    uint32_t seq;            // first sequence number of this segment's payload (satoru)
-    int      len;            // payload byte count (1..tcp_mss) (satoru)
-    uint8_t  retries;        // retransmit attempts so far for this segment (satoru)
-    uint32_t last_tx_ms;     // when this segment was last (re)transmitted (satoru)
-    uint8_t  data[TCP_MSS];  // buffered payload for retransmit (satoru)
+// sequence ranges held beyond the next expected byte: on the receive side their bytes already
+// sit in the ring at their place, on the send side they are what the peer selectively acked.
+// sorted, never touching each other.
+#define TCP_RANGES 32
+struct TcpRanges {
+    int n;
+    uint32_t start[TCP_RANGES], end[TCP_RANGES];
 };
 
 struct PendingIPv4Frame {
@@ -209,26 +176,32 @@ struct NetSocket {
     TCPState tcp_state;
     uint32_t tcp_seq;       // our sequence number
     uint32_t tcp_ack;       // their sequence number
-    uint16_t tcp_window;    // our last-advertised window (already scaled-down) (satoru)
+    uint16_t tcp_window;    // our last-advertised window (already scaled-down)
 
-    // rfc 1323 window scaling, negotiated in the 3-way handshake. wscale_ok is
-    // set only when the peer sent a window scale option (so scaling is mutual,
-    // per the rfc); snd_wscale is the peer's shift (apply to THEIR advertised
-    // window); rcv_wscale is OUR shift (apply to the window field we send). if
-    // the peer omits the option, both shifts stay 0 and we fall back to a plain
-    // 16-bit window, so legacy peers keep working. (satoru)
     bool     wscale_ok;
-    uint8_t  snd_wscale;    // peer's receive-window shift (their option) (satoru)
-    uint8_t  rcv_wscale;    // our receive-window shift (our option) (satoru)
-    uint32_t snd_wnd;       // peer's advertised window, de-scaled to bytes (satoru)
+    bool     sack_ok;
+    uint8_t  snd_wscale;    // peer's receive-window shift (their option)
+    uint8_t  rcv_wscale;    // our receive-window shift (our option)
+    uint16_t snd_mss;       // largest segment the peer takes
+    uint32_t snd_wnd;       // peer's advertised window, de-scaled to bytes
+    uint32_t snd_wl1, snd_wl2;     // seq and ack of the segment that last set snd_wnd
+    uint32_t persist_last_ms;      // last zero-window probe
+    uint32_t persist_ivl_ms;       // its interval, doubled per probe
+    uint8_t  persist_unanswered;   // probes since the peer last spoke
 
-    // receive buffer
-    // receive ring, TCP_RX_BUFSIZE bytes. allocated the first time this slot is
-    // used and kept for reuse, so 48 idle slots no longer pin 12 mb at boot. (satoru)
+    // receive ring of rx_size bytes (null until data arrives). rx_count bytes from rx_head are
+    // readable; the byte with sequence s sits at rx_head + rx_count + (s - tcp_ack), which is
+    // how data ahead of a gap is stored in place.
     uint8_t* rx_buf;
+    uint32_t rx_size;
     int      rx_head;
-    int      rx_tail;
     int      rx_count;
+    TcpRanges ooo;
+    uint32_t ooo_last;       // start of the range that changed last: reported first
+    uint32_t rcv_adv;        // right edge of the window last advertised
+    uint32_t rx_since_grow;  // bytes read since the ring last grew
+    uint32_t ack_owed;       // bytes received and not yet acked
+    uint32_t last_rx_ms;
 
     // transmit state
     uint32_t tx_unacked;
@@ -242,62 +215,72 @@ struct NetSocket {
     uint32_t tx_last_tx_ms;
     uint8_t  tx_buf[TCP_MSS];
 
-    // send-window scoreboard for bulk DATA segments (Send path). independent of
-    // the single-slot control machinery above: control segments (syn/fin/
-    // keepalive) never carry data here, so the two paths don't overlap. a
-    // segment is freed when a cumulative ack reaches seq+len (ApplyAck), and
-    // retransmitted per-segment on rto from TCPTick. (satoru)
-    // the send scoreboard and the out-of-order pen are large (12 kb + 47 kb)
-    // and only stream sockets under load need them: allocated on first use and
-    // freed when the slot goes idle, instead of 60 kb resident per slot. (satoru)
-    TxDataSeg* tx_segs;
-    int       tx_seg_inflight;   // count of in_use scoreboard slots (satoru)
+    // send side. the ring holds every byte from tx_unacked (snd.una) that the peer has not
+    // acked, sent or not; tx_len of them, the first at tx_head. tcp_seq is snd.max, snd_ptr the
+    // next byte to send (it goes back after a timeout). the fin goes out after the last byte.
+    // the single-slot control machinery above still carries syn and fin.
+    uint8_t* tx_buf_ring;
+    uint32_t tx_size;
+    uint32_t tx_head;
+    uint32_t tx_len_q;
+    uint32_t snd_ptr;
+    bool     fin_queued, fin_sent;
+    uint32_t closed_ms;
+    uint32_t last_send_ms;
 
-    // fast-retransmit (rfc 5681): the peer re-acks the same seq on every
-    // out-of-order segment it receives, so 3 dup-acks = a segment was lost
-    // WITHOUT waiting the ~500ms-4s rto. count consecutive dup-acks and, on the
-    // third, resend the oldest unacked scoreboard segment at once. this is the
-    // difference between a stalled and a smooth https transfer under any loss. (satoru)
-    uint32_t  last_ack_seen;     // the ack seq we are counting dups against (satoru)
-    uint8_t   dup_ack_cnt;       // consecutive dup-acks for last_ack_seen (satoru)
-
-    // out-of-order reassembly holding pen: segments received ahead of tcp_ack
-    // are parked here and spliced into the rx ring as the preceding gap fills.
-    // (satoru)
-    TcpOooSeg* ooo_segs;
-    int        ooo_count;        // count of in_use ooo slots (satoru)
+    // congestion control: slow start, then cubic (rfc 8312); fast retransmit and recovery
+    // (rfc 6582), with the peer's selective acks naming the holes.
+    uint32_t cwnd, ssthresh;
+    uint32_t cub_wmax, cub_epoch_ms, cub_k_ms, cub_origin, cub_est;
+    uint32_t recover;        // snd.max when the last loss was noticed
+    uint32_t rtx_ptr;        // holes below this were sent again in this recovery
+    uint8_t  dup_ack_cnt;
+    bool     in_recovery;
+    uint8_t  rto_count;      // timeouts in a row without an ack
+    uint32_t rto_start_ms;
+    TcpRanges sacked;
 
     // non-blocking connect: when set, Connect() returns EINPROGRESS after
-    // sending SYN and the 3-way handshake completes from TCPTick/RX (satoru)
+    // sending SYN and the 3-way handshake completes from TCPTick/RX
     bool     nonblocking;
-    // most-recent errno for this socket (EINPROGRESS / ETIMEDOUT etc.) (satoru)
+    // most-recent errno for this socket (EINPROGRESS / ETIMEDOUT etc.)
     int      sock_errno;
 
-    // keepalive: after idle on ESTABLISHED, probe; give up after N probes (satoru)
-    uint32_t last_activity_ms;   // last time we saw rx or tx on this socket (satoru)
-    uint32_t keepalive_last_ms;  // when the last keepalive probe went out (satoru)
-    uint8_t  keepalive_probes;   // count of unanswered probes so far (satoru)
+    // keepalive: after idle on ESTABLISHED, probe; give up after N probes
+    uint32_t last_activity_ms;   // last time we saw rx or tx on this socket
+    uint32_t keepalive_last_ms;  // when the last keepalive probe went out
+    uint8_t  keepalive_probes;   // count of unanswered probes so far
 
     // rfc 6298 round-trip estimator. one measurement is in flight at a time;
     // retransmitted segments are not sampled (karn), and the rto is srtt plus
-    // four times the mean deviation, clamped to a sane range. (satoru)
+    // four times the mean deviation, clamped to a sane range.
     uint32_t srtt_ms;
     uint32_t rttvar_ms;
-    uint32_t rto_ms;             // current smoothed rto (satoru)
-    uint32_t rtt_seq;            // seq whose ack completes the sample (satoru)
-    uint32_t rtt_sent_ms;        // when rtt_seq was sent (satoru)
-    bool     rtt_valid;          // have at least one sample (satoru)
-    bool     rtt_pending;        // a measurement is in flight (satoru)
-    uint8_t  rtt_logs;           // rate limit for the rto diagnostic (satoru)
+    uint32_t rto_ms;             // current smoothed rto
+    uint32_t rtt_seq;            // seq whose ack completes the sample
+    uint32_t rtt_sent_ms;        // when rtt_seq was sent
+    bool     rtt_valid;          // have at least one sample
+    bool     rtt_pending;        // a measurement is in flight
+    uint8_t  rtt_logs;           // rate limit for the rto diagnostic
+
+    // server side
+    int      backlog;            // listener: how many may wait for accept
+    int      parent;             // listener slot + 1 while waiting for accept, else 0
+    uint32_t acc_seq;            // order the handshakes finished in
+    bool     inbound;            // came in through a listener
+    bool     held;               // an fd owns the slot: the stack must not recycle it
+    bool     v6_ok, no_v4;       // which peers a listener or udp socket takes
 };
 
-// errno-style codes surfaced via TCPStack::GetSockError (satoru)
+// errno-style codes surfaced via TCPStack::GetSockError
 #define TCP_EINPROGRESS 115
+#define TCP_ENETUNREACH 101
 #define TCP_ETIMEDOUT   110
 #define TCP_ECONNREFUSED 111
+#define TCP_ECONNRESET   104
 
 // keepalive tuning (ms): idle before first probe, gap between probes,
-// and probe budget before the connection is declared dead (satoru)
+// and probe budget before the connection is declared dead
 #define TCP_KEEPALIVE_IDLE_MS    75000u
 #define TCP_KEEPALIVE_INTVL_MS   15000u
 #define TCP_KEEPALIVE_MAX_PROBES 3
@@ -322,7 +305,7 @@ struct NetStats {
 
 // optional ipv4 receive hook (the vm nat). it sees each valid, unfragmented
 // ipv4 packet before local delivery and returns true when it consumed it.
-// must not block; it can run on any cpu. (satoru)
+// must not block; it can run on any cpu.
 extern bool (*volatile g_tcpip_ipv4_rx_hook)(const void* ip_packet, int len);
 
 class TCPStack {
@@ -338,12 +321,15 @@ public:
     static uint32_t GetIP();
     static uint32_t GetSubnetMask();
     static uint32_t GetGateway();
+    // one arp request to the gateway, to see if anything answers
+    static void ProbeGateway() { uint32_t g = GetGateway(); if (g) ARPRequest(g); }
     static const uint8_t* GetMAC();
-    // a backend whose mac is only known after boot (the kld container) sets it here. (satoru)
+    // a backend whose mac is only known after boot (the kld container) sets it here.
     static void SetMAC(const uint8_t m[6]);
-    static uint32_t GetDNS();   // (satoru)
+    static void ClearARP();     // active uplink changed
+    static uint32_t GetDNS();
     // send a complete, already checksummed ipv4 packet (the vm nat in
-    // virt/vnet.cpp): next hop, arp and the nic as SendIPv4 would. (satoru)
+    // virt/vnet.cpp): next hop, arp and the nic as SendIPv4 would.
     static bool SendRawIPv4(const void* packet, int len);
 
     // ip helpers
@@ -355,29 +341,39 @@ public:
     static bool Bind(int sock, uint16_t port);
     static bool Connect(int sock, uint32_t ip, uint16_t port);
     static bool Listen(int sock, int backlog);
-    static int  Accept(int sock);
+    static int  Accept(int sock);          // non-blocking: -1 when nothing is waiting
+    static int  PendingAccept(int sock);   // finished handshakes waiting on this listener
+    static void Hold(int sock);            // the caller keeps the slot until Close
+    static void ShutdownWrite(int sock);   // send the fin, keep the slot
     static int  Send(int sock, const void* data, int len);
     static int  Recv(int sock, void* buf, int max_len);
     static bool IsPeerClosed(int sock);
+    static bool IsSendClosed(int sock);
     static bool Close(int sock);
 
-    // non-blocking connect support (satoru)
+    // non-blocking connect support
     static void SetNonblocking(int sock, bool nonblocking);
     static bool IsNonblocking(int sock);
     // poll/select helper: true once a stream socket is ESTABLISHED so a
-    // background non-blocking connect can be detected as writable (satoru)
+    // background non-blocking connect can be detected as writable
     static bool IsWritable(int sock);
-    // most-recent errno-style code for this socket (0 if none) (satoru)
+    // most-recent errno-style code for this socket (0 if none)
     static int  GetSockError(int sock);
 
     // lock-free state getters for the linux af_inet bridge: poll/epoll readiness
     // must not take g_net_lock (a waiter spinning on it would convoy the
     // NetworkProcess tick), so these are single-word reads whose staleness is
-    // bounded by the next poll iteration. (satoru)
+    // bounded by the next poll iteration.
     static int  RxAvailable(int sock);   // bytes queued in the rx ring (0 if bad/inactive)
-    static int  TxFreeSegs(int sock);    // free tx scoreboard slots; 0 unless ESTABLISHED; 8 for udp
+    static int  TxFreeSegs(int sock);
+    static int TxRoom(int sock);          // bytes a send can queue without waiting
+    static int Peek(int sock, void* buf, int max_len);   // MSG_PEEK: copy, consume nothing    // free tx scoreboard slots; 0 unless ESTABLISHED; 8 for udp
     static bool GetAddrInfo(int sock, uint32_t* lip, uint16_t* lport,
                             uint32_t* rip, uint16_t* rport);  // getsockname/getpeername
+
+    // ipv4 multicast membership (igmpv2). false when the table is full
+    static bool JoinGroup(uint32_t group);
+    static bool LeaveGroup(uint32_t group);
 
     // udp convenience
     static int  SendTo(int sock, const void* data, int len, uint32_t ip, uint16_t port);
@@ -388,7 +384,13 @@ public:
 
     // packet processing (called from driver/interrupt handler)
     static void ProcessRxPacket(const void* data, int length);
+    // ipv6 hosts are 32 bit handles in here (net/ipv6.h)
+    static void InputV6(uint32_t from, uint8_t proto, uint8_t* seg, int len);
+    static bool UsesRemote(uint32_t ip);
+    static void SetFamilies(int sock, bool v6_ok, bool no_v4);
     static void Tick();
+    static int  SocketsInUse();   // slots taken, for ss
+    static bool Busy();   // tcp data moved in the last moments: poll the card every ms
 
     // statistics
     static const NetStats& GetStats();
@@ -404,13 +406,12 @@ private:
     static uint8_t  mac[6];
 
     static ARPEntry arp_cache[ARP_CACHE_SIZE];
-    struct SockChunk { NetSocket s[SOCK_CHUNK]; uint8_t* rx[SOCK_CHUNK]; };
+    struct SockChunk { NetSocket s[SOCK_CHUNK]; };
     struct SockTable {
         SockChunk* ch[MAX_SOCKETS / SOCK_CHUNK];
         int nch;
         int Count() const { return __atomic_load_n(&nch, __ATOMIC_ACQUIRE) * SOCK_CHUNK; }
         NetSocket& operator[](int i) { return ch[i / SOCK_CHUNK]->s[i % SOCK_CHUNK]; }
-        uint8_t*& Rx(int i) { return ch[i / SOCK_CHUNK]->rx[i % SOCK_CHUNK]; }
         bool Grow();
     };
     static SockTable sockets;
@@ -450,7 +451,17 @@ private:
     static bool SendTCPPacket(NetSocket* sock, uint8_t flags, const void* data, int len,
                               uint32_t seq, bool track_pending, bool allow_rtt_sample = true);
     static uint32_t TCPSeqAdvance(uint8_t flags, int len);
+    static NetSocket* SpawnChild(int listener, uint16_t port);
+    static void Release(NetSocket* s);
     static void TCPTick();
+    static void Output(NetSocket* s);                 // send what the windows allow
+    static bool SendSegment(NetSocket* s, uint32_t seq, int len);
+    static void TakeAck(NetSocket* s, uint32_t seg_seq, uint32_t ack, uint32_t wnd, int data_len,
+                        uint8_t flags, const uint8_t* opts, int opt_len);
+    static void Retransmit(NetSocket* s);             // holes the peer has shown us
+
+    // igmp
+    static void IgmpSend(uint8_t type, uint32_t dst, uint32_t group);
 
     // udp
     static void ProcessUDP(const IPv4Header* ip_hdr, const void* data, int len);

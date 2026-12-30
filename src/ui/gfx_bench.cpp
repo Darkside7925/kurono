@@ -1,5 +1,7 @@
-//  frame statistics + self-driving cursor / drag benchmark (see gfx_bench.h). (satoru)
+//  frame statistics + self-driving cursor / drag benchmark (see gfx_bench.h).
 #include "gfx_bench.h"
+#include "frame_cost.h"   // kurono.fcprof
+#include "fluid_bench.h"   // kurono.fluid: the scripted fluidity scenes
 #include "window_manager.h"
 #include "boot_anim.h"
 #include "frame_pacer.h"
@@ -13,7 +15,7 @@
 namespace GfxBench {
 namespace {
 
-// work-time histogram: 25 us buckets up to 20 ms, the rest in the last one. (satoru)
+// work-time histogram: 25 us buckets up to 20 ms, the rest in the last one.
 constexpr int HB = 800;
 constexpr uint32_t HB_US = 25;
 
@@ -23,7 +25,7 @@ struct Acc {
     uint32_t render_max, present_max, work_max;
     uint32_t over, late, passes_extra;
     uint32_t full_frames;
-    uint64_t area_sum;           // damage scissor: pixels repainted (satoru)
+    uint64_t area_sum;           // damage scissor: pixels repainted
     uint32_t gap_max;
     uint64_t last_end_ns;
     uint32_t hist[HB];
@@ -84,7 +86,7 @@ void log_u(const char* k, uint64_t v) {
     SerialLogger::LogDec((int)v);
 }
 
-// one result line: [tag] name: frames in ms, fps, work/render/present. (satoru)
+// one result line: [tag] name: frames in ms, fps, work/render/present.
 void acc_log(const char* tag, const char* name, const Acc& a, uint32_t span_ms) {
     uint32_t n = a.frames ? a.frames : 1;
     SerialLogger::Log(tag);
@@ -114,18 +116,18 @@ void acc_log(const char* tag, const char* name, const Acc& a, uint32_t span_ms) 
 
 bool g_stats = false;
 bool g_boot_run = false;
-Acc g_sec;                 // the per-second [frame] window (satoru)
+Acc g_sec;                 // the per-second [frame] window
 uint32_t g_sec_t0 = 0;
 
 // benchmark state
 enum Stage { ST_OFF = 0, ST_WAIT, ST_SETUP, ST_SETTLE, ST_CURSOR, ST_DRAG_AIM, ST_DRAG_PRESS,
              ST_DRAG, ST_DRAG_RELEASE, ST_IDLE, ST_CLEANUP };
 Stage g_st = ST_OFF;
-uint32_t g_t0 = 0;          // stage start (ms) (satoru)
+uint32_t g_t0 = 0;          // stage start (ms)
 int g_win_back = -1, g_win_drag = -1;
-int g_ox = 0, g_oy = 0, g_ow = 0, g_oh = 0;      // the output the bench runs on (satoru)
+int g_ox = 0, g_oy = 0, g_ow = 0, g_oh = 0;      // the output the bench runs on
 int g_out = 0;
-int g_dx0 = 0, g_dy0 = 0;   // drag start point (satoru)
+int g_dx0 = 0, g_dy0 = 0;   // drag start point
 Acc g_phase;
 bool g_phase_on = false;
 uint32_t g_phase_t0 = 0;
@@ -136,7 +138,7 @@ uint32_t g_sum_fps[3] = {}, g_sum_p99[3] = {}, g_sum_over[3] = {};
 constexpr uint32_t PHASE_MS = 4000;
 
 // sin/cos for the paths: a 5th order polynomial on [-pi, pi] is plenty
-// for a pointer path. (satoru)
+// for a pointer path.
 float fsin(float x) {
     const float PI = 3.14159265f, TWO_PI = 6.2831853f;
     while (x > PI) x -= TWO_PI;
@@ -261,6 +263,7 @@ bool Start() {
 }
 
 void Tick() {
+    FluidBench::Tick();   // kurono.fluid: scripted scenes, independent of this bench
     if (g_st == ST_OFF) return;
     uint32_t now = Timer::GetRealMs();
     uint32_t el = now - g_t0;
@@ -302,7 +305,7 @@ void Tick() {
         return;
     case ST_CURSOR: {
         // one turn per second on a circle in the middle of the output, over
-        // the desktop and both windows. (satoru)
+        // the desktop and both windows.
         float a = 6.2831853f * (float)el / 1000.0f;
         int r = g_oh / 3;
         set_pointer(g_ox + g_ow / 2 + (int)((float)r * fcos(a)), g_oy + g_oh / 2 + (int)((float)r * fsin(a)));
@@ -335,7 +338,7 @@ void Tick() {
         return;
     case ST_DRAG: {
         // a lissajous path: 300 px side to side every 2 s, 120 px up and down
-        // every 1.3 s, so the window keeps moving in both axes. (satoru)
+        // every 1.3 s, so the window keeps moving in both axes.
         float t = (float)el;
         int dx = (int)(300.0f * fsin(6.2831853f * t / 2000.0f));
         int dy = (int)(120.0f * fsin(6.2831853f * t / 1300.0f));
@@ -396,6 +399,15 @@ void Tick() {
 
 void FrameDone(uint64_t render_ns, uint64_t present_ns, int passes,
                uint64_t period_ns, bool continuous, uint64_t late_ns) {
+    FluidBench::FrameDone(render_ns, present_ns, passes);   // kurono.fluid recorder
+    FrameCost::NoteFrameCost(render_ns, present_ns);         // smoothed wallpaper cost
+    if (FrameCost::g_meas) {   // kurono.fcprof, kurono.framehist
+        bool full = false;
+        uint64_t area = 0;
+        DesktopEnvironment::LastScissorStats(&area, &full);
+        FrameCost::NotePasses(passes, area);
+        FrameCost::FrameDone(render_ns, present_ns, full);
+    }
     if (!g_stats && !g_phase_on) return;
     uint32_t r_us = (uint32_t)(render_ns / 1000u), p_us = (uint32_t)(present_ns / 1000u);
     uint64_t end_ns = FramePacer::NowNs();
@@ -413,4 +425,4 @@ void FrameDone(uint64_t render_ns, uint64_t present_ns, int passes,
 
 }  // namespace GfxBench
 
-// end (satoru)
+// end of file.

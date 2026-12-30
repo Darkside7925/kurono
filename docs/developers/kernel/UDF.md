@@ -65,18 +65,16 @@ dead on exit.
 `hwfw` (shell) prints the live proxy table (name, class, pid, alive, call count)
 alongside KDF / IRP / KExec status.
 
-## Honest scope / limits
+## Scope and limits
 
-- The framework, the `SYS_UDF_CALL` dispatch, the proxy registry, the request
-  queue, and the kinit proxy-death bridge are **real and built**. No ring-3 UDF
-  *driver* ships yet, `wifi_udf` and `usb_hid_udf` are the first candidates
-  (WiFi has no QEMU hardware to test against; USB-HID is the more testable one).
-- Wiring a normalized `UDF_OP_HID_REPORT` event into the kernel input dispatch is a
-  documented follow-up (the input manager has no public synthetic-inject API yet);
-  the op currently validates + counts + logs the event, proving the ring-3 → kernel
-  control path round-trips.
-- A per-request completion table (so a poster blocks for a specific async result)
-  is a follow-up; today `UDF_OP_COMPLETE` acknowledges and the WiFi ops are
-  fire-and-queue.
-- Each `udf_call` adds the syscall round-trip (~10-15 µs); this is the cost of the
-  ring-3 isolation and is why the perf-critical drivers stay in ring 0 / KDF.
+- The framework, the `SYS_UDF_CALL` dispatch, the proxy registry, the request queue, and the kinit
+  proxy-death bridge are **built**. No ring-3 UDF *driver* exists yet. `wifi_udf` and `usb_hid_udf`
+  are the first candidates. WiFi has no QEMU hardware to test against, so USB-HID is the more
+  testable one.
+- Wiring a normalized `UDF_OP_HID_REPORT` event into the kernel input dispatch is still to do, since
+  the input manager has no public synthetic inject API yet. For now the op validates, counts and logs
+  the event, which shows that the ring-3 to kernel control path round trips.
+- A per-request completion table, so that a poster can block on one async result, is still to do.
+  For now `UDF_OP_COMPLETE` acknowledges, and the WiFi ops are fire-and-queue.
+- Each `udf_call` adds the syscall round trip (~10-15 µs). That is the cost of ring-3 isolation, and
+  it is why the performance critical drivers stay in ring 0 or KDF.

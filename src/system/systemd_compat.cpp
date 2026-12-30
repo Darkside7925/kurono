@@ -1,12 +1,7 @@
-//  kurono os: systemd compatibility layer: implementation.
-//
-//  see systemd_compat.h for the design. the short version: this shim translates
-//  systemd-shaped probes (systemctl / journalctl / loginctl / the
-//  org.freedesktop.systemd1 d-bus api / the /run/systemd tree) onto kinit, which
-//  is kurono's real service manager. it never touches kinit's core: it drives
-//  kinit through its public control api (StartService/StopService/RestartService/
-//  Reload) and reads kinit state read-only (GetServices/FindService/StateName).
-//  (satoru)
+// systemd compatibility layer: the implementation. see systemd_compat.h for the design. this file
+// translates systemd-shaped probes (systemctl, journalctl, loginctl, the org.freedesktop.systemd1
+// d-bus api and the /run/systemd tree) onto kinit, which is kurono's own service manager. it never
+// touches kinit's core.
 
 #include "systemd_compat.h"
 #include "kinit.h"
@@ -19,12 +14,12 @@
 namespace SystemdCompat {
 
 // kinit's per-unit name buffer length, hoisted into this namespace so the local
-// fixed-size buffers below match kinit's. (satoru)
+// fixed-size buffers below match kinit's.
 using KInit::KINIT_NAME_LEN;
 
 namespace {
 
-// tiny freestanding string helpers (no libc) (satoru)
+// tiny freestanding string helpers (no libc)
 int sc_len(const char* s) { int n = 0; while (s && s[n]) n++; return n; }
 
 bool sc_eq(const char* a, const char* b) {
@@ -64,7 +59,7 @@ int sc_cat_u(char* out, int p, int mx, uint32_t v) {
     return p;
 }
 
-// does substring `needle` occur anywhere in `hay`? (satoru)
+// does substring `needle` occur anywhere in `hay`?
 bool sc_contains(const char* hay, const char* needle) {
     if (!needle[0]) return true;
     for (int i = 0; hay[i]; i++) {
@@ -77,7 +72,7 @@ bool sc_contains(const char* hay, const char* needle) {
 
 // strip a trailing ".service" (or ".target"/".socket") suffix from `unit` into
 // `out`. an app often passes "firefox.service"; kinit knows it as "firefox".
-// (satoru)
+//
 void strip_unit_suffix(const char* unit, char* out, int mx) {
     sc_cpy(out, unit, mx);
     int n = sc_len(out);
@@ -92,7 +87,7 @@ void strip_unit_suffix(const char* unit, char* out, int mx) {
     }
 }
 
-// map a kinit KServiceState onto the systemd ActiveState string. (satoru)
+// map a kinit KServiceState onto the systemd ActiveState string.
 const char* active_state(KInit::KServiceState s) {
     switch (s) {
         case KInit::KSVC_INACTIVE:   return "inactive";
@@ -106,7 +101,7 @@ const char* active_state(KInit::KServiceState s) {
     }
 }
 
-// map a kinit KServiceState onto the systemd SubState string. (satoru)
+// map a kinit KServiceState onto the systemd SubState string.
 const char* sub_state(KInit::KServiceState s) {
     switch (s) {
         case KInit::KSVC_INACTIVE:   return "dead";
@@ -120,11 +115,11 @@ const char* sub_state(KInit::KServiceState s) {
     }
 }
 
-// systemd LoadState: a registered kinit unit is always "loaded". (satoru)
+// systemd LoadState: a registered kinit unit is always "loaded".
 const char* load_state(const KInit::KService*) { return "loaded"; }
 
 // find a kinit service by an app-supplied unit name, tolerating a ".service"
-// (etc) suffix. returns null if not registered. (satoru)
+// (etc) suffix. returns null if not registered.
 KInit::KService* find_unit(const char* unit) {
     KInit::KService* s = KInit::FindService(unit);
     if (s) return s;
@@ -134,13 +129,13 @@ KInit::KService* find_unit(const char* unit) {
 }
 
 // resolve the canonical kinit name for an app-supplied unit (suffix-stripped if
-// the bare name is registered). writes into `out`. (satoru)
+// the bare name is registered). writes into `out`.
 void resolve_kinit_name(const char* unit, char* out, int mx) {
     if (KInit::FindService(unit)) { sc_cpy(out, unit, mx); return; }
     strip_unit_suffix(unit, out, mx);
 }
 
-// the current login user (for loginctl) (satoru)
+// the current login user (for loginctl)
 const char* current_user() {
     int sid = KEN::GetCurrentSession();
     if (sid >= 0) {
@@ -152,48 +147,31 @@ const char* current_user() {
                 return users[sess->user_index].username;
         }
     }
-    return "user";   // honest fallback: kurono autologs a default user (satoru)
+    return "user";   // kurono logs in a default user here.
 }
 
 }  // namespace
 
-// ═════════════════════════════════════════════════════════════════════════════
 //  1. /run/systemd runtime tree
-// ═════════════════════════════════════════════════════════════════════════════
 void InitRuntime() {
     // the canonical live-state root is /kurono/runtime (KP_RUNTIME); /run is a
     // compat symlink onto it elsewhere. create the systemd tree under the real
     // path AND ensure /run resolves so a probe of either spelling works. an app
     // that stats /run/systemd/system to decide "is this a systemd box" must find
-    // a directory there. (satoru)
+    // a directory there.
     KVFS::Mkdirs("/run");
     KVFS::Mkdirs("/run/systemd");
-    KVFS::Mkdirs("/run/systemd/system");      // sd_booted() probes THIS dir (satoru)
-    KVFS::Mkdirs("/run/systemd/private");      // the private control socket dir (satoru)
-    KVFS::Mkdirs("/run/systemd/units");        // per-unit runtime state (satoru)
-    KVFS::Mkdirs("/run/systemd/notify");       // sd_notify datagram dir (satoru)
+    KVFS::Mkdirs("/run/systemd/system");      // sd_booted() probes THIS dir
+    KVFS::Mkdirs("/run/systemd/private");      // the private control socket dir
+    KVFS::Mkdirs("/run/systemd/units");        // per-unit runtime state
+    KVFS::Mkdirs("/run/systemd/notify");       // sd_notify datagram dir
 
     // also materialise it under the canonical runtime root so code that uses the
-    // kurono-native path sees the same tree. (satoru)
+    // kurono-native path sees the same tree.
     KVFS::Mkdirs(KP_RUNTIME "/systemd/system");
 
-    // a machine-id is the other classic systemd presence marker; apps read it via
-    // sd_id128_get_machine(). drop a stable 32-hex-char id + newline. (satoru)
-    if (!KVFS::Exists("/run/machine-id"))
-        KVFS::WriteString("/run/machine-id", "kur0n0kur0n0kur0n0kur0n0kur0n000\n");
-    if (!KVFS::Exists("/etc/machine-id"))
-        KVFS::WriteString("/etc/machine-id", "kur0n0kur0n0kur0n0kur0n0kur0n000\n");
-
-    // seed a real-world systemd .service file under the linux unit dir and run it
-    // through the converter once, so the .service -> .kservice path is exercised
-    // on every boot and there is a converted-from-systemd unit visible to
-    // systemctl/journalctl/ListUnits. modeled on a stock daemon unit (dbus-style)
-    // with [Unit]/[Service]/[Install] sections, After/Requires deps, ExecStart,
-    // Restart, RestartSec and WantedBy, exactly as a packaged app ships. it is a
-    // oneshot so it completes immediately and never crash-loops on a box without
-    // the real binary. only written if absent (never clobbers a user's edit), and
-    // the install is skipped once the converted kinit unit already exists.
-    // (satoru)
+    // this seeds a real systemd .service file and runs it through the converter once
+    // per boot. it is a oneshot, written only if absent.
     const char* sample_unit_path = "/run/systemd/system/kurono-systemd-probe.service";
     const char* sample_unit =
         "[Unit]\n"
@@ -217,26 +195,24 @@ void InitRuntime() {
     SerialLogger::Log("[systemd-compat] /run/systemd tree ready (kinit-backed)\r\n");
 }
 
-// ═════════════════════════════════════════════════════════════════════════════
 //  3. .service unit parser + .kservice converter
-// ═════════════════════════════════════════════════════════════════════════════
 namespace {
 
-// the parsed systemd unit, only the keys we map. (satoru)
+// the parsed systemd unit, only the keys we map.
 struct ParsedUnit {
     char description[96];
-    char after[160];          // After= + Requires= + Wants= names, space-joined (satoru)
-    char exec_start[200];      // ExecStart= (leading +-!@ prefixes stripped) (satoru)
-    char type[24];             // simple|forking|oneshot|notify|dbus|idle (satoru)
-    char restart[24];          // no|always|on-failure|on-abnormal|... (satoru)
-    char wanted_by[64];        // WantedBy= target (satoru)
-    uint32_t restart_sec_ms;   // RestartSec= -> ms (satoru)
+    char after[160];          // After= + Requires= + Wants= names, space-joined
+    char exec_start[200];      // ExecStart= (leading +-!@ prefixes stripped)
+    char type[24];             // simple|forking|oneshot|notify|dbus|idle
+    char restart[24];          // no|always|on-failure|on-abnormal|...
+    char wanted_by[64];        // WantedBy= target
+    uint32_t restart_sec_ms;   // RestartSec= -> ms
     bool have_exec;
 };
 
 // append `tok` (a unit name) to the space-separated dep list `dst`, stripping a
 // trailing .service/.target so kinit's after= (which uses bare names) matches.
-// dedups trivially by skipping if already present. (satoru)
+// dedups trivially by skipping if already present.
 void append_dep(char* dst, int mx, const char* tok, int tok_len) {
     if (tok_len <= 0) return;
     char one[64];
@@ -246,7 +222,7 @@ void append_dep(char* dst, int mx, const char* tok, int tok_len) {
     char base[64];
     strip_unit_suffix(one, base, sizeof(base));
     if (!base[0]) return;
-    // already present? (satoru)
+    // already present?
     if (sc_contains(dst, base)) return;
     int p = sc_len(dst);
     if (p > 0 && p < mx - 1) dst[p++] = ' ';
@@ -254,7 +230,7 @@ void append_dep(char* dst, int mx, const char* tok, int tok_len) {
 }
 
 // split a whitespace/comma list (After=/Requires=/Wants= value) into dep tokens
-// and append each. (satoru)
+// and append each.
 void append_dep_list(char* dst, int mx, const char* val) {
     int i = 0;
     while (val[i]) {
@@ -281,7 +257,7 @@ void trim2(const char* s, int& start, int& end) {
 }
 
 // strip the systemd ExecStart special prefixes (@ - + ! !! :) from the front of
-// a command line; kinit's Exec= is a plain argv string. (satoru)
+// a command line; kinit's Exec= is a plain argv string.
 const char* strip_exec_prefix(const char* v) {
     while (*v == '@' || *v == '-' || *v == '+' || *v == '!' || *v == ':') v++;
     while (*v == ' ' || *v == '\t') v++;
@@ -289,13 +265,13 @@ const char* strip_exec_prefix(const char* v) {
 }
 
 // parse a systemd .service text into `out`. sections: [Unit], [Service],
-// [Install]. unknown keys/sections are ignored (forward-compatible). (satoru)
+// [Install]. unknown keys/sections are ignored (forward-compatible).
 bool parse_service_unit(const char* text, int len, ParsedUnit* out) {
     for (int i = 0; i < (int)sizeof(ParsedUnit); i++) ((char*)out)[i] = 0;
     out->restart_sec_ms = 2000;   // sane default backoff (systemd's is 100ms but
-                                   // kinit's floor is 2s; keep the larger) (satoru)
+                                   // kinit's floor is 2s; keep the larger)
 
-    int section = 0;   // 0=none 1=[Unit] 2=[Service] 3=[Install] (satoru)
+    int section = 0;   // 0=none 1=[Unit] 2=[Service] 3=[Install]
     int i = 0;
     while (i < len) {
         int ls = i;
@@ -335,16 +311,16 @@ bool parse_service_unit(const char* text, int len, ParsedUnit* out) {
         for (int k = 0; k < vn; k++) val[k] = text[vs + k];
         val[vn] = 0;
 
-        if (section == 1) {                    // [Unit] (satoru)
+        if (section == 1) {                    // [Unit]
             if      (sc_ieq(key, "Description")) sc_cpy(out->description, val, sizeof(out->description));
             else if (sc_ieq(key, "After"))      append_dep_list(out->after, sizeof(out->after), val);
             else if (sc_ieq(key, "Requires"))   append_dep_list(out->after, sizeof(out->after), val);
             else if (sc_ieq(key, "Wants"))      append_dep_list(out->after, sizeof(out->after), val);
             else if (sc_ieq(key, "Requisite"))  append_dep_list(out->after, sizeof(out->after), val);
-        } else if (section == 2) {             // [Service] (satoru)
+        } else if (section == 2) {             // [Service]
             if (sc_ieq(key, "ExecStart")) {
                 // systemd allows ExecStart= (empty resets); a real command sets it.
-                // (satoru)
+                //
                 const char* cmd = strip_exec_prefix(val);
                 if (cmd[0]) { sc_cpy(out->exec_start, cmd, sizeof(out->exec_start)); out->have_exec = true; }
             }
@@ -352,11 +328,11 @@ bool parse_service_unit(const char* text, int len, ParsedUnit* out) {
             else if (sc_ieq(key, "Restart"))     sc_cpy(out->restart, val, sizeof(out->restart));
             else if (sc_ieq(key, "RestartSec")) {
                 // accept a bare seconds integer (systemd also allows "5min" etc;
-                // we map a plain number of seconds, defaulting otherwise). (satoru)
+                // we map a plain number of seconds, defaulting otherwise).
                 uint32_t sec = parse_uint(val);
                 if (sec > 0) out->restart_sec_ms = sec * 1000;
             }
-        } else if (section == 3) {             // [Install] (satoru)
+        } else if (section == 3) {             // [Install]
             if (sc_ieq(key, "WantedBy")) sc_cpy(out->wanted_by, val, sizeof(out->wanted_by));
         }
     }
@@ -366,23 +342,23 @@ bool parse_service_unit(const char* text, int len, ParsedUnit* out) {
 // map a systemd Restart= onto a kinit Restart= token. systemd has many values
 // (on-failure/on-abnormal/on-abort/on-watchdog/always); kinit has no|on-failure|
 // always. anything crash-triggered maps to on-failure; "always" stays always.
-// (satoru)
+//
 const char* map_restart(const char* r) {
     if (!r[0] || sc_ieq(r, "no") || sc_ieq(r, "never")) return "no";
     if (sc_ieq(r, "always")) return "always";
-    return "on-failure";   // on-failure/on-abnormal/on-abort/on-watchdog/on-success (satoru)
+    return "on-failure";   // on-failure/on-abnormal/on-abort/on-watchdog/on-success
 }
 
-// map a systemd WantedBy target onto a kinit boot target. (satoru)
+// map a systemd WantedBy target onto a kinit boot target.
 const char* map_target(const char* w) {
     if (sc_contains(w, "network")) return "network.target";
     if (sc_contains(w, "graphical") || sc_contains(w, "desktop")) return "desktop.target";
     if (sc_contains(w, "multi-user") || sc_contains(w, "default")) return "user.target";
     if (sc_contains(w, "basic") || sc_contains(w, "sysinit")) return "user.target";
-    return "user.target";   // the latest stage is the safe default (satoru)
+    return "user.target";   // the latest stage is the safe default
 }
 
-// is this systemd Type a oneshot? (satoru)
+// is this systemd Type a oneshot?
 bool is_oneshot(const char* t) { return sc_ieq(t, "oneshot"); }
 
 }  // namespace
@@ -393,12 +369,12 @@ bool InstallServiceUnit(const char* unit_name, const char* text, int len) {
     ParsedUnit pu;
     if (!parse_service_unit(text, len, &pu)) return false;
 
-    // the kinit unit name: the .service base name, suffix stripped. (satoru)
+    // the kinit unit name: the .service base name, suffix stripped.
     char name[KINIT_NAME_LEN];
     strip_unit_suffix(unit_name, name, sizeof(name));
     if (!name[0]) return false;
 
-    // build the .kservice text. (satoru)
+    // build the .kservice text.
     char ks[1024];
     int p = 0;
     p = sc_cat(ks, p, (int)sizeof(ks),
@@ -426,13 +402,13 @@ bool InstallServiceUnit(const char* unit_name, const char* text, int len) {
     if (is_oneshot(pu.type))
         p = sc_cat(ks, p, (int)sizeof(ks), "\nType=oneshot");
     // a converted linux unit is a real user process: grant the standard caps so
-    // its capability gate passes for a logged-in user. (satoru)
+    // its capability gate passes for a logged-in user.
     p = sc_cat(ks, p, (int)sizeof(ks),
                "\n[Capabilities]\nNetwork=yes\nFilesystem=yes\nGUI=yes\n");
     (void)p;
 
     // write it into the kinit services dir, then reload so kinit registers it.
-    // (satoru)
+    //
     KVFS::Mkdirs("/kurono/system/services");
     char path[256];
     int q = 0;
@@ -451,17 +427,15 @@ bool InstallServiceUnit(const char* unit_name, const char* text, int len) {
     return true;
 }
 
-// ═════════════════════════════════════════════════════════════════════════════
 //  2. systemctl shim
-// ═════════════════════════════════════════════════════════════════════════════
 namespace {
 
-// render a `systemctl status <unit>` block. (satoru)
+// render a `systemctl status <unit>` block.
 int status_block(char* out, int p, int mx, const char* unit, KInit::KService* s) {
     char base[KINIT_NAME_LEN];
     strip_unit_suffix(unit, base, sizeof(base));
 
-    // header line: "● <unit>.service - <desc>" (satoru)
+    // header line: "● <unit>.service - <desc>"
     p = sc_cat(out, p, mx, s ? (active_state(s->state)[0] == 'a' ? "* " : "x ") : "x ");
     p = sc_cat(out, p, mx, base);
     p = sc_cat(out, p, mx, ".service - ");
@@ -511,7 +485,7 @@ int CmdSystemctl(void* sh, int argc, const char** argv, char* out, int mx) {
     int p = 0;
 
     // bare `systemctl` or `systemctl list-units` / `status` -> the unit table.
-    // (satoru)
+    //
     bool list = (argc < 2) || sc_eq(argv[1], "list-units") ||
                 sc_eq(argv[1], "list-unit-files") ||
                 (sc_eq(argv[1], "status") && argc < 3);
@@ -548,7 +522,7 @@ int CmdSystemctl(void* sh, int argc, const char** argv, char* out, int mx) {
     const char* action = argv[1];
 
     // systemctl daemon-reload / daemon-reexec (no unit arg) -> kinit reload.
-    // (satoru)
+    //
     if (sc_eq(action, "daemon-reload") || sc_eq(action, "daemon-reexec")) {
         KInit::Reload();
         return sc_cat(out, 0, mx, "kinit: reloaded units from /kurono/system/services\n");
@@ -567,13 +541,13 @@ int CmdSystemctl(void* sh, int argc, const char** argv, char* out, int mx) {
     char kname[KINIT_NAME_LEN];
     resolve_kinit_name(unit, kname, sizeof(kname));
 
-    // status: full block. (satoru)
+    // status: full block.
     if (sc_eq(action, "status")) {
         return status_block(out, p, mx, unit, s);
     }
 
     // is-active: prints the ActiveState; exit-code semantics are conveyed in text
-    // since the shell has no separate status channel. (satoru)
+    // since the shell has no separate status channel.
     if (sc_eq(action, "is-active")) {
         p = sc_cat(out, p, mx, s ? active_state(s->state) : "inactive");
         p = sc_cat(out, p, mx, "\n");
@@ -585,7 +559,7 @@ int CmdSystemctl(void* sh, int argc, const char** argv, char* out, int mx) {
         return p;
     }
     if (sc_eq(action, "is-failed")) {
-        p = sc_cat(out, p, mx, (s && s->state == KInit::KSVC_FAILED) ? "failed" : "active");
+        p = sc_cat(out, p, mx, s ? active_state(s->state) : "inactive");
         p = sc_cat(out, p, mx, "\n");
         return p;
     }
@@ -608,12 +582,8 @@ int CmdSystemctl(void* sh, int argc, const char** argv, char* out, int mx) {
     else if (sc_eq(action, "restart") || sc_eq(action, "reload-or-restart") ||
              sc_eq(action, "try-restart"))                          rc = KInit::RestartService(kname);
     else if (sc_eq(action, "reload")) {
-        // real reload: re-parse the unit's source .service (if one was seeded
-        // under /run/systemd/system) -> regenerate its .kservice via the same
-        // converter, otherwise just re-scan the .kservice dir; then apply the new
-        // config by restarting the unit if it is currently up (kinit has no in-
-        // place SIGHUP reload, so a restart is the honest way to apply changes).
-        // (satoru)
+        // reload re-parses the source .service into a new .kservice, or re-scans the dir,
+        // then restarts the unit because kinit has no SIGHUP reload.
         verb = "reload";
         char spath[256]; int sp = 0;
         sp = sc_cat(spath, sp, (int)sizeof(spath), "/run/systemd/system/");
@@ -626,11 +596,11 @@ int CmdSystemctl(void* sh, int argc, const char** argv, char* out, int mx) {
             char ufile[KINIT_NAME_LEN + 16]; int up = 0;
             up = sc_cat(ufile, up, (int)sizeof(ufile), kname);
             up = sc_cat(ufile, up, (int)sizeof(ufile), ".service");
-            InstallServiceUnit(ufile, rbuf, got);   // regenerates the .kservice + KInit::Reload() (satoru)
+            InstallServiceUnit(ufile, rbuf, got);   // regenerates the .kservice + KInit::Reload()
         } else {
-            KInit::Reload();                          // no .service source: re-scan .kservice dir (satoru)
+            KInit::Reload();                          // no .service source: re-scan .kservice dir
         }
-        // re-resolve after reload; restart to apply if the unit is running. (satoru)
+        // re-resolve after reload; restart to apply if the unit is running.
         KInit::KService* rs = find_unit(unit);
         if (rs && (rs->state == KInit::KSVC_RUNNING || rs->state == KInit::KSVC_STARTING))
             rc = KInit::RestartService(kname);
@@ -646,39 +616,40 @@ int CmdSystemctl(void* sh, int argc, const char** argv, char* out, int mx) {
         return p;
     }
 
-    if (rc == -3) {
+    if (rc != 0) {
+        // kinit: -1 failed, -2 disabled, -3 capability gate, -4 template, -5 memory
+        const char* why = rc == -2 ? "unit is disabled" :
+                          rc == -3 ? "capability gate denied (see security.log)" :
+                          rc == -4 ? "template unit, use name@instance" :
+                          rc == -5 ? "refused, memory pressure too high" : "operation failed";
         p = sc_cat(out, p, mx, "Failed to ");
         p = sc_cat(out, p, mx, verb);
         p = sc_cat(out, p, mx, " ");
         p = sc_cat(out, p, mx, unit);
-        p = sc_cat(out, p, mx, ".service: capability gate denied (see security.log)\n");
+        p = sc_cat(out, p, mx, ".service: ");
+        p = sc_cat(out, p, mx, why);
+        p = sc_cat(out, p, mx, "\n");
         return p;
     }
 
     // systemd is terse on success: emit nothing for start/stop/restart (matches
-    // real systemctl), a confirmation for enable/disable. (satoru)
-    if (sc_eq(action, "enable")) {
-        p = sc_cat(out, p, mx, "Created symlink /run/systemd/system/");
+    // real systemctl), a confirmation for enable/disable.
+    if (sc_eq(action, "enable") || sc_eq(action, "disable")) {
+        p = sc_cat(out, p, mx, sc_eq(action, "enable") ? "Enabled " : "Disabled ");
         p = sc_cat(out, p, mx, kname);
-        p = sc_cat(out, p, mx, ".service -> kinit unit (enabled).\n");
-    } else if (sc_eq(action, "disable")) {
-        p = sc_cat(out, p, mx, "Removed /run/systemd/system/");
-        p = sc_cat(out, p, mx, kname);
-        p = sc_cat(out, p, mx, ".service (disabled).\n");
+        p = sc_cat(out, p, mx, ".service.\n");
     }
     return p;
 }
 
-// ═════════════════════════════════════════════════════════════════════════════
 //  4. journalctl shim
-// ═════════════════════════════════════════════════════════════════════════════
 int CmdJournalctl(void* sh, int argc, const char** argv, char* out, int mx) {
     (void)sh;
     int p = 0;
 
-    // parse -u <svc>, -n <N>, -f. (satoru)
+    // parse -u <svc>, -n <N>, -f.
     const char* unit = nullptr;
-    int tail_n = 0;          // 0 = all (satoru)
+    int tail_n = 0;          // 0 = all
     bool follow = false;
     for (int i = 1; i < argc; i++) {
         if ((sc_eq(argv[i], "-u") || sc_eq(argv[i], "--unit")) && i + 1 < argc) {
@@ -693,45 +664,58 @@ int CmdJournalctl(void* sh, int argc, const char** argv, char* out, int mx) {
     char ubase[KINIT_NAME_LEN] = {0};
     if (unit) strip_unit_suffix(unit, ubase, sizeof(ubase));
 
-    // read the kinit audit log. (satoru)
     static char buf[8192];
-    int got = KVFS::ReadFile(KP_LOG_DIR "/services.log", buf, (uint32_t)sizeof(buf) - 1);
+    const char* log_path = KP_LOG_DIR "/services.log";
+    int size = KVFS::GetFileSize(log_path);
+    int from = size > (int)sizeof(buf) - 1 ? size - ((int)sizeof(buf) - 1) : 0;
+    int got = size > 0 ? KVFS::ReadFileAt(log_path, (uint32_t)from, buf, (uint32_t)(size - from)) : 0;
     if (got <= 0) {
         return sc_cat(out, 0, mx, "-- No entries --\n");
     }
     buf[got] = 0;
 
-    // collect matching line offsets so -n can tail. (satoru)
+    // matching lines, a ring keeping the newest 512 so -n can tail.
     static int line_off[512];
     static int line_len[512];
     int nlines = 0;
     int i = 0;
-    while (i < got && nlines < 512) {
+    if (from > 0) {   // the first line is cut in half
+        while (i < got && buf[i] != '\n') i++;
+        if (i < got) i++;
+    }
+    while (i < got) {
         int ls = i;
         while (i < got && buf[i] != '\n') i++;
         int le = i;
         if (i < got) i++;
-        // filter by unit name if requested. (satoru)
+        // filter by unit name if requested.
         bool keep = true;
         if (unit && ubase[0]) {
             // a kinit log line is "<ms> <event> <service> [detail]"; match the
-            // service token. do a bounded contains-check on the line. (satoru)
-            buf[le] = 0;   // temporarily terminate for the contains check (satoru)
+            // service token. do a bounded contains-check on the line.
+            buf[le] = 0;   // temporarily terminate for the contains check
             keep = sc_contains(buf + ls, ubase);
             if (le < got) buf[le] = '\n';
         }
-        if (keep) { line_off[nlines] = ls; line_len[nlines] = le - ls; nlines++; }
+        if (keep) { line_off[nlines % 512] = ls; line_len[nlines % 512] = le - ls; nlines++; }
     }
 
-    int start = 0;
-    if (tail_n > 0 && tail_n < nlines) start = nlines - tail_n;
+    int start = nlines > 512 ? nlines - 512 : 0;
+    if (tail_n > 0 && tail_n < nlines - start) start = nlines - tail_n;
 
     p = sc_cat(out, p, mx, "-- Logs (kinit services.log");
     if (unit) { p = sc_cat(out, p, mx, ", unit="); p = sc_cat(out, p, mx, ubase); }
     p = sc_cat(out, p, mx, ") --\n");
 
-    for (int k = start; k < nlines; k++) {
-        int off = line_off[k], ln = line_len[k];
+    // drop the oldest lines that would not fit, never the newest.
+    int room = mx - p - 1, first = nlines;
+    while (first > start && line_len[(first - 1) % 512] + 1 <= room) {
+        room -= line_len[(first - 1) % 512] + 1;
+        first--;
+    }
+
+    for (int k = first; k < nlines; k++) {
+        int off = line_off[k % 512], ln = line_len[k % 512];
         for (int c = 0; c < ln && p < mx - 1; c++) out[p++] = buf[off + c];
         if (p < mx - 1) out[p++] = '\n';
     }
@@ -743,7 +727,7 @@ int CmdJournalctl(void* sh, int argc, const char** argv, char* out, int mx) {
 
     // -f (follow): the shell command model is one-shot (no streaming channel),
     // so we honour it minimally: print the current tail and a note. a true
-    // follow would block the single-threaded shell. (satoru)
+    // follow would block the single-threaded shell.
     if (follow) {
         p = sc_cat(out, p, mx,
                    "-- follow (-f): showing current tail; kinit appends new lines "
@@ -752,9 +736,7 @@ int CmdJournalctl(void* sh, int argc, const char** argv, char* out, int mx) {
     return p;
 }
 
-// ═════════════════════════════════════════════════════════════════════════════
 //  5. loginctl stub
-// ═════════════════════════════════════════════════════════════════════════════
 int CmdLoginctl(void* sh, int argc, const char** argv, char* out, int mx) {
     (void)sh;
     int p = 0;
@@ -764,7 +746,7 @@ int CmdLoginctl(void* sh, int argc, const char** argv, char* out, int mx) {
 
     if (sc_eq(action, "list-sessions") || sc_eq(action, "list")) {
         // enumerate the KEN security engine's live sessions instead of a fixed
-        // row: each active session's real (uid, user, seat, tty). (satoru)
+        // row: each active session's real (uid, user, seat, tty).
         p = sc_cat(out, p, mx, "SESSION  UID USER   SEAT  TTY\n");
         KENUser* users = KEN::GetUsers();
         int un = KEN::GetUserCount();
@@ -791,7 +773,7 @@ int CmdLoginctl(void* sh, int argc, const char** argv, char* out, int mx) {
         }
         if (count == 0) {
             // no KEN session (e.g. before login / bare autologin): show the
-            // effective default so a probe still gets a valid answer. (satoru)
+            // effective default so a probe still gets a valid answer.
             p = sc_cat(out, p, mx, "      1 1000 ");
             p = sc_cat(out, p, mx, user);
             for (int k = sc_len(user); k < 6; k++) p = sc_cat(out, p, mx, " ");
@@ -807,7 +789,7 @@ int CmdLoginctl(void* sh, int argc, const char** argv, char* out, int mx) {
         return sc_cat(out, 0, mx, "SEAT\nseat0\n\n1 seats listed.\n");
     }
     if (sc_eq(action, "list-users")) {
-        // one row per distinct uid across the live KEN sessions. (satoru)
+        // one row per distinct uid across the live KEN sessions.
         p = sc_cat(out, p, mx, "  UID USER\n");
         KENUser* users = KEN::GetUsers();
         int un = KEN::GetUserCount();
@@ -863,16 +845,14 @@ int CmdLoginctl(void* sh, int argc, const char** argv, char* out, int mx) {
         return p;
     }
     // default: a one-line active-session summary so any probe gets a valid answer.
-    // (satoru)
+    //
     p = sc_cat(out, p, mx, "Session 1 (");
     p = sc_cat(out, p, mx, user);
     p = sc_cat(out, p, mx, ", seat0): active\n");
     return p;
 }
 
-// ═════════════════════════════════════════════════════════════════════════════
 //  6. org.freedesktop.systemd1 + .login1 d-bus bridge
-// ═════════════════════════════════════════════════════════════════════════════
 namespace {
 
 inline void put_le32(uint8_t* p, uint32_t v) {
@@ -887,7 +867,7 @@ inline int pad4(int p) { return (p + 3) & ~3; }
 inline int pad8(int p) { return (p + 7) & ~7; }
 
 // append a marshalled d-bus string (u32 len + bytes + nul, 4-aligned) at p,
-// bounded by cap. returns new offset. (satoru)
+// bounded by cap. returns new offset.
 int put_str(uint8_t* b, int p, int cap, const char* s) {
     int sl = sc_len(s);
     p = pad4(p);
@@ -897,12 +877,12 @@ int put_str(uint8_t* b, int p, int cap, const char* s) {
     b[p++] = 0;
     return p;
 }
-// append a marshalled object path (same wire form as a string). (satoru)
+// append a marshalled object path (same wire form as a string).
 int put_obj(uint8_t* b, int p, int cap, const char* s) { return put_str(b, p, cap, s); }
 
 // build the object path systemd uses for a unit: /org/freedesktop/systemd1/unit/
-// <escaped-name>. we use a simplified escaping (dots->_2e is not needed for our
-// short ascii names; we just append "<name>_2eservice"). (satoru)
+// <escaped-name>. for the short ascii names here a dot is not escaped; the path is just
+// the name plus "_2eservice".
 int put_unit_path(uint8_t* b, int p, int cap, const char* name) {
     char path[160];
     int q = 0;
@@ -914,12 +894,12 @@ int put_unit_path(uint8_t* b, int p, int cap, const char* name) {
 
 // read the first marshalled string argument from a d-bus message body into out.
 // body_off points at the (8-aligned) body start; the arg is a plain string. used
-// to pull the unit name out of GetUnit/StartUnit/StopUnit/RestartUnit. (satoru)
+// to pull the unit name out of GetUnit/StartUnit/StopUnit/RestartUnit.
 bool read_first_string_arg(const uint8_t* msg, int len, int body_off, char* out, int mx) {
     int p = body_off;
     if (p + 4 > len) return false;
     uint32_t sl = get_le32(msg + p); p += 4;
-    if (p + (int)sl > len) return false;
+    if (sl > (uint32_t)(len - p)) return false;
     int n = (int)sl; if (n > mx - 1) n = mx - 1;
     for (int i = 0; i < n; i++) out[i] = (char)msg[p + i];
     out[n] = 0;
@@ -935,48 +915,52 @@ int DBusDispatch(const char* iface, const char* member, const char* path,
 
     // org.freedesktop.login1 (loginctl-over-dbus)
     // many desktop apps query login1 for the session/seat. answer the common
-    // calls with valid data so they do not crash. (satoru)
+    // calls with valid data so they do not crash.
     if (sc_contains(iface, "login1")) {
         if (sc_eq(member, "GetSession") || sc_eq(member, "GetSessionByPID") ||
             sc_eq(member, "GetUser") || sc_eq(member, "GetSeat")) {
-            // reply: object path "o". (satoru)
+            // reply: object path "o".
             int p = put_obj(out_body, 0, cap, "/org/freedesktop/login1/session/1");
             *out_sig = "o";
             return p;
         }
         if (sc_eq(member, "ListSessions")) {
             // reply: a(susso) array of (id, uid, user, seat, path). build one
-            // entry. signature: "a(susso)". (satoru)
+            // entry. signature: "a(susso)".
             int p = 0;
-            int len_off = p; p += 4;            // array length placeholder (satoru)
-            p = pad8(p);                          // struct alignment (satoru)
+            int len_off = p; p += 8;            // array length + padding to the first struct
+            p = pad8(p);                          // struct alignment
             int struct_start = p;
-            p = put_str(out_body, p, cap, "1");          // session id (satoru)
-            p = pad4(p); if (p + 4 <= cap) { put_le32(out_body + p, 1000); p += 4; }   // uid (satoru)
-            p = put_str(out_body, p, cap, current_user());        // user (satoru)
-            p = put_str(out_body, p, cap, "seat0");                // seat (satoru)
+            p = put_str(out_body, p, cap, "1");          // session id
+            p = pad4(p); if (p + 4 <= cap) { put_le32(out_body + p, 1000); p += 4; }   // uid
+            p = put_str(out_body, p, cap, current_user());        // user
+            p = put_str(out_body, p, cap, "seat0");                // seat
             p = put_obj(out_body, p, cap, "/org/freedesktop/login1/session/1");
             (void)struct_start;
-            put_le32(out_body + len_off, (uint32_t)(p - 4));
+            put_le32(out_body + len_off, (uint32_t)(p - 8));
             *out_sig = "a(susso)";
             return p;
         }
-        // generic login1 success (Activate, Lock, etc.). (satoru)
-        return 0;
+        // suspend, lock and the rest are not implemented: error reply
+        return -1;
     }
 
-    // org.freedesktop.systemd1
-    if (!sc_contains(iface, "systemd1")) return -1;   // not ours (satoru)
+    // org.freedesktop.systemd1: a property call names the standard properties interface,
+    // with the unit in its path.
+    if (!sc_contains(iface, "systemd1") &&
+        !(sc_eq(iface, "org.freedesktop.DBus.Properties") && sc_contains(path, "systemd1")))
+        return -1;   // not ours
 
     KInit::KService* svcs = KInit::GetServices();
     int n = KInit::GetServiceCount();
 
-    // Manager.ListUnits -> a(ssssssouso): (name, desc, load, active, sub,
-    // following, unit_path, job_id, job_type, job_path). we fill the first five
-    // honestly + a unit path; following/job fields are empty/zero. (satoru)
+    // the Manager.ListUnits reply is a(ssssssouso): (name, desc, load, active, sub,
+    // following, unit_path, job_id, job_type, job_path). the first five fields come from
+    // kinit, and a unit path is added. the following and job fields are left empty or
+    // zero.
     if (sc_eq(member, "ListUnits")) {
         int p = 0;
-        int len_off = p; p += 4;
+        int len_off = p; p += 8;   // length + padding: elements are 8-aligned
         for (int i = 0; i < n; i++) {
             KInit::KService* s = &svcs[i];
             char uname[KINIT_NAME_LEN + 9];
@@ -984,28 +968,29 @@ int DBusDispatch(const char* iface, const char* member, const char* path,
             q = sc_cat(uname, q, (int)sizeof(uname), s->name);
             q = sc_cat(uname, q, (int)sizeof(uname), ".service");
 
-            p = pad8(p);                                    // struct align (satoru)
-            p = put_str(out_body, p, cap, uname);            // 1 unit name (satoru)
-            p = put_str(out_body, p, cap, s->description);   // 2 description (satoru)
-            p = put_str(out_body, p, cap, load_state(s));    // 3 load state (satoru)
-            p = put_str(out_body, p, cap, active_state(s->state)); // 4 active (satoru)
-            p = put_str(out_body, p, cap, sub_state(s->state));    // 5 sub (satoru)
-            p = put_str(out_body, p, cap, "");               // 6 following (satoru)
-            p = put_unit_path(out_body, p, cap, s->name);    // 7 unit obj path (satoru)
-            p = pad4(p); if (p + 4 <= cap) { put_le32(out_body + p, 0); p += 4; }  // 8 job id (satoru)
-            p = put_str(out_body, p, cap, "");               // 9 job type (satoru)
-            p = put_obj(out_body, p, cap, "/");              // 10 job path (satoru)
-            if (p > cap - 64) break;   // leave headroom; drop overflow (satoru)
+            p = pad8(p);                                    // struct align
+            p = put_str(out_body, p, cap, uname);            // 1 unit name
+            p = put_str(out_body, p, cap, s->description);   // 2 description
+            p = put_str(out_body, p, cap, load_state(s));    // 3 load state
+            p = put_str(out_body, p, cap, active_state(s->state)); // 4 active
+            p = put_str(out_body, p, cap, sub_state(s->state));    // 5 sub
+            p = put_str(out_body, p, cap, "");               // 6 following
+            p = put_unit_path(out_body, p, cap, s->name);    // 7 unit obj path
+            p = pad4(p); if (p + 4 <= cap) { put_le32(out_body + p, 0); p += 4; }  // 8 job id
+            p = put_str(out_body, p, cap, "");               // 9 job type
+            p = put_obj(out_body, p, cap, "/");              // 10 job path
+            if (p > cap - 64) break;   // leave headroom; drop overflow
         }
-        put_le32(out_body + len_off, (uint32_t)(p - 4));
+        put_le32(out_body + len_off, (uint32_t)(p - 8));
         *out_sig = "a(ssssssouso)";
         return p;
     }
 
-    // Manager.GetUnit(name) -> o (the unit object path). (satoru)
+    // Manager.GetUnit(name) -> o (the unit object path).
     if (sc_eq(member, "GetUnit") || sc_eq(member, "LoadUnit")) {
         char arg[96];
-        if (!read_first_string_arg(msg, len, body_off, arg, sizeof(arg))) return 0;
+        if (!read_first_string_arg(msg, len, body_off, arg, sizeof(arg))) return -1;
+        if (sc_eq(member, "GetUnit") && !find_unit(arg)) return -1;
         char base[KINIT_NAME_LEN];
         strip_unit_suffix(arg, base, sizeof(base));
         int p = put_unit_path(out_body, 0, cap, base);
@@ -1014,24 +999,24 @@ int DBusDispatch(const char* iface, const char* member, const char* path,
     }
 
     // Manager.StartUnit/StopUnit/RestartUnit(name, mode) -> o (a job path). we
-    // perform the action via kinit and return a synthetic job path. (satoru)
+    // perform the action via kinit and return a synthetic job path.
     if (sc_eq(member, "StartUnit") || sc_eq(member, "StopUnit") ||
         sc_eq(member, "RestartUnit") || sc_eq(member, "TryRestartUnit") ||
         sc_eq(member, "ReloadOrRestartUnit")) {
         char arg[96];
-        if (read_first_string_arg(msg, len, body_off, arg, sizeof(arg))) {
-            char kname[KINIT_NAME_LEN];
-            resolve_kinit_name(arg, kname, sizeof(kname));
-            if (sc_eq(member, "StartUnit"))       KInit::StartService(kname);
-            else if (sc_eq(member, "StopUnit"))   KInit::StopService(kname);
-            else                                  KInit::RestartService(kname);
-        }
+        if (!read_first_string_arg(msg, len, body_off, arg, sizeof(arg))) return -1;
+        char kname[KINIT_NAME_LEN];
+        resolve_kinit_name(arg, kname, sizeof(kname));
+        int rc = sc_eq(member, "StartUnit") ? KInit::StartService(kname)
+               : sc_eq(member, "StopUnit")  ? KInit::StopService(kname)
+                                            : KInit::RestartService(kname);
+        if (rc != 0) return -2;   // the caller answers with a failed error
         int p = put_obj(out_body, 0, cap, "/org/freedesktop/systemd1/job/1");
         *out_sig = "o";
         return p;
     }
 
-    // Manager.GetUnitFileState(name) -> s ("enabled"/"disabled"). (satoru)
+    // Manager.GetUnitFileState(name) -> s ("enabled"/"disabled").
     if (sc_eq(member, "GetUnitFileState")) {
         char arg[96];
         const char* st = "disabled";
@@ -1047,13 +1032,13 @@ int DBusDispatch(const char* iface, const char* member, const char* path,
     // org.freedesktop.DBus.Properties.Get(iface, prop) on a unit path -> v. we
     // answer ActiveState/SubState/LoadState/Id/Description by looking the unit up
     // from the object path's trailing name. the body is (string iface, string
-    // prop); we only need the prop, which is the 2nd string. (satoru)
+    // prop); we only need the prop, which is the 2nd string.
     if (sc_eq(member, "Get") || sc_eq(member, "GetAll")) {
-        // resolve the unit from the path: .../unit/<name>_2eservice (satoru)
+        // resolve the unit from the path: .../unit/<name>_2eservice
         char uname[KINIT_NAME_LEN] = {0};
         const char* slash = path;
         for (const char* c = path; *c; c++) if (*c == '/') slash = c + 1;
-        // slash now points at "<name>_2eservice"; copy until the "_2e". (satoru)
+        // slash now points at "<name>_2eservice"; copy until the "_2e".
         int w = 0;
         for (const char* c = slash; *c && w < (int)sizeof(uname) - 1; c++) {
             if (c[0] == '_' && c[1] == '2' && c[2] == 'e') break;
@@ -1065,22 +1050,24 @@ int DBusDispatch(const char* iface, const char* member, const char* path,
         if (sc_eq(member, "Get")) {
             // pull the property name (2nd string in the body). every read is
             // bounded against `len`: a truncated/malformed message (large length
-            // prefix, few actual bytes) must not read past the buffer. (satoru)
+            // prefix, few actual bytes) must not read past the buffer.
             char piface[96] = {0}, prop[64] = {0};
             int pp = body_off;
             if (msg && pp + 4 <= len) {
                 uint32_t l1 = get_le32(msg + pp); pp += 4;
-                // clamp the copy to BOTH the dest size and the bytes present. (satoru)
+                if (l1 > (uint32_t)(len - pp)) l1 = (uint32_t)(len - pp);
+                // clamp the copy to BOTH the dest size and the bytes present.
                 int avail1 = len - pp; if (avail1 < 0) avail1 = 0;
                 int nn = (int)l1; if (nn > (int)sizeof(piface) - 1) nn = (int)sizeof(piface) - 1;
                 if (nn > avail1) nn = avail1;
                 for (int i = 0; i < nn; i++) piface[i] = (char)msg[pp + i];
                 piface[nn] = 0;
-                // advance past the full declared string + nul (bounded later). (satoru)
+                // advance past the full declared string + nul (bounded later).
                 pp += (int)l1 + 1;
                 pp = pad4(pp);
                 if (pp + 4 <= len) {
                     uint32_t l2 = get_le32(msg + pp); pp += 4;
+                    if (l2 > (uint32_t)(len - pp)) l2 = (uint32_t)(len - pp);
                     int avail2 = len - pp; if (avail2 < 0) avail2 = 0;
                     int mm = (int)l2; if (mm > (int)sizeof(prop) - 1) mm = (int)sizeof(prop) - 1;
                     if (mm > avail2) mm = avail2;
@@ -1088,7 +1075,7 @@ int DBusDispatch(const char* iface, const char* member, const char* path,
                     prop[mm] = 0;
                 }
             }
-            // build a variant "v": signature 'g'(1,"s") then the string. (satoru)
+            // build a variant "v": signature 'g'(1,"s") then the string.
             const char* val = "inactive";
             if      (sc_eq(prop, "ActiveState")) val = s ? active_state(s->state) : "inactive";
             else if (sc_eq(prop, "SubState"))    val = s ? sub_state(s->state) : "dead";
@@ -1096,17 +1083,17 @@ int DBusDispatch(const char* iface, const char* member, const char* path,
             else if (sc_eq(prop, "Id"))          val = s ? s->name : (uname[0] ? uname : "unknown");
             else if (sc_eq(prop, "Description")) val = (s && s->description[0]) ? s->description : (uname[0] ? uname : "");
             else if (sc_eq(prop, "UnitFileState")) val = (s && s->enabled) ? "enabled" : "disabled";
-            // marshal the variant: sig-len(1) 's' nul, then the string. (satoru)
+            // marshal the variant: sig-len(1) 's' nul, then the string.
             int p = 0;
-            if (cap < 8) { *out_sig = "v"; return 0; }   // need room for the variant (satoru)
+            if (cap < 8) { *out_sig = "v"; return 0; }   // need room for the variant
             out_body[p++] = 1; out_body[p++] = (uint8_t)'s'; out_body[p++] = 0;
             p = put_str(out_body, p, cap, val);
             *out_sig = "v";
             return p;
         }
-        // GetAll -> a{sv}: return the core three properties. (satoru)
+        // GetAll -> a{sv}: return the core three properties.
         int p = 0;
-        int len_off = p; p += 4;
+        int len_off = p; p += 8;   // length + padding: elements are 8-aligned
         struct { const char* k; const char* v; } props[] = {
             { "Id",          s ? s->name : (uname[0] ? uname : "unknown") },
             { "Description", (s && s->description[0]) ? s->description : (uname[0] ? uname : "") },
@@ -1115,33 +1102,30 @@ int DBusDispatch(const char* iface, const char* member, const char* path,
             { "SubState",    s ? sub_state(s->state) : "dead" },
         };
         for (int i = 0; i < 5; i++) {
-            p = pad8(p);                                  // dict entry align (satoru)
-            p = put_str(out_body, p, cap, props[i].k);     // key (satoru)
-            // variant value: sig 's' + string. (satoru)
+            p = pad8(p);                                  // dict entry align
+            p = put_str(out_body, p, cap, props[i].k);     // key
+            // variant value: sig 's' + string.
             if (p + 3 > cap) break;
             out_body[p++] = 1; out_body[p++] = (uint8_t)'s'; out_body[p++] = 0;
             p = put_str(out_body, p, cap, props[i].v);
             if (p > cap - 64) break;
         }
-        put_le32(out_body + len_off, (uint32_t)(p - 4));
+        put_le32(out_body + len_off, (uint32_t)(p - 8));
         *out_sig = "a{sv}";
         return p;
     }
 
-    // any other systemd1 method: empty success (keeps the client alive). (satoru)
-    return 0;
+    // any other systemd1 method is not implemented.
+    return -1;
 }
 
-// ═════════════════════════════════════════════════════════════════════════════
 //  shell registration
-// ═════════════════════════════════════════════════════════════════════════════
 void RegisterShellCommands(void* shell) {
     KuronoShell* sh = (KuronoShell*)shell;
     if (!sh) return;
-    // register in ENV_KURONO so KuronoShell::FindCommand resolves these (the
-    // legacy linux_init systemctl/journalctl shims registered in ENV_AUTO stay as
-    // fallbacks for the linux env). additive: linux_init.cpp is untouched.
-    // (satoru)
+    // register in ENV_KURONO so KuronoShell::FindCommand resolves these; the linux_init
+    // systemctl and journalctl shims registered in ENV_AUTO stay as fallbacks for the linux
+    // environment.
     sh->RegisterCommand("systemctl", "systemd-compat service control (-> kinit)",
                         ENV_KURONO, "system",
                         reinterpret_cast<ShellCmdHandler>(CmdSystemctl));
@@ -1155,4 +1139,4 @@ void RegisterShellCommands(void* shell) {
 
 }  // namespace SystemdCompat
 
-// end (satoru)
+// end of file.

@@ -13,9 +13,9 @@
 // pages come from alloc_pages() -> lx_dma.c -> KLD_OP_DMA_ALLOC, i.e. broker
 // frames the kernel knows by physical address. that is what makes a later
 // client mmap and dma-buf export of the same object possible (D5); the
-// container never invents memory the kernel cannot see. (satoru)
+// container never invents memory the kernel cannot see.
 //
-// end (satoru)
+// end
 
 #include <linux/kernel.h>
 #include <linux/mm.h>
@@ -41,34 +41,57 @@
 #include "lx_kshim.h"
 #include "lx_broker.h"
 
-extern int lx_pgobj_active(void);   // lx_pgobj.c (satoru)
+extern int lx_pgobj_active(void);   // lx_pgobj.c
 extern struct page *lx_pgobj_run(unsigned long pages);
 extern int lx_pgobj_free(struct page *first, unsigned long pages);
 
 // fake shmem files
-// one record per drm gem object. the mapping pointer is the key the drm core
-// hands back to shmem_read_folio_gfp(). (satoru)
-#define LX_SHM_MAX 64
-
+// one record per drm gem object, found through the mapping the drm core hands back to
+// shmem_read_folio_gfp() (mapping->i_private_data). as many as memory allows: Mesa keeps a buffer
+// object per texture.
 struct lx_shm_rec {
-    bool                 used;
     struct file         *filp;
     struct inode        *inode;
-    struct address_space *mapping;
     struct page        **pages;
     unsigned long        npages;
+    volatile unsigned int lock;     // the pages of this object
 };
 
-static struct lx_shm_rec g_shm[LX_SHM_MAX];
-static volatile unsigned int g_shm_lock;
 static unsigned long g_shm_ino = 1;
+
+struct folio *shmem_read_folio_gfp(struct address_space *mapping, pgoff_t index, gfp_t gfp);
+
+static int lx_shm_write_begin(struct file *file, struct address_space *mapping,
+                              loff_t pos, unsigned len, struct folio **foliop,
+                              void **fsdata)
+{
+    (void)file;
+    struct folio *folio = shmem_read_folio_gfp(mapping, (pgoff_t)(pos >> PAGE_SHIFT), GFP_KERNEL);
+    if (IS_ERR(folio))
+        return (int)PTR_ERR(folio);
+    *foliop = folio;
+    *fsdata = NULL;
+    return 0;
+}
+
+static int lx_shm_write_end(struct file *file, struct address_space *mapping,
+                            loff_t pos, unsigned len, unsigned copied,
+                            struct folio *folio, void *fsdata)
+{
+    (void)file; (void)mapping; (void)pos; (void)len; (void)fsdata;
+    if (folio && folio_test_uptodate(folio) == 0)
+        folio_mark_uptodate(folio);
+    return (int)copied;
+}
+
+static const struct address_space_operations lx_shm_aops = {
+    .write_begin = lx_shm_write_begin,
+    .write_end = lx_shm_write_end,
+};
 
 static struct lx_shm_rec *lx_shm_by_mapping(struct address_space *mapping)
 {
-    for (int i = 0; i < LX_SHM_MAX; i++)
-        if (g_shm[i].used && g_shm[i].mapping == mapping)
-            return &g_shm[i];
-    return NULL;
+    return mapping ? mapping->i_private_data : NULL;
 }
 
 static struct address_space *lx_anon_mapping(void)
@@ -76,12 +99,13 @@ static struct address_space *lx_anon_mapping(void)
     struct inode *inode = kzalloc(sizeof(*inode), GFP_KERNEL);
     if (!inode)
         return NULL;
-    inode->i_ino = g_shm_ino++;
+    inode->i_ino = __atomic_fetch_add(&g_shm_ino, 1, __ATOMIC_RELAXED);
     inode->i_mode = S_IFREG | 0600;
     inode->i_size = 0;
     inode->i_mapping = &inode->i_data;
     inode->i_data.host = inode;
     inode->i_data.gfp_mask = GFP_KERNEL;
+    inode->i_data.a_ops = &lx_shm_aops;
     xa_init(&inode->i_data.i_pages);
     init_rwsem(&inode->i_data.invalidate_lock);
     init_rwsem(&inode->i_data.i_mmap_rwsem);
@@ -98,14 +122,14 @@ static struct inode *lx_mapping_inode(struct address_space *mapping)
 // simple_pin_fs/alloc_anon_inode are hand-written here instead of importing
 // fs/libfs.c: its alloc_anon_inode() goes through new_inode_pseudo() and the
 // real superblock/inode allocators, which the container does not have. drm
-// only needs an inode with an address_space. (satoru)
+// only needs an inode with an address_space.
 int simple_pin_fs(struct file_system_type *type, struct vfsmount **mount, int *count)
 {
     (void)type;
     if (count)
         (*count)++;
     if (mount && !*mount)
-        *mount = (struct vfsmount *)&g_shm;   // non-null token, never dereferenced
+        *mount = (struct vfsmount *)&g_shm_ino;   // non-null token, never dereferenced
     return 0;
 }
 
@@ -126,47 +150,51 @@ struct inode *alloc_anon_inode(struct super_block *s)
     return mapping->host;
 }
 
+struct file *shmem_file_setup_with_mnt(struct vfsmount *mnt, const char *name,
+                                       loff_t size, unsigned long flags)
+{
+    // i915's gemfs is a separate tmpfs mount only to ask for huge pages; this
+    // shim has neither huge pages nor a vfs, so the mount is not consulted and
+    // the same fake shmem file backs the object.
+    (void)mnt;
+    return shmem_file_setup(name, size, flags);
+}
+
 struct file *shmem_file_setup(const char *name, loff_t size, unsigned long flags)
 {
     struct file *filp;
     struct inode *inode;
     struct address_space *mapping;
-    int slot = -1;
+    struct lx_shm_rec *r;
 
     (void)name; (void)flags;
     if (size < 0)
         return ERR_PTR(-EINVAL);
-    lx_flock(&g_shm_lock);
-    for (int i = 0; i < LX_SHM_MAX; i++)
-        if (!g_shm[i].used) { slot = i; break; }
-    lx_funlock(&g_shm_lock);
-    if (slot < 0)
-        return ERR_PTR(-ENFILE);
-
-    mapping = lx_anon_mapping();
-    if (!mapping)
+    r = kzalloc(sizeof(*r), GFP_KERNEL);
+    if (!r)
         return ERR_PTR(-ENOMEM);
+    mapping = lx_anon_mapping();
+    if (!mapping) {
+        kfree(r);
+        return ERR_PTR(-ENOMEM);
+    }
     inode = lx_mapping_inode(mapping);
     inode->i_size = size;
     filp = kzalloc(sizeof(*filp), GFP_KERNEL);
     if (!filp) {
         kfree(inode);
+        kfree(r);
         return ERR_PTR(-ENOMEM);
     }
-    atomic_long_set(&filp->f_count, 1);
+    lx_file_ref_init(filp);
     filp->f_inode = inode;
     filp->f_mapping = mapping;
     filp->f_mode = FMODE_READ | FMODE_WRITE;
     mutex_init(&filp->f_pos_lock);
 
-    lx_flock(&g_shm_lock);
-    g_shm[slot].used = true;
-    g_shm[slot].filp = filp;
-    g_shm[slot].inode = inode;
-    g_shm[slot].mapping = mapping;
-    g_shm[slot].pages = NULL;
-    g_shm[slot].npages = 0;
-    lx_funlock(&g_shm_lock);
+    r->filp = filp;
+    r->inode = inode;
+    mapping->i_private_data = r;
     return filp;
 }
 
@@ -174,7 +202,7 @@ static void lx_shm_free_pages(struct lx_shm_rec *r)
 {
     if (!r->pages)
         return;
-    if (lx_pgobj_free(r->pages[0], r->npages) == 0) {   // kernel-owned object frames (lx_pgobj.c) (satoru)
+    if (lx_pgobj_free(r->pages[0], r->npages) == 0) {   // kernel-owned object frames (lx_pgobj.c)
         kvfree(r->pages); r->pages = NULL; r->npages = 0;
         return;
     }
@@ -193,13 +221,8 @@ static void lx_shm_release(struct lx_shm_rec *r)
 {
     lx_shm_free_pages(r);
     kfree(r->filp);
-    if (r->inode) {
-        kfree(r->inode);
-    }
-    r->used = false;
-    r->filp = NULL;
-    r->inode = NULL;
-    r->mapping = NULL;
+    kfree(r->inode);
+    kfree(r);
 }
 
 struct folio *shmem_read_folio_gfp(struct address_space *mapping, pgoff_t index,
@@ -208,23 +231,25 @@ struct folio *shmem_read_folio_gfp(struct address_space *mapping, pgoff_t index,
     struct lx_shm_rec *r = lx_shm_by_mapping(mapping);
     struct page *run;
     unsigned long npages;
+    bool fresh = false;
     if (!r || !r->inode)
         return ERR_PTR(-EINVAL);
     npages = DIV_ROUND_UP((unsigned long)r->inode->i_size, PAGE_SIZE);
     if (index >= npages)
         return ERR_PTR(-EINVAL);
-    lx_flock(&g_shm_lock);
+    lx_flock(&r->lock);
     if (!r->pages) {
+        fresh = true;
         r->pages = kvcalloc(npages, sizeof(struct page *), GFP_KERNEL);
         if (!r->pages) {
-            lx_funlock(&g_shm_lock);
+            lx_funlock(&r->lock);
             return ERR_PTR(-ENOMEM);
         }
         run = lx_pgobj_active() ? lx_pgobj_run(npages) : lx_alloc_page_run(npages);
         if (!run) {
             kvfree(r->pages);
             r->pages = NULL;
-            lx_funlock(&g_shm_lock);
+            lx_funlock(&r->lock);
             return ERR_PTR(-ENOMEM);
         }
         for (unsigned long i = 0; i < npages; i++) {
@@ -235,9 +260,11 @@ struct folio *shmem_read_folio_gfp(struct address_space *mapping, pgoff_t index,
         }
         r->npages = npages;
     }
-    lx_funlock(&g_shm_lock);
+    lx_funlock(&r->lock);
+    if (!fresh)
+        get_page(r->pages[index]);   // the caller drops one reference
     if (!(gfp & __GFP_ZERO) && r->pages[index])
-        ;   // pages start zeroed by the broker and are never swapped (satoru)
+        ;   // pages start zeroed by the broker and are never swapped
     return page_folio(r->pages[index]);
 }
 
@@ -250,9 +277,9 @@ void shmem_truncate_range(struct inode *inode, loff_t start, loff_t end)
     if (!r)
         return;
     (void)start; (void)end;   // whole-object only; drm shmem objects are fixed size
-    lx_flock(&g_shm_lock);
+    lx_flock(&r->lock);
     lx_shm_free_pages(r);
-    lx_funlock(&g_shm_lock);
+    lx_funlock(&r->lock);
 }
 
 unsigned long invalidate_mapping_pages(struct address_space *mapping,
@@ -262,13 +289,13 @@ unsigned long invalidate_mapping_pages(struct address_space *mapping,
     unsigned long n = 0;
     if (!r)
         return 0;
-    lx_flock(&g_shm_lock);
+    lx_flock(&r->lock);
     if (r->pages) {
         n = r->npages;
         lx_shm_free_pages(r);
     }
     (void)start; (void)end;
-    lx_funlock(&g_shm_lock);
+    lx_funlock(&r->lock);
     return n;
 }
 
@@ -282,12 +309,12 @@ void unmap_mapping_range(struct address_space *mapping, loff_t const holebegin,
 
 void iput(struct inode *inode)
 {
-    // the fake inode is owned by its shmem record; fput frees both. (satoru)
+    // the fake inode is owned by its shmem record; fput frees both.
     (void)inode;
 }
 
 // kasprintf: lib/kasprintf.c is not imported because lx_device.c already owns
-// kvasprintf for every family; this is the variadic wrapper it lacks. (satoru)
+// kvasprintf for every family; this is the variadic wrapper it lacks.
 extern char *kvasprintf(gfp_t gfp, const char *fmt, va_list ap);
 
 char *kasprintf(gfp_t gfp, const char *fmt, ...)
@@ -300,110 +327,47 @@ char *kasprintf(gfp_t gfp, const char *fmt, ...)
     return p;
 }
 
-// simple_open/simple_read_from_buffer/init_pseudo come from fs/libfs.c in the
-// kernel; importing that file would drag in the real inode and mount
-// allocators. these three are the only ones the drm core touches. (satoru)
-int simple_open(struct inode *inode, struct file *file)
-{
-    if (inode && inode->i_private)
-        file->private_data = inode->i_private;
-    return 0;
-}
+// the generic fs and mm helpers live in lx_corehelpers.c because this file only
+// builds for drm. the mmio accessors live in lx_lib.c because igb needs them too.
 
-ssize_t simple_read_from_buffer(void __user *to, size_t count, loff_t *ppos,
-                                const void *from, size_t available)
-{
-    loff_t pos = *ppos;
-    size_t ret;
-    if (pos < 0)
-        return -EINVAL;
-    if ((unsigned long long)pos >= available)
-        return 0;
-    if (count > available - (size_t)pos)
-        count = available - (size_t)pos;
-    if (!access_ok(to, count))
-        return -EFAULT;
-    ret = count;
-    memcpy((void *)to, (const char *)from + pos, count);
-    *ppos = pos + ret;
-    return (ssize_t)ret;
-}
-
-struct pseudo_fs_context *init_pseudo(struct fs_context *fc, unsigned long magic)
-{
-    // never reached: simple_pin_fs above does not mount a real fs. (satoru)
-    struct pseudo_fs_context *ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
-    if (ctx) {
-        ctx->magic = magic;
-        fc->fs_private = ctx;
-    }
-    return ctx;
-}
-
-long strnlen_user(const char __user *s, long n)
-{
-    long i = 0;
-    if (n <= 0)
-        return 0;
-    while (i < n && s[i])
-        i++;
-    return i < n ? i + 1 : i + 1;   // includes the NUL, like the kernel
-}
-
-// mmio accessors (lib/iomap.c is not imported: it also defines pci_iounmap,
-// which lx_pci.c owns for every family). a granted BAR is a user VA here, so a
-// volatile load/store is the real access. (satoru)
-u8 ioread8(const void __iomem *addr)  { return *(const volatile u8 *)addr; }
-u16 ioread16(const void __iomem *addr) { return *(const volatile u16 *)addr; }
-u32 ioread32(const void __iomem *addr) { return *(const volatile u32 *)addr; }
-u64 ioread64(const void __iomem *addr) { return *(const volatile u64 *)addr; }
-u64 ioread64_lo_hi(const void __iomem *addr) { return *(const volatile u64 *)addr; }
-u64 ioread64_hi_lo(const void __iomem *addr) { return *(const volatile u64 *)addr; }
-void iowrite8(u8 v, void __iomem *addr)   { *(volatile u8 *)addr = v; }
-void iowrite16(u16 v, void __iomem *addr) { *(volatile u16 *)addr = v; }
-void iowrite32(u32 v, void __iomem *addr) { *(volatile u32 *)addr = v; }
-void iowrite64(u64 v, void __iomem *addr) { *(volatile u64 *)addr = v; }
-void memcpy_toio(void __iomem *dst, const void *src, size_t count)
-{
-    volatile u8 *d = dst;
-    const u8 *s = src;
-    while (count--)
-        *d++ = *s++;
-}
-void memcpy_fromio(void *dst, const void __iomem *src, size_t count)
-{
-    u8 *d = dst;
-    const volatile u8 *s = src;
-    while (count--)
-        *d++ = *s++;
-}
-void memset_io(void __iomem *dst, int c, size_t count)
-{
-    volatile u8 *d = dst;
-    while (count--)
-        *d++ = (u8)c;
-}
-
+void (*kdri_pseudo_free_hook)(struct file *f);
 void fput(struct file *file)
 {
     struct lx_shm_rec *r;
     if (!file)
         return;
-    if (!atomic_long_dec_and_test(&file->f_count))
+    if (!lx_file_ref_put(file))
         return;
-    lx_flock(&g_shm_lock);
-    r = NULL;
-    for (int i = 0; i < LX_SHM_MAX; i++)
-        if (g_shm[i].used && g_shm[i].filp == file) { r = &g_shm[i]; break; }
+    r = lx_shm_by_mapping(file->f_mapping);
+    if (r && r->filp != file)
+        r = NULL;
     if (r)
         lx_shm_release(r);
-    lx_funlock(&g_shm_lock);
+    if (!r && kdri_pseudo_free_hook)
+        kdri_pseudo_free_hook(file);        // a pseudo file of the drm container (dma-buf)
 }
 
+// get_file_active(f): take a reference if the file this pointer names is still
+// alive. i915's gem mmap keeps its shared "i915.gem" anon file here; the
+// container has one thread owning it, so a plain atomic increment of a
+// non-zero count is the same guarantee.
+struct file *get_file_active(struct file **f)
+{
+    struct file *file;
+    if (!f)
+        return NULL;
+    file = __atomic_load_n(f, __ATOMIC_ACQUIRE);
+    if (!file)
+        return NULL;
+    if (!lx_file_ref_get(file))
+        return NULL;
+    return file;
+}
+
+struct file *(*lx_fget_hook)(unsigned int fd);   // the drm container answers for the fd of the request it serves
 struct file *fget(unsigned int fd)
 {
-    (void)fd;
-    return NULL;
+    return lx_fget_hook ? lx_fget_hook(fd) : NULL;
 }
 
 struct file *fget_raw(unsigned int fd)
@@ -412,21 +376,20 @@ struct file *fget_raw(unsigned int fd)
     return NULL;
 }
 
+// fdget() is fget() in the "borrow, take one reference" form the 6.12 fd
+// cleanup classes expect (sync_file_fdget, drm_syncobj_fd_to_handle). outside a
+// served request fget answers NULL, exactly like the old empty stub.
 struct fd fdget(unsigned int fd)
 {
-    struct fd f = { .word = 0 };
-    (void)fd;
-    return f;
+    struct file *file = fget(fd);
+    return file ? CLONED_FD(file) : EMPTY_FD;
 }
 
-// vmap: contiguous arena run or a broker alias of scattered pages
-// the arena fast path returns its own contiguous run. a ttm system buffer's
-// page array is often scattered (blocks from the pool's free lists), so for
-// that case reserve a VA and ask the broker to map exactly those frames there,
-// one contiguous run per call (KLD_OP_DMA_ALIAS, scalars only); the frames are
-// the container's own DMA frames, and vunmap drops the alias. (satoru)
+// vmap either returns a contiguous arena run or asks the broker to map scattered
+// frames at a reserved address. vunmap drops that alias.
 struct lx_vmap_alias { void *va; unsigned long bytes; };
-static struct lx_vmap_alias g_vmap_alias[64];
+#define LX_VMAP_ALIAS 512
+static struct lx_vmap_alias g_vmap_alias[LX_VMAP_ALIAS];
 static volatile unsigned int g_vmap_alias_lock;
 static unsigned long g_vmap_alias_count;
 
@@ -452,9 +415,9 @@ void *vmap(struct page **pages, unsigned int count, unsigned long flags,
             return NULL;
     int slot = -1;
     lx_flock(&g_vmap_alias_lock);
-    for (int i = 0; i < 64; i++) {
+    for (int i = 0; i < LX_VMAP_ALIAS; i++) {
         if (!g_vmap_alias[i].va && !g_vmap_alias[i].bytes) {
-            g_vmap_alias[i].bytes = 1;   // claimed (satoru)
+            g_vmap_alias[i].bytes = 1;   // claimed
             slot = i;
             break;
         }
@@ -471,13 +434,13 @@ void *vmap(struct page **pages, unsigned int count, unsigned long flags,
     for (unsigned int i = 0; va && i < count && rc >= 0;) {
         unsigned long src = (unsigned long)page_address(pages[i]);
         // a run stops at a broker DMA record (arena chunk) boundary as well:
-        // DMA_ALIAS takes runs inside one record only. (satoru)
+        // DMA_ALIAS takes runs inside one record only.
         unsigned long left = lx_arena_chunk_left(src);
         unsigned int n = 1;
         while (i + n < count && n < left &&
                (unsigned long)page_address(pages[i + n]) == src + (unsigned long)n * PAGE_SIZE)
             n++;
-        // a3: 0 starts the record at va, 1 extends it by this run. (satoru)
+        // a3: 0 starts the record at va, 1 extends it by this run.
         rc = lx_broker_call(LX_KLD_OP_DMA_ALIAS,
                             (unsigned long)va + (unsigned long)i * PAGE_SIZE, src, n,
                             i ? 1ul : 0ul);
@@ -489,7 +452,7 @@ void *vmap(struct page **pages, unsigned int count, unsigned long flags,
         lx_log_u((unsigned long)(-rc));
         lx_log("\n");
         if (va) {
-            if (runs > 1)   // earlier runs are mapped in the record at va (satoru)
+            if (runs > 1)   // earlier runs are mapped in the record at va
                 lx_broker_call(LX_KLD_OP_DMA_UNALIAS, (unsigned long)va, 0, 0, 0);
             lx_os_unreserve(va, bytes);
         }
@@ -517,12 +480,12 @@ void vunmap(const void *addr)
 {
     if (!addr || lx_arena_contains(addr)) {
         // the contiguous fast path returns the arena's own mapping; the pages
-        // are freed by their owner, not by vunmap. (satoru)
+        // are freed by their owner, not by vunmap.
         return;
     }
     unsigned long bytes = 0;
     lx_flock(&g_vmap_alias_lock);
-    for (int i = 0; i < 64; i++) {
+    for (int i = 0; i < LX_VMAP_ALIAS; i++) {
         if (g_vmap_alias[i].va == addr) {
             bytes = g_vmap_alias[i].bytes;
             g_vmap_alias[i].va = NULL;
@@ -537,61 +500,10 @@ void vunmap(const void *addr)
     lx_os_unreserve((void *)addr, bytes);
 }
 
-// user copies for memdup/strndup
-static int lx_copy_from_user_ptr(void *to, const void __user *from, unsigned long n)
-{
-    if (n && !access_ok(from, n))
-        return -EFAULT;
-    memcpy(to, (const void *)from, n);
-    return 0;
-}
+// memdup_user/memdup_user_nul/strndup_user/strnlen_user live in
+// lx_corehelpers.c: generic mm/util.c helpers, compiled for every family.
+//
 
-void *memdup_user(const void __user *src, size_t len)
-{
-    void *p = kmalloc(len ? len : 1, GFP_KERNEL);
-    if (!p)
-        return ERR_PTR(-ENOMEM);
-    if (len && lx_copy_from_user_ptr(p, src, len)) {
-        kfree(p);
-        return ERR_PTR(-EFAULT);
-    }
-    return p;
-}
-
-void *memdup_user_nul(const void __user *src, size_t len)
-{
-    char *p = kmalloc(len + 1, GFP_KERNEL);
-    if (!p)
-        return ERR_PTR(-ENOMEM);
-    if (len && lx_copy_from_user_ptr(p, src, len)) {
-        kfree(p);
-        return ERR_PTR(-EFAULT);
-    }
-    p[len] = 0;
-    return p;
-}
-
-char *strndup_user(const char __user *s, long n)
-{
-    char *p;
-    long len;
-    if (n < 0)
-        return ERR_PTR(-EINVAL);
-    len = strnlen_user(s, n);
-    if (!len)
-        return ERR_PTR(-EFAULT);
-    if (len > n)
-        return ERR_PTR(-EINVAL);
-    p = kmalloc(len, GFP_KERNEL);
-    if (!p)
-        return ERR_PTR(-ENOMEM);
-    if (lx_copy_from_user_ptr(p, s, len)) {
-        kfree(p);
-        return ERR_PTR(-EFAULT);
-    }
-    p[len - 1] = 0;
-    return p;
-}
 
 // string helpers musl owns in this container
 char *strnchr(const char *s, size_t count, int c)
@@ -602,51 +514,11 @@ char *strnchr(const char *s, size_t count, int c)
     return NULL;
 }
 
-void *memchr_inv(const void *start, int c, size_t bytes)
-{
-    const unsigned char *p = start;
-    unsigned char v = (unsigned char)c;
-    while (bytes--) {
-        if (*p != v)
-            return (void *)p;
-        p++;
-    }
-    return NULL;
-}
+// simple_strtol() is generic (lx_libhex.c).
 
-long simple_strtol(const char *cp, char **endp, unsigned int base)
-{
-    long v = 0;
-    int neg = 0;
-    if (!base) {
-        base = 10;
-        if (*cp == '0') {
-            base = 8;
-            cp++;
-            if (*cp == 'x' || *cp == 'X') { base = 16; cp++; }
-        }
-    }
-    if (*cp == '-') { neg = 1; cp++; }
-    while (*cp) {
-        int d;
-        char ch = *cp;
-        if (ch >= '0' && ch <= '9') d = ch - '0';
-        else if (ch >= 'a' && ch <= 'f') d = ch - 'a' + 10;
-        else if (ch >= 'A' && ch <= 'F') d = ch - 'A' + 10;
-        else break;
-        if (d >= (int)base) break;
-        v = v * base + d;
-        cp++;
-    }
-    if (endp)
-        *endp = (char *)cp;
-    return neg ? -v : v;
-}
-
-// cache attribute requests from drm_cache
-// the gem pages are ordinary write-back user mappings in the container; user
-// PTEs cannot be made WC here, so the only truthful answer for a WC request is
-// "still WB". callers use this for performance, never correctness. (satoru)
+// cache attribute requests from drm_cache. the gem pages are ordinary write-back
+// user mappings in the container; user ptes cannot be made wc here, so a wc request
+// stays wb. callers use this for performance, never correctness.
 int set_pages_array_wb(struct page **pages, int addrinarray)
 {
     (void)pages; (void)addrinarray;
@@ -664,21 +536,20 @@ int set_pages_array_wc(struct page **pages, int addrinarray)
     return 0;
 }
 
+#ifdef KLD_LX618
+void wbinvd_on_all_cpus(void) { __sync_synchronize(); }
+#else
 int wbinvd_on_all_cpus(void)
 {
     __sync_synchronize();
     return 0;
 }
+#endif
 
 pgprot_t pgprot_writecombine(pgprot_t prot)
 {
-    // vmap ignores prot; the pages are WB. (satoru)
+    // vmap ignores prot; the pages are WB.
     return prot;
-}
-
-bool mutex_is_locked(struct mutex *lock)
-{
-    return atomic_long_read(&lock->owner) != 0;
 }
 
 u64 nsecs_to_jiffies64(u64 n)
@@ -686,14 +557,14 @@ u64 nsecs_to_jiffies64(u64 n)
     return div_u64(n, (u64)(NSEC_PER_SEC / HZ));
 }
 
-// end (satoru)
+// end of file.
 
 // shmem truncate (GEM buffer teardown on a modeset) walks the folio batch
 // looking for unevictable pages; the container has no LRU, so nothing moves.
 void check_move_unevictable_folios(struct folio_batch *fbatch) { (void)fbatch; }
 
 // the batch holds references taken by filemap_get_folios(); drop them here
-// (lru_add_drain is a no-op: the container has no per-cpu LRU). (satoru)
+// (lru_add_drain is a no-op: the container has no per-cpu LRU).
 void __folio_batch_release(struct folio_batch *fbatch)
 {
     unsigned i;

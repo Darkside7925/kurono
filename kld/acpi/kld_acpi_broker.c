@@ -3,9 +3,9 @@
 // The tables, physical mappings, port i/o and pci config all come from the
 // kernel broker's ACPI ops, which only the address space the kernel's own
 // kld-acpi runner registered may use. MAP_PHYS refuses usable ram outright, so
-// this container sees acpi tables, nvs and mmio - never kernel memory. (satoru)
+// this container sees acpi tables, nvs and mmio - never kernel memory.
 //
-// end (satoru)
+// end
 
 #define _GNU_SOURCE
 #include <stdio.h>
@@ -32,7 +32,7 @@ static long kb(unsigned op, unsigned long a0, unsigned long a1, unsigned long a2
 }
 
 static unsigned char kld_rsdp_copy[64];
-#define KLD_FAKE_RSDP 0xFFFFE000ull   /* not a real address: the rsdp is a local copy (satoru) */
+#define KLD_FAKE_RSDP 0xFFFFE000ull   /* not a real address: the rsdp is a local copy */
 
 int kld_acpi_broker_init(void)
 {
@@ -98,4 +98,4 @@ long kld_broker_pci_write(unsigned seg, unsigned bus, unsigned dev, unsigned fn,
     return kb(OP_PCI_WRITE, (bus << 16) | (dev << 8) | fn, reg, width / 8, val);
 }
 
-// end (satoru)
+// end of file.

@@ -1,0 +1,38 @@
+<!doctype html><html><head><title>MICRTC START</title></head><body style="background:#102030;color:#fff;font:22px sans-serif">
+<h1>KURONO MICROPHONE</h1><div id="st">starting</div><pre id="log"></pre>
+<script>
+const L=[]; function log(s){L.push(s);document.getElementById('log').textContent=L.join('\n');document.getElementById('st').textContent=s;try{dump('[micrtc] '+s+'\n');}catch(e){} try{fetch('/miclog?m='+encodeURIComponent(s))}catch(e){} document.title=s;}
+let done=false; setTimeout(()=>{if(!done){done=true;log('MICRTC FAIL timeout');}},40000);
+(async function(){
+ try{
+  let stream=null, err=null;
+  for(let i=0;i<20;i++){
+   try{ stream=await navigator.mediaDevices.getUserMedia({audio:true}); break; }
+   catch(e){ err=e; log('gUM try '+i+' '+e.name+' '+e.message); await new Promise(r=>setTimeout(r,1000)); }
+  }
+  if(!stream){ done=true; log('MICRTC FAIL gUM '+err); return; }
+  const at=stream.getAudioTracks()[0];
+  log('gUM ok audio='+stream.getAudioTracks().length+' label='+at.label+' settings='+JSON.stringify(at.getSettings()));
+  const AC=window.AudioContext||window.webkitAudioContext;
+  const ac=new AC();
+  let ast=ac.state;
+  try{ await ac.resume(); }catch(e){ log('resume err '+e); }
+  const src=ac.createMediaStreamSource(stream);
+  const an=ac.createAnalyser(); an.fftSize=2048; src.connect(an);
+  const buf=new Float32Array(an.fftSize);
+  let peak=0, sum=0, n=0, frames=0;
+  const t0=performance.now();
+  while(performance.now()-t0<3000){
+    await new Promise(r=>setTimeout(r,50));
+    an.getFloatTimeDomainData(buf);
+    for(let i=0;i<buf.length;i++){ const v=Math.abs(buf[i]); if(v>peak)peak=v; sum+=buf[i]*buf[i]; n++; }
+    frames++;
+  }
+  const rms=Math.sqrt(sum/Math.max(1,n));
+  log('audio state='+ast+'/'+ac.state+' frames='+frames+' rms='+rms.toFixed(5)+' peak='+peak.toFixed(5));
+  if(peak>0.005){ done=true; log('MICRTC PASS'); }
+  else { done=true; log('MICRTC FAIL silent peak='+peak); }
+  at.stop(); try{ac.close();}catch(e){}
+ }catch(e){ done=true; log('MICRTC FAIL exception '+e); }
+})();
+</script></body></html>

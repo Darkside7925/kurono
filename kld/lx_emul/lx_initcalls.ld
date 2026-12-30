@@ -1,6 +1,6 @@
 /* give the container access to the built-in upstream initcall sections, the
  * way vmlinux.lds does for the kernel. every level is declared even when this
- * family has no object at that level, so start/end always exist. (satoru) */
+ * family has no object at that level, so start/end always exist. */
 SECTIONS
 {
   .initcall0.init  : { __initcall0_start  = .; KEEP(*(.initcall0.init));  __initcall0_end  = .; }

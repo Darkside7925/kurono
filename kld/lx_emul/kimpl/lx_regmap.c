@@ -2,7 +2,7 @@
 //
 // the driver supplies its own reg_read/reg_write callbacks (including the
 // byte-swapped variants), so this file only stores the config and dispatches.
-// no cache, no locking: the container talks to one modelled controller. (satoru)
+// no cache, no locking: the container talks to one modelled controller.
 
 #include <linux/kernel.h>
 #include <linux/device.h>
@@ -81,4 +81,4 @@ int regmap_update_bits_base(struct regmap *map, unsigned int reg,
     return regmap_write(map, reg, newv);
 }
 
-// end (satoru)
+// end of file.

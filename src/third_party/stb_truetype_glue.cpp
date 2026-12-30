@@ -24,8 +24,12 @@ static float my_sqrt(float n) {
 }
 static float my_pow(float x, float y) { (void)y; return x; } // stub
 
-#define STBTT_ifloor(x)   ((int)(x))
-#define STBTT_iceil(x)    ((int)((x)+0.9999f))
+// real floor/ceil: truncation toward zero drops the top row of glyphs whose
+// negative box edge is fractional (all small text lost its top pixel row) (satoru)
+static int tt_ifloor(float x) { int i = (int)x; return x < (float)i ? i - 1 : i; }
+static int tt_iceil(float x) { int i = (int)x; return x > (float)i ? i + 1 : i; }
+#define STBTT_ifloor(x)   tt_ifloor(x)
+#define STBTT_iceil(x)    tt_iceil(x)
 #define STBTT_sqrt(x)     my_sqrt(x)
 #define STBTT_pow(x,y)    my_pow(x,y)
 #define STBTT_fmod(x,y)   ((x) - (int)((x)/(y)) * (y))
@@ -39,10 +43,13 @@ static float my_pow(float x, float y) { (void)y; return x; } // stub
 // up to three faces (0 = regular, 1 = semibold, 2 = monospace). advances and kerning come
 // back in 26.6 fixed point so text can be laid out at sub-pixel precision
 // instead of truncating every advance to a whole pixel. (satoru)
-static stbtt_fontinfo g_font[3];
-static int g_font_ok[3] = { 0, 0, 0 };
+// faces 3..7 belong to the lock screen (red hat display weights). (satoru)
+// faces 8.. are the fallback fonts of FALLBK.PAK (ui/emoji.cpp) (satoru)
+#define TT_MAX_FACES 64
+static stbtt_fontinfo g_font[TT_MAX_FACES];
+static int g_font_ok[TT_MAX_FACES] = { 0 };
 
-static inline int face_ok(int face) { return face >= 0 && face < 3 && g_font_ok[face]; }
+static inline int face_ok(int face) { return face >= 0 && face < TT_MAX_FACES && g_font_ok[face]; }
 
 extern "C" int tt_init_from_memory(const unsigned char* data, int size){
     (void)size;
@@ -52,7 +59,7 @@ extern "C" int tt_init_from_memory(const unsigned char* data, int size){
 
 extern "C" int tt_init_face(int face, const unsigned char* data, int size){
     (void)size;
-    if (face < 0 || face >= 3) return 0;
+    if (face < 0 || face >= TT_MAX_FACES) return 0;
     g_font_ok[face] = stbtt_InitFont(&g_font[face], data, stbtt_GetFontOffsetForIndex(data, 0));
     return g_font_ok[face];
 }

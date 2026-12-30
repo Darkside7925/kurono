@@ -9,11 +9,11 @@
 
 //  kfs_bench - see kfs_bench.h. all timing is rdtsc-based for sub-ms precision;
 //  MB/s + IOPS are computed in integer math (no fp - kernel is -mno-sse and the
-//  compiler must not emit sse). (satoru)
+//  compiler must not emit sse).
 
 namespace {
     //  block i/o backend wiring KFS to the nvme data disk (4 KB block -> LBA). a
-    //  private copy so the bench doesn't depend on persist.cpp internals. (satoru)
+    //  private copy so the bench doesn't depend on persist.cpp internals.
     bool bench_rd(uint64_t block, uint32_t count, void* buf, void*) {
         uint32_t per = 4096u / NVMe::GetLBASize();
         return NVMe::Read(block * per, count * per, buf);
@@ -30,10 +30,10 @@ namespace {
     }
     uint64_t tsc_hz() {
         uint64_t f = CPUDetect::GetInfo().frequency.tsc_frequency;
-        return f >= 1000000ull ? f : 1000000000ull;   // fall back to 1 GHz if uncalibrated (satoru)
+        return f >= 1000000ull ? f : 1000000000ull;   // fall back to 1 GHz if uncalibrated
     }
 
-    //  log "<label>: <whole>.<frac3> <unit>" from a fixed-point value scaled x1000. (satoru)
+    //  log "<label>: <whole>.<frac3> <unit>" from a fixed-point value scaled x1000.
     void log_fixed3(const char* label, uint64_t val_x1000, const char* unit) {
         SerialLogger::Log(label);
         SerialLogger::LogDec((int)(val_x1000 / 1000));
@@ -46,19 +46,19 @@ namespace {
     }
 
     //  MB/s x1000 from bytes + elapsed tsc cycles. MB/s = bytes / (1e6) / seconds
-    //  = bytes * hz / (1e6 * cycles). scale by 1000 for 3 decimals. all 64-bit. (satoru)
+    //  = bytes * hz / (1e6 * cycles). scale by 1000 for 3 decimals. all 64-bit.
     uint64_t mbps_x1000(uint64_t bytes, uint64_t cycles, uint64_t hz) {
         if (cycles == 0) cycles = 1;
         // bytes * hz can overflow for big files; divide hz path carefully. use
-        // microseconds: us = cycles * 1e6 / hz; MB/s = bytes / us. x1000 -> *1000. (satoru)
+        // microseconds: us = cycles * 1e6 / hz; MB/s = bytes / us. x1000 -> *1000.
         uint64_t us = (cycles / (hz / 1000000ull ? hz / 1000000ull : 1));
         if (us == 0) us = 1;
-        return (bytes * 1000ull) / us;   // (bytes/us) = MB/s; *1000 for 3 dp (satoru)
+        return (bytes * 1000ull) / us;   // (bytes/us) = MB/s; *1000 for 3 dp
     }
 
-    //  ms x1000 from cycles. (satoru)
+    //  ms x1000 from cycles.
     uint64_t ms_x1000(uint64_t cycles, uint64_t hz) {
-        // ms = cycles * 1000 / hz; x1000 -> cycles * 1e6 / hz. (satoru)
+        // ms = cycles * 1000 / hz; x1000 -> cycles * 1e6 / hz.
         uint64_t per_ms = hz / 1000ull; if (!per_ms) per_ms = 1;
         return (cycles * 1000ull) / per_ms;
     }
@@ -69,15 +69,20 @@ bool KfsBench::Run() {
         SerialLogger::Log("[KFSBENCH] FAIL: no nvme data disk\r\n");
         return false;
     }
+    // it formats from lba 0 and writes all over the disk: qemu test disks only
+    if (!NVMe::IsQemu()) {
+        SerialLogger::Log("[KFSBENCH] FAIL: refused on a real nvme disk (it overwrites the whole disk)\r\n");
+        return false;
+    }
     uint64_t hz = tsc_hz();
     SerialLogger::Log("[KFSBENCH] begin (tsc hz=");
     SerialLogger::LogDec((int)(hz / 1000000ull)); SerialLogger::Log(" MHz)\r\n");
 
     KFS::SetBackend(bench_rd, bench_wr, nullptr);
 
-    // size the bench volume to the data disk (cap so the metadata cache is sane). (satoru)
+    // size the bench volume to the data disk (cap so the metadata cache is sane).
     uint64_t disk_blocks = NVMe::GetCapacityLBA() * (uint64_t)NVMe::GetLBASize() / KFS_BLOCK_SIZE;
-    if (disk_blocks > 262144) disk_blocks = 262144;   // 1 GB of bench volume is plenty (satoru)
+    if (disk_blocks > 262144) disk_blocks = 262144;   // 1 GB of bench volume is plenty
     if (disk_blocks < 64) { SerialLogger::Log("[KFSBENCH] FAIL: disk too small\r\n"); return false; }
 
     uint64_t t0 = rdtsc();
@@ -88,7 +93,7 @@ bool KfsBench::Run() {
 
     // sequential write: one large contiguous file through KFS
     // 32 MB test payload (8192 blocks). built once in a heap buffer with a cheap
-    // pattern so we can verify the read back. (satoru)
+    // pattern so we can verify the read back.
     const uint32_t SEQ_BYTES = 32u * 1024u * 1024u;
     uint8_t* payload = (uint8_t*)KernelHeap::Alloc(SEQ_BYTES);
     if (!payload) { SerialLogger::Log("[KFSBENCH] FAIL: alloc payload\r\n"); return false; }
@@ -124,9 +129,9 @@ bool KfsBench::Run() {
     SerialLogger::Log(" nvme read cmds, verify="); SerialLogger::Log(rverify ? "OK" : "MISMATCH");
     SerialLogger::Log("\r\n");
 
-    // random 4 KB write IOPS: raw nvme single-block writes at random LBAs
-    // this is the primitive the write-back cache + log-structured layers batch.
-    // measure it raw so we have an honest "before" for those layers. (satoru)
+    // random 4 KB write IOPS: raw nvme single-block writes at random LBAs. This is the
+    // primitive that the write-back cache and the log-structured layers batch, so it is
+    // measured raw, as the baseline for those layers.
     const int RAND_OPS = 2000;
     uint8_t* blk = (uint8_t*)PMM::AllocBytes(4096);
     if (!blk) { SerialLogger::Log("[KFSBENCH] FAIL: alloc blk\r\n"); KernelHeap::Free(payload); KernelHeap::Free(rbuf); return false; }
@@ -143,7 +148,7 @@ bool KfsBench::Run() {
     }
     NVMe::Flush();
     uint64_t rw1 = rdtsc();
-    // IOPS = ops / seconds = ops * hz / cycles. (satoru)
+    // IOPS = ops / seconds = ops * hz / cycles.
     uint64_t cyc = rw1 - rw0; if (!cyc) cyc = 1;
     uint64_t rand_us = cyc / (hz / 1000000ull ? hz / 1000000ull : 1); if (!rand_us) rand_us = 1;
     uint64_t iops = ((uint64_t)RAND_OPS * 1000000ull) / rand_us;
@@ -158,7 +163,7 @@ bool KfsBench::Run() {
     uint64_t tlen = 0; while (tiny[tlen]) tlen++;
     char* tinypath = (char*)KernelHeap::Alloc(64);
     for (int i = 0; i < 512; i++) {
-        // build /home/bench/tiny/fNNN (satoru)
+        // build /home/bench/tiny/fNNN
         int p = 0; const char* pre = "/home/bench/tiny/f";
         for (int k = 0; pre[k]; k++) tinypath[p++] = pre[k];
         int v = i; char d[8]; int dl = 0; if (v == 0) d[dl++] = '0'; while (v) { d[dl++] = (char)('0' + v % 10); v /= 10; }
@@ -176,7 +181,7 @@ bool KfsBench::Run() {
 
     // snapshot save (full): format + mirror a representative tree
     // mirror the 32 MB file + the tiny files we already wrote by re-formatting and
-    // re-writing them (simulating PersistStore::SaveTree). (satoru)
+    // re-writing them (simulating PersistStore::SaveTree).
     uint64_t fwc0 = NVMe::GetWriteCount();
     uint64_t fs0 = rdtsc();
     KFS::Format((uint32_t)disk_blocks);
@@ -210,4 +215,4 @@ bool KfsBench::Run() {
     SerialLogger::Log("[KFSBENCH] end\r\n");
     return true;
 }
-// end (satoru)
+// end of file.

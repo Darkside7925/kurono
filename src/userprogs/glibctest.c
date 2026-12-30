@@ -1,4 +1,4 @@
-// glibctest - isolate the glibc-static exit crash under kurono (satoru)
+// glibctest - isolate the glibc-static exit crash under kurono
 //
 // busybox (prebuilt, glibc-static) runs correctly under kurono and then dies in
 // __run_exit_handlers with a wild `call *%rax`. the disassembly showed glibc's
@@ -41,7 +41,7 @@ static uint64_t g_guard_in_ctor;
 
 // runs before main but AFTER glibc has set the pointer guard and registered its
 // own call_fini entry. if the guard differs here from main, the guard is moving
-// under us and every pointer glibc mangled early demangles to garbage. (satoru)
+// under us and every pointer glibc mangled early demangles to garbage.
 __attribute__((constructor))
 static void ctor_probe(void)
 {
@@ -91,13 +91,13 @@ int main(int argc, char **argv)
            (unsigned long long)rd_fs28());
 
     // a guard of exactly zero would make mangling a no-op and could not produce
-    // a wild jump on its own, so record it explicitly (satoru)
+    // a wild jump on its own, so record it explicitly
     if (g_guard_at_register == 0)
         printf("[glibctest] NOTE pointer_guard is ZERO\n");
 
     // argc varies across the runner's four invocations, so one binary covers
     // both cases: WITH our handlers and with NONE. if it still dies with none
-    // registered, the bad entry is glibc's own call_fini and not ours. (satoru)
+    // registered, the bad entry is glibc's own call_fini and not ours.
     if (argc == 1) {
         if (atexit(handler_a) != 0) printf("[glibctest] atexit(a) FAILED\n");
         if (atexit(handler_b) != 0) printf("[glibctest] atexit(b) FAILED\n");
@@ -123,4 +123,4 @@ int main(int argc, char **argv)
     return 0;
 }
 
-// end (satoru)
+// end of file.

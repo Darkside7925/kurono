@@ -5,9 +5,9 @@
 // _SEG), the I2cSerialBus address/speed, the GpioInt or IRQ resource, and the
 // HID descriptor register from _DSM UUID 3cdff6f7-4267-4555-ad05-b30a3d8938de
 // function 1. no laptop path is special-cased; this is the same data Linux's
-// i2c-hid-acpi and pinctrl/gpiolib consume. (satoru)
+// i2c-hid-acpi and pinctrl/gpiolib consume.
 //
-// end (satoru)
+// end
 
 #include <stdio.h>
 #include <string.h>
@@ -59,7 +59,7 @@ static const char *kld_ai_share(u8 s)
 
 // resolve the resource source string and report its _HID and PCI BDF. the PCI
 // bus number lives on the nearest ancestor with _BBN (the root bridge); the
-// device/function are the controller's own _ADR. (satoru)
+// device/function are the controller's own _ADR.
 static void kld_ai_controller(const char *source)
 {
     acpi_handle h = NULL;
@@ -93,7 +93,7 @@ static void kld_ai_controller(const char *source)
             break;
         cur = parent;
     }
-    // segment is optional; the nearest one wins. (satoru)
+    // segment is optional; the nearest one wins.
     for (cur = h; cur; ) {
         if (ACPI_SUCCESS(kld_ai_eval_int(cur, "_SEG", &seg)))
             break;
@@ -280,4 +280,4 @@ int kld_acpi_hid_i2c_scan(void)
     return found;
 }
 
-// end (satoru)
+// end of file.

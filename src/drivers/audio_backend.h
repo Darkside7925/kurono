@@ -55,12 +55,20 @@ public:
     // Periodic poll for backends that don't IRQ (currently SB16 + AC97).
     // The mixer calls Tick() before deciding to Submit().
     virtual void Tick() {}
+    // how many 21 ms mixer periods the pump keeps queued at this backend
+    virtual uint32_t TargetPeriods() const { return 6; }
+    // the piece Submit() takes at a time, and the least the pump may keep queued when a
+    // conversation asks for a short way to the speaker. a backend that says nothing keeps
+    // whole periods and three of them.
+    virtual uint32_t BlockFrames() const { return 1024; }
+    virtual uint32_t MinFrames() const { return 3 * 1024; }
+    virtual void DryStats(uint32_t* times, uint32_t* ms) const { *times = 0; *ms = 0; }
 
     // Called by the server on ticks where no stream is active, after the last
     // stream ended. `first` is true on the first call of an idle spell. A
     // cyclic-DMA backend uses it to blank the ring as the engine passes over it,
     // so stale audio is not replayed forever. Return true while more calls are
-    // needed; once it returns false the server stops touching the hardware. (satoru)
+    // needed; once it returns false the server stops touching the hardware.
     virtual bool Idle(bool first) { (void)first; return false; }
 
     // Optional: write a one-line diagnostic string into `out` (caller

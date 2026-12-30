@@ -1,4 +1,5 @@
 #include "firefox_launcher.h"
+#include "../packages/kpkg_repo.h"
 #include "../fs/kvfs.h"
 #include "../linux/linux_syscall.h"
 #include "../drivers/serial.h"
@@ -6,7 +7,7 @@
 namespace {
 
 bool path_exists(const char* p) {
-    return KVFS::Resolve(p) != nullptr;
+    return KVFS::Exists(p);
 }
 
 }  // namespace
@@ -14,15 +15,19 @@ bool path_exists(const char* p) {
 namespace FirefoxLauncher {
 
 bool IsInstalled() {
+    // a half unpacked download already has the binary: it is not installed, the next launch
+    // resumes it
     return path_exists("/apps/firefox/firefox") &&
-           path_exists("/system/lib/firefox-deps.manifest");
+           path_exists("/system/lib/firefox-deps.manifest") &&
+           !KpkgRepo::HalfInstalled("firefox");
 }
 
 int LoadEnvironment(char** out_envp, char* out_buf, int buf_size) {
     if (!out_envp || !out_buf) return 0;
-    KVFSNode* n = KVFS::Resolve("/home/user/.config/kurono/firefox.env");
-    if (!n || n->type != KVFS_FILE || n->size == 0) return 0;
-    int copy = (int)n->size;
+    KVFSStatInfo st;
+    if (KVFS::StatInfo("/home/user/.config/kurono/firefox.env", &st, false) != KVFS_OK ||
+        st.type != KVFS_FILE || st.size == 0) return 0;
+    int copy = (int)st.size;
     if (copy > buf_size - 1) copy = buf_size - 1;
     int got = KVFS::ReadFile("/home/user/.config/kurono/firefox.env", out_buf, (uint32_t)copy);
     if (got < 0) return 0;

@@ -1,26 +1,7 @@
-// churn - a long fork/exec/mmap/thread workload for the memory leak census.
-//
-// A long Claude Code session lost 3.5 GB of free memory in about 15 minutes on
-// the laptop. Claude Code spawns a shell for every tool call, runs threads and
-// maps and unmaps memory all the time. This does the same things in a loop, so
-// a leak shows up as free memory that does not come back between rounds:
-//
-//   per round, in the parent:  fork + exec of a child copy of this program,
-//                              fork + exec of busybox ash -c "...",
-//                              fork + exec of the dynamic test program,
-//                              4 threads that map, touch and unmap memory,
-//                              an 8 MB anonymous map touched and unmapped,
-//                              a memfd sized, mapped, unmapped and closed,
-//                              a pipe round trip.
-//                              then rewrites a 32 MB buffer it keeps for the
-//                              whole run (a big-heap parent that forks, like
-//                              node or bun spawning tool processes),
-//   the exec'd child:          maps and touches 4 MB, mallocs 2 MB, runs 3
-//                              threads, writes through a pipe, exits.
-//
-// Every 10 rounds it prints the free memory sysinfo reports.
-// usage: churn [rounds]  (default 200; 0 = run forever)
-//        churn regionsN      N separate live mappings (region table capacity test)
+// churn - a long fork, exec, mmap and thread workload for the memory leak census. Claude Code starts a
+// shell for every tool call. A long session once lost 3.5 GB of free memory in about 15 minutes on the
+// laptop. This program does the same kinds of work in a loop, so a leak shows up as free memory that
+// does not come back between rounds.
 
 #define _GNU_SOURCE
 #include <stdint.h>
@@ -92,12 +73,11 @@ static int child_main(void) {
     if (m) memset(m, 2, 2u << 20);
     threads(3, 1u << 20);
     pipe_trip(64 * 1024);
-    return 0;   // exit without freeing: teardown has to return all of it (satoru)
+    return 0;   // exit without freeing: teardown has to return all of it
 }
 
-// a child with 3 threads blocked in read, killed with SIGKILL and reaped: the
-// kill path never runs the threads' own exit, which is where dead thread records
-// used to stay behind. (satoru)
+// a child with 3 threads blocked in read, killed with SIGKILL and reaped: the kill
+// path never runs the threads' own exit, where dead thread records would otherwise stay behind.
 static int g_killfd[2];
 static void* block_thr(void* a) { char c; (void)a; (void)!read(g_killfd[0], &c, 1); return 0; }
 static int kill_trip(void) {
@@ -141,10 +121,30 @@ static void memfd_trip(void) {
     close(fd);
 }
 
+// threadsN: N threads made and joined one pair at a time, as a wallpaper frame
+// did. the kernel's heap must come out flat. kurono.churn.rounds=threads100000
+static void* nothing(void* a) { return a; }
+static int threads_main(unsigned long n) {
+    unsigned long made = 0, failed = 0;
+    logs("[churn] threads start\n");
+    while (made < n) {
+        pthread_t t[2]; int k = 0;
+        for (int i = 0; i < 2 && made + k < n; i++) if (pthread_create(&t[k], 0, nothing, 0) == 0) k++; else failed++;
+        for (int i = 0; i < k; i++) pthread_join(t[i], 0);
+        if (!k) break;
+        if ((made + k) / 10000 != made / 10000) {
+            struct sysinfo si; sysinfo(&si);
+            logs("[churn] threads made="); logu(made + k); logs(" free_mb="); logu((unsigned long)((uint64_t)si.freeram * si.mem_unit >> 20)); logs("\n");
+        }
+        made += k;
+    }
+    logs("[churn] threads DONE made="); logu(made); logs(" failed="); logu(failed); logs("\n");
+    return made >= n && !failed ? 0 : 1;
+}
+
 // regionsN: N one-page anonymous maps, each kept apart by unmapping the page
-// after it, so every one is its own region. write + verify, fork a child that
-// verifies and rewrites them (its own copy), verify the parent still sees its
-// values, unmap all. the old 4096-slot table failed this past ~4000. (satoru)
+// after it, so every one is its own region. write and verify, fork a child that
+// verifies and rewrites them, verify the parent still sees its values, unmap all.
 static int regions_main(unsigned long n) {
     uint64_t** pg = malloc(n * sizeof(uint64_t*));
     if (!pg) { logs("[churn] regions: no table\n"); return 2; }
@@ -184,7 +184,7 @@ static int regions_main(unsigned long n) {
 
 // fixedlow: a MAP_FIXED page over plain low ram must be refused (it would hide
 // that frame from the kernel in this address space); one above the identity map
-// must still work. (satoru)
+// must still work.
 static int fixedlow_main(void) {
     void* lo = mmap((void*)0x30000000ul, 4096, PROT_READ | PROT_WRITE,
                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
@@ -202,7 +202,7 @@ static int fixedlow_main(void) {
 
 // exec: item 11 reproducer. execve of a path that does not exist must fail with
 // ENOENT (the child reports errno through its exit code), and /system/bin/busybox
-// must be a real shell: `busybox sh -c` has to print through a pipe. (satoru)
+// must be a real shell: `busybox sh -c` has to print through a pipe.
 #include <errno.h>
 static int exec_main(void) {
     int ok = 1;
@@ -240,17 +240,11 @@ static int exec_main(void) {
     return ok ? 0 : 1;
 }
 
-// cow torture (churn cowF_T_M): T worker threads hammer shared words on 8
-// pages with atomic add, a CAS-loop add and a pthread-mutex-protected plain
-// add, until the forker thread has done F forks (M: 0 = fork, child _exit at
-// once; 1 = fork, the child writes a shared page then _exit; 2 = posix_spawn
-// of /bin/true). every fork turns the parent's pages copy-on-write, so the
-// workers' next stores race the cow break of the page they share. each worker
-// counts its own iterations; a lost store shows as a total below the sum.
-// one "[cow] ..." line per run. (satoru)
+// worker threads hammer shared words on 8 pages while a forker thread forks, making
+// the pages copy-on-write. a lost store shows as a low total.
 #include <spawn.h>
 #define COW_PAGES 8
-static volatile uint32_t* g_cw;           // COW_PAGES pages (satoru)
+static volatile uint32_t* g_cw;           // COW_PAGES pages
 static pthread_mutex_t g_cmx = PTHREAD_MUTEX_INITIALIZER;
 static volatile uint64_t g_cplain;
 static volatile int g_cstop;
@@ -294,7 +288,7 @@ static int cow_main(const char* spec) {
         } else {
             pid = fork();
             if (pid == 0) {
-                if (mode == 1) g_cw[1] = 1;   // the child writes too (satoru)
+                if (mode == 1) g_cw[1] = 1;   // the child writes too
                 _exit(0);
             }
         }
@@ -316,12 +310,8 @@ static int cow_main(const char* spec) {
     return bad ? 2 : 0;
 }
 
-// exit race (churn exitN): N times, fork a child that starts 4 threads which
-// keep allocating and writing heap memory, then calls exit(0) from main while
-// they run (what claude does when it quits). linux kills the siblings before
-// the address space goes; a kernel that tears the leader down first lets them
-// fault ([usrflt] lines) and leaks the address space ([asguard] leak). the
-// parent only counts exit statuses: the kernel log is the verdict. (satoru)
+// this exit race forks a child with 4 allocating threads and calls exit from main
+// while they run; the kernel log shows the result.
 static void* exitrace_thr(void* a) {
     (void)a;
     for (;;) {
@@ -347,12 +337,8 @@ static int exitrace_main(unsigned long n) {
     return 0;
 }
 
-// suspend handshake (churn sigN): what JSC's garbage collector does to stop a
-// mutator. the target thread sits in pthread_cond_wait (a FUTEX_WAIT that never
-// ends by itself); N times the "collector" thread pthread_kill()s it and
-// sem_timedwait()s 2 s for the handler's sem_post. linux runs the handler in
-// the middle of the futex wait, so every round answers at once; a kernel that
-// leaves the target parked times out every round. (satoru)
+// a target sits in pthread_cond_wait while a collector kills it and waits 2 s for
+// a semaphore. linux runs the handler inside the futex wait.
 #include <semaphore.h>
 #include <time.h>
 static sem_t g_sus_sem;
@@ -392,7 +378,7 @@ int main(int argc, char** argv) {
     if (argc > 1 && strncmp(argv[1], "sig", 3) == 0) return sigsus_main(argv[1][3] ? strtoul(argv[1] + 3, 0, 10) : 200);
     if (argc > 1 && strncmp(argv[1], "exit", 4) == 0) return exitrace_main(argv[1][4] ? strtoul(argv[1] + 4, 0, 10) : 50);
     if (argc > 1 && strncmp(argv[1], "cow", 3) == 0) {
-        // several runs, one per mode, so one boot covers fork, fork+child write, spawn (satoru)
+        // several runs, one per mode, so one boot covers fork, fork+child write, spawn
         int r = 0;
         if (argv[1][3]) r |= cow_main(argv[1] + 3);
         else {
@@ -406,11 +392,13 @@ int main(int argc, char** argv) {
     if (argc > 1 && strcmp(argv[1], "child") == 0) return child_main();
     if (argc > 1 && strcmp(argv[1], "exec") == 0) return exec_main();
     if (argc > 1 && strcmp(argv[1], "fixedlow") == 0) return fixedlow_main();
+    if (argc > 1 && strncmp(argv[1], "threads", 7) == 0)
+        return threads_main(strtoul(argv[1] + 7, 0, 10));
     if (argc > 1 && strncmp(argv[1], "regions", 7) == 0)
         return regions_main(strtoul(argv[1] + 7, 0, 10));
     // one kld broker op as an ordinary process: a dead container record must
     // not be inherited through a reused PML4 frame (KLD_EPERM expected).
-    // (satoru)
+    //
     if (argc > 1 && strcmp(argv[1], "kldop") == 0) {
         errno = 0;
         long r = syscall(0x4B4C4442UL, 0x0085UL, 0UL, 0UL, 0UL, 0UL, 0UL);
@@ -419,9 +407,8 @@ int main(int argc, char** argv) {
         logs(" errno="); logu((unsigned long)e); logs("\n");
         return (r < 0 && e == 1) ? 0 : 1;
     }
-    // 10000 mmap/munmap pairs as one ordinary process (D2.12 item 5): a
-    // broker record that outlived its address space would make a later
-    // process's munmap fail here. (satoru)
+    // 10000 mmap/munmap pairs in one ordinary process. A broker record that outlived its
+    // address space would make a later process's munmap fail here.
     if (argc > 1 && strcmp(argv[1], "pairs") == 0) {
         unsigned long fails = 0;
         for (int i = 0; i < 10000; i++) {
@@ -435,7 +422,7 @@ int main(int argc, char** argv) {
         return fails ? 1 : 0;
     }
     // "nkN": N rounds without the kill step (separates the deferred reap of a
-    // killed group from everything else). (satoru)
+    // killed group from everything else).
     int no_kill = argc > 1 && argv[1][0] == 'n' && argv[1][1] == 'k';
     unsigned long rounds = argc > 1 ? strtoul(argv[1] + (no_kill ? 2 : 0), 0, 10) : 200;
     char* av_child[] = { "churn", "child", 0 };
@@ -458,7 +445,7 @@ int main(int argc, char** argv) {
         pipe_trip(32 * 1024);
         if (!no_kill && kill_trip() != 0) kfails++;
         // every page was shared copy-on-write by the forks above; writing it now
-        // takes a cow fault per page once per round. (satoru)
+        // takes a cow fault per page once per round.
         if (big) memset(big, (int)(r & 0xFF), big_n);
         if (r % 10 == 0 || r == 1) {
             if (sysinfo(&si) == 0) {
@@ -474,4 +461,4 @@ int main(int argc, char** argv) {
     logs(" fails="); logu(fails); logs("\n");
     return fails ? 1 : 0;
 }
-// end (satoru)
+// end of file.

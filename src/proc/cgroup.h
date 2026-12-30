@@ -65,12 +65,12 @@ namespace Cgroup {
         // cpu.max bandwidth (cfs-bandwidth style): quota_us of runtime per
         // period_us window. quota 0 = "max" (unlimited). the pool drains as
         // scheduler ticks charge running members and refills on period
-        // rollover inside CpuAcquireSlice. (satoru)
-        uint64_t cpu_quota_us;              // 0 = unlimited (satoru)
-        uint64_t cpu_period_us;             // default 100000 (100ms) (satoru)
-        uint64_t cpu_pool_us;               // runtime left this period (satoru)
-        uint64_t cpu_period_start_ms;       // Timer::GetRealMs64 period stamp (satoru)
-        uint64_t cpu_nr_throttled;          // exhaustion events (stat) (satoru)
+        // rollover inside CpuAcquireSlice.
+        uint64_t cpu_quota_us;              // 0 = unlimited
+        uint64_t cpu_period_us;             // default 100000 (100ms)
+        uint64_t cpu_pool_us;               // runtime left this period
+        uint64_t cpu_period_start_ms;       // Timer::GetRealMs64 period stamp
+        uint64_t cpu_nr_throttled;          // exhaustion events (stat)
 
         // pids controller
         uint32_t pids_max;                  // 0 = unlimited
@@ -99,19 +99,19 @@ namespace Cgroup {
     // cpu.max bandwidth: quota_us of runtime per period_us window.
     // quota_us == 0 means "max" (unlimited); period clamped to [1ms, 1s].
     // ParseCpuMax accepts the linux write format: "max [period]" or
-    // "<quota> [period]". (satoru)
+    // "<quota> [period]".
     bool SetCpuMax(uint32_t id, uint64_t quota_us, uint64_t period_us);
     bool ParseCpuMax(uint32_t id, const char* text);
 
     // does any node on the chain from cgroup_id to root enforce a quota?
-    // lock-free read - the scheduler tick gates on this cheaply. (satoru)
+    // lock-free read - the scheduler tick gates on this cheaply.
     bool CpuHasQuota(uint32_t cgroup_id);
 
     // grab up to want_us of runtime from every quota'd node on the chain
     // (refilling pools whose period rolled over). returns the granted slice
     // in microseconds; 0 with *throttle_until_ms_out set to the earliest
     // moment every exhausted pool has refilled means "throttled". now_ms is
-    // the Timer::GetRealMs64 clock the pick loops compare against. (satoru)
+    // the Timer::GetRealMs64 clock the pick loops compare against.
     uint64_t CpuAcquireSlice(uint32_t cgroup_id, uint64_t want_us,
                              uint64_t now_ms, uint64_t* throttle_until_ms_out);
 
@@ -124,7 +124,7 @@ namespace Cgroup {
     // address-space teardown uncharge exactly what was charged even when a
     // different task performs the free. ChargeUserPages returns false when
     // memory.max would be exceeded (the caller must fail the mapping).
-    // cgroup_id 0 (no cgroup) is a free pass with no ledger entry. (satoru)
+    // cgroup_id 0 (no cgroup) is a free pass with no ledger entry.
     bool ChargeUserPages(uint64_t as_root, uint32_t cgroup_id, uint64_t bytes);
     void UnchargeUserPages(uint64_t as_root, uint64_t bytes);
     void ReleaseAddressSpace(uint64_t as_root);

@@ -4250,6 +4250,12 @@ stbi_inline static int stbi__zhuffman_decode(stbi__zbuf *a, stbi__zhuffman *z)
    return stbi__zhuffman_decode_slowpath(a, z);
 }
 
+// kui::img::Decode caps what a zlib stream may inflate to (a deflate bomb): 0 = no cap, the old behaviour (store-kui)
+static size_t stbi__zlib_cap = 0;
+#ifdef __cplusplus
+extern "C"
+#endif
+void stbi_set_zlib_cap(size_t n) { stbi__zlib_cap = n; }
 static int stbi__zexpand(stbi__zbuf *z, char *zout, int n)  // need to make room for n bytes
 {
    char *q;
@@ -4263,6 +4269,7 @@ static int stbi__zexpand(stbi__zbuf *z, char *zout, int n)  // need to make room
       if(limit > UINT_MAX / 2) return stbi__err("outofmem", "Out of memory");
       limit *= 2;
    }
+   if (stbi__zlib_cap && limit > stbi__zlib_cap) return stbi__err("output buffer limit","Corrupt PNG");
    q = (char *) STBI_REALLOC_SIZED(z->zout_start, old_limit, limit);
    STBI_NOTUSED(old_limit);
    if (q == NULL) return stbi__err("outofmem", "Out of memory");

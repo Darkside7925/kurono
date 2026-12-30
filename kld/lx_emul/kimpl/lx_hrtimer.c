@@ -7,9 +7,9 @@
 // restart semantics: the callback's HRTIMER_RESTART return re-arms at the
 // expiry the callback left in timer->node.expires (hrtimer_forward updates it),
 // which is what the M1 apitest counts. cancel uses timer_delete_sync, so a
-// callback that is running is waited for. (satoru)
+// callback that is running is waited for.
 //
-// end (satoru)
+// end
 
 #include <linux/kernel.h>
 #include <linux/hrtimer.h>
@@ -30,13 +30,19 @@ struct lx_hrt {
 static LIST_HEAD(g_hrt_list);
 static volatile unsigned int g_hrt_lock;
 
-static u64 lx_hrt_now(void) { return lx_uptime_ns(); }
+static u64 lx_hrt_now(void) { return lx_mono_ns(); }
 
+// 6.18 has no get_time in the base; the shim reads the clock itself.
+#ifdef KLD_LX618
+#define LX_HRT_GET
+#else
+#define LX_HRT_GET .get_time = (ktime_t (*)(void))lx_hrt_now
+#endif
 static struct hrtimer_clock_base g_hrt_base[4] = {
-    { .clockid = CLOCK_REALTIME,  .get_time = (ktime_t (*)(void))lx_hrt_now },
-    { .clockid = CLOCK_MONOTONIC, .get_time = (ktime_t (*)(void))lx_hrt_now },
-    { .clockid = CLOCK_BOOTTIME,  .get_time = (ktime_t (*)(void))lx_hrt_now },
-    { .clockid = CLOCK_TAI,       .get_time = (ktime_t (*)(void))lx_hrt_now },
+    { .clockid = CLOCK_REALTIME,  LX_HRT_GET },
+    { .clockid = CLOCK_MONOTONIC, LX_HRT_GET },
+    { .clockid = CLOCK_BOOTTIME,  LX_HRT_GET },
+    { .clockid = CLOCK_TAI,       LX_HRT_GET },
 };
 
 static struct hrtimer_clock_base *lx_hrt_base_of(clockid_t id)
@@ -75,6 +81,9 @@ static struct lx_hrt *lx_hrt_find(struct hrtimer *t, bool create)
     return NULL;
 }
 
+#ifndef from_timer
+#define from_timer timer_container_of   // 6.18's name
+#endif
 static void lx_hrt_timer_fn(struct timer_list *timer)
 {
     struct lx_hrt *r = from_timer(r, timer, timer);
@@ -84,7 +93,7 @@ static void lx_hrt_timer_fn(struct timer_list *timer)
     if (t->function)
         ret = t->function(t);
     if (ret == HRTIMER_RESTART && t->function) {
-        u64 now = lx_uptime_ns();
+        u64 now = lx_mono_ns();
         u64 exp = (u64)t->node.expires;
         u64 delta = exp > now ? exp - now : 0;
         lx_jiffies_update();
@@ -94,6 +103,9 @@ static void lx_hrt_timer_fn(struct timer_list *timer)
     }
 }
 
+#ifdef KLD_LX618
+#define hrtimer_init lx_hrtimer_init618   // hrtimer_setup() in lx_618.c calls it
+#endif
 void hrtimer_init(struct hrtimer *timer, clockid_t which_clock,
                   enum hrtimer_mode mode)
 {
@@ -111,7 +123,7 @@ void hrtimer_start_range_ns(struct hrtimer *timer, ktime_t tim,
                             u64 delta_ns, const enum hrtimer_mode mode)
 {
     struct lx_hrt *r = lx_hrt_find(timer, true);
-    u64 now = lx_uptime_ns();
+    u64 now = lx_mono_ns();
     u64 exp;
     u64 wait_ns;
 
@@ -123,7 +135,7 @@ void hrtimer_start_range_ns(struct hrtimer *timer, ktime_t tim,
     timer->_softexpires = exp;
     wait_ns = exp > now ? exp - now : 0;
     if (delta_ns)
-        wait_ns += delta_ns;   // slack: never earlier than the request (satoru)
+        wait_ns += delta_ns;   // slack: never earlier than the request
     lx_jiffies_update();
     r->active = 1;
     mod_timer(&r->timer, jiffies + usecs_to_jiffies((unsigned int)((wait_ns + 999) / 1000)));
@@ -166,11 +178,11 @@ u64 hrtimer_forward(struct hrtimer *timer, ktime_t now, ktime_t interval)
 }
 
 // enqueued or its callback running: the shim's active flag covers both
-// (cleared after a NORESTART callback returns, or by cancel). (satoru)
+// (cleared after a NORESTART callback returns, or by cancel).
 bool hrtimer_active(const struct hrtimer *timer)
 {
     struct lx_hrt *r = lx_hrt_find((struct hrtimer *)timer, false);
     return r && r->active;
 }
 
-// end (satoru)
+// end of file.

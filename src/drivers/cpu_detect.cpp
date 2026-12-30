@@ -117,12 +117,12 @@ void CPUDetect::DetectFeatures() {
         CPUID(1, 0, &eax, &ebx, &ecx, &edx);
         info.features_edx = edx;
         info.features_ecx = ecx;
-        info.is_hypervisor = (ecx & CPU_EXT_HYPERVISOR) ? 1u : 0u;   // (satoru)
+        info.is_hypervisor = (ecx & CPU_EXT_HYPERVISOR) ? 1u : 0u;
     }
 
     // extended features (leaf 7). only read it when the cpu actually has the
     // leaf: on older parts an out-of-range cpuid returns the highest basic
-    // leaf's data, which can set bits (smep, rdseed) that do not exist. (satoru)
+    // leaf's data, which can set bits (smep, rdseed) that do not exist.
     if (info.max_cpuid >= 7) {
         uint32_t eax, ebx, ecx, edx;
         CPUID(7, 0, &eax, &ebx, &ecx, &edx);
@@ -136,7 +136,7 @@ void CPUDetect::DetectFeatures() {
         CPUID(0x80000001, 0, &eax, &ebx, &ecx, &edx);
         info.features_amd_edx = edx;
     }
-    // invariant tsc lives in leaf 0x80000007 edx bit 8 (satoru)
+    // invariant tsc lives in leaf 0x80000007 edx bit 8
     if (info.max_ext_cpuid >= 0x80000007) {
         uint32_t eax, ebx, ecx, edx;
         CPUID(0x80000007, 0, &eax, &ebx, &ecx, &edx);
@@ -353,11 +353,14 @@ void CPUDetect::DetectFrequency() {
         uint32_t lo1, hi1;
         asm volatile("rdtsc" : "=a"(lo1), "=d"(hi1));
 
-        // wait for pit to count down (bit 5 of port 0x61 goes high)
-        for (;;) {
+        // wait for pit to count down (bit 5 of port 0x61 goes high). bounded: a
+        // machine whose pit is gated off must not hang here; one port read takes
+        // about 1 us, so a million is far past the 10 ms.
+        bool counted = false;
+        for (int i = 0; i < 1000000 && !counted; i++) {
             uint8_t status = 0;
             asm volatile("inb $0x61, %0" : "=a"(status));
-            if (status & 0x20) break;
+            counted = (status & 0x20) != 0;
         }
 
         // read tsc end
@@ -370,6 +373,21 @@ void CPUDetect::DetectFrequency() {
 
         // tsc_delta / 10ms = ticks per second / 100
         info.frequency.tsc_frequency = tsc_delta * 100;
+        if (!counted) {
+            // zen: the tsc runs at p-state 0's clock, which msr c0010064 holds
+            // (family 1ah counts in 5 mhz steps). else a guess, said in the log.
+            uint64_t mhz = 0;
+            if (info.vendor == CPU_VENDOR_AMD && info.family >= 0x17 && !info.is_hypervisor) {
+                uint32_t lo, hi;
+                asm volatile("rdmsr" : "=a"(lo), "=d"(hi) : "c"(0xC0010064u));
+                uint32_t div = (lo >> 8) & 0x3F;
+                if (info.family >= 0x1A) mhz = (uint64_t)(lo & 0xFFF) * 5;
+                else if (div) mhz = (uint64_t)(lo & 0xFF) * 200 / div;
+            }
+            SerialLogger::Log(mhz ? "[CPU] the pit does not count, tsc rate from p-state 0\r\n"
+                                  : "[CPU] the pit does not count, tsc rate is a guess\r\n");
+            info.frequency.tsc_frequency = (mhz ? mhz : 2000) * 1000000ull;
+        }
         info.frequency.base_mhz = (int)(info.frequency.tsc_frequency / 1000000);
     }
 }
@@ -471,7 +489,7 @@ bool CPUDetect::HasInvariantTSC() { return info.features_amd_edx7 & CPU_AMD7_TSC
 bool CPUDetect::IsHypervisor() { return info.is_hypervisor != 0; }
 
 // append " name" for each supported feature, /proc/cpuinfo style. returns the
-// number of bytes written (without the nul). (satoru)
+// number of bytes written (without the nul).
 namespace {
 struct FlagOut {
     char* p; int n; int mx;
@@ -530,7 +548,7 @@ int CPUDetect::FormatFeatureFlags(char* out, int max) {
     flag(o, c1 & CPU_EXT_XSAVE,  "xsave");
     flag(o, c1 & CPU_EXT_OSXSAVE,"osxsave");
     // avx/xsave state: the kernel saves fxsave, not xsave, and never sets
-    // cr4.osxsave, so only advertise what userspace can actually execute. (satoru)
+    // cr4.osxsave, so only advertise what userspace can actually execute.
     flag(o, HasAVXUsable(),      "avx");
     flag(o, c1 & CPU_EXT_F16C,   "f16c");
     flag(o, c1 & CPU_EXT_RDRAND, "rdrand");
@@ -572,7 +590,7 @@ int CPUDetect::GetBaseMHz()    { return info.frequency.base_mhz; }
 
 //  print full cpu information
 void CPUDetect::PrintInfo() {
-    SerialLogger::Log("=== CPU Information ===\r\n");
+    SerialLogger::Log("CPU Information\r\n");
     SerialLogger::Log("Vendor: ");
     SerialLogger::Log(GetVendorName());
     SerialLogger::Log(" (");

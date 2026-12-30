@@ -1,0 +1,15 @@
+<!doctype html><meta charset=utf-8><title>ktone</title>
+<body style="margin:0;background:#222;color:#ccc;font:20px sans-serif">click to play<script>
+// a steady 440 Hz tone through a media element, the way video sites play sound: 60 s of wav made here.
+// a click starts it (firefox blocks sound without one). the title carries the clock.
+const R = 44100, N = R * 60, b = new ArrayBuffer(44 + N * 4), d = new DataView(b);
+const tag = (o, s) => [...s].forEach((c, i) => d.setUint8(o + i, c.charCodeAt(0)));
+tag(0, 'RIFF'); d.setUint32(4, 36 + N * 4, true); tag(8, 'WAVEfmt '); d.setUint32(16, 16, true); d.setUint16(20, 1, true);
+d.setUint16(22, 2, true); d.setUint32(24, R, true); d.setUint32(28, R * 4, true); d.setUint16(32, 4, true); d.setUint16(34, 16, true);
+tag(36, 'data'); d.setUint32(40, N * 4, true);
+for (let i = 0; i < N; i++) { const v = Math.round(12000 * Math.sin(2 * Math.PI * 440 * i / R)); d.setInt16(44 + i * 4, v, true); d.setInt16(46 + i * 4, v, true); }
+const a = new Audio(URL.createObjectURL(new Blob([b], {type: 'audio/wav'})));
+let note = 'none';
+setInterval(() => { document.title = 'ktone t=' + a.currentTime.toFixed(1) + ' note=' + note; }, 500);
+onclick = () => a.play().then(() => { note = 'playing'; }).catch(e => { note = e.name; });
+</script>

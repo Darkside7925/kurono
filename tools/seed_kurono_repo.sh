@@ -73,10 +73,10 @@ EOF
       printf 'KOSSL stub libssl payload\n'    > "$STAGE/usr/lib/libssl.so"
       printf 'KOSSL stub libcrypto payload\n' > "$STAGE/usr/lib/libcrypto.so"
       cat > "$STAGE/usr/include/openssl/ssl.h" <<'EOF'
-#ifndef OPENSSL_SSL_H
-#define OPENSSL_SSL_H
-#define OPENSSL_VERSION_TEXT "OpenSSL 3.2.0 (Kurono stub)"
-#endif
+# ifndef OPENSSL_SSL_H
+# define OPENSSL_SSL_H
+# define OPENSSL_VERSION_TEXT "OpenSSL 3.2.0 (Kurono stub)"
+# endif
 EOF
       cat > "$STAGE/install.sh" <<'EOF'
 #!/bin/sh

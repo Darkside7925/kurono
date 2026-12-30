@@ -1,6 +1,7 @@
 //  kurono os - guest audio bridge (see vaudio.h)
 #include "vaudio.h"
 #include "../drivers/audio_server.h"
+#include "../drivers/audio_backend.h"
 #include "../drivers/audio_format.h"
 #include "../drivers/serial.h"
 #include "../drivers/timer.h"
@@ -9,12 +10,16 @@
 
 namespace {
     // about four seconds of 48 khz stereo s16: enough headroom for a host
-    // pump gap without letting a stuck guest grow the buffer forever. (satoru)
+    // pump gap without letting a stuck guest grow the buffer forever.
     const uint32_t RING_BYTES = 768 * 1024;
     const uint32_t HDR_BYTES  = 16;
+    // low latency mode: hold at most ~40 ms in the byte ring (the guest tty blocks beyond
+    // that) and ~64 ms in the mixer stream ring, instead of two full queues in series.
+    const uint32_t LOWLAT_GATE_BYTES = 8 * 1024;
+    const uint32_t LOWLAT_MIX_FRAMES = 3 * 1024;
     const char     HDR_MAGIC[4] = { 'K', 'W', 'A', 'U' };
 
-    uint8_t* g_buf = nullptr;       // 768 kb ring, first guest audio byte (satoru)
+    uint8_t* g_buf = nullptr;       // 768 kb ring, first guest audio byte
     uint32_t g_rd = 0, g_wr = 0, g_count = 0;
 
     bool     g_have_fmt = false;
@@ -29,6 +34,24 @@ namespace {
     uint32_t g_drops = 0;
     bool     g_bad_hdr_logged = false;
     bool     g_open_fail_logged = false;
+    bool     g_trace = false;
+    bool     g_lowlat = true;
+    // adaptive cushion on top of the low latency queues: a vm slice that runs
+    // long (first boot, a busy guest) starves a shallow queue, so every real
+    // underrun adds ~43 ms (to ~260 ms), and a quiet 20 s takes ~21 ms back
+    uint32_t g_extra = 0;                   // extra mixer frames
+    uint32_t g_under_seen = 0;
+    uint64_t g_extra_ms = 0;
+    const uint32_t EXTRA_STEP = 2048, EXTRA_MAX = 12288, EXTRA_DECAY = 1024;
+    uint64_t g_pump_prev_ms = 0; uint32_t g_pump_gap_max = 0; uint32_t g_pump_calls = 0;
+    uint64_t g_trace_ms = 0;
+    uint32_t g_clicks = 0;
+    // a guest pulseaudio sink writes zeros for ever. after 3 s of them the mixer stream
+    // is closed and the zeros are thrown away at the rate they would play, so the guest
+    // still paces itself. kurono.vaudio.silclose=0 keeps the stream open
+    bool     g_silclose = true;
+    uint64_t g_silent_since = 0, g_silent_last = 0;
+    int      g_click_prev = 0;
 
     bool EnsureBuf() {
         if (!g_buf) {
@@ -65,7 +88,7 @@ namespace {
                 Advance(drop);
                 g_drops += drop;
             } else {
-                // no format yet: nothing in the ring is meaningful. (satoru)
+                // no format yet: nothing in the ring is meaningful.
                 g_rd = g_wr = g_count = 0;
             }
         }
@@ -96,7 +119,7 @@ namespace {
     }
 
     // one header, sent by kwl-audio when it opens the channel: magic, version,
-    // sample format (kurono's AudioFormat code), channels, rate. (satoru)
+    // sample format (kurono's AudioFormat code), channels, rate.
     bool TakeHeader() {
         uint8_t h[HDR_BYTES];
         Peek(h, HDR_BYTES);
@@ -142,6 +165,24 @@ namespace {
 void VAudio::OnGuestBytes(int idx, const uint8_t* data, int n) {
     (void)idx;
     if (!data || n <= 0) return;
+    if (g_trace && g_have_fmt && g_fmt == AudioFormat::FMT_S16_LE && g_channels == 2) {
+        // full-scale click = left sample >= 30000 after a quiet one
+        for (int i = 0; i + 3 < n; i += 4) {
+            int l = (int16_t)(data[i] | (data[i + 1] << 8));
+            if (l >= 30000 && g_click_prev < 1000) {
+                g_clicks++;
+                SerialLogger::Log("[vaudio-t] click "); SerialLogger::LogDec((int)g_clicks);
+                SerialLogger::Log(" arrive_ms="); SerialLogger::LogDec((int)Timer::GetRealMs64());
+                SerialLogger::Log(" ring_ms="); SerialLogger::LogDec((int)(g_count / (g_frame_bytes ? g_frame_bytes : 4) * 1000 / g_rate));
+                if (g_stream != AudioMixer::INVALID_STREAM) {
+                    AudioMixer::StreamStats st = AudioMixer::GetStats(g_stream);
+                    SerialLogger::Log(" mix_ms="); SerialLogger::LogDec((int)((st.frames_written - st.frames_consumed) * 1000 / 48000));
+                }
+                SerialLogger::Log("\r\n");
+            }
+            g_click_prev = l;
+        }
+    }
     Append(data, (uint32_t)n);
     g_last_data_ms = Timer::GetRealMs64();
 }
@@ -150,24 +191,85 @@ bool VAudio::CanAccept(int idx) {
     (void)idx;
     // let the header through, then keep about 0.7 s queued here. the guest
     // tty blocks when this says no, which is the only backpressure the
-    // virtio console gives us. (satoru)
+    // virtio console gives us.
     if (!g_have_fmt) return true;
-    return g_count < 128 * 1024;
+    return g_count < (g_lowlat ? LOWLAT_GATE_BYTES + (g_extra / 2) * g_frame_bytes : 128u * 1024);
 }
 
+void VAudio::SetTrace(bool on) { g_trace = on; }
+void VAudio::SetLowLat(bool on) { g_lowlat = on; }
+void VAudio::SetSilenceClose(bool on) { g_silclose = on; }
+bool VAudio::TraceOn() { return g_trace; }
+
+bool VAudio::HasWork() { return g_count != 0 || g_stream != AudioMixer::INVALID_STREAM || g_trace; }
+
 void VAudio::Pump() {
+    if (g_trace) {
+        uint64_t now = Timer::GetRealMs64();
+        if (g_pump_prev_ms) { uint32_t gp = (uint32_t)(now - g_pump_prev_ms); if (gp > g_pump_gap_max) g_pump_gap_max = gp; }
+        g_pump_prev_ms = now; g_pump_calls++;
+        if (now - g_trace_ms >= 1000) {
+            g_trace_ms = now;
+            SerialLogger::Log("[vaudio-t] t="); SerialLogger::LogDec((int)now);
+            SerialLogger::Log(" ring_kb="); SerialLogger::LogDec((int)(g_count >> 10));
+            SerialLogger::Log(" in_kb="); SerialLogger::LogDec((int)(g_bytes_in >> 10));
+            SerialLogger::Log(" played_kb="); SerialLogger::LogDec((int)(g_bytes_played >> 10));
+            SerialLogger::Log(" drop_kb="); SerialLogger::LogDec((int)(g_drops >> 10));
+            SerialLogger::Log(" extra="); SerialLogger::LogDec((int)g_extra);
+            SerialLogger::Log(" pumps="); SerialLogger::LogDec((int)g_pump_calls);
+            SerialLogger::Log(" gapmax_ms="); SerialLogger::LogDec((int)g_pump_gap_max);
+            g_pump_calls = 0; g_pump_gap_max = 0;
+            {   // the audio process pump (cpu0, beside the vm host thread) and the backend queue: a
+                // gap longer than the queue is an audible dropout whatever the vaudio rings hold
+                uint32_t ac = 0, ag = 0; AudioServer::PumpStats(&ac, &ag);
+                SerialLogger::Log(" apump_calls="); SerialLogger::LogDec((int)ac);
+                SerialLogger::Log(" apump_gapmax_ms="); SerialLogger::LogDec((int)ag);
+                AudioBackend* be = AudioServer::ActiveBackend();
+                if (be) { SerialLogger::Log(" be_q="); SerialLogger::LogDec((int)be->QueuedFrames()); }
+            }
+            if (g_stream != AudioMixer::INVALID_STREAM) {
+                AudioMixer::StreamStats st = AudioMixer::GetStats(g_stream);
+                SerialLogger::Log(" mix_frames="); SerialLogger::LogDec((int)(st.frames_written - st.frames_consumed));
+                SerialLogger::Log(" underruns="); SerialLogger::LogDec((int)st.underruns);
+            }
+            SerialLogger::Log("\r\n");
+        }
+    }
     if (!g_have_fmt) {
         if (g_count < HDR_BYTES) return;
         if (!TakeHeader()) return;
     }
     if (g_count < g_frame_bytes) {
         // silence: release the mixer slot once the guest has been quiet for a
-        // while. the format stays, so the next burst reopens without a header. (satoru)
+        // while. the format stays, so the next burst reopens without a header.
         if (g_stream != AudioMixer::INVALID_STREAM &&
             Timer::GetRealMs64() - g_last_data_ms > 5000) {
             CloseStream();
         }
         return;
+    }
+    if (g_silclose) {
+        static uint8_t head[4096];
+        uint32_t n = g_count < sizeof(head) ? g_count : (uint32_t)sizeof(head);
+        n -= n % g_frame_bytes;
+        Peek(head, n);
+        uint32_t i = 0;
+        while (i < n && head[i] == 0) i++;
+        const uint64_t now = Timer::GetRealMs64();
+        if (i < n) g_silent_since = 0;
+        else if (!g_silent_since) { g_silent_since = now; g_silent_last = now; }
+        else if (now - g_silent_since > 3000) {
+            CloseStream();
+            uint64_t due = (now - g_silent_last) * g_rate / 1000;
+            if (due) {
+                g_silent_last = now;
+                const uint32_t have = g_count / g_frame_bytes;
+                Advance((due < have ? (uint32_t)due : have) * g_frame_bytes);
+                g_last_data_ms = now;
+            }
+            return;
+        }
+        g_silent_last = now;
     }
     if (g_stream == AudioMixer::INVALID_STREAM) {
         g_stream = AudioServer::OpenStream("alpine", g_fmt, g_rate, g_channels);
@@ -186,6 +288,25 @@ void VAudio::Pump() {
         if (frames == 0) break;
         uint32_t max_frames = (uint32_t)sizeof(tmp) / g_frame_bytes;
         if (frames > max_frames) frames = max_frames;
+        if (g_lowlat) {
+            // top the mixer ring up to a few periods instead of filling its
+            // whole 0.68 s
+            AudioMixer::StreamStats st = AudioMixer::GetStats(g_stream);
+            uint64_t depth = st.frames_written - st.frames_consumed;
+            uint64_t nowm = Timer::GetRealMs64();
+            if (st.underruns != g_under_seen) {
+                // only a starve while the guest was still sending counts
+                if (nowm - g_last_data_ms < 250 && g_extra < EXTRA_MAX) g_extra += EXTRA_STEP;
+                g_under_seen = st.underruns;
+                g_extra_ms = nowm;
+            } else if (g_extra && nowm - g_extra_ms > 20000) {
+                g_extra = g_extra > EXTRA_DECAY ? g_extra - EXTRA_DECAY : 0;
+                g_extra_ms = nowm;
+            }
+            uint32_t want = LOWLAT_MIX_FRAMES + g_extra;   // ring frames are already at the mixer rate
+            if (depth >= want) break;
+            if (frames > want - (uint32_t)depth) frames = want - (uint32_t)depth;
+        }
         Peek(tmp, frames * g_frame_bytes);
         uint32_t got = AudioServer::WriteStream(g_stream, tmp, frames);
         if (got == 0) break;
@@ -204,6 +325,7 @@ void VAudio::Reset() {
     g_open_fail_logged = false;
     g_bytes_in = g_bytes_played = 0;
     g_drops = 0;
+    g_extra = 0; g_under_seen = 0; g_extra_ms = 0;
 }
 
 static int va_app(char* o, int p, int mx, const char* s) { while (*s && p < mx - 1) o[p++] = *s++; o[p] = 0; return p; }
@@ -228,4 +350,4 @@ int VAudio::Status(char* out, int mx) {
     return p;
 }
 
-// end (satoru)
+// end of file.

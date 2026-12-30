@@ -1,0 +1,10 @@
+# /etc/inittab for the kurono alpine guest
+::sysinit:/sbin/openrc sysinit
+::sysinit:/sbin/openrc boot
+::wait:/sbin/openrc default
+
+# the kurono "Alpine" terminal is the virtio console hvc0, logged in as root
+hvc0::respawn:/sbin/getty -n -l /usr/sbin/kurono-autologin 38400 hvc0 xterm-256color
+
+::ctrlaltdel:/sbin/reboot
+::shutdown:/sbin/openrc shutdown

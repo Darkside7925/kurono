@@ -1,29 +1,34 @@
 //  kurono os - "Alpine" terminal (see alpine_term.h)
 #include "alpine_term.h"
 #include "vt.h"
+#include "term_select.h"
+#include "../system/ui_config.h"   // the "Use Linux" switch
 #include "../virt/vm_host.h"
 #include "../ui/window_manager.h"
 #include "../ui/kss.h"
 #include "../ui/font.h"
 #include "../drivers/graphics.h"
 #include "../drivers/keyboard.h"
+#include "../drivers/mouse.h"
 #include "../drivers/timer.h"
 #include "../drivers/serial.h"
 #include "../system/clipboard.h"
 #include "../kernel/types.h"
 #include "../kernel/heap.h"
-#include "../kernel/taskmem.h"   // kurono.taskmem=1 app scopes (satoru)
+#include "../kernel/taskmem.h"   // kurono.taskmem=1 app scopes
 
 namespace {
     // the vt grid is ~1.7 mb (two screens + 400 lines of scrollback). it is
     // allocated with the terminal window and freed when the window is really
-    // gone, so a desktop with no linux terminal keeps none of it. (satoru)
+    // gone, so a desktop with no linux terminal keeps none of it.
     Vt*      g_vt = nullptr;
     int      g_wid = -1;
     uint64_t g_cursor = 0;
     uint32_t g_gen = 0;
     int      g_off = 0;                 // lines scrolled back
     bool     g_inited = false;
+    TermSel::Sel   g_sel;                  // the mouse selection
+    TermSel::Paste g_paste;                // a paste on its way into the guest
 
     Vt* ensure_vt() {
         if (!g_vt) {
@@ -35,12 +40,14 @@ namespace {
 
     void release_vt(Window* w) {
         (void)w;
-        if (g_vt) { KernelHeap::Free(g_vt); g_vt = nullptr; }
+        if (g_vt) { g_vt->Release(); KernelHeap::Free(g_vt); g_vt = nullptr; }
         g_inited = false;
         g_wid = -1;
+        TermSel::Clear(g_sel);
+        g_paste.Drop();
     }
 
-    // the same monospace grid as the Terminal app (satoru)
+    // the same monospace grid as the Terminal app
     float cell_pxh = 16.0f;
     int   CELL_W = 8, CELL_H = 20;
     const int PAD_X = 8, PAD_Y = 6;
@@ -52,11 +59,11 @@ namespace {
         T_BG = t.bg; T_FG = t.text; T_CURSOR = KSS::Accent(); T_DIM = t.text_dim;
     }
 
-    // the distro the terminal would start: the one that ran last, else the
-    // settings choice before the first boot (satoru)
+    // the distro the terminal shows: the guest that is up (or shutting down),
+    // else the one chosen in settings.
     int target_distro() {
         VMHost::Info vi; VMHost::GetInfo(&vi);
-        if (vi.boots || vi.state != VMHost::VMH_OFF) return vi.distro;
+        if (vi.state != VMHost::VMH_OFF && vi.state != VMHost::VMH_FAILED) return vi.distro;
         return VMHost::SelectedDistro();
     }
 
@@ -79,6 +86,7 @@ namespace {
         metrics_ok = true;
     }
 
+    int g_stop_now_x = 0, g_stop_now_y = 0, g_stop_now_w = 0, g_stop_now_h = 0;
     void draw_run(int sx, int sy, const char* s, unsigned int fg, bool bold) {
         if (!s || !s[0]) return;
         unsigned int c = fg;
@@ -111,7 +119,7 @@ namespace {
         return 0xFF000000u | (r << 16) | (g << 8) | bl;
     }
 
-    // box drawing / block elements, so htop meters and borders join (satoru)
+    // box drawing / block elements, so htop meters and borders join
     bool draw_block(int x, int y, unsigned int cp, unsigned int fg) {
         const int W = CELL_W, H = CELL_H;
         if (cp >= 0x2581 && cp <= 0x2588) { int h = H * (int)(cp - 0x2580) / 8; Graphics::FillRect(x, y + H - h, W, h, fg); return true; }
@@ -150,36 +158,118 @@ namespace {
 
     void send(const uint8_t* b, int n) { VMHost::ConsoleWrite((const char*)b, n); }
 
-    // paste text into the guest console, bracketed when the guest asked. (satoru)
-    void paste_text(const char* s) {
-        if (!s) return;
-        if (g_vt->BracketedPaste()) send((const uint8_t*)"\x1b[200~", 6);
-        uint8_t cb[256]; int cn = 0, total = 0;
-        for (int i = 0; s[i] && total < 65536; i++, total++) {
-            uint8_t c = (uint8_t)s[i];
-            if (c == '\n') c = '\r';
-            else if (c < 0x20 && c != '\t' && c != '\r') continue;
-            cb[cn++] = c;
-            if (cn == (int)sizeof(cb)) { send(cb, cn); cn = 0; }
+    // paste into the guest console, bracketed when the guest asked: fed as fast as the guest
+    // reads, never blocking the desktop, so a megabyte arrives whole.
+    void pump_paste() {
+        for (int k = 0; k < 64 && g_paste.Busy(); k++) {
+            uint32_t n = g_paste.Left();
+            if (n > 1024) n = 1024;
+            const int w = VMHost::ConsoleTryWrite(g_paste.Next(), (int)n);
+            if (w <= 0) break;
+            g_paste.Took((uint32_t)w);
         }
-        if (cn) send(cb, cn);
-        if (g_vt->BracketedPaste()) send((const uint8_t*)"\x1b[201~", 6);
+    }
+    void paste_text(const char* s, uint32_t n) {
+        if (!s || !g_vt) return;
+        g_paste.Set(s, n, g_vt->BracketedPaste());
         g_off = 0;
+        pump_paste();
+        Graphics::MarkUIDirty();
     }
-
+    void paste_clipboard() {
+        uint8_t* d = nullptr; uint32_t n = 0;
+        if (!ClipboardManager::CopyData("text/plain;charset=utf-8", &d, &n)) return;
+        paste_text((const char*)d, n);
+        KernelHeap::Free(d);
+    }
     void paste_primary() {
-        if (ClipboardManager::HasPrimaryText()) paste_text(ClipboardManager::GetPrimaryText());
+        if (!ClipboardManager::HasPrimaryText()) return;
+        const char* s = ClipboardManager::GetPrimaryText();
+        paste_text(s, (uint32_t)strlen(s));
     }
 
-    // true when the screen contents changed (satoru)
+    // a selection line number counts every line that ever scrolled off
+    int sel_row(void*, int64_t line, uint32_t* cp, int max, bool* wrapped) {
+        *wrapped = false;
+        if (!g_vt) return -1;
+        const int hn = g_vt->HistCount();
+        const int64_t v = line - ((int64_t)g_vt->Pushed() - hn);
+        if (v < 0 || v >= hn + g_vt->Rows()) return -1;
+        const VtCell* row = v < hn ? g_vt->HistLine(hn - 1 - (int)v) : &g_vt->Cell((int)v - hn, 0);
+        if (!row) return -1;
+        const int n = g_vt->Cols() < max ? g_vt->Cols() : max;
+        for (int c = 0; c < n; c++) cp[c] = row[c].cp;
+        *wrapped = (row[n - 1].attr & VA_WRAP) != 0;
+        return n;
+    }
+    void sel_copy(bool primary) {
+        char* t = TermSel::Text(g_sel, nullptr, sel_row);
+        if (!t) return;
+        if (primary) ClipboardManager::SetPrimaryText(t); else ClipboardManager::SetText(t);
+        KernelHeap::Free(t);
+    }
+
+    void menu_pick(int, int item) {
+        if (!g_vt) return;
+        if (item == 0) sel_copy(false);
+        else if (item == 1) paste_clipboard();
+        else if (item == 2) {
+            TermSel::SelectAll(g_sel, nullptr, sel_row, (int64_t)g_vt->Pushed() - g_vt->HistCount(), (int64_t)g_vt->Pushed() + g_vt->Rows() - 1);
+            sel_copy(true);
+        }
+        Graphics::MarkUIDirty();
+    }
+
+    // event 6 a button, 5 motion, 4 the right button
+    void pointer(Window* w, int ev, int p1, int p2) {
+        if (!g_vt) return;
+        const int mx = Mouse::mx, my = Mouse::my;
+        if (ev == 4) {
+            const char* items[3] = { g_sel.on ? "Copy" : "~Copy", ClipboardManager::HasText() ? "Paste" : "~Paste", "Select All" };
+            WindowManager::OpenAppMenu(w->id, mx, my, items, 3, menu_pick);
+            return;
+        }
+        if (ev == 6 && p1 != 0) return;
+        if (ev == 6 && p2 && g_stop_now_w && VMHost::StopWaitsForBoot() && mx >= g_stop_now_x && mx < g_stop_now_x + g_stop_now_w &&
+            my >= g_stop_now_y && my < g_stop_now_y + g_stop_now_h) { VMHost::Kill(); return; }
+        const int rows = g_vt->Rows(), cols = g_vt->Cols();
+        int col = (mx - w->content_x - PAD_X) / CELL_W, row = (my - w->content_y - PAD_Y) / CELL_H;
+        if (mx < w->content_x + PAD_X) col = 0;
+        if (col >= cols) col = cols - 1;
+        if (ev == 5 && g_sel.dragging) {
+            if (my < w->content_y + PAD_Y) { g_off += 2; if (g_off > g_vt->HistCount()) g_off = g_vt->HistCount(); row = 0; }
+            else if (row >= rows) { g_off -= 2; if (g_off < 0) g_off = 0; row = rows - 1; }
+        }
+        if (row < 0) row = 0;
+        if (row >= rows) row = rows - 1;
+        const int64_t line = (int64_t)g_vt->Pushed() - g_off + row;
+        if (ev == 6) {
+            if (p2) TermSel::Press(g_sel, nullptr, sel_row, line, col, Timer::GetRealMs(), Keyboard::GetState().shift);
+            else {
+                TermSel::Drag(g_sel, nullptr, sel_row, line, col);   // the release ends the drag where it is
+                if (g_sel.dragging && g_sel.on) sel_copy(true);
+                g_sel.dragging = false;
+            }
+        } else {
+            if (!g_sel.dragging) return;
+            if (!Mouse::IsLeftDown()) { g_sel.dragging = false; return; }
+            if (!TermSel::Drag(g_sel, nullptr, sel_row, line, col)) return;
+        }
+        WindowManager::MarkDirty(w->id);
+        Graphics::MarkUIDirty();
+    }
+
+    // true when the screen contents changed
     bool pump() {
         bool changed = false;
-        // a new boot starts on a clean screen (satoru)
+        // a new boot starts on a clean screen
         if (VMHost::Generation() != g_gen) {
             changed = true;
             g_gen = VMHost::Generation();
             g_vt->Init(g_vt->Cols(), g_vt->Rows(), T_FG, T_BG);
             g_off = 0;
+            TermSel::Clear(g_sel);
+            g_paste.Drop();
         }
         static char buf[4096];
         int total = 0, n;
@@ -191,8 +281,44 @@ namespace {
         uint8_t rep[256];
         int rn;
         while ((rn = g_vt->TakeReply(rep, sizeof(rep))) > 0) send(rep, rn);
+        // a guest program asked to copy (osc 52)
+        uint32_t cn = 0; bool prim = false;
+        if (char* t = g_vt->TakeCopy(&cn, &prim)) {
+            if (prim) ClipboardManager::SetPrimaryText(t); else ClipboardManager::SetText(t);
+            KernelHeap::Free(t);
+        }
+        pump_paste();
+        if (g_paste.Busy()) Graphics::MarkUIDirty();
         if (VMHost::ConsoleHead() != g_cursor) Graphics::MarkUIDirty();
         return changed;
+    }
+
+    // the line at the bottom while the guest is not running: what is the matter and what enter does.
+    // logged when it changes, so a log shows what the window said.
+    void state_line(char* o, int mx) {
+        int p = 0;
+        auto put = [&](const char* a) { while (a && *a && p < mx - 1) o[p++] = *a++; o[p] = 0; };
+        o[0] = 0;
+        const VMHost::State st = VMHost::GetState();
+        const char* dn = VMHost::GetDistro(target_distro())->name;
+        const char* why = VMHost::LastError();
+        const bool idle = st == VMHost::VMH_OFF || st == VMHost::VMH_FAILED;
+        if (st == VMHost::VMH_RUNNING) return;
+        if (st == VMHost::VMH_STARTING || (idle && VMHost::StartPending())) { put("Starting "); put(dn); put("..."); }
+        else if (st == VMHost::VMH_STOPPING && VMHost::StopWaitsForBoot()) { put(dn); put(" will stop as soon as it has started."); }
+        else if (st == VMHost::VMH_STOPPING) { put(dn); put(" is shutting down..."); }
+        else if (!VMHost::Enabled()) put("Linux is turned off. Press Enter to turn it on and start it.");
+        else if (VMHost::GetState() == VMHost::VMH_FAILED) {
+            mx -= 24; put(dn); put(" did not start: "); put(why && why[0] ? why : "no reason given"); mx += 24;
+            put(". Enter tries again.");
+        } else { put(dn); put(" is stopped. Press Enter to start it."); }
+        static char last[220];
+        int i = 0; while (o[i] && o[i] == last[i]) i++;
+        if (o[i] != last[i]) {
+            for (i = 0; o[i] && i < 219; i++) last[i] = o[i];
+            last[i] = 0;
+            SerialLogger::Log("[linux-window] "); SerialLogger::Log(o); SerialLogger::Log("\r\n");
+        }
     }
 
     void render(Window* w, int cx, int cy, int cw, int ch) {
@@ -207,10 +333,11 @@ namespace {
         if (rows < 4) rows = 4;
         if (rows > VT_MAXR) rows = VT_MAXR;
         if (cols != g_vt->Cols() || rows != g_vt->Rows()) g_vt->Resize(cols, rows);
-        VMHost::ConsoleResize(cols, rows);          // no-op unless it changed (satoru)
-        // under kurono.gfx.scissor=1 this runs under an empty clip when the window
-        // is outside the frame's damage; new guest output has to damage the
-        // window itself or it only showed up once the window moved. (satoru)
+        cols = g_vt->Cols(); rows = g_vt->Rows();   // the old size when there was no memory for the new one
+        VMHost::ConsoleResize(cols, rows);          // no-op unless it changed
+        // under kurono.gfx.scissor=1 this runs under an empty clip when the window is
+        // outside the frame's damage; new guest output has to damage the window itself
+        // or it only shows up once the window moves.
         if (pump()) Graphics::MarkDirty(cx, cy, cw, ch);
         Graphics::FillRect(cx, cy, cw, ch, T_BG);
         int hn = g_vt->HistCount();
@@ -231,6 +358,13 @@ namespace {
                 }
                 Graphics::FillRect(ox + s * CELL_W, sy, (c - s) * CELL_W, CELL_H, bg);
             }
+            {
+                int c0, c1;
+                if (TermSel::Span(g_sel, (int64_t)g_vt->Pushed() - g_off + r, &c0, &c1) && c0 < cols) {
+                    if (c1 >= cols) c1 = cols - 1;
+                    Graphics::FillRectAlpha(ox + c0 * CELL_W, sy, (c1 - c0 + 1) * CELL_W, CELL_H, 110, T_CURSOR);
+                }
+            }
             for (c = 0; c < cols; c++) {
                 const VtCell& k = row[c];
                 unsigned int cp = k.cp;
@@ -240,7 +374,7 @@ namespace {
                 if (k.attr & VA_DIM) fg = blend(fg, bg, 5);
                 int x = ox + c * CELL_W;
                 if (cp < 0x80) { char s1[2] = { (char)cp, 0 }; draw_run(x, sy, s1, fg, (k.attr & VA_BOLD) != 0); continue; }
-                if (!draw_block(x, sy, cp, fg)) { char u[8]; utf8(cp, u); draw_run(x, sy, u, fg, (k.attr & VA_BOLD) != 0); }
+                if (!draw_block(x, sy, cp, fg)) { char u[64]; Vt::CellUtf8(cp, u); draw_run(x, sy, u, fg, (k.attr & VA_BOLD) != 0); }
             }
             for (c = 0; c < cols; c++) {
                 unsigned char at = row[c].attr;
@@ -265,43 +399,19 @@ namespace {
                 }
             }
         }
-        // vm state line when it is not simply running (satoru)
+        // vm state line when it is not simply running
         if (st != VMHost::VMH_RUNNING) {
-            const char* msg = "";
-            char eb[192];
-            const char* dn = VMHost::GetDistro(target_distro())->name;
-            switch (st) {
-                case VMHost::VMH_STARTING: {
-                    int p = 0; const char* a = "Starting "; while (*a) eb[p++] = *a++;
-                    a = dn; while (*a && p < 180) eb[p++] = *a++;
-                    a = "..."; while (*a && p < 186) eb[p++] = *a++;
-                    eb[p] = 0; msg = eb; break;
-                }
-                case VMHost::VMH_STOPPING: {
-                    int p = 0; const char* a = dn; while (*a && p < 160) eb[p++] = *a++;
-                    a = " is shutting down..."; while (*a && p < 184) eb[p++] = *a++;
-                    eb[p] = 0; msg = eb; break;
-                }
-                case VMHost::VMH_FAILED: {
-                    int p = 0; const char* a = dn; while (*a && p < 60) eb[p++] = *a++;
-                    a = " failed: "; while (*a && p < 150) eb[p++] = *a++;
-                    a = VMHost::LastError(); while (*a && p < 150) eb[p++] = *a++;
-                    a = "  (Enter: retry)"; while (*a && p < 188) eb[p++] = *a++;
-                    eb[p] = 0; msg = eb; break;
-                }
-                default:
-                    if (VMHost::Enabled()) {
-                        int p = 0; const char* a = dn; while (*a && p < 140) eb[p++] = *a++;
-                        a = " is stopped. Press Enter to start it."; while (*a && p < 188) eb[p++] = *a++;
-                        eb[p] = 0; msg = eb;
-                    } else {
-                        msg = "Linux is turned off. Turn it on in Settings > Linux.";   // (satoru)
-                    }
-                    break;
-            }
+            char msg[220];
+            state_line(msg, sizeof(msg));
             int bh = CELL_H + 8;
             Graphics::FillRect(cx, cy + ch - bh, cw, bh, blend(T_CURSOR, T_BG, 2));
             draw_run(cx + PAD_X, cy + ch - bh + 4, msg, T_FG, false);
+            g_stop_now_w = 0;
+            if (VMHost::StopWaitsForBoot()) {                      // for the impatient
+                g_stop_now_w = 8 * CELL_W + 16; g_stop_now_x = cx + cw - g_stop_now_w - 6; g_stop_now_y = cy + ch - bh + 2; g_stop_now_h = bh - 4;
+                Graphics::FillRect(g_stop_now_x, g_stop_now_y, g_stop_now_w, g_stop_now_h, T_FG);
+                draw_run(g_stop_now_x + 8, cy + ch - bh + 4, "Stop now", T_BG, false);
+            }
             Graphics::RequestFrameAt(Timer::GetRealMs() + 250);
         }
     }
@@ -330,21 +440,21 @@ bool AlpineTerminal::IsOpen() {
 }
 
 int AlpineTerminal::Open() {
-    TaskMem::AppScope _tms(TaskMem::APP_ALPINE);   // kurono.taskmem=1: charge to the app (satoru)
+    TaskMem::AppScope _tms(TaskMem::APP_ALPINE);   // kurono.taskmem=1: charge to the app
     if (IsOpen()) {
         Window* w = WindowManager::GetWindow(g_wid);
         if (w && w->state == WIN_MINIMIZED) WindowManager::Unminimize(g_wid);
         WindowManager::BringToFront(g_wid);
-        WindowManager::Focus(g_wid);      // raised but unfocused took no keys (satoru)
+        WindowManager::Focus(g_wid);      // raised but unfocused took no keys
         if (VMHost::GetState() == VMHost::VMH_OFF) VMHost::Start(target_distro(), 0);
         return g_wid;
     }
     sync_theme();
     ensure_metrics();
     if (!ensure_vt()) return -1;
-    if (!g_inited) { g_vt->Init(100, 30, T_FG, T_BG); g_inited = true; }
+    if (!g_inited) { if (!g_vt->Init(100, 30, T_FG, T_BG)) return -1; g_inited = true; }
     // show what the guest printed so far: replay the scrollback from the start
-    // of the current boot (the ring keeps the last 256 kb) (satoru)
+    // of the current boot (the ring keeps the last 256 kb)
     g_cursor = 0;
     g_gen = VMHost::Generation();
     g_vt->Init(g_vt->Cols(), g_vt->Rows(), T_FG, T_BG);
@@ -356,25 +466,36 @@ int AlpineTerminal::Open() {
     g_wid = WindowManager::CreateWindow(VMHost::GetDistro(target_distro())->name, -1, -1, ww, wh,
         (WindowRenderFunc)[](Window* w, int cx, int cy, int cw, int ch) { render(w, cx, cy, cw, ch); },
         (WindowInputFunc)[](Window* w, int ev, int p1, int p2) {
-            (void)w; (void)p2;
-            if (ev == 3) {                          // wheel: scrollback (satoru)
+            if (ev == 4 || ev == 5 || ev == 6) {
+                pointer(w, ev, p1, p2);                              // select, copy, paste
+                if (ev == 6 && p2 && p1 == 2) paste_primary();       // middle click
+            }
+            else if (ev == 3) {                          // wheel: scrollback
                 g_off += (p1 > 0) ? 3 : (p1 < 0 ? -3 : 0);
                 if (g_off < 0) g_off = 0;
                 if (g_off > g_vt->HistCount()) g_off = g_vt->HistCount();
                 Graphics::MarkUIDirty();
             }
-            else if (ev == 6 && p2 && p1 == 2) paste_primary();   // middle click (satoru)
-            // characters come through KeyEvent as raw keys, not here (satoru)
+            // characters come through KeyEvent as raw keys, not here
         });
     {
         Window* w = WindowManager::GetWindow(g_wid);
-        if (w) w->on_close = release_vt;
+        if (w) { w->on_close = release_vt; w->dark_body = true; }   // a terminal
     }
     if (VMHost::GetState() == VMHost::VMH_OFF || VMHost::GetState() == VMHost::VMH_FAILED)
         VMHost::Start(target_distro(), 0);
     Graphics::MarkUIDirty();
     return g_wid;
 }
+
+void AlpineTerminal::PressEnter() {   // enter while the guest is not running
+    const VMHost::State st = VMHost::GetState();
+    if (st != VMHost::VMH_OFF && st != VMHost::VMH_FAILED) return;    // the line says it is starting or stopping
+    if (!VMHost::Enabled()) UIConfig::Set("linux.enabled", "1", true);   // the "Use Linux" switch in settings > linux
+    VMHost::Start(target_distro(), 0);
+    Graphics::MarkUIDirty();
+}
+void AlpineTerminal::StatusLine(char* out, int max) { state_line(out, max); }
 
 void AlpineTerminal::KeyEvent(int key, bool shift, bool ctrl, bool alt) {
     if (g_wid < 0) return;
@@ -387,10 +508,7 @@ void AlpineTerminal::KeyEvent(int key, bool shift, bool ctrl, bool alt) {
         k == KEY_LSUPER || k == KEY_RSUPER || k == KEY_CAPSLOCK || k == KEY_NUMLOCK || k == KEY_SCROLLLOCK) return;
     VMHost::State st = VMHost::GetState();
     if (st != VMHost::VMH_RUNNING) {
-        if ((k == KEY_ENTER || k == KEY_KP_ENTER) && (st == VMHost::VMH_OFF || st == VMHost::VMH_FAILED)) {
-            VMHost::Start(target_distro(), 0);
-            Graphics::MarkUIDirty();
-        }
+        if (k == KEY_ENTER || k == KEY_KP_ENTER) PressEnter();
         return;
     }
     if (shift && !ctrl && !alt && (k == KEY_PAGEUP || k == KEY_PAGEDOWN)) {
@@ -400,12 +518,14 @@ void AlpineTerminal::KeyEvent(int key, bool shift, bool ctrl, bool alt) {
         Graphics::MarkUIDirty();
         return;
     }
-    if (ctrl && shift && k == KEY_V) {                 // paste, bracketed when asked for (satoru)
-        if (ClipboardManager::HasText()) paste_text(ClipboardManager::GetText());
-        g_off = 0;
-        return;
+    if ((ctrl && shift && k == KEY_V) || (shift && !ctrl && !alt && k == KEY_INSERT)) { paste_clipboard(); return; }
+    // ctrl+c copies a selection; with none it is still the interrupt
+    if (ctrl && !alt && (k == KEY_C || (!shift && k == KEY_INSERT))) {
+        if (g_sel.on) { sel_copy(false); if (!shift) TermSel::Clear(g_sel); Graphics::MarkUIDirty(); return; }
+        if (shift || k == KEY_INSERT) return;
     }
-    if (ctrl && shift && k == KEY_C) return;
+    if (g_sel.on) { TermSel::Clear(g_sel); Graphics::MarkUIDirty(); }
+    if (ctrl && k == KEY_C) g_paste.Drop();
     g_off = 0;
     uint8_t o[64]; int n = 0;
     int mod = 1 + (shift ? 1 : 0) + (alt ? 2 : 0) + (ctrl ? 4 : 0);
@@ -439,7 +559,7 @@ void AlpineTerminal::KeyEvent(int key, bool shift, bool ctrl, bool alt) {
         case KEY_TAB: if (shift) { o[n++] = 0x1B; o[n++] = '['; o[n++] = 'Z'; } else { if (alt) o[n++] = 0x1B; o[n++] = '\t'; } break;
         case KEY_ESC: o[n++] = 0x1B; break;
         default: {
-            char c = Keyboard::KeyToChar(k, shift, Keyboard::GetState().caps_lock);
+            char c = Keyboard::KeyToChar(k, shift, Keyboard::Moment().caps_lock);
             if (!c) return;
             unsigned char u = (unsigned char)c;
             if (ctrl) {
@@ -461,4 +581,4 @@ void AlpineTerminal::KeyEvent(int key, bool shift, bool ctrl, bool alt) {
     if (n > 0) send(o, n);
 }
 
-// end (satoru)
+// end of file.

@@ -52,7 +52,7 @@ ParseResult Parse(const uint8_t* buf, uint32_t len) {
         const uint8_t* tag  = buf + off;
         uint32_t       size = Rd32LE(buf + off + 4);
         // 64-bit compare: a crafted size near 0xFFFFFFFF would wrap the 32-bit
-        // sum and slip past the guard, then the walk reads out of bounds. (satoru)
+        // sum and slip past the guard, then the walk reads out of bounds.
         if ((uint64_t)off + 8u + (uint64_t)size > (uint64_t)len) { r.error = "chunk overflows buffer"; return r; }
 
         if (TagEq(tag, "fmt ")) {

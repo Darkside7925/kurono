@@ -19,20 +19,22 @@
 //  never through a user pointer. Lengths written by the container are
 //  validated before use, and every frame is copied into a kernel buffer before
 //  the stack parses it, so a container rewriting a slot mid-parse cannot change
-//  what the stack already validated. (satoru)
+//  what the stack already validated.
 //
-//  end (satoru)
+//  end
 
 #include "kld_broker.h"
 #include "../drivers/cpu_detect.h"
-#include "pmm.h"   // PhysToVirt for the direct map (satoru)
+#include "pmm.h"   // PhysToVirt for the direct map
 #include "../drivers/serial.h"
+#include "../drivers/e1000.h"   // native link wins while standby
 #include "../proc/spinlock.h"
 #include "../proc/kernel_locks.h"
 #include "../net/tcpip.h"
 #include "../linux/linux_netbridge.h"
 #include "../net/network.h"
 #include "../net/dhcp.h"
+#include "../system/hw_trial.h"
 
 extern int LinuxSyscallFutexWakePhys(uint64_t phys_key, int max);
 
@@ -63,6 +65,10 @@ uint8_t*  g_rx_base = nullptr;
 uint8_t   g_mac[6] = {0};
 void (*g_handler)(const uint8_t*, uint16_t) = nullptr;
 Spinlock  g_tx_lock;
+uint32_t  g_txs = KLD_NET_TX_SLOTS, g_rxs = KLD_NET_RX_SLOTS;   // this attach's counts
+volatile uint16_t* g_tx_len = nullptr;
+volatile uint16_t* g_rx_len = nullptr;
+volatile uint64_t* g_rx_tsc = nullptr;
 uint32_t  g_tx_count = 0, g_rx_count = 0, g_tx_bytes = 0, g_rx_bytes = 0;
 uint32_t  g_rx_bad = 0;
 uint8_t   g_rx_copy[KLD_NET_SLOT_BYTES];
@@ -71,10 +77,14 @@ uint8_t   g_rx_copy[KLD_NET_SLOT_BYTES];
 
 void SetWanted(bool on) { g_wanted = on; }
 bool Wanted() { return g_wanted; }
+// standby: a native wired nic stays the interface while its cable is in
+static bool g_standby = false;
+void SetStandby(bool on) { g_standby = on; }
+bool Standby() { return g_standby; }
 bool Attached() { return g_attached; }
 bool LinkUp() {
     bool up = g_attached && g_carrier;
-    // one-shot: the first time anyone observes the kld link as up. (satoru)
+    // one-shot: the first time anyone observes the kld link as up.
     static bool s_seen = false;
     if (up && !s_seen) { s_seen = true; SerialLogger::Log("[kldnet] link-up observed by the stack\r\n"); }
     return up;
@@ -87,27 +97,33 @@ uint32_t TxBytes() { return g_tx_bytes; }
 uint32_t RxBytes() { return g_rx_bytes; }
 uint32_t RxDrops() { return g_hdr ? g_hdr->rx_drops : 0; }
 
-int64_t Attach(uint64_t address_space, uint64_t ring_phys, const uint8_t mac[6]) {
+int64_t Attach(uint64_t address_space, uint64_t ring_phys, const uint8_t mac[6], uint32_t tx_slots, uint32_t rx_slots) {
     if (g_attached) return KldBroker::KLD_EBUSY;
     RingHeader* h = (RingHeader*)PMM::PhysToVirt(ring_phys);
     // the broker zeroed these frames; the kernel initializes the header so the
-    // container cannot pick the geometry. (satoru)
+    // container cannot pick the geometry.
     h->magic = KLD_NET_MAGIC;
-    h->tx_slots = KLD_NET_TX_SLOTS;
-    h->rx_slots = KLD_NET_RX_SLOTS;
+    g_txs = tx_slots;
+    g_rxs = rx_slots;
+    h->tx_slots = tx_slots;
+    h->rx_slots = rx_slots;
+    h->early_kick = rx_slots > KLD_NET_OLD_RX_SLOTS ? KLD_NET_EARLY_KICK : 0;
+    g_tx_len = (volatile uint16_t*)((uint8_t*)h + sizeof(RingHeader));
+    g_rx_len = g_tx_len + tx_slots;
+    g_rx_tsc = (volatile uint64_t*)(((uintptr_t)(g_rx_len + rx_slots) + 7) & ~(uintptr_t)7);
     h->slot_bytes = KLD_NET_SLOT_BYTES;
     h->tx_prod = h->tx_cons = h->rx_prod = h->rx_cons = 0;
     h->tx_doorbell = 0;
     g_hdr = h;
     g_tx_base = (uint8_t*)PMM::PhysToVirt(ring_phys + 4096);
-    g_rx_base = g_tx_base + KLD_NET_TX_SLOTS * KLD_NET_SLOT_BYTES;
+    g_rx_base = g_tx_base + tx_slots * KLD_NET_SLOT_BYTES;
     g_ring_phys = ring_phys;
     g_as = address_space;
     for (int i = 0; i < 6; i++) g_mac[i] = mac[i];
     g_carrier = false;
     __atomic_store_n(&g_attached, true, __ATOMIC_RELEASE);
-    // TCPStack captured a mac at boot (before the container existed). (satoru)
-    TCPStack::SetMAC(g_mac);
+    // TCPStack captured a mac at boot (before the container existed).
+    if (!g_standby) TCPStack::SetMAC(g_mac);   // standby: RefreshLink moves the mac
     SerialLogger::Log("[kldnet] eth0 backend = KLD container, mac ");
     const char* hx = "0123456789abcdef";
     for (int i = 0; i < 6; i++) {
@@ -134,6 +150,11 @@ int64_t SetCarrier(uint64_t address_space, bool on) {
         SerialLogger::Log(on ? "[kldnet] carrier ON (from the linux driver)\r\n"
                              : "[kldnet] carrier OFF (from the linux driver)\r\n");
     }
+    if (on) {
+        const char* fam = KldBroker::FamilyOfAddressSpace(address_space);
+        if (fam && HwTrial::Known(fam))
+            HwTrial::Healthy(fam);
+    }
     return KldBroker::KLD_OK;
 }
 
@@ -146,14 +167,14 @@ bool Send(const uint8_t* data, uint16_t len) {
         if (!h) return false;
         uint32_t prod = h->tx_prod;
         uint32_t cons = __atomic_load_n(&h->tx_cons, __ATOMIC_ACQUIRE);
-        if (prod - cons >= KLD_NET_TX_SLOTS) {
+        if (prod - cons >= g_txs) {
             h->tx_drops++;
             return false;
         }
-        uint32_t slot = prod % KLD_NET_TX_SLOTS;
+        uint32_t slot = prod % g_txs;
         uint8_t* dst = g_tx_base + slot * KLD_NET_SLOT_BYTES;
         for (uint16_t i = 0; i < len; i++) dst[i] = data[i];
-        h->tx_len[slot] = len;
+        g_tx_len[slot] = len;
         __atomic_store_n(&h->tx_prod, prod + 1, __ATOMIC_RELEASE);
         __atomic_fetch_add(&h->tx_doorbell, 1u, __ATOMIC_RELEASE);
         wake = g_ring_phys + __builtin_offsetof(RingHeader, tx_doorbell);
@@ -165,26 +186,26 @@ bool Send(const uint8_t* data, uint16_t len) {
 }
 
 // drain the rx ring into the handler. callers hold g_net_lock (the same rule as
-// the native E1000::Poll). (satoru)
+// the native E1000::Poll).
 void Poll() {
     if (!__atomic_load_n(&g_attached, __ATOMIC_ACQUIRE)) return;
     RingHeader* h = g_hdr;
     if (!h) return;
-    uint32_t budget = KLD_NET_RX_SLOTS;
+    uint32_t budget = g_rxs;
     while (budget--) {
         uint32_t cons = h->rx_cons;
         uint32_t prod = __atomic_load_n(&h->rx_prod, __ATOMIC_ACQUIRE);
         if (cons == prod) break;
-        if (prod - cons > KLD_NET_RX_SLOTS) {
+        if (prod - cons > g_rxs) {
             // a container that lies about its producer index gets resynced, not
-            // trusted. (satoru)
+            // trusted.
             g_rx_bad++;
             __atomic_store_n(&h->rx_cons, prod, __ATOMIC_RELEASE);
             break;
         }
-        uint32_t slot = cons % KLD_NET_RX_SLOTS;
-        uint64_t t4 = h->rx_tsc[slot];   // 0 unless kurono.kld.stats=1 (satoru)
-        uint32_t len = h->rx_len[slot];
+        uint32_t slot = cons % g_rxs;
+        uint64_t t4 = g_rx_tsc[slot];   // 0 unless kurono.kld.stats=1
+        uint32_t len = g_rx_len[slot];
         uint64_t t5 = t4 ? n1b_rdtsc() : 0;
         if (t4 && t5 > t4) {
             uint64_t d = t5 - t4;
@@ -223,13 +244,16 @@ void Poll() {
                 SerialLogger::Log("us\r\n");
             }
         }
+        bool deliver = !(g_standby && E1000::NativeLink());
         if (len >= 14 && len <= KLD_NET_SLOT_BYTES) {
-            const uint8_t* src = g_rx_base + slot * KLD_NET_SLOT_BYTES;
-            for (uint32_t i = 0; i < len; i++) g_rx_copy[i] = src[i];
-            g_rx_count++;
-            g_rx_bytes += len;
-            if (g_handler) g_handler(g_rx_copy, (uint16_t)len);
-        } else {
+            if (deliver) {
+                const uint8_t* src = g_rx_base + slot * KLD_NET_SLOT_BYTES;
+                for (uint32_t i = 0; i < len; i++) g_rx_copy[i] = src[i];
+                g_rx_count++;
+                g_rx_bytes += len;
+                if (g_handler) g_handler(g_rx_copy, (uint16_t)len);
+            }
+        } else if (deliver) {
             g_rx_bad++;
         }
         __atomic_store_n(&h->rx_cons, cons + 1, __ATOMIC_RELEASE);
@@ -240,25 +264,17 @@ int64_t RxKick(uint64_t address_space) {
     if (!g_attached || g_as != address_space) return KldBroker::KLD_EPERM;
     {
         SpinLockCpuGuard g(g_net_lock);
-        if (TCPStack::IsUp()) TCPStack::Tick();   // drains via E1000::Poll + timers (satoru)
+        if (TCPStack::IsUp()) TCPStack::Tick();   // drains via E1000::Poll + timers
         else Poll();
     }
     // hand the drained rx to any parked poller now, outside the net lock (the
-    // same order the network process uses). (satoru)
+    // same order the network process uses).
     LinuxNetBridge::WakeRxPollers();
     return KldBroker::KLD_OK;
 }
 
-// one iteration of the network kernel process's loop body, driven from a
-// preemptive ring-3 thread of the container. WHY: the runner enters the
-// container from a cooperative kernel process, and while the container's
-// leader occupies the bsp the cooperative kernel processes - including the
-// network one that calls RefreshLink/Dhcp::Tick/TCPStack::Tick - stop getting
-// turns (measured: link up at 73.7 s, the stack never observed it). that is the
-// known cooperative-scheduler starvation class and belongs to the scheduler
-// work; this keeps eth0 alive meanwhile at the same 10 ms cadence. dhcp and the
-// link refresh run under g_net_lock here, so two tickers cannot interleave the
-// dhcp state machine from this side. (satoru)
+// the network loop body is driven from a preemptive ring-3 thread so eth0 stays
+// alive while the kernel processes are starved. dhcp and link refresh run under g_net_lock.
 int64_t Tick(uint64_t address_space) {
     if (!g_attached || g_as != address_space) return KldBroker::KLD_EPERM;
     {
@@ -273,10 +289,11 @@ int64_t Tick(uint64_t address_space) {
         Dhcp::Tick();
     }
     WiFi::Tick();
+    KldBroker::LineTick();
     LinuxNetBridge::RefreshFromKernel();
     return KldBroker::KLD_OK;
 }
 
 }  // namespace KldNet
 
-// end (satoru)
+// end of file.

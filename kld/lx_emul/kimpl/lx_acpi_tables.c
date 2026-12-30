@@ -1,24 +1,3 @@
-// lx_acpi_tables: the physical table provider and the namespace bring-up.
-//
-// two providers, one interface:
-//   BLOB   the laptop's captured tables, embedded at build time as a C array
-//          (never tracked by git) and copied into an arena at made-up but
-//          consistent physical addresses; the FADT is repointed at the arena's
-//          DSDT/FACS copies and an RSDP/XSDT are synthesized around them, the
-//          same construction the standalone kld-acpi file mode uses.
-//   BROKER the laptop itself: the bootloader's RSDP comes from the kernel's
-//          ACPI op and every other table page is mapped through MAP_PHYS,
-//          which refuses usable ram.
-//
-// seeds: S3a proved that this DSDT's module-level code hides \_SB.PC02 (and
-// so TPD0) unless the firmware NVS fields PCHA, TPTY, SDS1, GPDI and PBSB are
-// non-zero. pass one loads the tables with zero NVS, resolves each seed name
-// to its field object (address/bit/len), then acpi_terminate(); pass two loads
-// again with a root SystemMemory handler that overlays those bits. that is the
-// same two-pass the userspace tool does with exec, warm restart per ACPICA's
-// own "allows for a warm restart" note in acpi_ut_init_globals. (satoru)
-//
-// end (satoru)
 
 #include <linux/kernel.h>
 #include <linux/slab.h>
@@ -47,7 +26,7 @@ static unsigned long lx_acpi_arena_len;
 static u64 lx_acpi_rsdp;
 
 // broker windows and the local RSDP copy (the broker's RSDP is read as eight
-// byte pairs into this process, exactly like the standalone tool). (satoru)
+// byte pairs into this process, exactly like the standalone tool).
 struct lx_acpi_win {
     u64 pa;
     unsigned long len;
@@ -59,7 +38,7 @@ static int lx_acpi_nwins;
 static u8 lx_acpi_rsdp_copy[64];
 static unsigned long lx_acpi_rsdp_copy_len;
 
-// resolved seeds, served by the root SystemMemory handler in pass two. (satoru)
+// resolved seeds, served by the root SystemMemory handler in pass two.
 static struct lx_acpi_seed *lx_acpi_seeds;
 static int lx_acpi_nseeds;
 
@@ -113,7 +92,7 @@ static int lx_acpi_blob_build(void)
         return -1;
     }
 
-    // table space: one 64k-aligned slot each, after the RSDP/XSDT area. (satoru)
+    // table space: one 64k-aligned slot each, after the RSDP/XSDT area.
     n = LX_ACPI_ALIGN;
     for (unsigned int i = 0; i < lx_acpi_blob_ntables; i++)
         n += (lx_acpi_blob_tables[i].length + LX_ACPI_ALIGN - 1) &
@@ -150,7 +129,7 @@ static int lx_acpi_blob_build(void)
         return -1;
     }
 
-    // point the FADT at our copies and re-checksum it, exactly as file mode. (satoru)
+    // point the FADT at our copies and re-checksum it, exactly as file mode.
     fadt = (struct acpi_table_fadt *)facp_t;
     fadt->dsdt = (u32)(LX_ACPI_BASE + dsdt_off);
     if (fadt->header.length >= ACPI_FADT_OFFSET(Xdsdt) + 8)
@@ -167,7 +146,7 @@ static int lx_acpi_blob_build(void)
     fadt->header.checksum = 0;
     fadt->header.checksum = (u8)(0 - lx_acpi_cksum(fadt, fadt->header.length));
 
-    // XSDT: every table except DSDT and FACS (reached through the FADT). (satoru)
+    // XSDT: every table except DSDT and FACS (reached through the FADT).
     for (unsigned int i = 0; i < lx_acpi_blob_ntables; i++) {
         const struct acpi_table_header *h =
             (const struct acpi_table_header *)(lx_acpi_blob_data +
@@ -190,7 +169,7 @@ static int lx_acpi_blob_build(void)
             (const struct acpi_table_header *)(lx_acpi_blob_data + t->offset);
         u64 pa = LX_ACPI_BASE + next;
 
-        // advance for every table, including the two the XSDT does not list. (satoru)
+        // advance for every table, including the two the XSDT does not list.
         next += (t->length + LX_ACPI_ALIGN - 1) & ~(LX_ACPI_ALIGN - 1);
         if (!memcmp(h->signature, "DSDT", 4) || !memcmp(h->signature, "FACS", 4))
             continue;
@@ -364,21 +343,23 @@ int lx_acpi_set_provider(enum lx_acpi_provider provider)
 }
 
 // SystemMemory handler with the NVS seeds
-static void lx_acpi_note_opregion(u64 addr, u32 width)
+static void lx_acpi_note_opregion(u64 addr, u32 width, u64 value)
 {
-    static u64 seen[16];
+    static u64 seen[64];
     static int nseen;
 
     for (int i = 0; i < nseen; i++)
         if (seen[i] == addr)
             return;
-    if (nseen < 16) {
+    if (nseen < 64) {
         seen[nseen++] = addr;
         lx_log("[kld-acpi] SystemMemory opregion ");
         lx_log_hex(addr);
         lx_log(" width ");
         lx_log_u(width);
-        lx_log(" reads as 0 (modelled)\n");
+        lx_log(" = ");
+        lx_log_hex((unsigned long)value);
+        lx_log("\n");
     }
 }
 
@@ -411,6 +392,62 @@ static u64 lx_acpi_seed_overlay(u64 addr, u32 width, u64 value)
     return value;
 }
 
+// in broker mode a SystemMemory write is never stored, so this remembers the byte
+// for a read-back. an entry lives 500 ms, long enough for the method only.
+int lx_acpi_shadow_writes;
+#define LX_SH_N 64
+#define LX_SH_LIFE_MS 500
+static struct { u64 addr; u64 ms; u8 val; u8 used; } lx_sh[LX_SH_N];
+static DEFINE_SPINLOCK(lx_sh_lock);
+
+static int lx_acpi_shadow_on(void)
+{
+    return lx_acpi_shadow_writes || lx_acpi_broker_mode();
+}
+
+static void lx_acpi_shadow_put(u64 addr, u32 width, u64 value)
+{
+    u64 now = ktime_get_mono_fast_ns() / 1000000ull;
+    unsigned long flags;
+
+    spin_lock_irqsave(&lx_sh_lock, flags);
+    for (u32 b = 0; b < width / 8; b++) {
+        u64 a = addr + b;
+        int slot = -1, oldest = 0;
+
+        for (int i = 0; i < LX_SH_N; i++) {
+            if (lx_sh[i].used && lx_sh[i].addr == a) { slot = i; break; }
+            if (!lx_sh[i].used || now - lx_sh[i].ms > LX_SH_LIFE_MS) { if (slot < 0) slot = i; }
+            if (lx_sh[i].ms < lx_sh[oldest].ms) oldest = i;
+        }
+        if (slot < 0)
+            slot = oldest;
+        lx_sh[slot].addr = a;
+        lx_sh[slot].val = (u8)(value >> (8 * b));
+        lx_sh[slot].ms = now;
+        lx_sh[slot].used = 1;
+    }
+    spin_unlock_irqrestore(&lx_sh_lock, flags);
+}
+
+static u64 lx_acpi_shadow_overlay(u64 addr, u32 width, u64 value)
+{
+    u64 now = ktime_get_mono_fast_ns() / 1000000ull;
+    unsigned long flags;
+
+    spin_lock_irqsave(&lx_sh_lock, flags);
+    for (int i = 0; i < LX_SH_N; i++) {
+        if (!lx_sh[i].used || now - lx_sh[i].ms > LX_SH_LIFE_MS)
+            continue;
+        if (lx_sh[i].addr < addr || lx_sh[i].addr >= addr + width / 8)
+            continue;
+        value &= ~(0xFFull << (8 * (lx_sh[i].addr - addr)));
+        value |= (u64)lx_sh[i].val << (8 * (lx_sh[i].addr - addr));
+    }
+    spin_unlock_irqrestore(&lx_sh_lock, flags);
+    return value;
+}
+
 static acpi_status lx_acpi_mem_handler(u32 function,
                                        acpi_physical_address address,
                                        u32 bit_width, u64 *value,
@@ -426,10 +463,12 @@ static acpi_status lx_acpi_mem_handler(u32 function,
         if (ACPI_FAILURE(st))
             return st;
         *value = lx_acpi_seed_overlay((u64)address, bit_width, v);
+        if (lx_acpi_shadow_on())
+            *value = lx_acpi_shadow_overlay((u64)address, bit_width, *value);
         if (lx_acpi_trace_hook)
             lx_acpi_trace_hook("SystemMemory", 0, (u64)address, bit_width, *value);
         lx_acpi_opregion_reads++;
-        lx_acpi_note_opregion((u64)address, bit_width);
+        lx_acpi_note_opregion((u64)address, bit_width, *value);
         return AE_OK;
     }
     if (function == ACPI_WRITE) {
@@ -437,9 +476,13 @@ static acpi_status lx_acpi_mem_handler(u32 function,
         if (lx_acpi_trace_hook)
             lx_acpi_trace_hook("SystemMemory", 1, (u64)address, bit_width, *value);
         // broker mode refuses anything not on the (empty) allowlist; the
-        // caller still sees AE_OK, as AML expects for a handled region. (satoru)
+        // caller still sees AE_OK, as AML expects for a handled region.
         if (!lx_acpi_write_note("SystemMemory", (u64)address, bit_width))
             return AE_OK;
+        if (lx_acpi_shadow_on()) {
+            lx_acpi_shadow_put((u64)address, bit_width, *value);
+            return AE_OK;
+        }
         return acpi_os_write_memory(address, *value, bit_width);
     }
     return AE_OK;
@@ -452,7 +495,7 @@ static int lx_acpi_locate_seed(struct lx_acpi_seed *s)
     char path[64];
     unsigned int n;
 
-    // NVS fields live at the root scope (S3a resolves them the same way). (satoru)
+    // NVS fields live at the root scope (S3a resolves them the same way).
     path[0] = '\\';
     for (n = 0; n < sizeof(path) - 2 && s->name[n]; n++)
         path[n + 1] = s->name[n];
@@ -495,13 +538,31 @@ static int lx_acpi_locate_seed(struct lx_acpi_seed *s)
     return 0;
 }
 
-// power methods through the census
-// Linux runs _INI from acpi_initialize_objects (already done by lx_acpi_load),
-// then, when a driver asks for D0, _PSC and _PS0, and _ON/_OFF for every
-// resource in _PR0/_PR3. the same methods are evaluated here so their opregion
-// writes appear in the census with the method path. this laptop's active
-// \_SB.PC02.I2C1 and its TPD0 have no _PSn/_PRn/_PSC at all; the list is
-// printed either way. (satoru)
+// one more field pinned after the bring-up; every later read of it gives this value.
+int lx_acpi_seed_late(const char *name, unsigned long long value)
+{
+    static struct lx_acpi_seed late[4];
+    struct lx_acpi_seed *s;
+
+    if (!lx_acpi_seeds) {   // the real family starts with none
+        lx_acpi_nseeds = 0;
+        lx_acpi_seeds = late;
+    }
+    if (lx_acpi_seeds != late || lx_acpi_nseeds >= 4)
+        return -1;
+    s = &lx_acpi_seeds[lx_acpi_nseeds];
+    memset(s, 0, sizeof(*s));
+    s->name = name;
+    s->value = value;
+    if (lx_acpi_locate_seed(s))
+        return -1;
+    lx_acpi_nseeds++;
+    return 0;
+}
+
+
+// these are the power methods linux would run, evaluated so their opregion writes
+// show up with the method path. this laptop's devices have none and the list prints.
 static void lx_acpi_power_list(acpi_handle dev, const char *path)
 {
     static const char *const names[] = {
@@ -621,7 +682,7 @@ static int lx_acpi_load(void)
     }
     // acpi_load_tables installs the default SystemMemory handler at the root,
     // but tbxfload.c allows an OSPM handler installed after initialize_subsystem
-    // and before load_tables to take its place. (satoru)
+    // and before load_tables to take its place.
     st = acpi_install_address_space_handler(ACPI_ROOT_OBJECT,
                                             ACPI_ADR_SPACE_SYSTEM_MEMORY,
                                             lx_acpi_mem_handler, NULL, NULL);
@@ -683,6 +744,30 @@ static acpi_status lx_acpi_count_dev(acpi_handle h, u32 level, void *ctx,
     return AE_OK;
 }
 
+// a value the firmware did fill in is worth more than ours: such a seed is left out
+int lx_acpi_seed_zero_only;
+
+static void lx_acpi_seed_keep_firmware(struct lx_acpi_seed *s)
+{
+    union acpi_object o;
+    struct acpi_buffer b = { sizeof(o), &o };
+    char path[8] = "\\";
+
+    if (!s->resolved)
+        return;
+    for (int i = 0; i < 6 && s->name[i]; i++) {
+        path[i + 1] = s->name[i];
+        path[i + 2] = 0;
+    }
+    s->resolved = 0;   // read what is really there
+    if (ACPI_SUCCESS(acpi_evaluate_object_typed(NULL, path, NULL, &b, ACPI_TYPE_INTEGER)) &&
+        !o.integer.value)
+        s->resolved = 1;
+    lx_log("[kld-tp-acpi] ");
+    lx_log(s->name);
+    lx_log(s->resolved ? " is 0 in the firmware, using the known value\n" : " kept as the firmware says\n");
+}
+
 int lx_acpi_init(struct lx_acpi_seed *seeds, int nseeds)
 {
     int counts[2] = { 0, 0 };
@@ -696,22 +781,24 @@ int lx_acpi_init(struct lx_acpi_seed *seeds, int nseeds)
     }
 
     if (nseeds > 0) {
-        // pass one: zero NVS, enough namespace to find the fields. (satoru)
+        // pass one: zero NVS, enough namespace to find the fields.
         if (lx_acpi_load())
             return -1;
         for (int i = 0; i < nseeds; i++)
             lx_acpi_locate_seed(&seeds[i]);
+        for (int i = 0; lx_acpi_seed_zero_only && i < nseeds; i++)
+            lx_acpi_seed_keep_firmware(&seeds[i]);
         if (ACPI_FAILURE(acpi_terminate())) {
             lx_log("[kld-acpi] terminate for the seeded pass failed\n");
             return -1;
         }
         // warm restart: early_initialization is the one global the shutdown
-        // path does not reset, and load two must see it as boot does. (satoru)
+        // path does not reset, and load two must see it as boot does.
         acpi_gbl_early_initialization = TRUE;
     }
 
     // pass two (or the only pass): seeds are served from the first byte the
-    // DSDT's module-level code reads, so \_SB.PC02 exists afterwards. (satoru)
+    // DSDT's module-level code reads, so \_SB.PC02 exists afterwards.
     if (lx_acpi_load())
         return -1;
 
@@ -737,4 +824,4 @@ int lx_acpi_init(struct lx_acpi_seed *seeds, int nseeds)
     return 0;
 }
 
-// end (satoru)
+// end of file.

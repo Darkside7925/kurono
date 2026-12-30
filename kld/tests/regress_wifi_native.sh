@@ -1,27 +1,9 @@
 #!/bin/bash
-# end to end regression for the KLD e1000e family: the UNMODIFIED upstream
-# e1000e in a ring-3 Kurono container probes QEMU's 82574L, brings the link up,
-# completes DHCP and one HTTP GET through Kurono's network stack.
-#
-#   REGRESS wifi_native: PASS
-#   REGRESS wifi_native: FAIL <reason>
-#
-# exit 0 on PASS, 1 on FAIL. diagnostics go to stderr; stdout is the one line.
-#
-# env: LINUX (configured 6.12.99 tree), KLD_SCRATCH (scratch root),
-#      KLD_REG_TIMEOUT (seconds, default 240), KLD_SMP (default 4),
-#      KLD_MEM_MB (default 2048)
-#
-# QEMU slot rule for KLD: the guest is -smp 2 -m 2G and we start when
-# MemAvailable >= guest RAM + 6 GiB, regardless of other QEMUs. every
-# ISO, log and pid file gets a unique name under scratch/kld; we kill only the
-# pid we started. if host port 8000 is busy we wait for that port only. (satoru)
-# end (satoru)
 set -u
 
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 KVER=$(cat "$ROOT/kld/KLD_KERNEL_VERSION")
-SCRATCH_ROOT=${KLD_SCRATCH:-/mnt/windows/Users/ibrah/kw/scratch/kld}
+SCRATCH_ROOT=${KLD_SCRATCH:-$HOME/kw/scratch/kld}
 STAMP=$(date -u +%Y%m%d_%H%M%S)_$$
 SCRATCH="$SCRATCH_ROOT/regress_wifi_native_$STAMP"
 LOG="$SCRATCH/serial.log"
@@ -30,7 +12,7 @@ TIMEOUT=${KLD_REG_TIMEOUT:-600}
 PCAP_OPT=
 [ "${KLD_PCAP:-0}" = 1 ] && PCAP_OPT="-object filter-dump,id=d0,netdev=n0,file=$SCRATCH/wire.pcap"
 HTTP_PORT=8000
-# 4 vCPUs is the accepted slot; 2 vCPUs is the known starved diagnostic. (satoru)
+# 4 vCPUs is the accepted slot; 2 vCPUs is the known starved diagnostic.
 GUEST_SMP=${KLD_SMP:-4}
 GUEST_RAM_MB=${KLD_MEM_MB:-2048}
 GUEST_RAM_KB=$((GUEST_RAM_MB * 1024))
@@ -61,7 +43,7 @@ fail() {
 }
 
 # a [kld-warn] line is a FAIL unless it matches warn_allowlist.txt. after a
-# merge, a new warn is the most valuable line in the log. (satoru)
+# merge, a new warn is the most valuable line in the log.
 check_kld_warns() {
     local allow="$ROOT/kld/tests/warn_allowlist.txt" bad=0 w a key ok
     [ -f "$LOG" ] || return 0
@@ -87,7 +69,7 @@ trap cleanup EXIT
 if [ -z "${LINUX:-}" ]; then
     for c in "$ROOT/../third_party/linux-$KVER" \
              "$SCRATCH_ROOT/linux-$KVER" \
-             "/mnt/windows/Users/ibrah/Downloads/OS/third_party/linux-$KVER"; do
+             "$HOME/kurono/third_party/linux-$KVER"; do
         if [ -d "$c/include/linux" ]; then LINUX="$c"; break; fi
     done
 fi
@@ -109,12 +91,12 @@ cp "$ROOT/kld/build/e1000e/kld-e1000e.elf" "$SCRATCH/kld-e1000e.elf" || fail "ke
 echo "[regress] building the ISO" >&2
 make -C "$ROOT/src" iso -j"$(nproc)" KURONO_KERNEL_BASE=0x14000000 \
     KURONO_KLD_EMBED=1 \
-    KURONO_EXTRA_CMDLINE='kurono.kld.bench=1 kurono.kldbench.tls=1 kurono.sched=2' \
+    KURONO_EXTRA_CMDLINE='kurono.kld.iommu=0 kurono.kld.bench=1 kurono.kldbench.tls=1 kurono.sched=2' \
     >"$SCRATCH/iso.log" 2>&1 || fail "iso build (see $SCRATCH/iso.log)"
 [ -f "$ROOT/build/kurono.iso" ] || fail "iso missing after build"
 cp "$ROOT/build/kurono.iso" "$ISO" || fail "copy iso"
 
-# QEMU slot: guest RAM + 6 GiB available is enough; other QEMUs may run. (satoru)
+# QEMU slot: guest RAM + 6 GiB available is enough; other runs may start too.
 waited=0
 while :; do
     avail=$(awk '/^MemAvailable:/ { print $2 }' /proc/meminfo)
@@ -127,7 +109,7 @@ while :; do
     sleep 10
 done
 
-# the bench hardcodes port 8000: wait for that port, not for zero QEMUs. (satoru)
+# the bench hardcodes port 8000: wait for that port, not for zero QEMUs.
 waited=0
 while (exec 3<>/dev/tcp/127.0.0.1/$HTTP_PORT) 2>/dev/null; do
     exec 3>&-
@@ -195,4 +177,4 @@ check_kld_warns
 echo "REGRESS wifi_native: PASS"
 exit 0
 
-# end (satoru)
+# end

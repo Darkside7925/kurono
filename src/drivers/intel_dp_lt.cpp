@@ -1,6 +1,6 @@
 // intel display stage 2: dp 8b/10b link training, see intel_dp_lt.h. the
 // structure mirrors intel_dp_link_training.c function by function; dpcd
-// layouts from include/drm/display/drm_dp.h. (satoru)
+// layouts from include/drm/display/drm_dp.h.
 #include "intel_dp_lt.h"
 #include "intel_modeset_calc.h"
 
@@ -8,13 +8,13 @@ namespace DpLt {
 
 namespace {
 
-// drm_dp.h (satoru)
+// drm_dp.h
 constexpr uint32_t DP_LINK_BW_SET = 0x100;
-constexpr uint32_t DP_DOWNSPREAD_CTRL = 0x107;      // + 0x108 main link channel coding set (satoru)
+constexpr uint32_t DP_DOWNSPREAD_CTRL = 0x107;      // + 0x108 main link channel coding set
 constexpr uint32_t DP_TRAINING_PATTERN_SET = 0x102;
 constexpr uint32_t DP_TRAINING_LANE0_SET = 0x103;
 constexpr uint32_t DP_LANE0_1_STATUS = 0x202;
-constexpr uint32_t LTTPR1_BASE = 0xf0010, LTTPR_STRIDE = 0x50;   // __dp_lttpr1_base, __dp_lttpr2_base - 1 (satoru)
+constexpr uint32_t LTTPR1_BASE = 0xf0010, LTTPR_STRIDE = 0x50;   // __dp_lttpr1_base, __dp_lttpr2_base - 1
 constexpr uint8_t DP_SET_ANSI_8B10B = 1;
 constexpr uint8_t DP_LANE_COUNT_ENHANCED_FRAME_EN = 1u << 7;
 constexpr uint8_t VSWING_MASK = 0x3, PREEMPH_MASK = 0x3 << 3, PREEMPH_SHIFT = 3;
@@ -25,7 +25,7 @@ uint32_t tp_set_reg(int phy) { return phy == 0 ? DP_TRAINING_PATTERN_SET : LTTPR
 uint32_t lane_set_reg(int phy) { return phy == 0 ? DP_TRAINING_LANE0_SET : LTTPR1_BASE + 1 + LTTPR_STRIDE * (uint32_t)(phy - 1); }
 uint32_t status_reg(int phy) { return phy == 0 ? DP_LANE0_1_STATUS : 0xf0030 + LTTPR_STRIDE * (uint32_t)(phy - 1); }
 
-// tiny line builder, freestanding (satoru)
+// tiny line builder, freestanding
 struct Ln {
     char b[200];
     int n = 0;
@@ -56,18 +56,18 @@ void logl(St& t, Ln& l) { if (t.o->log) t.o->log(t.o->ctx, l.b); }
 uint8_t lane_status(const uint8_t st[6], int lane) { return (st[lane >> 1] >> ((lane & 1) * 4)) & 0xF; }
 // drm_dp_get_adjust_request_voltage / _pre_emphasis: lane0 bits 1:0 / 3:2,
 // lane1 bits 5:4 / 7:6 of 0x206/0x207, returned shifted to the train_set
-// positions (satoru)
+// positions
 uint8_t adj_v(const uint8_t st[6], int lane) { return (uint8_t)((st[4 + (lane >> 1)] >> ((lane & 1) ? 4 : 0)) & 0x3); }
 uint8_t adj_p(const uint8_t st[6], int lane) { return (uint8_t)(((st[4 + (lane >> 1)] >> ((lane & 1) ? 6 : 2)) & 0x3) << PREEMPH_SHIFT); }
 
 bool downstream_of_source(const St& t, int phy) {
-    // intel_dp_phy_is_downstream_of_source (satoru)
+    // intel_dp_phy_is_downstream_of_source
     return t.p->lttpr_count <= 0 || phy == t.p->lttpr_count;
 }
 
 uint8_t phy_voltage_max(const St& t, int phy) {
     // intel_dp_phy_voltage_max / intel_dp_lttpr_voltage_max(dp_phy + 1):
-    // dp_transmitter_capability_phy_repeater bit 0 = vswing level 3 (satoru)
+    // dp_transmitter_capability_phy_repeater bit 0 = vswing level 3
     if (downstream_of_source(t, phy)) return t.p->source_vswing_max;
     return (t.p->lttpr_phy_caps[phy][1] & 1) ? 3 : 2;
 }
@@ -87,7 +87,7 @@ uint8_t dp_voltage_max(uint8_t preemph) {
 }
 
 // intel_dp_get_lane_adjust_vswing_preemph (per lane signal levels: display
-// ver >= 10) (satoru)
+// ver >= 10)
 uint8_t lane_adjust(const St& t, int phy, const uint8_t st[6], int lane) {
     if (lane > t.p->lanes - 1) lane = t.p->lanes - 1;
     uint8_t v = adj_v(st, lane), p = adj_p(st, lane);
@@ -111,7 +111,7 @@ bool adjust_changed(const St& t, const uint8_t a[6], const uint8_t b[6]) {
 }
 
 bool max_vswing_reached(const St& t) {
-    // intel_dp_lane_max_vswing_reached: max swing flag and v + p == 3 (satoru)
+    // intel_dp_lane_max_vswing_reached: max swing flag and v + p == 3
     for (int lane = 0; lane < t.p->lanes; lane++) {
         uint8_t s = t.train_set[lane];
         if (!(s & MAX_SWING_REACHED)) return false;
@@ -121,12 +121,12 @@ bool max_vswing_reached(const St& t) {
 }
 
 void set_levels(St& t, int phy) {
-    // intel_dp_set_signal_levels: only the source drives the first hop (satoru)
+    // intel_dp_set_signal_levels: only the source drives the first hop
     if (downstream_of_source(t, phy)) t.o->set_source_levels(t.o->ctx, t.train_set, t.p->lanes);
 }
 
 bool set_link_train(St& t, int phy, uint8_t pat) {
-    // intel_dp_set_link_train: source pattern, then dpcd pattern + lane sets (satoru)
+    // intel_dp_set_link_train: source pattern, then dpcd pattern + lane sets
     t.o->set_source_pattern(t.o->ctx, pat);
     uint8_t buf[5];
     buf[0] = pat;
@@ -147,7 +147,7 @@ bool update_link_train(St& t, int phy) {
 
 bool read_status(St& t, int phy, uint8_t st[6]) {
     // drm_dp_dpcd_read_phy_link_status: lttpr layout has no sink_status, so
-    // insert a zero at index 3 (satoru)
+    // insert a zero at index 3
     if (phy == 0) return t.o->dpcd_read(t.o->ctx, status_reg(0), st, 6) == 6;
     uint8_t tmp[5];
     if (t.o->dpcd_read(t.o->ctx, status_reg(phy), tmp, 5) != 5) return false;
@@ -171,7 +171,7 @@ void log_iter(St& t, const char* what, int phy, int iter, const uint8_t st[6]) {
 }
 
 // intel_dp_training_pattern for 8b/10b: tps4 when source (display >= 10)
-// and sink support it (lttprs always), else tps3, else tps2 (satoru)
+// and sink support it (lttprs always), else tps3, else tps2
 uint8_t eq_pattern(const St& t, int phy) {
     const uint8_t* d = t.p->dpcd;
     bool sink_tps4 = phy != 0 || (d[0] >= 0x14 && (d[3] & 0x80));
@@ -182,7 +182,7 @@ uint8_t eq_pattern(const St& t, int phy) {
 }
 
 bool clock_recovery(St& t, int phy) {
-    // intel_dp_link_training_clock_recovery (satoru)
+    // intel_dp_link_training_clock_recovery
     uint8_t old_st[6] = {}, st[6] = {};
     uint32_t delay = phy == 0 ? IgpuCalc::CrDelayUs(t.p->dpcd[0], t.p->dpcd[0x0e], false)
                               : IgpuCalc::CrDelayUs(0, 0, true);
@@ -210,12 +210,12 @@ bool clock_recovery(St& t, int phy) {
 }
 
 bool channel_eq(St& t, int phy) {
-    // intel_dp_link_training_channel_equalization (satoru)
+    // intel_dp_link_training_channel_equalization
     uint8_t st[6] = {};
     uint32_t delay = phy == 0 ? IgpuCalc::EqDelayUs(t.p->dpcd[0x0e]) : IgpuCalc::EqDelayUs(t.p->lttpr_phy_caps[phy - 1][0]);
     uint8_t pat = eq_pattern(t, phy);
     t.r->pattern = pat;
-    if (pat != TP4) pat |= SCRAMBLING_DISABLE;     // tps4 is scrambled (satoru)
+    if (pat != TP4) pat |= SCRAMBLING_DISABLE;     // tps4 is scrambled
     if (!set_link_train(t, phy, pat)) { t.r->reason = "eq: start failed"; return false; }
     for (int tries = 0; tries < 5; tries++) {
         t.o->delay_us(t.o->ctx, delay);
@@ -233,13 +233,13 @@ bool channel_eq(St& t, int phy) {
 }
 
 bool train_phy(St& t, int phy) {
-    // intel_dp_link_train_phy (satoru)
+    // intel_dp_link_train_phy
     if (!clock_recovery(t, phy)) return false;
     return channel_eq(t, phy);
 }
 
 void disable_tp(St& t, int phy) {
-    // intel_dp_disable_dpcd_training_pattern (satoru)
+    // intel_dp_disable_dpcd_training_pattern
     uint8_t v = TP_DISABLE;
     (void)t.o->dpcd_write(t.o->ctx, tp_set_reg(phy), &v, 1);
 }
@@ -259,12 +259,8 @@ bool ChannelEqOk(const uint8_t st[6], int lanes) {
 }
 
 bool PrepareSink(const Ops& o, const Params& p) {
-    // intel_dp_update_downspread_ctrl -> intel_dp_link_training_set_mode:
-    // 0x107 = 0 (no vrr msa ignore, no pr as sdp), 0x108 = set_ansi_8b10b.
-    // then intel_dp_link_training_set_bw: 0x100 link bw code, 0x101 lane
-    // count | enhanced frame. post_lt_adj_req_granted stays clear: with tps4
-    // linux does not use it either, and with tps2/3 we skip the post lt
-    // phase, so we must not grant it. (satoru)
+    // set_mode writes 0x107 = 0 and 0x108 = set_ansi_8b10b. set_bw writes the link
+    // bandwidth code and lane count, and post_lt_adj_req_granted stays clear.
     uint8_t mode[2] = { 0x00, DP_SET_ANSI_8B10B };
     if (o.dpcd_write(o.ctx, DP_DOWNSPREAD_CTRL, mode, 2) != 2) return false;
     uint8_t bw[2] = { IgpuCalc::RateToBwCode(p.rate_khz),
@@ -283,7 +279,7 @@ bool TrainAllPhys(const Ops& o, const Params& p, Result* r) {
     r->reason = "ok";
     bool ret = true;
     // intel_dp_link_train_all_phys: lttprs from the one next to the source
-    // (dp_phy_lttpr(count - 1)) down to lttpr1, then the dprx (satoru)
+    // (dp_phy_lttpr(count - 1)) down to lttpr1, then the dprx
     for (int i = p.lttpr_count - 1; i >= 0; i--) {
         int phy = i + 1;
         ret = train_phy(t, phy);
@@ -310,4 +306,4 @@ bool TrainAllPhys(const Ops& o, const Params& p, Result* r) {
 
 }
 
-// end (satoru)
+// end of file.

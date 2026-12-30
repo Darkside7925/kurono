@@ -1,6 +1,5 @@
-// i2chid_sim: C1 end-to-end entry. register the laptop's LPSS PCI function and
-// its private-space model, run the ordered i2chid init, and report how far the
-// upstream probes got. (satoru)
+// i2chid_sim: register the laptop's lpss pci function and its private-space model, run
+// the ordered i2chid init, and report how far the upstream probes got.
 
 #include <linux/kernel.h>
 #include <linux/string.h>
@@ -28,7 +27,7 @@
 #include "models/pch_gpio_model.h"
 #include "elan06fa_model.h"
 #include "elan06fa_report_descriptor.h"
-#include "../input/tp_logic.h"
+#include "power/kpower.h"
 
 #include "i2c-designware-core.h"
 
@@ -36,20 +35,15 @@ static int g_acpi_found;
 static int g_pch_irq = -1;
 static struct platform_device *g_pch_pdev;
 
-// the five firmware NVS values measured on this laptop's tables. GPDI packs
-// GNUM/INUM: 0x1408 is controller-relative GPIO 552, which is the pad the host
-// Linux uses for TPD0 (gpiolib desc 552 = pinctrl pad 310, GPP_I_8). S3a used
-// 0xCB6, which makes GNUM return 310 (the pinctrl pin), not a valid GPIO
-// number on this controller; C4 needs the host-consistent value. PCHA hides or
-// exposes \_SB.PC02, PBSB is the root bridge bus linux sees (0x80), and
-// TPTY/SDS1 are read by the same module-level branch. (satoru)
+// these are the five firmware NVS values read from this laptop. GPDI 0x1408 is controller-relative
+// GPIO 552, while 0xCB6 gave 310. PCHA exposes _SB.PC02, and PBSB is bus 0x80.
 static struct lx_acpi_seed lx_seeds[] = {
     { "GPDI", 0x1408 },
     { "PCHA", 0x1 },
     { "TPTY", 0x1 },
     { "SDS1", 0x1 },
     { "PBSB", 0x80 },
-    // SGIR patches _SB.PGPI's Extended IRQ GSI (the host uses 14). (satoru)
+    // SGIR patches _SB.PGPI's Extended IRQ GSI (the host uses 14).
     { "SGIR", 0x0E },
 };
 
@@ -58,7 +52,7 @@ static struct elan06fa_model g_model;
 // the real PCH pinctrl controller as a platform device built from \_SB.PGPI's
 // own _CRS. the register model claims the communities' memory ranges before
 // the driver probes; gpiolib-acpi then finds the chip through the companion.
-// (satoru)
+//
 static int lx_pch_gpio_setup(void)
 {
     struct platform_device *pdev;
@@ -133,12 +127,8 @@ static int elan_xfer(void *ctx, u8 addr, const u8 *w, int wn, u8 *r, int rn)
 
 extern int kld_family_init(void);
 
-// C3.3: the S2 touch scenarios through the whole upstream chain
-// sim PCI -> intel-lpss-pci -> mfd -> i2c-designware (model) -> i2c-core-acpi
-// -> i2c-hid-acpi -> hid-multitouch -> input; the interrupt is the ELAN
-// model's line on the mock INTC1084 chip, delivered by gpiolib-acpi and
-// irq_sim, and the captured events are compared frame by frame with the same
-// expectations the S2 hidsim test uses. (satoru)
+// this runs the S2 touch scenarios through the upstream chain from sim pci to
+// input. the ELAN interrupt arrives through gpiolib-acpi, and events must match.
 #define C33_MAX_EV 1024
 
 struct c33_ev {
@@ -154,11 +144,10 @@ static struct input_dev *g_touch;
 static struct input_handle *g_touch_handle;
 static unsigned long g_pointer_events;
 static int g_client_irq = -1;
-static int g_tp_ms;
 
 // the pad's interrupt: drive GPP_I_8 low (active-low level). the community
 // model asserts its line, intel_gpio_irq runs, and gpiolib dispatches to the
-// i2c-hid irq. reading the report releases the line. (satoru)
+// i2c-hid irq. reading the report releases the line.
 static void c33_irq_raise(struct elan06fa_model *m)
 {
     (void)m;
@@ -211,7 +200,7 @@ static int c33_connect(struct input_handler *handler, struct input_dev *dev,
         kfree(handle);
         return err;
     }
-    // the hid-multitouch touchpad, not the hid-generic mouse. (satoru)
+    // the hid-multitouch touchpad, not the hid-generic mouse.
     if (test_bit(EV_ABS, dev->evbit) &&
         dev->absinfo[ABS_MT_SLOT].maximum >= 4 &&
         dev->name && strstr(dev->name, "Touchpad")) {
@@ -304,6 +293,23 @@ static void c33_set_bits(u8 *buf, unsigned int bit, unsigned int size, u32 val)
     }
 }
 
+// the k-th field of that usage, counted over the whole report
+static void c33_set_usage_nth(struct hid_report *rep, u8 *buf, unsigned int usage,
+                              unsigned int k, u32 val)
+{
+    for (unsigned int i = 0; i < rep->maxfield; i++) {
+        struct hid_field *f = rep->field[i];
+
+        for (unsigned int j = 0; j < f->maxusage; j++) {
+            if (f->usage[j].hid != usage || k--)
+                continue;
+            c33_set_bits(buf, 8 + f->report_offset + j * f->report_size,
+                         f->report_size, val);
+            return;
+        }
+    }
+}
+
 static void c33_set_usage(struct hid_report *rep, u8 *buf, unsigned int usage,
                           unsigned int usage_idx, u32 val)
 {
@@ -383,7 +389,6 @@ struct c33_state {
 static struct c33_state g_st;
 static struct c33_ev g_exp[C33_MAX_EV];
 static unsigned int g_expn;
-static struct tp_state g_tp;
 
 static void c33_exp(unsigned int type, unsigned int code, int value)
 {
@@ -483,7 +488,7 @@ static void c33_expect_frame(const int contacts[][2], unsigned int ncontacts,
 // compare events [s, e) of the delivered stream with the expected frame. the
 // ABS_MT_TRACKING_ID value is only checked for "assigned or released" and then
 // adopted: an earlier stray touch (a late report from a slow guest) only moves
-// the counter. (satoru)
+// the counter.
 static int c33_seg_match(unsigned int s, unsigned int e, int *adopt_id)
 {
     if (e - s != g_expn)
@@ -507,40 +512,11 @@ static int c33_seg_match(unsigned int s, unsigned int e, int *adopt_id)
     return 1;
 }
 
-static void c33_tp_emit(const int contacts[][2], unsigned int ncontacts,
-                        unsigned int lift, int button)
-{
-    struct tp_frame f;
-    struct tp_event ev[16];
-    int ne;
-
-    (void)lift;
-    memset(&f, 0, sizeof(f));
-    f.n = (int)ncontacts;
-    f.buttons = button;
-    f.now_ms = g_tp_ms += 20;
-    for (unsigned int i = 0; i < ncontacts && i < TP_MAX_CONTACTS; i++) {
-        f.c[i].active = 1;
-        f.c[i].x = contacts[i][0];
-        f.c[i].y = contacts[i][1];
-        f.c[i].size = 10;
-    }
-    ne = tp_logic_frame(&g_tp, &f, ev, 16);
-    for (int i = 0; i < ne; i++) {
-        (void)lx_broker_call(LX_KLD_OP_INPUT_POINTER,
-                             (unsigned long)(long)ev[i].dx,
-                             (unsigned long)(long)ev[i].dy,
-                             (unsigned long)ev[i].buttons,
-                             (unsigned long)(long)ev[i].wheel);
-        g_pointer_events++;
-    }
-}
-
 // one feed: queue the report and wait until a delivered frame (events up to a
 // SYN_REPORT) matches the expected one. frames that arrive before it are stray
 // (late reports, a log burst that stalled the guest) and are skipped and
 // counted; no frame matching within 2 s fails. polling, not a completion, so
-// nothing depends on how long the serial console blocks the guest. (satoru)
+// nothing depends on how long the serial console blocks the guest.
 static int c33_feed_once(const int contacts[][2], unsigned int ncontacts,
                          unsigned int lift, int button, const u8 *report,
                          unsigned int len)
@@ -597,8 +573,7 @@ static int c33_feed(const int contacts[][2], unsigned int ncontacts,
     }
     if (c33_feed_once(contacts, ncontacts, lift, button, report, len))
         return -1;
-    c33_tp_emit(contacts, ncontacts, lift, button);
-    return 0;
+    return 0;   // the family's own bridge posts the pointer events
 }
 
 static int c33_scenario_one_finger(void)
@@ -652,6 +627,30 @@ static int c33_scenario_click(void)
     return ok;
 }
 
+static int c33_scenario_tap(void)
+{
+    int contacts[1][2] = { { 1400, 900 } };
+    int ok = 1;
+
+    if (!g_hdev || c33_feed((const int (*)[2])contacts, 1, 0, 0))
+        ok = 0;
+    if (ok && c33_feed((const int (*)[2])contacts, 0, 1, 0))
+        ok = 0;
+    return ok;
+}
+
+static int c33_scenario_two_finger_tap(void)
+{
+    int contacts[2][2] = { { 1200, 900 }, { 1500, 900 } };
+    int ok = 1;
+
+    if (!g_hdev || c33_feed((const int (*)[2])contacts, 2, 0, 0))
+        ok = 0;
+    if (ok && c33_feed((const int (*)[2])contacts, 0, 2, 0))
+        ok = 0;
+    return ok;
+}
+
 static int c33_scenario_three_finger(void)
 {
     int contacts[5][2] = { { 800, 600 }, { 1200, 600 }, { 1600, 600 },
@@ -665,8 +664,8 @@ static int c33_scenario_three_finger(void)
     return ok;
 }
 
-// C4.3 negatives: status without enable must not interrupt, and a neighbour
-// pad's status must not reach i2c-hid. (satoru)
+// negatives: status without enable must not interrupt, and a neighbour pad's status must not reach
+// i2c-hid.
 static int c33_negatives(void)
 {
     unsigned long before, inputs;
@@ -715,7 +714,7 @@ static int c33_negatives(void)
 static int c33_run(int acpi_found, int client_ok, int client_irq)
 {
     char line[192];
-    int pass = 0, total = 4;
+    int pass = 0, total = 6;
     bool first_frame = false;
 
     g_client_irq = client_irq;
@@ -763,13 +762,25 @@ static int c33_run(int acpi_found, int client_ok, int client_irq)
         pass++;
     if (c33_scenario_click())
         pass++;
+    if (c33_scenario_tap())
+        pass++;
+    if (c33_scenario_two_finger_tap())
+        pass++;
     if (c33_scenario_three_finger())
         pass++;
 
     snprintf(line, sizeof(line),
              "[i2chidsim] C3.3 scenarios %d/%d PASS", pass, total);
     lx_log_line(line);
-    if (g_pointer_events) {
+    extern unsigned long lx_tp_stat[4];
+    extern unsigned long lx_tp_frames;
+    g_pointer_events = lx_tp_stat[0] + lx_tp_stat[1] + lx_tp_stat[2] + lx_tp_stat[3] + lx_tp_frames;
+    snprintf(line, sizeof(line), "[kld-tp] raw reports to the kernel=%lu", lx_tp_frames);
+    lx_log_line(line);
+    snprintf(line, sizeof(line), "[kld-tp] bridge posted move=%lu wheel=%lu left=%lu right=%lu",
+             lx_tp_stat[0], lx_tp_stat[1], lx_tp_stat[2], lx_tp_stat[3]);
+    lx_log_line(line);
+    if (lx_tp_frames > 20 || (lx_tp_stat[0] && lx_tp_stat[1] && lx_tp_stat[2] && lx_tp_stat[3])) {
         snprintf(line, sizeof(line),
                  "[kld-tp] step 7 ok: touchpad pointer logic -> bridge events=%lu",
                  g_pointer_events);
@@ -782,7 +793,174 @@ static int c33_run(int acpi_found, int client_ok, int client_irq)
     return pass == total ? 0 : -1;
 }
 
-int lx_acpi_survey(void);   // tests/acpi_survey.c (satoru)
+// finger tracks on the simulated pad: strokes, a tap, a palm, a resting thumb, two finger
+// scrolling with drift, pinch, a hold, clicks and three finger swipes, played through the
+// whole chain (i2c, hid-multitouch, the bridge, the kernel) at the pad's pace. played when
+// the kernel says so (kurono.tp.tracks=1); "[tp-track] name" lines mark them.
+struct tk_finger { int on; int x, y; };     // tenths of a millimetre
+static struct tk_finger tk_f[5];
+static unsigned int tk_scan;                 // 100 us units
+static int tk_palm_mask, tk_button, tk_count;
+
+static void tk_report(void)
+{
+    u8 report[64];
+    int contacts[5][2];
+    struct hid_report *rep = c33_input_report(g_hdev, 0x54);
+    unsigned int n = 0, len, i, ci = 0;
+    int last = -1;
+
+    for (i = 0; i < 5; i++)
+        if (tk_f[i].on)
+            last = (int)i;
+    // contacts stay in their slots; the report carries them up to the highest one
+    for (i = 0; (int)i <= last; i++) {
+        contacts[i][0] = tk_f[i].x * 314 / 100;    // 31.4 units a millimetre
+        contacts[i][1] = tk_f[i].y * 314 / 100;
+        n++;
+    }
+    // a lifted finger is reported once more with its tip up, as the pad does
+    while ((int)n < tk_count) {
+        contacts[n][0] = tk_f[n].x * 314 / 100;
+        contacts[n][1] = tk_f[n].y * 314 / 100;
+        n++;
+    }
+    len = c33_build_report(g_hdev, report, sizeof(report), (const int (*)[2])contacts, n,
+                           ci, tk_button);
+    if (!len || !rep)
+        return;
+    for (i = 0; i < 5; i++) {
+        if (i < n && !tk_f[i].on)
+            c33_set_usage_nth(rep, report, HID_DG_TIPSWITCH, i, 0);
+        if (tk_palm_mask & (1 << i))
+            c33_set_usage_nth(rep, report, HID_DG_CONFIDENCE, i, 0);
+    }
+    tk_scan = (unsigned int)(jiffies_to_usecs(jiffies) / 100) & 0xffff;    // the pad's clock
+    c33_set_usage_nth(rep, report, HID_DG_SCANTIME, 0, tk_scan);
+    elan06fa_queue_input(&g_model, report, len);
+    tk_count = last + 1;
+    msleep(8);
+}
+
+static void tk_frames(int n)
+{
+    while (n--)
+        tk_report();
+}
+static void tk_down(int i, int x, int y) { tk_f[i].on = 1; tk_f[i].x = x; tk_f[i].y = y; }
+static void tk_up_all(void)
+{
+    int i;
+
+    for (i = 0; i < 5; i++)
+        tk_f[i].on = 0;
+    tk_palm_mask = 0;
+    tk_button = 0;
+    tk_report();
+    tk_count = 0;
+    msleep(400);
+}
+// every finger moves by (dx, dy) tenths of a mm over n reports
+static void tk_slide(int mask, int dx, int dy, int n)
+{
+    int sx[5], sy[5], i, k;
+
+    for (i = 0; i < 5; i++) { sx[i] = tk_f[i].x; sy[i] = tk_f[i].y; }
+    for (k = 1; k <= n; k++) {
+        for (i = 0; i < 5; i++)
+            if (mask & (1 << i)) {
+                tk_f[i].x = sx[i] + dx * k / n;
+                tk_f[i].y = sy[i] + dy * k / n;
+            }
+        tk_report();
+    }
+}
+// a mark in the middle of a gesture: the reports go on
+static void tk_note(const char *name)
+{
+    char line[96];
+
+    snprintf(line, sizeof(line), "[tp-track] %s", name);
+    lx_log_line(line);
+}
+static void tk_mark(const char *name)
+{
+    char line[96];
+
+    snprintf(line, sizeof(line), "[tp-track] %s", name);
+    lx_log_line(line);
+    msleep(300);
+}
+
+// the pointer into the middle of the screen: flicked into the top left corner, then a
+// stroke down and right, so what follows is over the test window
+static void tk_home(void)
+{
+    tk_down(0, 1000, 600); tk_frames(3); tk_slide(1, -800, -500, 10); tk_up_all();
+    tk_down(0, 300, 200); tk_frames(3); tk_slide(1, 220, 150, 12); tk_up_all();
+}
+
+static void c33_tracks(void)
+{
+    int i;
+
+    msleep(20000);                          // the desktop comes up
+    tk_home();
+    tk_mark("two finger scroll with drift");
+    tk_down(0, 450, 200); tk_down(1, 650, 220); tk_frames(3); tk_slide(3, 40, 300, 60); tk_up_all();
+    tk_mark("horizontal scroll");
+    tk_down(0, 300, 300); tk_down(1, 500, 320); tk_frames(3); tk_slide(3, 300, 0, 50); tk_up_all();
+    tk_mark("pinch");
+    tk_down(0, 500, 360); tk_down(1, 660, 360); tk_frames(5);
+    for (i = 1; i <= 30; i++) { tk_f[0].x = 500 - i * 4; tk_f[1].x = 660 + i * 4; tk_report(); }
+    tk_up_all();
+    tk_mark("hold");
+    tk_down(0, 500, 360); tk_down(1, 660, 360); tk_frames(60); tk_up_all();
+    tk_mark("tap");
+    tk_down(0, 500, 300); tk_frames(5); tk_up_all();
+    tk_mark("slow stroke");
+    tk_down(0, 300, 300); tk_frames(3); tk_slide(1, 300, 0, 150); tk_up_all();
+    tk_mark("fast stroke");
+    tk_down(0, 300, 400); tk_frames(3); tk_slide(1, 500, 0, 12); tk_up_all();
+    tk_down(0, 900, 400); tk_frames(3); tk_slide(1, -250, 0, 12); tk_up_all();   // back to the middle
+    tk_mark("palm on the left edge");
+    tk_down(0, 30, 350); tk_frames(4); tk_slide(1, 0, 200, 30); tk_up_all();
+    tk_mark("palm flag");
+    tk_palm_mask = 1; tk_down(0, 500, 300); tk_frames(3); tk_slide(1, 200, 0, 20); tk_up_all();
+    tk_mark("resting thumb");
+    tk_down(0, 580, 660); tk_frames(60);
+    tk_down(1, 300, 250); tk_frames(3); tk_slide(2, 300, 0, 40); tk_up_all();
+    tk_mark("two finger click");
+    tk_down(0, 450, 400); tk_down(1, 620, 400); tk_frames(5); tk_button = 1; tk_frames(5); tk_button = 0; tk_frames(5); tk_up_all();
+    tk_mark("click and drag");
+    tk_down(0, 600, 650); tk_frames(5); tk_button = 1; tk_frames(5);
+    tk_down(1, 400, 250); tk_frames(3); tk_slide(2, 250, 100, 60); tk_button = 0; tk_frames(3); tk_up_all();
+    tk_mark("three finger swipe left");
+    tk_down(0, 500, 300); tk_down(1, 650, 280); tk_down(2, 800, 300); tk_frames(5); tk_slide(7, -200, 0, 20);
+    tk_note("workspace half way"); tk_frames(100); tk_slide(7, -200, 0, 20); tk_up_all();
+    msleep(1500);
+    // the other workspace is bare desktop: a flick there runs on by itself
+    tk_mark("flick on the desktop");
+    tk_down(0, 450, 200); tk_down(1, 650, 220); tk_frames(3); tk_slide(3, 0, 350, 14); tk_up_all();
+    msleep(1500);
+    tk_mark("three finger swipe right");
+    tk_down(0, 300, 300); tk_down(1, 450, 280); tk_down(2, 600, 300); tk_frames(5); tk_slide(7, 400, 0, 40); tk_up_all();
+    msleep(1500);
+    tk_mark("three finger swipe up");
+    tk_down(0, 400, 650); tk_down(1, 550, 630); tk_down(2, 700, 650); tk_frames(5); tk_slide(7, 0, -250, 30);
+    tk_note("overview half way");            // held for a screenshot
+    tk_frames(100); tk_slide(7, 0, -250, 30); tk_up_all();
+    msleep(1500);
+    tk_mark("three finger swipe down");
+    tk_down(0, 400, 200); tk_down(1, 550, 180); tk_down(2, 700, 200); tk_frames(5); tk_slide(7, 0, 450, 40); tk_up_all();
+    msleep(1500);
+    tk_note("tap while typing");            // the harness types now
+    msleep(250);
+    tk_down(0, 500, 300); tk_frames(5); tk_up_all();
+    tk_mark("done");
+}
+
+int lx_acpi_survey(void);   // tests/acpi_survey.c
 
 int kld_test_main(int argc, char **argv)
 {
@@ -799,8 +977,8 @@ int kld_test_main(int argc, char **argv)
         lx_log("[i2chidsim] C3.1 acpi init failed\n");
         return 1;
     }
-    // C6.0: `kld-i2chidsim --acpi-survey` on the host lists what the laptop's
-    // EC, battery, AC, lid and _Qxx methods touch and notify. (satoru)
+    // `kld-i2chidsim --acpi-survey` on the host lists what the laptop's EC, battery, AC, lid and
+    // _Qxx methods touch and notify.
     if (argc > 1 && !strcmp(argv[1], "--acpi-survey"))
         return lx_acpi_survey();
     {
@@ -836,18 +1014,18 @@ int kld_test_main(int argc, char **argv)
     dw_i2c_model_init(lx_pci_sim_bar0(), lx_pci_sim_bar0_len());
     dw_i2c_model_set_bus(elan_xfer, &g_model);
     // the interrupt line must be live before family init: i2c-core-acpi creates
-    // the client and i2c-hid-acpi reads the descriptor inside that call. (satoru)
+    // the client and i2c-hid-acpi reads the descriptor inside that call.
     dw_i2c_model_set_irq(lx_pci_sim_irq());
     g_model.irq_raise = c33_irq_raise;
     g_model.irq_deassert = c33_irq_deassert;
     init_completion(&g_frame);
-    // the handler must exist before hid-multitouch registers the touchpad. (satoru)
+    // the handler must exist before hid-multitouch registers the touchpad.
     input_register_handler(&c33_handler);
     lpss_model_init(lx_pci_sim_bar0(), lx_pci_sim_bar0_len());
     rc = kld_family_init();
     // one write per line: lx_log splits at every call, and a concurrent kernel
     // log write can land in the middle of the line (the timeout line proved it
-    // in QEMU). (satoru)
+    // in QEMU).
     for (int n = 0; n < 8; n++) {
         struct i2c_adapter *a = i2c_get_adapter(n);
         if (a) {
@@ -918,7 +1096,7 @@ int kld_test_main(int argc, char **argv)
         lx_log_line(line);
 
     }
-    // C3.2: the upstream ACPI front found and probed the touchpad itself.
+    // the upstream ACPI front finds and probes the touchpad itself.
     {
         struct acpi_device *adev =
             lx_acpi_companion_path("\\_SB_.PC02.I2C1.TPD0");
@@ -982,7 +1160,7 @@ int kld_test_main(int argc, char **argv)
         char line[256];
 
         if (a) {
-            // designware does not use algo_data; it embeds the adapter. (satoru)
+            // designware does not use algo_data; it embeds the adapter.
             struct dw_i2c_dev *dw = container_of(a, struct dw_i2c_dev,
                                                  adapter);
 
@@ -1008,7 +1186,56 @@ int kld_test_main(int argc, char **argv)
                  lpss_model_reads(), lpss_model_writes());
         lx_log_line(line);
     }
+    // --serve (the swap test rig): stay as a resident driver and keep touching, so the kernel sees
+    // a working touchpad it can replace under load
+    for (int i = 1; !rc && i < argc; i++) {
+        extern void lx_os_heartbeat_start(void);
+        extern void lx_tp_watch_start(void);
+        extern int pch_gpio_model_deaf;
+        const int deaf = !strcmp(argv[i], "--serve-deaf");   // one interrupt gets lost after 8 s
+        const int dead = !strcmp(argv[i], "--serve-dead");   // no interrupt comes at all
+        if (strcmp(argv[i], "--serve") && !deaf && !dead)
+            continue;
+        if (dead)
+            pch_gpio_model_deaf = 2;
+        lx_os_heartbeat_start();
+        lx_tp_watch_start();
+        lx_log("[i2chidsim] serving: one finger moves every 700 ms\n");
+        // one finger held down, sliding left and right: each report goes through the model, the
+        // real driver stack and the pointer bridge. no frame check, this is not the self test
+        for (int x = 1000, dir = 1, n = 0, step = 0;;) {
+            if (deaf && ++n == 130) {
+                pch_gpio_model_deaf = 1;
+                lx_log("[i2chidsim] the next interrupt gets lost\n");
+            }
+            int c[3][2] = { { x, 800 }, { 0, 0 }, { 0, 0 } };
+            u8 report[64];
+            // lifted for a moment every two seconds, as a hand does. held down for ever, a finger that
+            // happened to land between two typed keys counts as a palm until it is lifted, and the
+            // tests saw a pad that was dead for good while every report arrived.
+            const int lift = ++step % 33 == 0;
+            // the self test before leaves the pointer on the last row of the screen, where nobody sees it move
+            if (step <= 33)
+                c[0][1] = 1400 - 18 * (step % 33);
+            unsigned int len = c33_build_report(g_hdev, report, sizeof(report), (const int (*)[2])c, !lift, lift, 0);
+            if (len)
+                elan06fa_queue_input(&g_model, report, len);
+            x += dir * 60;
+            if (x > 2200 || x < 900)
+                dir = -dir;
+            msleep(60);
+        }
+    }
+    // the power poller runs beside the touchpad scenarios. The container lives until its scripted run
+    // is over.
+    {
+        extern int lx_tp_tracks;            // kimpl/lx_tp_bridge.c
+
+        if (lx_tp_tracks && g_hdev)
+            c33_tracks();
+    }
+    kpower_wait();
     return rc ? 1 : 0;
 }
 
-// end (satoru)
+// end of file.

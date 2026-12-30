@@ -1,0 +1,11 @@
+# sndusb family properties, read by kld/tools/gen_match_table.sh and baked
+# into the generated match table the kernel embeds. The family owns the xhci
+# controller (the same class id the usbxhci family matches); the audio
+# interface itself is a USB interface, not a PCI device.
+name sndusb
+# QEMU's xhci keeps its MSI-X table/PBA inside BAR0, like the usbxhci family.
+needs_msix_table_page 1
+# xhci falls back to INTx when no MSI vector is available; the broker's line
+# irq path needs the family property.
+line_irq pci
+# end

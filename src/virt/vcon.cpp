@@ -3,24 +3,26 @@
 #include "virtio_dev.h"
 #include "guest_mem.h"
 #include "../drivers/serial.h"
+#include "../drivers/timer.h"
+#include "vaudio.h"
 #include "../proc/spinlock.h"
 #include "../kernel/types.h"
 #include "../kernel/heap.h"
 
 namespace {
-    const uint32_t IN_RING = 262144;          // host -> guest, bytes waiting for rx buffers (bridge frames, keymaps) (satoru)
+    const uint32_t IN_RING = 262144;          // host -> guest, bytes waiting for rx buffers (bridge frames, keymaps)
 
     struct Con {
         VirtioDev dev;
         bool      up;
-        uint8_t*  in;                          // 256 kb, allocated with the vm (satoru)
+        uint8_t*  in;                          // 256 kb, allocated with the vm
         volatile uint32_t in_w, in_r;         // in_w: writers (locked), in_r: vm thread
         Spinlock  in_lock;
         uint16_t  cols, rows;
         volatile bool size_dirty;
         uint64_t  bytes_out, bytes_in;
         void    (*sink)(int idx, const uint8_t* data, int n);
-        bool    (*flow)(int idx);              // nullptr = always drain (satoru)
+        bool    (*flow)(int idx);              // nullptr = always drain
     };
     Con g_con[GuestConsole::MAX_CONSOLES];
 
@@ -30,13 +32,13 @@ namespace {
     }
 
     // guest -> host: every transmit chain is consumed at once (the guest's hvc
-    // put_chars busy-waits for it), its bytes go to the sink (satoru)
+    // put_chars busy-waits for it), its bytes go to the sink
     void drain_tx(int idx) {
         Con& c = g_con[idx];
         VirtioChain ch;
         int n = 0;
         // the sink may ask us to hold the queue (the audio bridge does while
-        // its ring is full): leaving the buffers pending blocks the guest. (satoru)
+        // its ring is full): leaving the buffers pending blocks the guest.
         while ((!c.flow || c.flow(idx)) && VirtioPop(&c.dev, 1, &ch)) {
             for (int i = 0; i < ch.n; i++) {
                 if (ch.write[i]) continue;
@@ -55,10 +57,10 @@ namespace {
             VirtioPush(&c.dev, 1, ch.head, 0);
             n++;
         }
-        if (n) VirtioRaise(&c.dev);
+        if (n && !VirtioQuiet(&c.dev, 1)) VirtioRaise(&c.dev, 1);
     }
 
-    // host -> guest: fill posted receive buffers from the input ring (satoru)
+    // host -> guest: fill posted receive buffers from the input ring
     void fill_rx(int idx) {
         Con& c = g_con[idx];
         if (!VirtioDriverOk(&c.dev)) return;
@@ -89,14 +91,17 @@ namespace {
             VirtioPush(&c.dev, 0, ch.head, written);
             n++;
         }
-        if (n) VirtioRaise(&c.dev);
+        if (n && !VirtioQuiet(&c.dev, 0)) VirtioRaise(&c.dev, 0);
     }
 
     void on_notify(VirtioDev* d, int qid) {
         int idx = index_of(d);
         if (idx < 0) return;
+        uint64_t t0 = (idx == 3 && VAudio::TraceOn()) ? Timer::GetRealMs64() : 0;
+        uint64_t b0 = g_con[idx].bytes_out;
         if (qid == 1) drain_tx(idx);
         else if (qid == 0) fill_rx(idx);
+        if (t0) { uint64_t d = Timer::GetRealMs64() - t0; if (d > 10) { SerialLogger::Log("[vaudio-t] hvc3 notify ms="); SerialLogger::LogDec((int)d); SerialLogger::Log(" bytes="); SerialLogger::LogDec((int)(g_con[idx].bytes_out - b0)); SerialLogger::Log(" q="); SerialLogger::LogDec(qid); SerialLogger::Log("\r\n"); } }
     }
 
     void on_reset(VirtioDev* d) {
@@ -134,6 +139,7 @@ bool GuestConsole::Init(int idx, uint8_t irq, const char* name) {
     c.dev.devcfg[4] = 1;                     // max_nr_ports (unused without multiport)
     c.dev.devcfg_len = 12;
     c.dev.notify = on_notify;
+    c.dev.rx_mask = 1;                       // queue 0: empty input buffers
     c.dev.reset = on_reset;
     c.sink = sink;
     c.flow = flow;
@@ -141,6 +147,13 @@ bool GuestConsole::Init(int idx, uint8_t irq, const char* name) {
     c.size_dirty = false;
     c.up = VirtioRegister(&c.dev);
     return c.up;
+}
+
+bool GuestConsole::HasWork(int idx) {
+    if (idx < 0 || idx >= MAX_CONSOLES) return false;
+    Con& c = g_con[idx];
+    if (!c.up || !VirtioDriverOk(&c.dev)) return false;
+    return c.size_dirty || c.in_r != c.in_w;
 }
 
 void GuestConsole::Poll(int idx) {
@@ -159,9 +172,9 @@ void GuestConsole::Poll(int idx) {
 int GuestConsole::Write(int idx, const void* data, int n) {
     if (idx < 0 || idx >= MAX_CONSOLES || n <= 0) return 0;
     Con& c = g_con[idx];
-    if (!c.in) return 0;
     const uint8_t* s = (const uint8_t*)data;
     SpinLockGuard g(c.in_lock);
+    if (!c.in) return 0;                 // under the lock: ReleaseAll takes it away
     int k = 0;
     while (k < n) {
         uint32_t r = __atomic_load_n(&c.in_r, __ATOMIC_ACQUIRE);
@@ -199,10 +212,11 @@ void GuestConsole::ResetRings(int idx) {
 }
 
 // the vm is gone: hand the four 256 kb input rings back. Init allocates them
-// again on the next start. (satoru)
+// again on the next start.
 void GuestConsole::ReleaseAll() {
     for (int i = 0; i < MAX_CONSOLES; i++) {
         Con& c = g_con[i];
+        SpinLockGuard g(c.in_lock);      // somebody may still write into it
         if (c.in) { KernelHeap::Free(c.in); c.in = nullptr; }
         c.in_w = c.in_r = 0;
         c.dev = {};
@@ -221,4 +235,4 @@ void GuestConsole::SetFlow(int idx, bool (*ready)(int idx)) {
     if (idx >= 0 && idx < GuestConsole::MAX_CONSOLES) g_con[idx].flow = ready;
 }
 
-// end (satoru)
+// end of file.

@@ -1,31 +1,32 @@
 // intel gt bring-up and 2d blits on xe-lpg without guc firmware. see
 // intel_gt.h for the contract and intel_gt_calc.h for the data layouts.
 //
-// linux sources (v7.1-rc3), cited next to the steps below: (satoru)
+// linux sources (v7.1-rc3), cited next to the steps below:
 //  - xe/xe_force_wake.c: a domain is woken by writing FORCEWAKE_MT_MASK(0) |
 //    FORCEWAKE_MT(0) (0x00010001) to its control register and waiting up to
 //    50 ms for bit 0 of the ack register; 0x00010000 lets it sleep again.
 //    FORCEWAKE_GT 0xa188 / FORCEWAKE_ACK_GT_MTL 0xdfc, FORCEWAKE_RENDER 0xa278
 //    / FORCEWAKE_ACK_RENDER 0xd84; the blitter is in the render domain
-//    (xe_hw_engine.c engine_infos). (satoru)
+//    (xe_hw_engine.c engine_infos).
 //  - xe/xe_gt_mcr.c, i915/gt/intel_gt_mcr.c: pat and mocs are multicast
 //    registers. on 12.70 the steering lock is a hardware semaphore at 0xfd0: a
 //    read that returns 1 takes it, writing 1 releases it, and
 //    intel_gt_mcr_lock_sanitize writes 1 once at load because boot firmware
-//    may have left it taken. (satoru)
-//  - xe/xe_pat.c xelpg_pat_table, xe/xe_mocs.c mtl_mocs_desc: the values. (satoru)
+//    may have left it taken.
+//  - xe/xe_pat.c xelpg_pat_table, xe/xe_mocs.c mtl_mocs_desc: the values.
 //  - xe/xe_hw_engine.c xe_hw_engine_enable_ring, xe/xe_execlist.c __start_lrc:
 //    HWSTAM, HWS_PGA, RING_MODE (legacy mode off = execlists), MI_MODE, then
-//    the descriptor into the submit queue and EL_CTRL_LOAD. (satoru)
+//    the descriptor into the submit queue and EL_CTRL_LOAD.
 //  - xe/xe_lrc.c, xe/xe_ring_ops.c, xe/xe_vm.c, i915/gt/intel_migrate.c: the
-//    context image, the job, the ppgtt and the blits (intel_gt_calc.cpp). (satoru)
+//    context image, the job, the ppgtt and the blits (intel_gt_calc.cpp).
 //  - i915/gt/intel_reset.c gen8_engine_reset_prepare / gen11_reset_engines:
-//    the engine reset used only after a job timed out. (satoru)
+//    the engine reset used only after a job timed out.
 //  - xe/xe_guc_tlb_inval.c: with the guc not in use linux invalidates the ggtt
-//    tlb with GUC_TLB_INV_CR (0xcee8) bit 0. (satoru)
+//    tlb with GUC_TLB_INV_CR (0xcee8) bit 0.
 #include "intel_gt.h"
+#include "../kernel/pci.h"   // locked pci config access
 #include "intel_gt_calc.h"
-#include "intel_modeset_calc.h"   // MtlGgttPte for the standalone ggtt (satoru)
+#include "intel_modeset_calc.h"   // MtlGgttPte for the standalone ggtt
 #include "intel_accel.h"
 #include "intel_display_probe.h"
 #include "dp_edid_decode.h"
@@ -35,15 +36,15 @@
 #include "../kernel/vmm.h"
 #include "../proc/spinlock.h"
 #include "../proc/smp.h"
-#include "../kernel/kld_auto.h"   // KldAuto::TakesDevice: a device taken for a kld container is left alone (satoru)
+#include "../kernel/kld_auto.h"   // KldAuto::TakesDevice: a device taken for a kld container is left alone
 
 namespace {
 
 using DpEdid::Txt;
 using namespace IgpuGt;
 
-// registers outside the engine block (satoru)
-constexpr uint32_t R_GMD_ID = 0xd8c;               // arch 31:22, release 21:14 (satoru)
+// registers outside the engine block
+constexpr uint32_t R_GMD_ID = 0xd8c;               // arch 31:22, release 21:14
 constexpr uint32_t R_FW_GT = 0xa188, R_FW_GT_ACK = 0xdfc;
 constexpr uint32_t R_FW_RENDER = 0xa278, R_FW_RENDER_ACK = 0xd84;
 constexpr uint32_t R_STEER_SEMAPHORE = 0xfd0, R_MCR_SELECTOR = 0xfd4;
@@ -51,24 +52,24 @@ constexpr uint32_t R_PAT0 = 0x4800, R_MOCS0 = 0x4000;
 constexpr uint32_t R_GUC_STATUS = 0xc000;
 constexpr uint32_t R_GUC_TLB_INV_CR = 0xcee8;
 constexpr uint32_t R_GDRST = 0x941c;
-constexpr uint32_t GRDOM_BLT = 1u << 2;            // i915 GEN11_GRDOM_BLT (satoru)
+constexpr uint32_t GRDOM_BLT = 1u << 2;            // i915 GEN11_GRDOM_BLT
 constexpr uint32_t FW_WAKE = 0x00010001u, FW_SLEEP = 0x00010000u;
 constexpr uint32_t BASE = BLT_RING_BASE;
 
-// memory layout of the one block the ggtt maps (satoru)
+// memory layout of the one block the ggtt maps
 constexpr uint32_t PG_HWSP = 0, PG_PPHWSP = 1, PG_STATE = 2, PG_RING = 3, PG_SEQNO = 7;
 constexpr uint32_t BLK_PAGES = 8;
 constexpr uint32_t RING_BYTES = 4 * 4096;
 constexpr uint32_t BATCH_PAGES = 4;
 constexpr int BATCH_DWORDS = (int)(BATCH_PAGES * 1024) - 4;
 constexpr int MAX_TABLES = 512;
-constexpr uint32_t SIM_GGTT = 0x00100000u;         // where the qemu model "maps" the block (satoru)
+constexpr uint32_t SIM_GGTT = 0x00100000u;         // where the qemu model "maps" the block
 constexpr uint32_t JOB_TIMEOUT_US = 100000;
 constexpr int TEST_W = 256, TEST_H = 64;
 constexpr uint32_t TEST_PITCH = TEST_W * 4;
 constexpr uint32_t TEST_PAGES = (TEST_PITCH * TEST_H + 4095) / 4096;
 
-// logging (satoru)
+// where the log output goes.
 char* g_out = nullptr;
 int g_out_max = 0, g_out_pos = 0;
 void begin_out(char* out, int maxo) {
@@ -94,7 +95,7 @@ struct Ln {
     void go() { emit(b); }
 };
 
-// clock: differences of rdtsc on one cpu only (see intel_accel.cpp) (satoru)
+// clock: differences of rdtsc on one cpu only (see intel_accel.cpp)
 uint64_t g_tpu = 0;
 inline uint64_t tsc() {
     uint32_t lo, hi;
@@ -121,7 +122,7 @@ inline void clflush_range(const void* p, uint64_t bytes) {
     __asm__ __volatile__("mfence" ::: "memory");
 }
 
-// mmio with a write allowlist (satoru)
+// mmio with a write allowlist
 volatile uint8_t* g_mmio = nullptr;
 int g_blocked = 0;
 bool g_log_writes = true;
@@ -149,18 +150,11 @@ bool wr(uint32_t off, uint32_t v) {
     }
     return true;
 }
-// standalone gt access: no display probe needed (satoru)
-// the gt does not depend on the display. in a vm with the igpu passed through
-// (vfio) no firmware ran, every display power well is off and the display
-// probe stops, but the gt answers. then bar0 is mapped here on its own and the
-// ggtt is written through the gttmmadr half of bar0: bar0 + 8 mb holds one 64
-// bit pte per 4 kb ggtt page (i915 gen6_gttadr_offset, xe_ggtt gsm). the
-// stolen memory base (BDSM) is never read or written on this path: in a vm it
-// is the host's address. on the laptop, where the probe passes, nothing here
-// runs and the ggtt keeps going through IntelAccel::GgttReserve. (satoru)
+// standalone gt access for a vm where the display probe stops but the gt answers.
+// it maps bar0 and writes the ggtt through its gttmmadr half, and never touches BDSM.
 constexpr uint64_t SA_BAR_BYTES = 16ull << 20;
 constexpr uint64_t SA_GTT_OFF = 8ull << 20;
-constexpr uint32_t SA_GTT_ENTRIES = (uint32_t)((SA_BAR_BYTES - SA_GTT_OFF) / 8u);   // 4 gb of ggtt (satoru)
+constexpr uint32_t SA_GTT_ENTRIES = (uint32_t)((SA_BAR_BYTES - SA_GTT_OFF) / 8u);   // 4 gb of ggtt
 bool g_sa = false;
 uint64_t g_sa_bar0 = 0;
 volatile uint64_t* g_sa_gtt = nullptr;
@@ -168,21 +162,11 @@ uint8_t g_sa_dev = 0, g_sa_fn = 0;
 
 uint32_t sa_cfg_rd(uint8_t dev, uint8_t fn, uint8_t off) {
     uint32_t addr = (1u << 31) | ((uint32_t)dev << 11) | ((uint32_t)fn << 8) | (off & 0xFC);
-    uint64_t fl;
-    __asm__ __volatile__("pushfq; pop %0; cli" : "=r"(fl) : : "memory");
-    __asm__ __volatile__("outl %0, %w1" : : "a"(addr), "Nd"((uint16_t)0xCF8));
-    uint32_t v;
-    __asm__ __volatile__("inl %w1, %0" : "=a"(v) : "Nd"((uint16_t)0xCFC));
-    if (fl & 0x200) __asm__ __volatile__("sti" : : : "memory");
-    return v;
+    return PCI::Read32Raw(addr);
 }
 void sa_cfg_wr16(uint8_t dev, uint8_t fn, uint8_t off, uint16_t val) {
-    uint32_t addr = (1u << 31) | ((uint32_t)dev << 11) | ((uint32_t)fn << 8) | (off & 0xFC);
-    uint64_t fl;
-    __asm__ __volatile__("pushfq; pop %0; cli" : "=r"(fl) : : "memory");
-    __asm__ __volatile__("outl %0, %w1" : : "a"(addr), "Nd"((uint16_t)0xCF8));
-    __asm__ __volatile__("outw %0, %w1" : : "a"(val), "Nd"((uint16_t)(0xCFC + (off & 2))));
-    if (fl & 0x200) __asm__ __volatile__("sti" : : : "memory");
+    uint32_t addr = (1u << 31) | ((uint32_t)dev << 11) | ((uint32_t)fn << 8) | off;
+    PCI::Write16Raw(addr, val);
 }
 
 bool sa_map() {
@@ -194,7 +178,7 @@ bool sa_map() {
         for (int fn = 0; fn < (multi ? 8 : 1); fn++) {
             uint32_t id = sa_cfg_rd((uint8_t)dev, (uint8_t)fn, 0x00);
             if ((id & 0xFFFF) != 0x8086) continue;
-            if (KldAuto::TakesDevice(0, (uint8_t)dev, (uint8_t)fn, 0x8086, (uint16_t)(id >> 16))) continue;   // kld owns it (satoru)
+            if (KldAuto::TakesDevice(0, (uint8_t)dev, (uint8_t)fn, 0x8086, (uint16_t)(id >> 16))) continue;   // kld owns it
             if ((sa_cfg_rd((uint8_t)dev, (uint8_t)fn, 0x08) >> 24) == 0x03) { fdev = dev; ffn = fn; break; }
         }
     }
@@ -205,7 +189,7 @@ bool sa_map() {
     uint32_t cmd = sa_cfg_rd(g_sa_dev, g_sa_fn, 0x04) & 0xFFFF;
     if (!bar0) { emit("standalone: bar0 is unassigned"); return false; }
     // the engine fetches its context, ring and batches by dma: bus mastering
-    // has to be on. the gop turns it on; after a vfio reset it is off. (satoru)
+    // has to be on. the gop turns it on; after a vfio reset it is off.
     if ((cmd & 6) != 6) {
         sa_cfg_wr16(g_sa_dev, g_sa_fn, 0x04, (uint16_t)(cmd | 6));
         uint32_t now = sa_cfg_rd(g_sa_dev, g_sa_fn, 0x04) & 0xFFFF;
@@ -230,7 +214,7 @@ bool sa_map() {
 }
 
 // a ggtt window for npte pages: highest first below 3 gb, every entry it
-// covers must be invalid, old values saved, new ones read back. (satoru)
+// covers must be invalid, old values saved, new ones read back.
 bool sa_ggtt_reserve(uint64_t phys, uint32_t npte, int pat, uint32_t* ggtt_out, uint64_t* saved) {
     if (!g_sa_gtt || !npte) return false;
     for (uint32_t cand = 0xBF000000u; cand >= 0x01000000u; cand -= 0x00100000u) {
@@ -280,33 +264,29 @@ bool wait_bits(uint32_t off, uint32_t mask, uint32_t want, uint32_t timeout_us, 
     return (v & mask) == want;
 }
 
-// state (satoru)
+// this holds the state for one render pipe.
 struct Gt {
     bool sim;
     bool fw_gt, fw_render;
     bool pat_ok;
     bool up, blit_ok, dead;
     bool coherent_read, coherent_write;
-    uint64_t blk;                 // 8 contiguous pages: hwsp, pphwsp, state, ring x4, seqno (satoru)
-    uint32_t ggtt;                // ggtt address of that block (satoru)
+    uint64_t blk;                 // 8 contiguous pages: hwsp, pphwsp, state, ring x4, seqno
+    uint32_t ggtt;                // ggtt address of that block
     bool ggtt_mapped;
     uint64_t saved_pte[BLK_PAGES];
-    uint64_t batch;               // batch pages, ppgtt only (satoru)
-    uint64_t test_a, test_b;      // self-test surfaces (satoru)
+    uint64_t batch;               // batch pages, ppgtt only
+    uint64_t test_a, test_b;      // self-test surfaces
     Ppgtt pg;
     uint64_t tables[MAX_TABLES];
     int ntables;
-    bool tables_dirty;            // a table changed since the last flush (satoru)
-    uint32_t tail;                // ring tail in bytes (satoru)
-    uint32_t seq;                 // last sequence number handed out (satoru)
-    uint32_t inflight;            // 0 = idle (satoru)
+    bool tables_dirty;            // a table changed since the last flush
+    uint32_t tail;                // ring tail in bytes
+    uint32_t seq;                 // last sequence number handed out
+    uint32_t inflight;            // 0 = idle
     uint64_t inflight_t0;
-    // the engine saves the context image after the job's last command. the
-    // job only counts as finished when that save is in ram (saved head ==
-    // tail): the next submit rewrites the tail in the same cache line as the
-    // saved head, and writing a line the engine is about to write could put
-    // the old head back. bounded: after 500 us on one cpu, or 4 looks from
-    // changing cpus, the job is taken as finished anyway. (satoru)
+    // the job is done only when the saved context image is in ram, meaning saved head
+    // equals tail. it is bounded at 500 us on one cpu or 4 looks from changing cpus.
     bool seen;
     uint64_t seen_tsc;
     uint32_t seen_cpu, seen_moves;
@@ -324,12 +304,12 @@ Spinlock g_gt_lock;
 
 inline uint32_t* blk_dw(uint32_t page) { return (uint32_t*)(uintptr_t)(g.blk + (uint64_t)page * 4096u); }
 
-// ppgtt callbacks and the model's view of memory (satoru)
+// ppgtt callbacks and the model's view of memory
 uint64_t pg_alloc(void*) {
     if (g.ntables >= MAX_TABLES) return 0;
-    uint64_t p = PMM::AllocContiguous(1);
+    uint64_t p = PMM::AllocContiguousIdentity(1);
     if (!p) return 0;
-    __builtin_memset((void*)(uintptr_t)p, 0, 4096);
+    __builtin_memset(PMM::PhysToVirt(p), 0, 4096);
     g.tables[g.ntables++] = p;
     g.tables_dirty = true;
     return p;
@@ -345,14 +325,14 @@ uint8_t* sim_phys_page(void*, uint64_t phys) {
 }
 
 void flush_tables() {
-    // the engine walks these from ram; nothing may stay only in a cpu cache (satoru)
+    // the engine walks these from ram; nothing may stay only in a cpu cache
     if (!g.tables_dirty) return;
     for (int i = 0; i < g.ntables; i++) clflush_range((void*)(uintptr_t)g.tables[i], 4096);
     if (g.pg.pml4) clflush_range((void*)(uintptr_t)g.pg.pml4, 4096);
     g.tables_dirty = false;
 }
 
-// forcewake (xe_force_wake.c) (satoru)
+// forcewake (xe_force_wake.c)
 bool fw_get(uint32_t ctl, uint32_t ack, const char* name) {
     uint32_t before_ctl = rd(ctl), before_ack = rd(ack), last = 0;
     wr(ctl, FW_WAKE);
@@ -365,25 +345,25 @@ bool fw_get(uint32_t ctl, uint32_t ack, const char* name) {
 }
 void fw_put(uint32_t ctl) { wr(ctl, FW_SLEEP); }
 
-// pat and mocs, multicast under the steering semaphore (satoru)
+// pat and mocs, multicast under the steering semaphore
 bool program_pat_mocs() {
-    // intel_gt_mcr_lock_sanitize: boot firmware may have left it taken (satoru)
+    // intel_gt_mcr_lock_sanitize: boot firmware may have left it taken
     wr(R_STEER_SEMAPHORE, 1);
     uint32_t last = 0;
-    if (!wait_bits(R_STEER_SEMAPHORE, 1, 1, 10000, &last)) {   // a read of 1 takes the lock (satoru)
+    if (!wait_bits(R_STEER_SEMAPHORE, 1, 1, 10000, &last)) {   // a read of 1 takes the lock
         Ln l; l.t.s("FAIL pat/mocs: steering semaphore not granted (0x"); l.t.x(last, 8);
         l.t.s("), the firmware defaults stay"); l.go();
         return false;
     }
     uint32_t sel = rd(R_MCR_SELECTOR);
-    if (!(sel & (1u << 31))) wr(R_MCR_SELECTOR, 1u << 31);     // multicast, as linux leaves it (satoru)
+    if (!(sel & (1u << 31))) wr(R_MCR_SELECTOR, 1u << 31);     // multicast, as linux leaves it
     uint32_t pat_before[PAT_ENTRIES], mocs_before = rd(R_MOCS0 + 4u * MOCS_UC_INDEX);
     for (int i = 0; i < PAT_ENTRIES; i++) pat_before[i] = rd(R_PAT0 + 4u * (uint32_t)i);
     g_log_writes = false;
     for (int i = 0; i < PAT_ENTRIES; i++) wr(R_PAT0 + 4u * (uint32_t)i, PAT_VALUES[i]);
     for (int i = 0; i < MOCS_ENTRIES; i++) wr(R_MOCS0 + 4u * (uint32_t)i, MocsControl(i));
     g_log_writes = true;
-    wr(R_STEER_SEMAPHORE, 1);                                  // release (satoru)
+    wr(R_STEER_SEMAPHORE, 1);                                  // release
     bool ok = true;
     for (int i = 0; i < PAT_ENTRIES; i++) if (rd(R_PAT0 + 4u * (uint32_t)i) != PAT_VALUES[i]) ok = false;
     for (int i = 0; i < MOCS_ENTRIES; i++) if (rd(R_MOCS0 + 4u * (uint32_t)i) != MocsControl(i)) ok = false;
@@ -418,7 +398,7 @@ void dump_engine(const char* when) {
     }
 }
 
-// memory (satoru)
+// memory
 void release_memory() {
     if (g.ggtt_mapped && !g.sim) {
         if (g_sa) sa_ggtt_release(g.ggtt, BLK_PAGES, g.saved_pte);
@@ -437,10 +417,10 @@ void release_memory() {
 }
 
 bool setup_memory() {
-    g.blk = PMM::AllocContiguous(BLK_PAGES);
-    g.batch = PMM::AllocContiguous(BATCH_PAGES);
+    g.blk = PMM::AllocContiguousIdentity(BLK_PAGES);
+    g.batch = PMM::AllocContiguousIdentity(BATCH_PAGES);
     g.pg = Ppgtt{};
-    g.pg.pml4 = PMM::AllocContiguous(1);
+    g.pg.pml4 = PMM::AllocContiguousIdentity(1);
     uint64_t top = PMM::GetPhysTop();
     if (!g.blk || !g.batch || !g.pg.pml4 || g.blk + BLK_PAGES * 4096ull > top || g.batch + BATCH_PAGES * 4096ull > top) {
         emit("FAIL memory: no pages for the context, ring and batch");
@@ -456,7 +436,7 @@ bool setup_memory() {
         g.ggtt = SIM_GGTT;
     } else {
         // write-back, one way coherent, like every kernel object linux puts in
-        // the ggtt on this part (xe_ggtt.c, pat index of XE_CACHE_WB) (satoru)
+        // the ggtt on this part (xe_ggtt.c, pat index of XE_CACHE_WB)
         bool got = g_sa ? sa_ggtt_reserve(g.blk, BLK_PAGES, PAT_WB_1WAY, &g.ggtt, g.saved_pte)
                         : IntelAccel::GgttReserve(g.blk, BLK_PAGES, PAT_WB_1WAY, &g.ggtt, g.saved_pte);
         if (!got) {
@@ -471,12 +451,12 @@ bool setup_memory() {
     }
     LrcParams lp = { BASE, g.ggtt + PG_RING * 4096u, RING_BYTES, g.pg.pml4 };
     LrcBuild(blk_dw(PG_STATE), lp);
-    // xe_lrc_ctx_init: the ring starts with arbitration on (satoru)
+    // xe_lrc_ctx_init: the ring starts with arbitration on
     uint32_t* ring = blk_dw(PG_RING);
     ring[0] = MI_ARB_ON_OFF | MI_ARB_ENABLE;
     ring[1] = MI_NOOP;
     g.tail = 8;
-    blk_dw(PG_STATE)[CTX_RING_TAIL] = 0;       // set by the first submit (satoru)
+    blk_dw(PG_STATE)[CTX_RING_TAIL] = 0;       // set by the first submit
     clflush_range((void*)(uintptr_t)g.blk, BLK_PAGES * 4096u);
     g.tables_dirty = true;
     flush_tables();
@@ -487,7 +467,7 @@ bool setup_memory() {
     return true;
 }
 
-// failure: stop the engine, reset it, give everything back (satoru)
+// failure: stop the engine, reset it, give everything back
 void gt_dead(const char* why) {
     if (g.dead) return;
     g.dead = true;
@@ -502,7 +482,7 @@ void gt_dead(const char* why) {
         dump_engine("at the failure");
         // i915 intel_engine_stop_cs + gen8_engine_reset_prepare +
         // gen11_reset_engines: stop the ring, ask the engine to get ready,
-        // reset the blitter domain alone, withdraw the request. (satoru)
+        // reset the blitter domain alone, withdraw the request.
         wr(BASE + RING_MI_MODE, MaskedEnable(STOP_RING));
         uint32_t last = 0;
         wr(BASE + RING_RESET_CTL, MaskedEnable(1u));
@@ -521,12 +501,12 @@ void gt_dead(const char* why) {
         g.fw_render = g.fw_gt = false;
     }
     // memory the engine might still touch is never handed back: if the reset
-    // was not confirmed, the pages and the ggtt entries stay where they are. (satoru)
+    // was not confirmed, the pages and the ggtt entries stay where they are.
     if (quiet) release_memory();
     else emit("the engine reset was not confirmed: the context memory and its ggtt entries are left in place");
 }
 
-// submission (xe_execlist.c __start_lrc) (satoru)
+// submission (xe_execlist.c __start_lrc)
 uint32_t submit_locked() {
     if (!g.bopen || g.inflight || g.dead) return 0;
     uint32_t* batch = (uint32_t*)(uintptr_t)g.batch;
@@ -543,10 +523,10 @@ uint32_t submit_locked() {
     }
     uint32_t* state = blk_dw(PG_STATE);
     // drop any cached copy of the line first: it also holds the head the
-    // engine saved, and that must come from ram, not from an old cache line. (satoru)
+    // engine saved, and that must come from ram, not from an old cache line.
     clflush_range(state, 64);
     state[CTX_RING_TAIL] = g.tail;
-    // nothing the engine fetches may exist only in a cpu cache (satoru)
+    // nothing the engine fetches may exist only in a cpu cache
     clflush_range(batch, (uint64_t)g.blen * 4u);
     clflush_range(ring, RING_BYTES);
     clflush_range(state, 4096);
@@ -571,7 +551,7 @@ uint32_t submit_locked() {
         return seq;
     }
     bool lw = g_log_writes;
-    g_log_writes = g.total_jobs <= 2;          // the first two submits are shown in full (satoru)
+    g_log_writes = g.total_jobs <= 2;          // the first two submits are shown in full
     wr(BASE + RING_HWS_PGA, g.ggtt + PG_HWSP * 4096u);
     (void)rd(BASE + RING_HWS_PGA);
     wr(BASE + RING_MODE, MaskedEnable(GFX_DISABLE_LEGACY_MODE));
@@ -583,10 +563,10 @@ uint32_t submit_locked() {
 }
 
 // 1 done, 0 running, -1 failed. the seqno line is flushed before the read so a
-// stale cached copy can never hide the engine's write. (satoru)
+// stale cached copy can never hide the engine's write.
 int poll_locked(uint32_t seq) {
     if (g.dead) return -1;
-    if (!seq || g.inflight != seq) return 1;      // an older job: long finished (satoru)
+    if (!seq || g.inflight != seq) return 1;      // an older job: long finished
     volatile uint32_t* sq = (volatile uint32_t*)blk_dw(PG_SEQNO);
     __asm__ __volatile__("clflush (%0)" : : "r"((const void*)sq) : "memory");
     __asm__ __volatile__("mfence" ::: "memory");
@@ -608,7 +588,7 @@ int poll_locked(uint32_t seq) {
         }
         g.seen = false;
         uint64_t us = us_since(g.inflight_t0);
-        if (us > 10000000ull) us = 0;          // polled from another cpu with a different tsc: no figure (satoru)
+        if (us > 10000000ull) us = 0;          // polled from another cpu with a different tsc: no figure
         g.last_job_us = (uint32_t)us;
         g.st_us += us;
         g.st_jobs++;
@@ -638,12 +618,9 @@ bool wait_locked(uint32_t seq, uint32_t timeout_us) {
     return false;
 }
 
-// blits of one batch that touch the same pixels are separated by MI_FLUSH_DW (upstream
-// i915 emits one between dependent blits, intel_migrate.c emit_flush before each
-// emit_copy): without it the blitter write cache is not drained and a later blit
-// reads or overwrites stale memory (measured on the rig, selftest). g_flush_mode:
-// 0 never (the old builder), 1 when a blit touches pixels an earlier blit of the
-// batch touched (default), 2 after every blit. (satoru)
+// dependent blits in one batch are separated by MI_FLUSH_DW, as upstream i915 does.
+// without it the blitter's write cache is not drained and a later blit reads stale
+// memory. g_flush_mode picks 0 never, 1 overlap, 2 always.
 int g_flush_mode = 1;
 struct BRect { uint64_t base; int x, y, w, h; };
 BRect g_br[48];
@@ -659,7 +636,7 @@ void br_flush() {
     g_br_n = 0;
     g_flushes++;
 }
-// before a blit: flush if it touches what an earlier one of this batch touched (satoru)
+// before a blit: flush if it touches what an earlier one of this batch touched
 void br_before(uint64_t dbase, int dx, int dy, int w, int h, bool is_copy, uint64_t sbase, int sx, int sy) {
     if (g_flush_mode == 0) return;
     bool hit = g_flush_mode == 2 && g_br_n > 0;
@@ -697,7 +674,7 @@ bool map_locked(uint64_t phys, uint64_t bytes, bool scanout) {
     return true;
 }
 
-// self-tests (satoru)
+// self-tests
 inline uint32_t pat_px(int x, int y, uint32_t salt) { return 0xFF000000u | ((uint32_t)(x * 7 + y * 131 + (int)salt) * 2654435761u >> 8); }
 
 void fill_pattern(uint64_t phys, uint32_t salt, bool flush) {
@@ -758,7 +735,7 @@ bool test_fill() {
 
 // copy a rectangle of a to b and compare. cached = the source is written with
 // ordinary stores and NOT flushed, after ram was given a different pattern:
-// the destination then tells whether the engine saw the cpu caches. (satoru)
+// the destination then tells whether the engine saw the cpu caches.
 int copy_and_compare(bool cached, uint32_t salt) {
     const int sx = 24, sy = 4, dx = 40, dy = 12, w = 180, h = 44;
     if (cached) fill_pattern(g.test_a, salt + 100, true);
@@ -801,7 +778,7 @@ void test_coherency() {
         l.go();
     }
     // the other direction: lines of the destination sit in the cpu cache, the
-    // engine overwrites them, the cpu reads without a flush. (satoru)
+    // engine overwrites them, the cpu reads without a flush.
     volatile uint32_t* p = (volatile uint32_t*)(uintptr_t)g.test_b;
     uint32_t sum = 0;
     for (int i = 0; i < TEST_W * TEST_H; i++) sum += p[i];
@@ -823,7 +800,7 @@ void test_coherency() {
 bool test_resubmit() {
     // back to back jobs with no pause, enough of them to wrap the 16k ring:
     // the context is resubmitted right after each save (xe_execlist.c
-    // resubmits the same context the same way). (satoru)
+    // resubmits the same context the same way).
     uint32_t worst = 0;
     for (int i = 0; i < 256; i++) {
         if (!begin_locked()) return false;
@@ -834,7 +811,7 @@ bool test_resubmit() {
     }
     uint32_t* p = (uint32_t*)(uintptr_t)g.test_b;
     clflush_range(p, TEST_PITCH * TEST_H);
-    // the last job (255) filled (15,15) to (22,22); job 254 left (14,14) (satoru)
+    // the last job (255) filled (15,15) to (22,22); job 254 left (14,14)
     bool ok = p[15 * TEST_W + 15] == (0xFF000000u | 255u) && p[22 * TEST_W + 22] == (0xFF000000u | 255u) &&
               p[14 * TEST_W + 14] == (0xFF000000u | 254u);
     Ln l; l.t.s(ok ? "PASS resubmit: " : "FAIL resubmit: "); l.t.s("256 jobs back to back, the ring wrapped ");
@@ -846,9 +823,9 @@ bool test_resubmit() {
 
 void test_throughput() {
     // a real number for the report: 4 mb through the engine against the same
-    // 4 mb with the cpu's non-temporal copy the flip driver uses. (satoru)
+    // 4 mb with the cpu's non-temporal copy the flip driver uses.
     const uint32_t W = 1024, H = 1024, PITCH = W * 4, PAGES = PITCH * H / 4096;
-    uint64_t a = PMM::AllocContiguous(PAGES), b2 = PMM::AllocContiguous(PAGES);
+    uint64_t a = PMM::AllocContiguousIdentity(PAGES), b2 = PMM::AllocContiguousIdentity(PAGES);
     if (!a || !b2 || !map_locked(a, (uint64_t)PAGES * 4096, false) || !map_locked(b2, (uint64_t)PAGES * 4096, true)) {
         emit("throughput: skipped, no memory");
         if (a) PMM::FreeContiguous(a, PAGES);
@@ -898,21 +875,16 @@ void test_throughput() {
     }
 }
 
-// kurono.igpu.selftest=N: N random fills and copies between two 256x64 surfaces,
-// jobops ops to a job, both surfaces read back and compared with a cpu model after
-// each job. seeded, so a failure replays. modes (kurono.igpu.selftest.mode): 0 random
-// (dependent), 1 independent (A is only read, every op writes its own cell of B),
-// 2 dependent pairs (fill a rect of A, copy it to B), 3 fills only, 4 copies only,
-// 5 copy then copy back (a copy reads what a copy wrote).
-// the first 5 wrong jobs are described op by op. (satoru)
+// kurono.igpu.selftest=N runs N random fills and copies between two 256x64 surfaces
+// and checks each job against a cpu model. kurono.igpu.selftest.mode picks the pattern.
 int g_selftest_n = 0;
-int g_selftest_jobops = 16;   // ops per job, kurono.igpu.selftest.jobops=N (satoru)
+int g_selftest_jobops = 16;   // ops per job, kurono.igpu.selftest.jobops=N
 int g_selftest_mode = 0;
 uint32_t g_rng = 0x2545F491u;
 uint32_t rnd() { g_rng ^= g_rng << 13; g_rng ^= g_rng >> 17; g_rng ^= g_rng << 5; return g_rng; }
 uint32_t g_sh[2][TEST_W * TEST_H];
 uint32_t g_pre[2][TEST_W * TEST_H];
-struct StOp { int type, d, x, y, w, h, sx, sy; uint32_t c; };   // type 0 fill, 1 copy (satoru)
+struct StOp { int type, d, x, y, w, h, sx, sy; uint32_t c; };   // type 0 fill, 1 copy
 StOp g_stops[32];
 
 bool selftest_random() {
@@ -945,7 +917,7 @@ bool selftest_random() {
                 o.type = (int)(rnd() & 1u);
                 o.sx = (int)(rnd() % (uint32_t)(TEST_W - o.w + 1)); o.sy = (int)(rnd() % (uint32_t)(TEST_H - o.h + 1));
             } else if (m == 5) {
-                // copy then copy back of the same rect: a copy reads what a copy wrote (satoru)
+                // copy then copy back of the same rect: a copy reads what a copy wrote
                 if ((in_job & 1) == 0) {
                     o.type = 1; o.d = 1; o.w = 1 + (int)(rnd() % 64u); o.h = 1 + (int)(rnd() % 32u);
                     o.x = (int)(rnd() % (uint32_t)(TEST_W - o.w + 1)); o.y = (int)(rnd() % (uint32_t)(TEST_H - o.h + 1));
@@ -994,7 +966,7 @@ bool selftest_random() {
                     if (first_s < 0) { first_s = k; first_x = i % TEST_W; first_y = i / TEST_W; }
                     bad_px++; bad_here++;
                     if (described < 5 && bad_here == 1) {
-                        // the last op of the job that wrote this pixel (satoru)
+                        // the last op of the job that wrote this pixel
                         int px = i % TEST_W, py = i / TEST_W, wop = -1;
                         for (int q = 0; q < in_job; q++)
                             if (g_stops[q].d == k && px >= g_stops[q].x && px < g_stops[q].x + g_stops[q].w && py >= g_stops[q].y && py < g_stops[q].y + g_stops[q].h) wop = q;
@@ -1016,7 +988,7 @@ bool selftest_random() {
         }
         if (bad_here) {
             bad_jobs++; described++;
-            // readback race? read again after 10 ms (satoru)
+            // read the value again after 10 ms, in case the first read raced.
             udelay(10000);
             uint64_t late = 0;
             for (int k = 0; k < 2; k++) {
@@ -1042,8 +1014,8 @@ bool selftest_random() {
 bool blit_ladder() {
     if (!g.up || g.dead) return false;
     if (!g.test_a) {
-        g.test_a = PMM::AllocContiguous(TEST_PAGES);
-        g.test_b = PMM::AllocContiguous(TEST_PAGES);
+        g.test_a = PMM::AllocContiguousIdentity(TEST_PAGES);
+        g.test_b = PMM::AllocContiguousIdentity(TEST_PAGES);
         if (!g.test_a || !g.test_b || !map_locked(g.test_a, TEST_PAGES * 4096ull, false) ||
             !map_locked(g.test_b, TEST_PAGES * 4096ull, false)) {
             emit("FAIL blit tests: no memory for the test surfaces");
@@ -1074,7 +1046,7 @@ bool bring_up() {
         }
     }
     // memory and the ggtt entries first: if they cannot be had, no gt register
-    // has been written. (satoru)
+    // has been written.
     if (!setup_memory()) return false;
     if (!g.sim) {
         g.fw_gt = fw_get(R_FW_GT, R_FW_GT_ACK, "gt");
@@ -1091,7 +1063,7 @@ bool bring_up() {
         }
         uint32_t gs = rd(R_GUC_STATUS);
         {
-            bool running = ((gs >> 8) & 0xFF) == 0xF0;     // XE_GUC_LOAD_STATUS_READY (satoru)
+            bool running = ((gs >> 8) & 0xFF) == 0xF0;     // XE_GUC_LOAD_STATUS_READY
             Ln l; l.t.s(running ? "FAIL guc: status 0x" : "PASS guc: status 0x"); l.t.x(gs, 8);
             l.t.s(running ? ", firmware is running and may own the submit ports, refusing" : ", no firmware running, the execlist ports are ours"); l.go();
             if (running) return false;
@@ -1102,8 +1074,8 @@ bool bring_up() {
             Ln l; l.t.s("NOTE engine id 0x"); l.t.x(id, 8); l.t.s(": class is not 3 (copy); continuing, the no-op job decides"); l.go();
         }
         g.pat_ok = program_pat_mocs();
-        wr(R_GUC_TLB_INV_CR, 1);                   // the ggtt entries of the context block are new (satoru)
-        // xe_hw_engine_enable_ring (satoru)
+        wr(R_GUC_TLB_INV_CR, 1);                   // the ggtt entries of the context block are new
+        // xe_hw_engine_enable_ring
         wr(BASE + RING_HWSTAM, 0xFFFFFFFFu);
         wr(BASE + RING_HWS_PGA, g.ggtt + PG_HWSP * 4096u);
         wr(BASE + RING_MODE, MaskedEnable(GFX_DISABLE_LEGACY_MODE));
@@ -1123,14 +1095,14 @@ bool bring_up() {
 
 } // namespace
 
-// public api (satoru)
+// public api
 void IntelGt::SetSelftest(int n, int jobops, int mode, int flush) {
     g_selftest_n = n; g_selftest_mode = mode; g_flush_mode = flush;
     if (jobops > 0 && jobops <= 32) g_selftest_jobops = jobops;
 }
 
 int IntelGt::Boot(bool gt, bool blt, bool sim) {
-    if (!gt && !blt && !sim) return 0;             // default: nothing runs, nothing logs (satoru)
+    if (!gt && !blt && !sim) return 0;             // default: nothing runs, nothing logs
     SpinLockCpuGuard guard(g_gt_lock);
     if (g.up || g.dead) return 0;
     begin_out(nullptr, 0);
@@ -1138,7 +1110,7 @@ int IntelGt::Boot(bool gt, bool blt, bool sim) {
     g.sim = sim;
     if (!bring_up()) {
         if (!g.dead) {
-            // nothing was submitted yet: just give back what was taken (satoru)
+            // nothing was submitted yet: just give back what was taken
             if (!g.sim && g_mmio) {
                 if (g.fw_render) fw_put(R_FW_RENDER);
                 if (g.fw_gt) fw_put(R_FW_GT);
@@ -1263,4 +1235,4 @@ void IntelGt::TakeStats(uint32_t* jobs, uint64_t* kb, uint64_t* job_us, uint32_t
     g.st_jobs = 0;
     g.st_bytes = g.st_us = 0;
 }
-// end (satoru)
+// end of file.

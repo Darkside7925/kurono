@@ -1,17 +1,7 @@
-// kld/drm/kdrm_client.c - the in-container drm client.
-//
-// This is the translator from the lead's architecture B: it uses only the
-// upstream in-kernel client API (drm_client_init/register/modeset_probe,
-// drm_client_framebuffer_create, drm_client_buffer_vmap,
-// drm_client_modeset_commit, drm_client_framebuffer_flush). no driver symbol
-// is referenced here, so cirrus today and i915/xe later run the same code.
-//
-// d1 uses the dumb framebuffer as a test surface: 8 colour bars, a 1-pixel
-// checkerboard block and a 32x32 frame-counter block, then 120 frames of a
-// moving block with one flush each. the pattern is held between the two phases
-// so the host can take a screendump and compare pixels. (satoru)
-//
-// end (satoru)
+// kld/drm/kdrm_client.c: the in-container drm client. It uses only the upstream in-kernel client API
+// (drm_client_init/register/modeset_probe, drm_client_framebuffer_create, drm_client_buffer_vmap,
+// drm_client_modeset_commit, drm_client_framebuffer_flush). No driver symbol is referenced here, so
+// cirrus and i915 run the same code. The test uses the dumb framebuffer as its surface:
 
 #include <linux/kernel.h>
 #include <linux/pci.h>
@@ -28,6 +18,14 @@
 #include "kimpl/lx_kshim.h"
 #include "drm/kdrm_client.h"
 #include "kimpl/lx_display.h"
+
+// 6.18 dropped the copy of the pitch in the client buffer.
+#ifdef KLD_LX618
+#define KDRM_PITCH(b) ((b)->fb->pitches[0])
+#define drm_client_framebuffer_delete drm_client_buffer_delete
+#else
+#define KDRM_PITCH(b) ((b)->pitch)
+#endif
 
 extern struct pci_dev *lx_pci_bound_dev(void);
 extern int lx_display_try_attach(void);
@@ -49,24 +47,25 @@ struct kdrm_client {
     bool serving;
     struct drm_mode_set *modeset;
     struct drm_display_mode modes[32];
-    int mode_map[32];       // reported (filtered) index -> connector mode index (satoru)
+    int mode_map[32];       // reported (filtered) index -> connector mode index
     int mode_count;
     int mode_index;
-    int reported_count;     // entries of mode_map the kernel was given (satoru)
+    int reported_count;     // entries of mode_map the kernel was given
     bool log_full_copy;
+    bool cap_logged;        // the "nothing fits the bridge" line once
 };
 
 // optional family hook, called after every commit with the framebuffer now on
 // the crtc and the cpu pointer the client copies into. only the family knows
 // its memory manager, so only it can say where that buffer lives in the
-// device; the client stays driver-agnostic. (satoru)
+// device; the client stays driver-agnostic.
 extern void kld_family_after_commit(struct drm_framebuffer *fb,
                                     const void *vaddr, bool is_iomem)
     __attribute__((weak));
 
 // optional family hooks for a driver whose gem objects have no generic
 // vmap (drm_gem_vmap answers -EOPNOTSUPP, i915 is one): the family maps and
-// unmaps the buffer of a framebuffer with its own api. (satoru)
+// unmaps the buffer of a framebuffer with its own api.
 extern int kld_family_vmap(struct drm_framebuffer *fb, struct iosys_map *map)
     __attribute__((weak));
 extern void kld_family_vunmap(struct drm_framebuffer *fb) __attribute__((weak));
@@ -103,7 +102,7 @@ static void kdrm_fill(struct kdrm_client *k, u32 x, u32 y, u32 w, u32 h, u32 col
 static u32 kdrm_frame_color(unsigned int f)
 {
     // exact through the xr24 -> rgb565 shadow conversion: every channel keeps
-    // its top bits only. (satoru)
+    // its top bits only.
     return ((u32)((f * 8u) & 0xf8u) << 16) |
            ((u32)((f * 4u) & 0xfcu) << 8) |
            ((u32)((f * 8u) & 0xf8u));
@@ -121,12 +120,11 @@ static void kdrm_draw_static(struct kdrm_client *k, unsigned int frame)
         u32 w = (i == 7) ? k->width - x : bw;
         kdrm_fill(k, x, 0, w, k->height, bars[i]);
     }
-    // one-pixel checkerboard, 16x16, fixed place. (satoru)
+    // one-pixel checkerboard, 16x16, fixed place.
     for (u32 y = 0; y < 16; y++)
         for (u32 x = 0; x < 16; x++)
             kdrm_fill(k, 64 + x, 64 + y, 1, 1,
                       ((x ^ y) & 1) ? 0x00ffffff : 0x00000000);
-    // 32x32 frame counter block. (satoru)
     kdrm_fill(k, 96, 64, 32, 32, kdrm_frame_color(frame));
 }
 
@@ -136,7 +134,7 @@ static int kdrm_flush(struct kdrm_client *k, int x1, int y1, int x2, int y2)
     return drm_client_framebuffer_flush(k->buffer, &r);
 }
 
-// vunmap and delete the client's buffer, if any. (satoru)
+// vunmap and delete the client's buffer, if any.
 static void kdrm_drop_buffer(struct kdrm_client *k)
 {
     if (k->buffer) {
@@ -146,6 +144,29 @@ static void kdrm_drop_buffer(struct kdrm_client *k)
         k->buffer = NULL;
     }
     k->pixels = NULL;
+}
+
+static bool kdrm_mode_fits(const struct drm_display_mode *m)
+{
+    return m && m->hdisplay && m->vdisplay &&
+           m->hdisplay <= LX_DISP_CAP_W && m->vdisplay <= LX_DISP_CAP_H &&
+           (unsigned long long)m->hdisplay * 4ull * m->vdisplay <= LX_DISP_SCANOUT_BYTES;
+}
+
+// the largest mode of the connector's own list that the bridge can serve, or
+// NULL.
+static struct drm_display_mode *kdrm_best_fit(struct drm_connector *c)
+{
+    struct drm_display_mode *m, *best = NULL;
+    if (!c)
+        return NULL;
+    list_for_each_entry(m, &c->modes, head) {
+        if (!kdrm_mode_fits(m))
+            continue;
+        if (!best || (u32)m->hdisplay * m->vdisplay > (u32)best->hdisplay * best->vdisplay)
+            best = m;
+    }
+    return best;
 }
 
 static int kdrm_hotplug(struct drm_client_dev *client)
@@ -174,6 +195,44 @@ static int kdrm_hotplug(struct drm_client_dev *client)
         ret = -ENODEV;
         goto out;
     }
+    // the bridge only serves modes inside its scanout cap. a larger mode becomes the
+    // largest one that fits, or the boot screen keeps the firmware's buffer.
+    if (!kdrm_mode_fits(ms->mode)) {
+        struct drm_display_mode *fit = kdrm_best_fit(ms->connectors[0]);
+        struct drm_display_mode *dup = fit ? drm_mode_duplicate(client->dev, fit) : NULL;
+        if (!dup) {
+            if (!k->cap_logged) {
+                k->cap_logged = true;
+                lx_log("[kdrm] no mode of ");
+                lx_log(ms->connectors[0]->name);
+                lx_log(" fits the bridge cap (");
+                lx_log_u(ms->mode->hdisplay);
+                lx_log("x");
+                lx_log_u(ms->mode->vdisplay);
+                lx_log(" > ");
+                lx_log_u(LX_DISP_CAP_W);
+                lx_log("x");
+                lx_log_u(LX_DISP_CAP_H);
+                lx_log("): nothing committed, the device stays as the firmware left it\n");
+            }
+            ms = NULL;
+            ret = -ENOSPC;
+            goto out;
+        }
+        lx_log("[kdrm] ");
+        lx_log_u(ms->mode->hdisplay);
+        lx_log("x");
+        lx_log_u(ms->mode->vdisplay);
+        lx_log(" is over the bridge cap, using ");
+        lx_log_u(dup->hdisplay);
+        lx_log("x");
+        lx_log_u(dup->vdisplay);
+        lx_log("\n");
+        mutex_lock(&client->modeset_mutex);
+        drm_mode_destroy(client->dev, ms->mode);
+        ms->mode = dup;
+        mutex_unlock(&client->modeset_mutex);
+    }
     k->crtc = ms->crtc;
     k->connector = ms->connectors[0];
     k->mode = *ms->mode;
@@ -184,6 +243,13 @@ static int kdrm_hotplug(struct drm_client_dev *client)
                                               DRM_FORMAT_XRGB8888);
     if (IS_ERR(k->buffer)) {
         ret = PTR_ERR(k->buffer);
+        lx_log("[kdrm] framebuffer_create failed rc=-");
+        lx_log_u((unsigned long)(-ret));
+        lx_log(" ");
+        lx_log_u(k->width);
+        lx_log("x");
+        lx_log_u(k->height);
+        lx_log("\n");
         k->buffer = NULL;
         goto out;
     }
@@ -192,7 +258,7 @@ static int kdrm_hotplug(struct drm_client_dev *client)
     // one output per translator: every other probed crtc is committed off.
     // a modeset with a mode but no fb is invalid (set_config warns and fails
     // the whole commit), which a device with two connected outputs hits.
-    // (satoru)
+    //
     for (struct drm_mode_set *it = client->modesets; it && it->crtc; it++) {
         if (it == ms)
             continue;
@@ -216,14 +282,14 @@ static int kdrm_hotplug(struct drm_client_dev *client)
     // vmap AFTER the commit: a driver may move the buffer to its scanout
     // memory (a ttm driver moves a system buffer to vram) during the commit. the
     // cpu mapping must be the one the device scans out, not the old placement.
-    // (satoru)
+    //
     {
         struct iosys_map map;
         ret = kdrm_vmap(k->buffer, &map);
         if (ret)
             goto out;
         k->pixels = map.vaddr;
-        k->pitch = k->buffer->pitch;
+        k->pitch = KDRM_PITCH(k->buffer);
         k->log_full_copy = true;
         if (kld_family_after_commit)
             kld_family_after_commit(k->buffer->fb, map.vaddr, map.is_iomem);
@@ -260,7 +326,7 @@ out:
     if (ret) {
         // roll back: nothing of this attempt may survive into the next
         // hotplug or restore (it would overwrite k->buffer and leak the
-        // buffer and its fb). the crtc lets go of the fb first. (satoru)
+        // buffer and its fb). the crtc lets go of the fb first.
         if (ms) {
             mutex_lock(&client->modeset_mutex);
             ms->fb = NULL;
@@ -275,14 +341,14 @@ out:
     // never report failure to the drm core: drm_client_dev_hotplug latches
     // hotplug_failed on a nonzero return and never calls us again (a
     // userspace master makes the commit fail with -EBUSY for a while). the
-    // next hotplug or .restore retries. (satoru)
+    // next hotplug or .restore retries.
     return 0;
 }
 
 // lastclose / master drop: drm_client_dev_restore calls this. put the
 // translator's own mode and framebuffer back on the crtc and flush the whole
 // buffer, which kept receiving the desktop's frames meanwhile. returns 0 when
-// the desktop is on the crtc again. (satoru)
+// the desktop is on the crtc again.
 static int kdrm_restore(struct drm_client_dev *client)
 {
     struct kdrm_client *k = container_of(client, struct kdrm_client, client);
@@ -340,7 +406,7 @@ int kdrm_client_setup(struct drm_device *dev)
         return ret;
     drm_client_register(&g_kdrm.client);
     if (!g_kdrm.ready) {
-        // released without .unregister: drop what a partial setup left. (satoru)
+        // released without .unregister: drop what a partial setup left.
         kdrm_drop_buffer(&g_kdrm);
         drm_client_release(&g_kdrm.client);
         return -ENODEV;
@@ -360,7 +426,7 @@ int kdrm_client_serve_enable(void)
     // instance (the precheck refuses with -16 and the 1 s attach spacing
     // refuses with -11). retry instead of falling into the d1 pattern path,
     // which is not a display bring-up and leaves the desktop restored.
-    // (satoru)
+    //
     {
         int tries = 0;
         while (lx_display_try_attach() != 0) {
@@ -373,7 +439,7 @@ int kdrm_client_serve_enable(void)
     for (int i = 0; i < k->mode_count && n < 32; i++) {
         // the bridge's scanout cap is a hard limit; an EDID can list modes
         // beyond it, and the kernel refuses the whole table if one does not
-        // fit. report only modes the bridge can actually scan out. (satoru)
+        // fit. report only modes the bridge can actually scan out.
         unsigned int mw = k->modes[i].hdisplay;
         unsigned int mh = k->modes[i].vdisplay;
         if (!mw || !mh || mw > LX_DISP_CAP_W || mh > LX_DISP_CAP_H)
@@ -405,7 +471,7 @@ int kdrm_client_serve_enable(void)
 }
 
 // kernel ring -> dumb framebuffer. the scanout is xrgb8888 with spitch; the
-// client buffer may have a different pitch. one flush per rect. (satoru)
+// client buffer may have a different pitch. one flush per rect.
 int kdrm_serve_copy(const unsigned char* src, unsigned int spitch,
                     int x, int y, int w, int h)
 {
@@ -415,7 +481,7 @@ int kdrm_serve_copy(const unsigned char* src, unsigned int spitch,
     if (x < 0 || y < 0 || x + w > (int)k->width || y + h > (int)k->height)
         return -1;
     // the first full copy after a mode set names the destination once: the
-    // d3 rig checks it against where the device scans out. (satoru)
+    // d3 rig checks it against where the device scans out.
     if (k->log_full_copy && x == 0 && y == 0 && w == (int)k->width &&
         h == (int)k->height) {
         k->log_full_copy = false;
@@ -440,7 +506,7 @@ int kdrm_serve_copy(const unsigned char* src, unsigned int spitch,
 }
 
 // re-create the dumb buffer for a mode already in the reported list and commit
-// it. the kernel picked the index from the same list. (satoru)
+// it. the kernel picked the index from the same list.
 int kdrm_serve_set_mode(unsigned int index)
 {
     struct kdrm_client *k = &g_kdrm;
@@ -448,7 +514,7 @@ int kdrm_serve_set_mode(unsigned int index)
     struct iosys_map map;
     int ret;
 
-    // the index is from the filtered list reported to the kernel. (satoru)
+    // the index is from the filtered list reported to the kernel.
     if (!k->ready || index >= (unsigned int)k->reported_count || !k->modeset)
         return -1;
     int mi = k->mode_map[index];
@@ -459,9 +525,9 @@ int kdrm_serve_set_mode(unsigned int index)
                                        DRM_FORMAT_XRGB8888);
     if (IS_ERR(nb))
         return PTR_ERR(nb);
-    // the mode change must reach the crtc, not only the framebuffer: a bigger
-    // buffer with the old mode leaves the device in the old mode (the d2.4
-    // test only checked the kernel scanout). (satoru)
+    // the mode change must reach the crtc, not only the framebuffer. A bigger buffer with the
+    // old mode leaves the device in the old mode. A test that checks only the kernel scanout
+    // misses this.
     struct drm_display_mode *nm = drm_mode_duplicate(k->client.dev,
                                                      &k->modes[mi]);
     if (!nm) {
@@ -475,12 +541,12 @@ int kdrm_serve_set_mode(unsigned int index)
     k->modeset->fb = nb->fb;
     mutex_unlock(&k->client.modeset_mutex);
     ret = drm_client_modeset_commit(&k->client);
-    // same ordering as hotplug: map the buffer where the device put it. (satoru)
+    // same ordering as hotplug: map the buffer where the device put it.
     if (!ret)
         ret = kdrm_vmap(nb, &map);
     if (ret) {
         // put the old mode and buffer back on the crtc before nb goes away, so
-        // the crtc never scans out a deleted framebuffer. (satoru)
+        // the crtc never scans out a deleted framebuffer.
         mutex_lock(&k->client.modeset_mutex);
         k->modeset->mode = old_mode;
         k->modeset->fb = k->buffer ? k->buffer->fb : NULL;
@@ -498,7 +564,7 @@ int kdrm_serve_set_mode(unsigned int index)
     lx_log(" vmap=");
     lx_log_hex((unsigned int)(unsigned long)(uintptr_t)map.vaddr);
     lx_log(" pitch=");
-    lx_log_u(nb->pitch);
+    lx_log_u(KDRM_PITCH(nb));
     lx_log(" ");
     lx_log_u((unsigned long)k->modes[mi].hdisplay);
     lx_log("x");
@@ -510,7 +576,7 @@ int kdrm_serve_set_mode(unsigned int index)
     }
     k->buffer = nb;
     k->pixels = map.vaddr;
-    k->pitch = nb->pitch;
+    k->pitch = KDRM_PITCH(nb);
     k->width = k->modes[mi].hdisplay;
     k->height = k->modes[mi].vdisplay;
     k->mode_index = (int)index;
@@ -561,7 +627,7 @@ int kdrm_client_test_pattern(void)
     lx_log_u(k->height);
     lx_log("\n");
 
-    // hold the pattern long enough for a host screendump. (satoru)
+    // hold the pattern long enough for a host screendump.
     lx_os_sleep_ns(20000000000ull);
 
     {
@@ -587,4 +653,4 @@ int kdrm_client_test_pattern(void)
     return 0;
 }
 
-// end (satoru)
+// end of file.

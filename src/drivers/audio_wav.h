@@ -35,9 +35,8 @@ ParseResult Parse(const uint8_t* buf, uint32_t len);
 // "RIFF....WAVEfmt " sequence.  Does not validate the rest.
 bool LooksLikeWAV(const uint8_t* buf, uint32_t len);
 
-// Build a minimal 44-byte RIFF/WAVE PCM header into `out` (must be at
-// least 44 bytes).  Returns the number of bytes written.  Used by the
-// audio recording path (when we eventually add capture).
+// builds a minimal 44-byte RIFF/WAVE PCM header into out, which must hold at least 44 bytes.
+// Returns the number of bytes written. Meant for the audio recording path.
 uint32_t BuildHeader(uint8_t* out, AudioFormat::SampleFormat fmt,
                      uint32_t rate, int channels, uint32_t pcm_bytes);
 

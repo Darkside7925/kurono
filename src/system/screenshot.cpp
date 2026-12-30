@@ -9,7 +9,7 @@
 
 namespace {
 
-// little-endian scalar writers - freestanding, no libc. (satoru)
+// little-endian scalar writers - freestanding, no libc.
 void put_u16(uint8_t* p, uint16_t v) {
     p[0] = (uint8_t)(v & 0xFF);
     p[1] = (uint8_t)((v >> 8) & 0xFF);
@@ -22,7 +22,7 @@ void put_u32(uint8_t* p, uint32_t v) {
     p[3] = (uint8_t)((v >> 24) & 0xFF);
 }
 
-// minimal unsigned itoa into buf (cap includes nul); returns length. (satoru)
+// minimal unsigned itoa into buf (cap includes nul); returns length.
 int u32_to_str(uint32_t v, char* buf, int cap) {
     if (cap <= 0) return 0;
     char tmp[16];
@@ -35,7 +35,7 @@ int u32_to_str(uint32_t v, char* buf, int cap) {
     return out;
 }
 
-// append src to dst at *pos, bounded by cap (keeps nul). (satoru)
+// append src to dst at *pos, bounded by cap (keeps nul).
 void append_str(char* dst, int cap, int* pos, const char* src) {
     int p = *pos;
     while (*src && p < cap - 1) dst[p++] = *src++;
@@ -67,14 +67,14 @@ bool Screenshot::CaptureToBMP(const char* kvfs_path) {
     uint8_t* out = (uint8_t*)KernelHeap::Alloc(total);
     if (!out) return false;
 
-    // BITMAPFILEHEADER (14 bytes) (satoru)
+    // BITMAPFILEHEADER (14 bytes)
     out[0] = 'B'; out[1] = 'M';
     put_u32(out + 2,  total);          // bfSize
     put_u16(out + 6,  0);              // bfReserved1
     put_u16(out + 8,  0);              // bfReserved2
     put_u32(out + 10, BMP_HDR_SIZE);   // bfOffBits
 
-    // BITMAPINFOHEADER (40 bytes) (satoru)
+    // BITMAPINFOHEADER (40 bytes)
     uint8_t* ih = out + BMP_FILE_HDR;
     put_u32(ih + 0,  BMP_INFO_HDR);    // biSize
     put_u32(ih + 4,  (uint32_t)w);     // biWidth
@@ -88,14 +88,14 @@ bool Screenshot::CaptureToBMP(const char* kvfs_path) {
     put_u32(ih + 32, 0);               // biClrUsed
     put_u32(ih + 36, 0);               // biClrImportant
 
-    // pixel data, bottom-up: BMP row 0 is the bottom screen row. (satoru)
+    // pixel data, bottom-up: BMP row 0 is the bottom screen row.
     uint8_t* dst_base = out + BMP_HDR_SIZE;
     for (int y = 0; y < h; y++) {
         const uint8_t* src_row = fb + (size_t)(h - 1 - y) * pitch;
         uint8_t*       dst_row = dst_base + (size_t)y * row_bytes;
         if (bpp == 32) {
             // fb stores 0xAARRGGBB little-endian = bytes B,G,R,A; BMP 32bpp
-            // wants exactly B,G,R,A - straight copy with forced opaque. (satoru)
+            // wants exactly B,G,R,A - straight copy with forced opaque.
             for (int x = 0; x < w; x++) {
                 const uint8_t* s = src_row + (size_t)x * 4u;
                 uint8_t* d = dst_row + (size_t)x * 4u;
@@ -108,7 +108,7 @@ bool Screenshot::CaptureToBMP(const char* kvfs_path) {
                 d[0] = s[0]; d[1] = s[1]; d[2] = s[2]; d[3] = 0xFF;
             }
         } else if (bpp == 16) {
-            // RGB565 -> expand to 8-bit channels. (satoru)
+            // RGB565 -> expand to 8-bit channels.
             for (int x = 0; x < w; x++) {
                 const uint8_t* s = src_row + (size_t)x * 2u;
                 uint16_t v = (uint16_t)(s[0] | (s[1] << 8));
@@ -119,7 +119,7 @@ bool Screenshot::CaptureToBMP(const char* kvfs_path) {
                 d[0] = b; d[1] = g; d[2] = r; d[3] = 0xFF;
             }
         } else {
-            // unknown depth: emit opaque black so the file stays valid. (satoru)
+            // unknown depth: emit opaque black so the file stays valid.
             for (int x = 0; x < w; x++) {
                 uint8_t* d = dst_row + (size_t)x * 4u;
                 d[0] = 0; d[1] = 0; d[2] = 0; d[3] = 0xFF;
@@ -189,7 +189,7 @@ bool Screenshot::CaptureScaledToBMP(const char* kvfs_path, int max_dim) {
 }
 
 bool Screenshot::CaptureTimestamped() {
-    // build "/home/user/screenshot_<ms>.bmp" from the monotonic clock. (satoru)
+    // build "/home/user/screenshot_<ms>.bmp" from the monotonic clock.
     char path[64];
     int pos = 0;
     append_str(path, (int)sizeof(path), &pos, "/home/user/screenshot_");
@@ -200,8 +200,10 @@ bool Screenshot::CaptureTimestamped() {
     return CaptureToBMP(path);
 }
 
-bool Screenshot::CaptureRegionPNG(const char* kvfs_path, int x, int y, int w, int h) {
-    if (!kvfs_path) return false;
+// the pixels of a region, copied out of the frame: 2 to 4 ms for a whole screen.
+// packing them into a png is the other 50, and does not need the desktop.
+bool Screenshot::GrabRegion(int x, int y, int w, int h, Grabbed* g) {
+    if (!g) return false;
     uint8_t* fb = Graphics::GetBackBuffer();
     int sw = Graphics::GetWidth(), sh = Graphics::GetHeight();
     uint32_t pitch = Graphics::GetPitch();
@@ -212,27 +214,53 @@ bool Screenshot::CaptureRegionPNG(const char* kvfs_path, int x, int y, int w, in
     if (x + w > sw) w = sw - x;
     if (y + h > sh) h = sh - y;
     if (w <= 0 || h <= 0) return false;
+    const size_t line = (size_t)w * (size_t)(bpp / 8);
+    // a buffer the caller made ready is used: growing the heap by 16 MB took up
+    // to 43 ms, and that is the caller's time now, not the desktop's
+    uint8_t* px = g->px && g->cap >= line * (size_t)h ? g->px : nullptr;
+    if (!px) {
+        if (g->px) KernelHeap::Free(g->px);
+        px = (uint8_t*)KernelHeap::Alloc(line * (size_t)h);
+        g->px = px; g->cap = px ? line * (size_t)h : 0;
+    }
+    if (!px) return false;
+    const uint8_t* src = fb + (size_t)y * pitch + (size_t)x * (size_t)(bpp / 8);
+    for (int r = 0; r < h; r++) __builtin_memcpy(px + line * (size_t)r, src + (size_t)r * pitch, line);
+    g->px = px; g->w = w; g->h = h; g->pitch = (uint32_t)line; g->bpp = bpp;
+    return true;
+}
+
+bool Screenshot::SavePNG(const char* kvfs_path, Grabbed* g) {
+    if (!g || !g->px) return false;
+    const int w = g->w, h = g->h;
+    if (!kvfs_path) { KernelHeap::Free(g->px); g->px = nullptr; return false; }
     uint32_t raw_n = PngEncode::RawSize(w, h);
     uint32_t cap = PngEncode::MaxSize(w, h);
     uint8_t* raw = (uint8_t*)KernelHeap::Alloc(raw_n);
     uint8_t* out = raw ? (uint8_t*)KernelHeap::Alloc(cap) : nullptr;
     if (!raw || !out) {
         if (raw) KernelHeap::Free(raw);
+        KernelHeap::Free(g->px); g->px = nullptr;
         return false;
     }
-    const uint8_t* src = fb + (size_t)y * pitch + (size_t)x * (size_t)(bpp / 8);
-    uint32_t n = PngEncode::Encode(src, w, h, pitch, bpp, raw, out, cap);
+    uint32_t n = PngEncode::Encode(g->px, w, h, g->pitch, g->bpp, raw, out, cap);
+    KernelHeap::Free(g->px); g->px = nullptr;
     KernelHeap::Free(raw);
     int rc = n ? KVFS::WriteFile(kvfs_path, out, n) : -1;
     KernelHeap::Free(out);
     return rc >= 0;
 }
 
+bool Screenshot::CaptureRegionPNG(const char* kvfs_path, int x, int y, int w, int h) {
+    Grabbed g = {};
+    return kvfs_path && GrabRegion(x, y, w, h, &g) && SavePNG(kvfs_path, &g);
+}
+
 static volatile int g_shot_request = 0;
 
 void Screenshot::Request(bool window_only) {
     g_shot_request = window_only ? 2 : 1;
-    Graphics::MarkUIDirty();   // an idle desktop loop may be asleep (satoru)
+    Graphics::MarkUIDirty();   // an idle desktop loop may be asleep
 }
 
 int Screenshot::TakeRequest() { return __atomic_exchange_n(&g_shot_request, 0, __ATOMIC_ACQ_REL); }
@@ -250,7 +278,7 @@ bool Screenshot::CaptureToPictures(bool window_only, char* out_path, int out_cap
         x = fw->x; y = fw->y; w = fw->w; h = fw->h;
     }
     KVFS::Mkdirs("/home/user/Pictures");
-    // Screenshot_YYYY-MM-DD_HH-MM-SS.png in local time, -2, -3 ... on a clash. (satoru)
+    // Screenshot_YYYY-MM-DD_HH-MM-SS.png in local time, -2, -3 ... on a clash.
     DateTime dt = TimeManager::NowLocalDateTime();
     char base[64];
     int pos = 0;
@@ -263,7 +291,8 @@ bool Screenshot::CaptureToPictures(bool window_only, char* out_path, int out_cap
     two_digits(part + 7, dt.h); two_digits(part + 10, dt.m); two_digits(part + 13, dt.s);
     append_str(base, (int)sizeof(base), &pos, part);
     char path[80];
-    for (int k = 1; k < 100; k++) {
+    bool found = false;
+    for (int k = 1; k < 1000; k++) {
         int pp = 0;
         path[0] = 0;
         append_str(path, (int)sizeof(path), &pp, base);
@@ -273,8 +302,9 @@ bool Screenshot::CaptureToPictures(bool window_only, char* out_path, int out_cap
             append_str(path, (int)sizeof(path), &pp, num);
         }
         append_str(path, (int)sizeof(path), &pp, ".png");
-        if (!KVFS::Resolve(path)) break;
+        if (!KVFS::Exists(path)) { found = true; break; }
     }
+    if (!found) return false;   // never overwrite an existing screenshot
     if (out_path && out_cap > 0) {
         int op = 0;
         out_path[0] = 0;
@@ -283,4 +313,4 @@ bool Screenshot::CaptureToPictures(bool window_only, char* out_path, int out_cap
     return CaptureRegionPNG(path, x, y, w, h);
 }
 
-// end (satoru)
+// end of file.

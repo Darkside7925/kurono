@@ -44,12 +44,14 @@ struct IOAccessInfo {
 class VMExitHandler {
 public:
     static void Init();
-    // kvm-clock state for a new guest (tsc base, scale) (satoru)
+    // kvm-clock state for a new guest (tsc base, scale)
     static void ResetGuestClock();
-    // nanoseconds of guest system time (the kvm-clock the guest sees) (satoru)
+    // nanoseconds of guest system time (the kvm-clock the guest sees)
     static uint64_t GuestClockNs();
+    static uint64_t GuestTscToNs(uint64_t tsc);     // a guest tsc value on the same clock
+    static uint64_t NsToTsc(uint64_t ns);
     static uint64_t* GuestDRs();
-    static void SetTscOffset(uint32_t cpu, int64_t off);   // guest tsc = host tsc + off on that host cpu (satoru)               // guest dr0-7 shadow, swapped per vcpu (satoru)
+    static void SetTscOffset(uint32_t cpu, int64_t off);   // guest tsc = host tsc + off on that host cpu               // guest dr0-7 shadow, swapped per vcpu
     static void ResetLogBudget();
 
     static VMExitAction HandleExit(vCPU* cpu);

@@ -288,8 +288,8 @@ private:
             }
             for (volatile int d = 0; d < 32; d++) {}
         }
-        // Fall through if we ran out of patience - the half is still
-        // being played but we have no choice; mixer is starved.
+        // if the wait runs out, the half is still being played, and there is no other choice.
+        // the mixer is starved by then.
         active_half_ = next_fill_half_ ^ 1;
     }
 

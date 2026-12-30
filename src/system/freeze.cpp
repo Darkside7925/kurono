@@ -1,4 +1,4 @@
-// freeze: see freeze.h. (satoru)
+// freeze: see freeze.h.
 #include "freeze.h"
 #include "../linux/linux_syscall.h"
 #include "../proc/scheduler.h"
@@ -7,13 +7,13 @@
 
 namespace {
 
-uint32_t g_pid[LINUX_MAX_PROCS];   // pid we stopped in that slot, 0 = none (satoru)
+uint32_t g_pid[LINUX_MAX_PROCS];   // pid we stopped in that slot, 0 = none
 bool     g_frozen = false;
 bool     g_was_muted = false;
 
 bool is_driver_container(const LinuxProcess* q) {
     const char* n = q->name;
-    // "/usr/bin/kld-iwlwifi", "kld-e1000e", ...: the basename starts with kld- (satoru)
+    // "/usr/bin/kld-iwlwifi", "kld-e1000e", ...: the basename starts with kld-
     const char* base = n;
     for (int i = 0; n[i]; i++) if (n[i] == '/') base = n + i + 1;
     return base[0] == 'k' && base[1] == 'l' && base[2] == 'd' && base[3] == '-';
@@ -28,11 +28,11 @@ int FreezeAll() {
     for (int i = 0; i < LINUX_MAX_PROCS; i++) {
         LinuxProcess* q = LinuxSyscall::GetProcess(i);
         if (!q || !q->active || q->exited || !q->task) continue;
-        if (q->task->is_thread()) continue;           // the group follows its leader (satoru)
+        if (q->task->is_thread()) continue;           // the group follows its leader
         if (is_driver_container(q)) continue;
-        if (g_pid[i] == q->pid) continue;              // already ours (satoru)
+        if (g_pid[i] == q->pid) continue;              // already ours
         g_pid[i] = q->pid;
-        LinuxSyscall::PostSignalIdx(i, 19);           // SIGSTOP (satoru)
+        LinuxSyscall::PostSignalIdx(i, 19);           // SIGSTOP
         n++;
     }
     if (!g_frozen) {
@@ -52,7 +52,7 @@ int ThawAll() {
         if (!g_pid[i]) continue;
         LinuxProcess* q = LinuxSyscall::GetProcess(i);
         if (q && q->active && !q->exited && q->pid == g_pid[i]) {
-            LinuxSyscall::PostSignalIdx(i, 18);       // SIGCONT (satoru)
+            LinuxSyscall::PostSignalIdx(i, 18);       // SIGCONT
             n++;
         }
         g_pid[i] = 0;
@@ -69,4 +69,4 @@ bool Frozen() { return g_frozen; }
 
 }  // namespace ProcessFreeze
 
-// end (satoru)
+// end of file.

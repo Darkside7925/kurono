@@ -6,6 +6,7 @@
 VPCIDevice VPCI::devices[MAX_VPCI_DEVS];
 int        VPCI::device_count   = 0;
 uint64_t   VPCI::next_bar_base  = VPCI_MMIO_BASE;
+uint64_t   VPCI::next_bar64_base = VPCI_MMIO64_BASE;
 uint32_t   VPCI::cfg_address    = 0;
 
 static inline uint32_t align_up_u64(uint64_t v, uint64_t a) {
@@ -18,10 +19,11 @@ void VPCI::Init() {
     }
     device_count   = 0;
     next_bar_base  = VPCI_MMIO_BASE;
+    next_bar64_base = VPCI_MMIO64_BASE;
     cfg_address    = 0;
     // a host bridge at 00:00.0 (i440fx ids). linux without acpi only trusts
     // conf1 after it finds a host bridge or a vga device on bus 0
-    // (pci_sanity_check); with no virtio-gpu the guest saw "no pci" (satoru)
+    // (pci_sanity_check); with no virtio-gpu the guest saw "no pci"
     {
         VPCIDevice hb = {};
         hb.name = "host-bridge";
@@ -43,13 +45,13 @@ void VPCI::Init() {
 
 void VPCI::Cfg16(VPCIDevice* dev, uint8_t off, uint16_t v) {
     // bound the access - off near 255 would index cfg[256]/[257] past the
-    // 256-byte cfg array into the rest of the struct (oob write). (satoru)
+    // 256-byte cfg array into the rest of the struct (oob write).
     if ((int)off + 2 > VPCI_CFG_SIZE) return;
     dev->cfg[off]     = (uint8_t)(v & 0xFF);
     dev->cfg[off + 1] = (uint8_t)((v >> 8) & 0xFF);
 }
 void VPCI::Cfg32(VPCIDevice* dev, uint8_t off, uint32_t v) {
-    // same bound - off near 255 would index up to cfg[258] (oob write). (satoru)
+    // same bound - off near 255 would index up to cfg[258] (oob write).
     if ((int)off + 4 > VPCI_CFG_SIZE) return;
     dev->cfg[off]     = (uint8_t)(v & 0xFF);
     dev->cfg[off + 1] = (uint8_t)((v >> 8) & 0xFF);
@@ -73,12 +75,25 @@ int VPCI::RegisterDevice(VPCIDevice* src) {
     // assign mmio bases for each bar that has a non-zero size
     for (int i = 0; i < VPCI_MAX_BARS; i++) {
         VPCIBar& b = d.bars[i];
-        if (b.size == 0) continue;
+        uint64_t bsz = VPCIBarSize(b);   // the passthrough's big bars too
+        if (bsz == 0) continue;
         if (!b.is_mmio) continue; // io bars unsupported
         // align to size (pci bar alignment requirement)
-        uint64_t base = (next_bar_base + b.size - 1) & ~((uint64_t)b.size - 1);
+        uint64_t base;
+        if (VPCIBarHigh(b) && b.is_64bit) {
+            // the 64-bit window: a bar that does not fit is dropped, not overlapped
+            base = (next_bar64_base + bsz - 1) & ~(bsz - 1);
+            if (base + bsz > VPCI_MMIO64_BASE + VPCI_MMIO64_SIZE) {
+                SerialLogger::Log("VPCI: 64-bit bar does not fit the window, dropped\r\n");
+                b.size = 0; b.big = 0; b.base = 0;
+                continue;
+            }
+            next_bar64_base = base + bsz;
+        } else {
+            base = (next_bar_base + bsz - 1) & ~(bsz - 1);
+            next_bar_base = base + bsz;
+        }
         b.base = base;
-        next_bar_base = base + b.size;
 
         // plant bar value into cfg space - memory bar, optionally 64-bit prefetch
         uint32_t bar_lo = (uint32_t)(base & 0xFFFFFFF0u);
@@ -135,16 +150,26 @@ void VPCI::WriteConfig(uint8_t bus, uint8_t dev, uint8_t func,
     if ((int)off + size > VPCI_CFG_SIZE) return;
 
     // bar writes - handle bar size probing (write 0xFFFFFFFF, read back size mask)
-    // no expansion rom: keep the rom bar reading 0 so sizing finds nothing (satoru)
+    // no expansion rom: keep the rom bar reading 0 so sizing finds nothing
     if (off >= 0x30 && off < 0x34) return;
 
     if (off >= PCI_BAR0 && off < PCI_BAR0 + 6 * 4) {
         int bar = (off - PCI_BAR0) / 4;
+        // the upper dword of a big 64-bit bar (4 gb or more, or in the 64-bit
+        // window) sizes and reads back like the lower one. every other bar keeps
+        // the old handling
+        if (bar > 0 && VPCIBarSize(d.bars[bar]) == 0 && d.bars[bar - 1].big &&
+            d.bars[bar - 1].is_mmio && d.bars[bar - 1].is_64bit) {
+            const VPCIBar& lb = d.bars[bar - 1];
+            if (size == 4 && value == 0xFFFFFFFFu) Cfg32(&d, off, (uint32_t)(~(VPCIBarSize(lb) - 1) >> 32));
+            else Cfg32(&d, off, (uint32_t)(lb.base >> 32));
+            return;
+        }
         VPCIBar& b = d.bars[bar];
-        if (b.size != 0 && b.is_mmio) {
+        if (VPCIBarSize(b) != 0 && b.is_mmio) {
             if (size == 4 && value == 0xFFFFFFFFu) {
                 // size probe - return ~(size-1) | type bits
-                uint32_t mask = ~((uint32_t)b.size - 1u);
+                uint32_t mask = (uint32_t)~(VPCIBarSize(b) - 1);
                 if (b.is_64bit) mask |= 0x04;
                 if (b.prefetch) mask |= 0x08;
                 Cfg32(&d, off, mask);
@@ -204,8 +229,8 @@ VPCIDevice* VPCI::FindDeviceForMMIO(uint64_t phys, int* bar_out,
         if (!(cmd & PCI_CMD_MEM)) continue;
         for (int b = 0; b < VPCI_MAX_BARS; b++) {
             const VPCIBar& bar = d.bars[b];
-            if (bar.size == 0 || !bar.is_mmio || bar.base == 0) continue;
-            if (phys >= bar.base && phys < bar.base + bar.size) {
+            if (VPCIBarSize(bar) == 0 || !bar.is_mmio || bar.base == 0) continue;
+            if (phys >= bar.base && phys < bar.base + VPCIBarSize(bar)) {
                 if (bar_out) *bar_out = b;
                 if (off_out) *off_out = (uint32_t)(phys - bar.base);
                 return &d;

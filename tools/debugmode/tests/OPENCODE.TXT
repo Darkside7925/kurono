@@ -1,0 +1,10 @@
+title  Start OpenCode twice
+
+group  AI apps
+why    It once took over a minute. The log now says where the time goes.
+watch  [oc
+need   [oc]
+open   terminal
+do     Type opencode in the terminal and press Enter. Approve it if Kurono asks. Press Done when you can type in OpenCode
+do     Leave OpenCode, start it once more the same way, and press Done when you can type
+ask    Which start was slow? | None, The first, The second, Both, It did not start

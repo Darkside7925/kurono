@@ -1,24 +1,6 @@
-//  kurono os - usb audio class (uac1 / uac2) playback driver
-//
-//  design, after linux sound/usb:
-//   - parse every configuration of the device (config.c / format.c / clock.c /
-//     mixer.c ideas): interface association, audio control units, streaming
-//     alternate settings (format type i pcm), rates, clock source, feature unit
-//     volume/mute. uac3 configurations are recognised and skipped; if the device
-//     offers a uac1/uac2 configuration (or badd fallback) that one is used.
-//   - best alt = stereo 16 bit at 48000, then 24 bit, then 44100 (the mixer is
-//     48 kHz, other rates are linearly resampled here).
-//   - streaming: one isochronous OUT td per service interval (single isoch trb,
-//     sia set, as linux xhci_queue_isoc_tx with URB_ISO_ASAP). tds are queued
-//     just in time from the audio pump with a ~40 ms lead; the lead is paced by
-//     the clock (the ring is not walked for completions, events only feed the
-//     statistics and a safety bound). missed service / underrun events make the
-//     pacer re-baseline.
-//   - sync: adaptive and synchronous endpoints are fed at the nominal rate.
-//     asynchronous endpoints run OPEN LOOP: the explicit feedback endpoint is
-//     parsed and logged but not read yet (a long stream can drift).
-//   - registered as the "usbaudio" backend; used automatically when a device
-//     is present (hotplug switches to it, unplug falls back). (satoru)
+// usb audio class (uac1 / uac2) playback driver, after linux sound/usb. it reads every configuration
+// of the device and uses stereo 16 bit at 48000 when it can (then 24 bit, then 44100). uac3
+// configurations are skipped. the mixer runs at 48 kHz, so other rates are resampled linearly.
 #include "usb_audio.h"
 #include "usb.h"
 #include "usb_audio_fb.h"
@@ -28,6 +10,7 @@
 #include "serial.h"
 #include "timer.h"
 #include "../kernel/pmm.h"
+#include "../kernel/kimage.h"   // KernelPhysOf: direct-map pointers -> dma address
 #include "../proc/spinlock.h"
 #include <stdarg.h>
 
@@ -46,10 +29,9 @@ void ua_log(const char* fmt, ...) {
         }
         ++p;
         flush();
-        // "%02d" (the fb Hz fraction): this formatter knew no width, so "%0" ate
-        // nothing, the next %s got the int and dereferenced it as a string, and
-        // every later field shifted by one. the laptop's stats line printed
-        // "48000.2d Hz<junk> ok <a string pointer> bad <the real ok count>". (satoru)
+        // this formatter knows no width, so for "%02d" (the fb Hz fraction) "%0" would
+        // eat nothing and the next %s would get the int and dereference it as a string,
+        // shifting every later field by one.
         if (*p == '0' && p[1] >= '1' && p[1] <= '9' && p[2] == 'd') {
             int wdt = p[1] - '0';
             int v = va_arg(ap, int);
@@ -91,14 +73,14 @@ struct UacAlt {
     bool     pcm, have_fmt, has_out;
     uint8_t  ep_addr, ep_attr, b_interval;
     uint16_t wmps;
-    uint8_t  burst, mult;                // ss companion (satoru)
+    uint8_t  burst, mult;                // ss companion
     uint16_t bytes_per_interval;
-    uint8_t  synch_addr;                 // uac1 bSynchAddress (satoru)
-    uint8_t  fb_ep, fb_interval;         // explicit feedback endpoint, 0 = none (satoru)
+    uint8_t  synch_addr;                 // uac1 bSynchAddress
+    uint8_t  fb_ep, fb_interval;         // explicit feedback endpoint, 0 = none
     uint16_t fb_wmps;
     uint8_t  term_link;
-    bool     ep_freq_ctl;                // uac1 cs endpoint: sampling frequency control (satoru)
-    bool     implicit_fb;                // data endpoint usage = implicit feedback (satoru)
+    bool     ep_freq_ctl;                // uac1 cs endpoint: sampling frequency control
+    bool     implicit_fb;                // data endpoint usage = implicit feedback
     uint8_t  nrates;
     bool     continuous;
     uint32_t rates[MAX_RATES];
@@ -112,7 +94,7 @@ struct UacClk { uint8_t id, ctl; };
 
 struct UacCfg {
     uint8_t  cfg_value, cfg_index;
-    int      ver;                        // 1, 2; 3 = uac3 (unsupported) (satoru)
+    int      ver;                        // 1, 2; 3 = uac3 (unsupported)
     bool     saw_ac;
     uint8_t  ac_iface;
     int      nfu;  UacFu  fu[MAX_FU];
@@ -143,8 +125,8 @@ void uac_score(UacCfg& c) {
         s += (a.nch == 2) ? 200 : (a.nch > 2 ? 100 : 50);
         s += (a.bits == 16) ? 60 : (a.bits == 24 ? 40 : 10);
         if (c.ver == 1) s += alt_has_rate(a, 48000) ? 100 : (alt_has_rate(a, 44100) ? 50 : 10);
-        else            s += 75;                       // uac2 rates are asked of the clock later (satoru)
-        int sync = (a.ep_attr >> 2) & 3;               // 1 async, 2 adaptive, 3 sync (satoru)
+        else            s += 75;                       // uac2 rates are asked of the clock later
+        int sync = (a.ep_attr >> 2) & 3;               // 1 async, 2 adaptive, 3 sync
         if (sync == 1 && !a.fb_ep) s -= 5;
         a.score = s;
         if (s > c.best_score) { c.best_score = s; c.best = i; }
@@ -157,7 +139,7 @@ bool uac_parse(const uint8_t* d, int len, UacCfg& c) {
     c.best = -1;
     int cur_proto = 0, cur_alt = -1;
     bool in_ac = false, in_as = false;
-    int last_ep = 0;                                   // 1 data, 2 feedback (satoru)
+    int last_ep = 0;                                   // 1 data, 2 feedback
     int p = 0;
     while (p + 2 <= len) {
         int l = d[p], t = d[p + 1];
@@ -182,21 +164,21 @@ bool uac_parse(const uint8_t* d, int len, UacCfg& c) {
                 c.alts[cur_alt].iface = q[2];
                 c.alts[cur_alt].alt = q[3];
             }
-        } else if (t == 0x24 && l >= 3) {              // class specific interface (satoru)
+        } else if (t == 0x24 && l >= 3) {              // class specific interface
             int st = q[2];
             if (in_ac) {
-                if (st == 0x01 && l >= 5) {            // header: bcdADC (satoru)
+                if (st == 0x01 && l >= 5) {            // header: bcdADC
                     uint16_t bcd = le16(q + 3);
                     if (c.ver != 3) c.ver = (bcd >= 0x0200) ? 2 : 1;
-                } else if (st == 0x02 && l >= 8 && c.nit < MAX_IT) {   // input terminal (satoru)
+                } else if (st == 0x02 && l >= 8 && c.nit < MAX_IT) {   // input terminal
                     UacIt& it = c.it[c.nit++];
                     it.id = q[3]; it.type = le16(q + 4); it.clock = (l >= 17) ? q[7] : 0;
-                } else if (st == 0x06 && l >= 7 && c.nfu < MAX_FU) {   // feature unit (satoru)
+                } else if (st == 0x06 && l >= 7 && c.nfu < MAX_FU) {   // feature unit
                     UacFu& f = c.fu[c.nfu++];
                     ua_zero(&f, sizeof(f));
                     f.id = q[3]; f.src = q[4];
                     if (c.ver == 2) {
-                        // 4 bytes of controls per channel; 2 bits per control (satoru)
+                        // 4 bytes of controls per channel; 2 bits per control
                         if (l >= 9)  { uint32_t m = le32(q + 5);  f.mute_m = (m & 3) != 0; f.vol_m = ((m >> 2) & 3) != 0; }
                         if (l >= 13) { uint32_t m = le32(q + 9);  f.mute_c[0] = (m & 3) != 0; f.vol_c[0] = ((m >> 2) & 3) != 0; }
                         if (l >= 17) { uint32_t m = le32(q + 13); f.mute_c[1] = (m & 3) != 0; f.vol_c[1] = ((m >> 2) & 3) != 0; }
@@ -211,14 +193,14 @@ bool uac_parse(const uint8_t* d, int len, UacCfg& c) {
                         m = ctl(1); f.mute_c[0] = m & 1; f.vol_c[0] = (m >> 1) & 1;
                         m = ctl(2); f.mute_c[1] = m & 1; f.vol_c[1] = (m >> 1) & 1;
                     }
-                } else if (st == 0x0A && l >= 6 && c.nclk < MAX_CLK) { // uac2 clock source (satoru)
+                } else if (st == 0x0A && l >= 6 && c.nclk < MAX_CLK) { // uac2 clock source
                     c.clk[c.nclk].id = q[3]; c.clk[c.nclk].ctl = q[5]; c.nclk++;
                 } else if (st == 0x0B) {
                     c.clk_selector = true;
                 }
             } else if (in_as && cur_alt >= 0) {
                 UacAlt& a = c.alts[cur_alt];
-                if (st == 0x01) {                      // AS_GENERAL (satoru)
+                if (st == 0x01) {                      // AS_GENERAL
                     if (cur_proto == 0x20 && l >= 16) {
                         a.term_link = q[3]; a.fmt_type = q[5];
                         a.pcm = (le32(q + 6) & 1) != 0;
@@ -227,7 +209,7 @@ bool uac_parse(const uint8_t* d, int len, UacCfg& c) {
                         a.term_link = q[3];
                         a.pcm = (le16(q + 5) == 1);
                     }
-                } else if (st == 0x02) {               // FORMAT_TYPE (satoru)
+                } else if (st == 0x02) {               // FORMAT_TYPE
                     if (cur_proto == 0x20 && l >= 6) {
                         a.fmt_type = q[3]; a.subslot = q[4]; a.bits = q[5]; a.have_fmt = true;
                     } else if (cur_proto != 0x20 && l >= 8) {
@@ -243,14 +225,14 @@ bool uac_parse(const uint8_t* d, int len, UacCfg& c) {
                     }
                 }
             }
-        } else if (t == 0x05 && l >= 7 && cur_alt >= 0 && in_as) {   // endpoint (satoru)
+        } else if (t == 0x05 && l >= 7 && cur_alt >= 0 && in_as) {   // endpoint
             UacAlt& a = c.alts[cur_alt];
             uint8_t addr = q[2], attr = q[3];
             uint16_t wmps = le16(q + 4);
             uint8_t bint = q[6];
             int usage = (attr >> 4) & 3;
             last_ep = 0;
-            if ((attr & 3) == 1) {                                    // isochronous (satoru)
+            if ((attr & 3) == 1) {                                    // isochronous
                 if (!(addr & 0x80)) {
                     if (!a.has_out) {
                         a.has_out = true; a.ep_addr = addr; a.ep_attr = attr; a.wmps = wmps; a.b_interval = bint;
@@ -265,10 +247,10 @@ bool uac_parse(const uint8_t* d, int len, UacCfg& c) {
                 }
                 if (!(addr & 0x80) && usage == 2) a.implicit_fb = true;
             }
-        } else if (t == 0x30 && l >= 6 && cur_alt >= 0) {             // ss endpoint companion (satoru)
+        } else if (t == 0x30 && l >= 6 && cur_alt >= 0) {             // ss endpoint companion
             UacAlt& a = c.alts[cur_alt];
             if (last_ep == 1) { a.burst = q[2]; a.mult = q[3] & 3; a.bytes_per_interval = le16(q + 4); }
-        } else if (t == 0x25 && l >= 4 && cur_alt >= 0 && in_as && q[2] == 0x01) {   // cs endpoint (satoru)
+        } else if (t == 0x25 && l >= 4 && cur_alt >= 0 && in_as && q[2] == 0x01) {   // cs endpoint
             if (cur_proto != 0x20) c.alts[cur_alt].ep_freq_ctl = (q[3] & 1) != 0;
         }
         p += l;
@@ -289,8 +271,8 @@ uint8_t uac_find_clock(const UacCfg& c, const UacAlt& a) {
 
 // the one playback device we drive
 struct Dev {
-    bool     have;                 // parsed and selected (satoru)
-    bool     open;                 // iso ep configured + alt set + rate set (satoru)
+    bool     have;                 // parsed and selected
+    bool     open;                 // iso ep configured + alt set + rate set
     int      gid;
     uint8_t  speed;
     uint16_t vid, pid;
@@ -300,13 +282,13 @@ struct Dev {
     uint8_t  fu_id; const char* fu_desc;
     bool     fu_mute, fu_vol, fu_master;
     uint8_t  clock_id; bool clk_prog;
-    uint32_t rate;                 // device sample rate (satoru)
+    uint32_t rate;                 // device sample rate
     uint32_t period_us;
     int16_t  vmin, vmax, vres;
     int      nconfigs, cfg_chosen;
 } g_dev;
 
-// feeder state; touched under the audio pump lock except where noted (satoru)
+// feeder state; touched under the audio pump lock except where noted
 constexpr uint32_t RING_FRAMES = 16384;
 constexpr uint32_t NSLOTS      = 480;
 int16_t  g_ring[RING_FRAMES * 2];
@@ -315,33 +297,30 @@ uint8_t* g_slots = nullptr; uint32_t g_slot_size = 0; uint32_t g_slots_bytes = 0
 uint64_t g_q_total = 0, g_q_base = 0;
 uint32_t g_t_base = 0;
 uint32_t g_lead_tds = 0, g_frame_bytes = 0, g_nominal_frames = 0;
-uint32_t g_rs_pos = 0; int16_t g_rs_hist[2] = {0, 0};   // resampler state (satoru)
+uint32_t g_rs_pos = 0; int16_t g_rs_hist[2] = {0, 0};   // resampler state
 volatile uint64_t g_compl_total = 0; volatile uint32_t g_last_k = 0;
 volatile uint32_t g_ev_ok = 0, g_ev_underrun = 0, g_ev_overrun = 0, g_ev_missed = 0, g_ev_err = 0;
 volatile uint32_t g_resyncs = 0, g_recoveries = 0, g_ev_last_cc = 0;
 volatile bool g_need_recover = false;
 uint32_t g_ring_max = 0;
 
-// explicit feedback endpoint (async sink)
-// the device sends its clock as samples per 1 ms frame (full speed, 10.14 in
-// 3 bytes) or per 125 us microframe (high speed, 16.16 in 4 bytes). we read it
-// with an isoch IN td ring and drive the packet pacer from the smoothed value.
-// when the endpoint is missing or silent we fall back to the nominal rate (old
-// open-loop behaviour). (satoru)
+// explicit feedback endpoint for an async sink: the device reports its rate as samples per 1 ms
+// frame at full speed (10.14 in 3 bytes) or per 125 us microframe at high speed (16.16 in 4).
+// read it with an isoch IN ring and fall back to the nominal rate if silent.
 constexpr uint32_t FB_BUFS = 128;
 // tds over 12 ms at the fastest feedback interval (125 us); enough that a
-// starved input process does not leave the feedback ring empty. (satoru)
+// starved input process does not leave the feedback ring empty.
 constexpr uint32_t FB_LEAD = 96;
-uint8_t* g_fb_bufs = nullptr;                       // one page, 8 bytes per packet (satoru)
+uint8_t* g_fb_bufs = nullptr;                       // one page, 8 bytes per packet
 uint32_t g_fb_len = 4;
 uint32_t g_fb_slot = 0;
 volatile uint32_t g_fb_inflight = 0;
 Spinlock g_fb_lock;
 volatile bool g_fb_open = false;
 uint32_t g_fb_period_us = 0;
-uint32_t g_fb_unit_us = 1000;                       // 1000 fs, 125 hs (satoru)
-uint32_t g_fb_freqn = 0;                            // nominal, q16.16 per unit (satoru)
-volatile uint32_t g_fb_freqm = 0;                   // smoothed, q16.16 per unit (satoru)
+uint32_t g_fb_unit_us = 1000;                       // 1000 fs, 125 hs
+uint32_t g_fb_freqn = 0;                            // nominal, q16.16 per unit
+volatile uint32_t g_fb_freqm = 0;                   // smoothed, q16.16 per unit
 int32_t  g_fb_shift = UsbAudioFb::kShiftAuto;
 volatile uint32_t g_fb_ok = 0, g_fb_bad = 0;
 volatile uint32_t g_fb_last_ms = 0;
@@ -354,12 +333,22 @@ volatile uint64_t g_compl_seen = 0;
 volatile uint32_t g_compl_ms = 0;
 uint32_t g_stall_recoveries = 0;
 
-// service() flags, set from hooks / other contexts (satoru)
+// service() flags, set from hooks / other contexts
 volatile bool g_pending_attach = false, g_pending_detach = false, g_pending_restart = false;
-volatile bool g_audio_up = false;                   // AudioServer::Init has run (satoru)
+volatile bool g_audio_up = false;                   // AudioServer::Init has run
 bool g_user_pref_set = false;
 
-constexpr int LEAD_MS = 40;
+// the lead comes out of the mixer's queue (see AudioServer::Tick), so a longer one adds
+// no delay and rides out a late pump. kurono.usbaudio.lead=N
+int g_lead_ms = 70;
+uint32_t g_periods = 4;          // kurono.usbaudio.periods=N, 6 was the old queue
+bool g_old_resync = false;      // kurono.usbaudio.resync=old
+bool g_dev_volume = false;      // kurono.usbaudio.devvol=1: the device's own volume follows the level
+bool g_direct_ctl = false;      // kurono.usbaudio.ctl=direct: volume and restart from the caller's cpu
+volatile bool g_vol_pending = false;
+uint32_t g_dry = 0, g_dry_ms = 0;  // the queue ran empty mid stream: holes the listener hears
+volatile bool g_fb_kick = false;   // feedback tds requeued, doorbell still to ring
+volatile uint32_t g_iso_recover_req = 0;   // bit 1 data ring, bit 2 feedback ring: reset from the input poll
 
 // control requests
 bool ctl_out(uint8_t bm, uint8_t req, uint16_t val, uint16_t idx, void* data, uint16_t len) {
@@ -369,7 +358,7 @@ bool ctl_in(uint8_t bm, uint8_t req, uint16_t val, uint16_t idx, void* data, uin
     return USB::GidControl(g_dev.gid, bm, req, val, idx, len, data);
 }
 
-// uac2: ask the clock source which rates it can run (satoru)
+// uac2: ask the clock source which rates it can run
 int v2_ranges(uint32_t (*out)[3], int max) {
     uint8_t buf[2 + 12 * 8];
     ua_zero(buf, sizeof(buf));
@@ -396,7 +385,7 @@ bool v2_range_has(uint32_t (*r)[3], int n, uint32_t rate) {
 
 const uint32_t kRatePref[] = { 48000, 44100, 96000, 88200, 32000, 192000, 176400, 24000, 22050, 16000, 12000, 11025, 8000 };
 
-// choose the device rate and, when the device can be told, program it (satoru)
+// choose the device rate and, when the device can be told, program it
 bool pick_and_set_rate() {
     UacAlt& a = g_dev.alt;
     uint32_t chosen = 0;
@@ -454,7 +443,7 @@ void fu_read_range(uint8_t ch) {
     if (g_dev.cfg.ver == 2) {
         // uac2 volume is a 2-byte control, so its RANGE parameter block is
         // wNumSubRanges + wMIN + wMAX + wRES = 8 bytes. asking for more made the
-        // device stall ep0 (code 6) and left the range at 0..0 (no volume). (satoru)
+        // device stall ep0 (code 6) and left the range at 0..0 (no volume).
         uint8_t b[2 + 3 * 2];
         ua_zero(b, sizeof(b));
         if (ctl_in(0xA1, 0x02, (uint16_t)((2 << 8) | ch), widx, b, sizeof(b)) && le16(b) >= 1) {
@@ -499,9 +488,19 @@ public:
     bool IsReady() const override { return ready_ && g_dev.have && g_dev.open; }
     uint32_t Submit(const int16_t* pcm, uint32_t frames) override;
     uint32_t QueuedFrames() const override { return queued_; }
-    uint32_t SampleRate() const override { return AudioMixer::INTERNAL_RATE; }   // mixer rate; resampled inside (satoru)
+    uint32_t TargetPeriods() const override { return g_periods; }
+    uint32_t BlockFrames() const override { return 256; }
+    uint32_t MinFrames() const override { uint32_t f = 48u * (uint32_t)g_lead_ms, t = 1024u * g_periods; return f < t ? f : t; }
+    uint32_t SampleRate() const override { return AudioMixer::INTERNAL_RATE; }   // mixer rate; resampled inside
     void Stop() override;
-    void SetMasterVolume(int v) override { g_master_vol = v; if (ready_) fu_apply_volume(v); }
+    // control transfers share the event ring with the input polls, so only the poll
+    // path sends them: the wanted level is recorded here
+    void SetMasterVolume(int v) override {
+        g_master_vol = v;
+        if (!g_dev_volume) return;
+        if (g_direct_ctl) { if (ready_) fu_apply_volume(v); }
+        else g_vol_pending = true;
+    }
     int  GetMasterVolume() const override { return g_master_vol; }
     void Tick() override;
     bool Idle(bool first) override;
@@ -517,14 +516,14 @@ public:
 UsbAudioBackend g_be;
 
 // is a recent feedback value driving the pacer? a silent or failed feedback
-// endpoint must not pin the stream to a stale rate. (satoru)
+// endpoint must not pin the stream to a stale rate.
 bool feedback_fresh(uint32_t now) {
     return g_fb_open && g_fb_smooth.Valid() && g_fb_last_ms &&
            (uint32_t)(now - g_fb_last_ms) < 250u;
 }
 
 // the frequency in q16.16 samples per feedback frame: measured when fresh,
-// nominal otherwise (open loop). (satoru)
+// nominal otherwise (open loop).
 uint32_t packet_freq(uint32_t now) {
     if (feedback_fresh(now)) {
         uint32_t f = g_fb_freqm;
@@ -533,14 +532,14 @@ uint32_t packet_freq(uint32_t now) {
     return g_fb_freqn;
 }
 
-// frames the next packet would carry; the pump commits the fraction itself. (satoru)
+// frames the next packet would carry; the pump commits the fraction itself.
 uint32_t next_packet_frames() {
     uint32_t now = Timer::GetRealMs();
     return g_pacer.Peek(packet_freq(now), g_unit_shift, g_max_frames);
 }
 
 // keep the feedback td ring topped up. every completion re-arms its own td;
-// this covers a starved input process (the events are drained there). (satoru)
+// this covers a starved input process (the events are drained there).
 bool pump_feedback() {
     if (!g_fb_open || !g_fb_bufs) return false;
     bool any = false;
@@ -580,6 +579,7 @@ void log_usb_audio_stats(uint32_t now, uint32_t inflight, uint32_t queued_src) {
     } else if (g_dev.alt.fb_ep) {
         ua_log(" fb open loop");
     }
+    ua_log(" holes %d (%d ms) lead %d", (int)g_dry, (int)g_dry_ms, (int)g_lead_tds);
     ua_log("\n");
     if (g_fb_open && (uint32_t)(now - g_fb_log_ms) >= 60000u) {
         g_fb_log_ms = now;
@@ -610,7 +610,7 @@ bool UsbAudioBackend::Start() {
     else if (g_dev.speed == USB_SPEED_HIGH) { ip.burst = (uint8_t)((a.wmps >> 11) & 3); }
     // an asynchronous sink names its explicit feedback endpoint; ask the usb
     // driver to open it with the data endpoint (5.12.4.2). a synchronous or
-    // adaptive endpoint has no use for one. (satoru)
+    // adaptive endpoint has no use for one.
     if (((a.ep_attr >> 2) & 3) == 1 && a.fb_ep && (a.fb_ep & 0x80)) {
         ip.fb_ep_addr = a.fb_ep;
         uint16_t fm = (uint16_t)(a.fb_wmps & 0x7FF);
@@ -620,11 +620,11 @@ bool UsbAudioBackend::Start() {
         ip.fb_b_interval = a.fb_interval;
     }
     g_dev.period_us = 0;
-    // the nominal packet size tells the controller how much bandwidth to reserve (satoru)
+    // the nominal packet size tells the controller how much bandwidth to reserve
     uint32_t fb = (uint32_t)a.nch * a.subslot;
     ip.avg_bytes = 0;
     uint32_t period = 0;
-    // period depends on the interval; IsoOpen reports it back (satoru)
+    // period depends on the interval; IsoOpen reports it back
     {
         uint32_t bi = a.b_interval; if (bi < 1) bi = 1; if (bi > 16) bi = 16;
         uint32_t x = bi - 1; if (g_dev.speed == USB_SPEED_FULL) x += 3; if (x > 15) x = 15;
@@ -640,23 +640,25 @@ bool UsbAudioBackend::Start() {
         return false;
     }
     // feedback frames are 1 ms at full speed and 125 us at high speed; a data
-    // service interval covers 1 << g_unit_shift of them. (satoru)
+    // service interval covers 1 << g_unit_shift of them.
     g_fb_unit_us = (g_dev.speed == USB_SPEED_FULL) ? 1000u : 125u;
     g_unit_shift = 0;
     while ((g_fb_unit_us << g_unit_shift) < period) g_unit_shift++;
     g_fb_freqn = UsbAudioFb::Nominal(g_dev.rate, g_dev.speed != USB_SPEED_FULL);
-    g_max_frames = fb ? (maxpay / fb) : 0;
     if (!USB::IsoOpen(g_dev.gid, ip, &g_dev.period_us)) { ua_log("[usbaudio] iso endpoint open failed\n"); return false; }
 
     bool si = ctl_out(0x01, 0x0B, a.alt, a.iface, nullptr, 0);
     ua_log("[usbaudio] set interface %d alt %d: %s\n", (int)a.iface, (int)a.alt, si ? "ok" : "REFUSED");
     if (!si) { USB::IsoClose(g_dev.gid); return false; }
 
-    // slot buffer: one power-of-two slot per td, so no td ever crosses a 64 kb boundary (satoru)
+    // slot buffer: one power-of-two slot per td, so no td ever crosses a 64 kb boundary
     g_frame_bytes = fb;
     g_nominal_frames = nom;
     uint32_t need = nom * fb, sz = 16;
     while (sz < need) sz <<= 1;
+    // the pacer may go up to what the slot holds, not the endpoint: feedback above the
+    // nominal rate wrote past the slot, past the last one into other memory
+    g_max_frames = fb ? ((maxpay < sz ? maxpay : sz) / fb) : 0;
     if (sz > 4096) { ua_log("[usbaudio] td too large (%d)\n", (int)need); ctl_out(0x01, 0x0B, 0, a.iface, nullptr, 0); USB::IsoClose(g_dev.gid); return false; }
     if (!g_slots || g_slots_bytes < sz * NSLOTS) {
         if (g_slots) PMM::FreeBytes(g_slots, g_slots_bytes);
@@ -667,10 +669,10 @@ bool UsbAudioBackend::Start() {
     g_slot_size = sz;
     for (uint32_t i = 0; i < g_slots_bytes; i++) g_slots[i] = 0;
 
-    uint32_t lead = (uint32_t)((uint64_t)LEAD_MS * 1000u / g_dev.period_us);
+    uint32_t lead = (uint32_t)((uint64_t)g_lead_ms * 1000u / g_dev.period_us);
     if (lead < 8) lead = 8;
     // the trb ring has USB_ISO_RING_TRBS - 1 usable slots; queueing past it
-    // would overwrite tds the controller still owns. (satoru)
+    // would overwrite tds the controller still owns.
     if (lead > USB_ISO_RING_TRBS - 16) lead = USB_ISO_RING_TRBS - 16;
     g_lead_tds = lead;
 
@@ -689,7 +691,8 @@ bool UsbAudioBackend::Start() {
         if (g_dev.fu_vol) {
             g_dev.fu_master = fu->vol_m;
             fu_read_range(g_dev.fu_master ? 0 : 1);
-            fu_apply_volume(g_master_vol);
+            // software volume is in charge: the device stays at its full level
+            fu_apply_volume(g_dev_volume ? g_master_vol : 100);
         }
         ua_log("[usbaudio] feature unit %d: mute %d volume %d (%s) range %d..%d step %d (1/256 dB)\n", (int)fu->id,
                g_dev.fu_mute ? 1 : 0, g_dev.fu_vol ? 1 : 0, g_dev.fu_master ? "master" : "per channel",
@@ -700,7 +703,7 @@ bool UsbAudioBackend::Start() {
 
     // feedback endpoint: the usb driver may have refused it (bandwidth, a
     // picky controller); IsoOpen then configured the data endpoint alone and
-    // we stay open loop. (satoru)
+    // we stay open loop.
     uint32_t now0 = Timer::GetRealMs();
     bool fb_active = false;
     {
@@ -729,7 +732,10 @@ bool UsbAudioBackend::Start() {
             }
         }
     }
-    if (fb_active && pump_feedback()) USB::IsoKickFb(g_dev.gid);
+    if (fb_active) {
+        UsbIoGuard io;
+        if (pump_feedback()) USB::IsoKickFb(g_dev.gid);
+    }
     {
         SpinLockCpuGuard guard(AudioServer::PumpLock());
         g_rd = g_wr = g_cnt = 0; g_q_total = g_q_base = 0; g_t_base = now0;
@@ -762,7 +768,7 @@ bool UsbAudioBackend::Start() {
 void UsbAudioBackend::Close() {
     {
         SpinLockCpuGuard guard(g_fb_lock);
-        g_fb_open = false;                 // completions racing the teardown are ignored (satoru)
+        g_fb_open = false;                 // completions racing the teardown are ignored
         g_fb_inflight = 0;
     }
     {
@@ -770,7 +776,7 @@ void UsbAudioBackend::Close() {
         ready_ = false; g_dev.open = false;
     }
     if (g_dev.have) {
-        // alt 0 first (device stops), then give the bandwidth back (satoru)
+        // alt 0 first (device stops), then give the bandwidth back
         ctl_out(0x01, 0x0B, 0, g_dev.alt.iface, nullptr, 0);
         USB::IsoClose(g_dev.gid);
     }
@@ -783,15 +789,19 @@ bool UsbAudioBackend::Init() {
 
 void UsbAudioBackend::Stop() { Close(); }
 
-// build and queue as many tds as the lead allows (pump lock held) (satoru)
+// build and queue as many tds as the lead allows (pump lock held)
 void UsbAudioBackend::Pump() {
     if (!ready_ || !g_dev.open || !g_slots) return;
     // feedback first: a starved input process may not have re-armed its tds.
     if (pump_feedback()) USB::IsoKickFb(g_dev.gid);
     uint32_t now = Timer::GetRealMs();
     uint64_t est = g_q_base + ((uint64_t)(now - g_t_base) * 1000u) / g_dev.period_us;
+    if (est > g_q_total && g_q_total > 0 && g_cnt > 0) {   // empty with sound waiting = a hole
+        uint32_t ms = (uint32_t)((est - g_q_total) * g_dev.period_us / 1000u);
+        if (ms < 500) { g_dry++; g_dry_ms += ms; }
+    }
     if (g_need_recover) { g_need_recover = false; est = g_q_total + 1; g_resyncs++; }
-    if (est >= g_q_total) {                 // drained (idle gap or underrun): new baseline (satoru)
+    if (est >= g_q_total) {                 // drained (idle gap or underrun): new baseline
         g_q_base = g_q_total; g_t_base = now; est = g_q_total;
     }
     uint64_t inflight = g_q_total - est;
@@ -800,10 +810,10 @@ void UsbAudioBackend::Pump() {
     while (inflight < g_lead_tds && guard++ < 600) {
         // one frequency for the peek and the commit: the feedback may update
         // on another cpu in between, and committing a larger packet than the
-        // one checked against the ring would underflow g_cnt. (satoru)
+        // one checked against the ring would underflow g_cnt.
         uint32_t freq = packet_freq(now);
         uint32_t fr = g_pacer.Peek(freq, g_unit_shift, g_max_frames);
-        if (fr == 0 || g_cnt < fr) break;    // nothing to send: leave the phase alone (satoru)
+        if (fr == 0 || g_cnt < fr) break;    // nothing to send: leave the phase alone
         const UacAlt& a = g_dev.alt;
         uint8_t* slot = g_slots + (uint32_t)(g_q_total % NSLOTS) * g_slot_size;
         uint32_t o = 0;
@@ -818,7 +828,7 @@ void UsbAudioBackend::Pump() {
             }
         }
         g_cnt -= fr;
-        g_pacer.Commit(freq, g_unit_shift, g_max_frames);   // consume the fraction only now (satoru)
+        g_pacer.Commit(freq, g_unit_shift, g_max_frames);   // consume the fraction only now
         bool ioc = ((g_q_total & 15) == 15);
         if (!USB::IsoQueue(g_dev.gid, slot, o, ioc)) {
             g_ev_err++;
@@ -831,13 +841,14 @@ void UsbAudioBackend::Pump() {
 
     // endpoint wedge detector: tds are in flight but no completion event has
     // arrived for 2.5 s (a hub TT hiccup can leave the endpoint running with
-    // a dead ring). reset it and rebaseline the pacer. (satoru)
+    // a dead ring). reset it and rebaseline the pacer.
     if (inflight >= 2) {
         if (g_compl_total != g_compl_seen) { g_compl_seen = g_compl_total; g_compl_ms = now; }
         else if (g_compl_ms && (uint32_t)(now - g_compl_ms) > 2500u) {
             ua_log("[usbaudio] no completions for 2.5 s with %d tds in flight, recovering\n", (int)inflight);
-            USB::IsoRecover(g_dev.gid);
-            if (g_fb_open) USB::IsoRecoverFb(g_dev.gid);
+            // the pump must not issue xhci commands: PollHID owns the event ring
+            uint32_t bits = 1u | (g_fb_open ? 2u : 0u);
+            __atomic_or_fetch(&g_iso_recover_req, bits, __ATOMIC_RELEASE);
             g_stall_recoveries++;
             g_compl_ms = now;
             g_compl_seen = g_compl_total;
@@ -861,7 +872,7 @@ void UsbAudioBackend::Tick() {
     uint64_t inflight = (est >= g_q_total) ? 0 : g_q_total - est;
     uint32_t per = (uint32_t)(((uint64_t)packet_freq(now) << g_unit_shift) >> 16);
     if (!per) per = g_nominal_frames;
-    uint64_t fr = g_cnt + inflight * per;                   // device-rate frames (satoru)
+    uint64_t fr = g_cnt + inflight * per;                   // device-rate frames
     fr = fr * AudioMixer::INTERNAL_RATE / (g_dev.rate ? g_dev.rate : 48000);
     queued_ = (uint32_t)fr;
 }
@@ -871,7 +882,7 @@ bool UsbAudioBackend::Idle(bool first) {
     if (!ready_) return false;
     Pump();
     uint32_t need = next_packet_frames();
-    if (g_cnt < need) { g_cnt = 0; g_rd = g_wr; g_rs_pos = 0; return false; }   // tail shorter than a packet: drop (satoru)
+    if (g_cnt < need) { g_cnt = 0; g_rd = g_wr; g_rs_pos = 0; return false; }   // tail shorter than a packet: drop
     return true;
 }
 
@@ -887,7 +898,7 @@ uint32_t UsbAudioBackend::Submit(const int16_t* pcm, uint32_t frames) {
         g_cnt += frames;
     } else {
         // linear resample 48000 -> drate. y[0] is the previous block's last frame,
-        // y[1..frames] this block; pos advances by 48000/drate input frames per output (satoru)
+        // y[1..frames] this block; pos advances by 48000/drate input frames per output
         uint32_t step = (uint32_t)(((uint64_t)AudioMixer::INTERNAL_RATE << 16) / drate);
         uint32_t maxout = (uint32_t)(((uint64_t)frames * drate) / AudioMixer::INTERNAL_RATE) + 2;
         if (RING_FRAMES - g_cnt < maxout) return 0;
@@ -916,14 +927,15 @@ void UsbAudioBackend::OnEvent(uint64_t ptr, uint8_t cc, uint32_t residual) {
     const USBDeviceRuntime* rt = USB::GidRuntime(g_dev.gid);
     // feedback completion: the event names the trb, whose parameter is the
     // packet buffer (see IsoQueueFb). parse the value, smooth it into the
-    // pacer input and re-arm the td. (satoru)
+    // pacer input and re-arm the td.
     {
         SpinLockCpuGuard guard(g_fb_lock);
         if (g_fb_open && rt && rt->iso_fb_ring) {
-            uint64_t fb_base = (uint64_t)(uintptr_t)rt->iso_fb_ring;
+            // the event carries device addresses (KernelPhysOf in usb.cpp).
+            uint64_t fb_base = KernelPhysOf(rt->iso_fb_ring);
             if (ptr >= fb_base && ptr < fb_base + 4096ull) {
-                const xHCI_TRB* trb = (const xHCI_TRB*)(uintptr_t)ptr;
-                uint8_t* buf = (uint8_t*)(uintptr_t)trb->parameter;
+                const xHCI_TRB* trb = (const xHCI_TRB*)((const uint8_t*)rt->iso_fb_ring + (ptr - fb_base));
+                uint8_t* buf = (uint8_t*)PMM::PhysToVirt(trb->parameter);
                 bool ok = (cc == TRB_CC_SUCCESS || cc == TRB_CC_SHORT_PKT);
                 uint32_t got = 0;
                 if (ok && buf && g_fb_len > residual) got = g_fb_len - residual;
@@ -943,19 +955,27 @@ void UsbAudioBackend::OnEvent(uint64_t ptr, uint8_t cc, uint32_t residual) {
                     g_fb_inflight++;
                     requeue = true;
                 }
-                if (requeue) USB::IsoKickFb(g_dev.gid);
+                // one doorbell after the whole drain: one per event made a drain of a
+                // backed-up ring take a second in qemu, and every pass re-filled it
+                if (requeue) g_fb_kick = true;
                 return;
             }
         }
     }
     g_ev_last_cc = cc;
     if (cc == TRB_CC_SUCCESS || cc == TRB_CC_SHORT_PKT) g_ev_ok++;
-    else if (cc == 14) { g_ev_underrun++; g_need_recover = true; }
-    else if (cc == 15) { g_ev_overrun++; g_need_recover = true; }
-    else if (cc == 23) { g_ev_missed++; g_need_recover = true; }
-    else { g_ev_err++; g_need_recover = true; }
+    else {
+        // the pacer may already have started over before this event came in: a second
+        // start over would queue a second lead on top of the first
+        bool stale = !g_old_resync && (uint32_t)(Timer::GetRealMs() - g_t_base) < (uint32_t)g_lead_ms + 10u;
+        if (cc == 14) g_ev_underrun++;
+        else if (cc == 15) g_ev_overrun++;
+        else if (cc == 23) g_ev_missed++;
+        else { g_ev_err++; stale = false; }
+        if (!stale) g_need_recover = true;
+    }
     if (rt && rt->iso_ring) {
-        uint64_t base = (uint64_t)(uintptr_t)rt->iso_ring;
+        uint64_t base = KernelPhysOf(rt->iso_ring);
         if (ptr >= base && ptr < base + 4096ull) {
             uint32_t k = (uint32_t)((ptr - base) / 16);
             uint32_t last = g_last_k;
@@ -1052,11 +1072,11 @@ uint8_t g_cfgbuf[2048];
 UacCfg  g_parsed;
 
 // a second playback device we are not driving, kept so an unplug of the active
-// one can fall back to it. -1 when there is none. (satoru)
+// one can fall back to it. -1 when there is none.
 int g_spare_gid = -1;
 
 // a device with a microphone input terminal (0x02xx) is a microphone with a
-// monitor output: it ranks below a plain playback device. (satoru)
+// monitor output: it ranks below a plain playback device.
 int dev_rank(const UacCfg& c) {
     for (int i = 0; i < c.nit; i++) if ((c.it[i].type & 0xFF00) == 0x0200) return 1;
     return 2;
@@ -1120,11 +1140,9 @@ void on_attach(int gid, bool attach) {
     }
     if (best_cfg < 0) { ua_log("[usbaudio] no usable playback configuration on this device\n"); return; }
 
-    // a second device. plugged in while the system is up, it takes over: the
-    // user just connected it and expects to hear it (headphones plugged in next
-    // to a usb microphone used to stay silent forever). the one exception is a
-    // microphone arriving next to a real playback device. during boot the first
-    // device keeps the stream unless the new one is a better class. (satoru)
+    // a second device plugged in while the system is up takes over, since the user
+    // just connected it. except a microphone beside a real playback device. during
+    // boot the first device keeps the stream unless the new one is a better class.
     if (g_dev.have) {
         int rn = dev_rank(chosen), rc = dev_rank(g_dev.cfg);
         bool take = g_audio_up ? (rn >= rc) : (rn > rc);
@@ -1140,7 +1158,7 @@ void on_attach(int gid, bool attach) {
         g_dev.have = false;
     }
 
-    // the hid/bulk code configured configuration 0 already; switching drops those endpoints (satoru)
+    // the hid/bulk code configured configuration 0 already; switching drops those endpoints
     if (!USB::GidSetConfig(gid, chosen.cfg_value)) { ua_log("[usbaudio] SET_CONFIGURATION %d failed\n", (int)chosen.cfg_value); return; }
 
     g_dev.cfg = chosen;
@@ -1165,9 +1183,22 @@ void on_iso_event(int gid, uint64_t ptr, uint8_t cc, uint32_t residual) {
     g_be.OnEvent(ptr, cc, residual);
 }
 
+struct UsbTryHold {
+    bool ok;
+    UsbTryHold() : ok(USB::IoTryLock()) {}
+    ~UsbTryHold() { if (ok) USB::IoUnlock(); }
+};
+
 void on_service() {
+    UsbTryHold hold;
+    if (!hold.ok) return;   // a transfer owns the controller; the next poll comes back
     static uint32_t n = 0;
     n++;
+    uint32_t rq = __atomic_exchange_n(&g_iso_recover_req, 0, __ATOMIC_ACQ_REL);
+    if (rq && g_dev.have && g_dev.open) {
+        if (rq & 1u) USB::IsoRecover(g_dev.gid);
+        if (rq & 2u) USB::IsoRecoverFb(g_dev.gid);
+    }
     if (g_dev.have && g_dev.open && (n & 31) == 0) {
         uint32_t st = USB::IsoEpState(g_dev.gid);
         if (st == 2 || st == 3 || st == 4) {
@@ -1185,11 +1216,16 @@ void on_service() {
             }
         }
     }
+    if (g_fb_kick) { g_fb_kick = false; if (g_fb_open && g_dev.open) USB::IsoKickFb(g_dev.gid); }
+    if (g_vol_pending && g_dev.have && g_dev.open) { g_vol_pending = false; fu_apply_volume(g_master_vol); }
+    // opening or closing a stream takes long control transfers: the hotplug process
+    // does those when it runs
+    if (USB::HotplugOn() && !USB::InHotplug()) return;
     if (g_pending_attach && g_audio_up) {
         g_pending_attach = false;
         // when usb audio is already the active backend the stream has to be
         // opened on the new device too: after a device switch, or a replug
-        // with no other backend to fall back to. (satoru)
+        // with no other backend to fall back to.
         bool active = AudioServer::ActiveBackend() == &g_be;
         if (active || !g_user_pref_set) {
             ua_log(active ? "[usbaudio] new device: opening the stream on it\n"
@@ -1220,7 +1256,12 @@ void on_service() {
             for (unsigned i = 0; i < sizeof(fb) / sizeof(fb[0]); i++) if (AudioServer::UseBackend(fb[i])) break;
         }
     }
-    if (g_pending_restart) { g_pending_restart = false; }
+    if (g_pending_restart) {
+        g_pending_restart = false;
+        g_be.Close();
+        bool ok = g_be.Start();
+        ua_log("[usbaudio] restart %s\n", ok ? "ok" : "FAILED");
+    }
 }
 
 struct Registrar {
@@ -1233,20 +1274,26 @@ Registrar g_registrar;
 namespace UsbAudio {
 
 void EarlyInit() { USB::SetAudioHooks(on_iso_event, on_attach, on_service); }
+void SetLeadMs(int ms) { if (ms >= 4 && ms <= 200) g_lead_ms = ms; }
+void SetPeriods(int n) { if (n >= 2 && n <= 12) g_periods = (uint32_t)n; }
+void SetOldResync() { g_old_resync = true; }
+void SetDeviceVolume(bool follow) { g_dev_volume = follow; }
+void SetDirectControl() { g_direct_ctl = true; }
 bool Present() { return g_dev.have; }
 bool Streaming() { return g_dev.have && g_dev.open; }
 void Describe(char* out, int max_len) { g_be.Describe(out, max_len); }
 
 bool Restart() {
     if (!g_dev.have) return false;
+    if (!g_direct_ctl) { g_pending_restart = true; return true; }   // the poll path does it
     g_be.Close();
-    // the controller keeps no state we need to clear; open everything again (satoru)
+    // the controller keeps no state we need to clear; open everything again
     bool ok = g_be.Start();
     ua_log("[usbaudio] restart %s\n", ok ? "ok" : "FAILED");
     return ok;
 }
 
-// the server calls this after AudioServer::Init so hotplug knows backends exist (satoru)
+// the server calls this after AudioServer::Init so hotplug knows backends exist
 void NoteAudioUp() { g_audio_up = true; }
 void NoteUserChoice() { g_user_pref_set = true; }
 
@@ -1365,11 +1412,11 @@ bool SelfTest() {
     // feedback math: 10.14 in 3 bytes and 16.16 in 4 bytes must both land on
     // the nominal value, and the pacer must produce the right long-run count.
     {
-        uint8_t b3[3] = { 0x00, 0x00, 0x0C };             // 48.0 in 10.14 (satoru)
+        uint8_t b3[3] = { 0x00, 0x00, 0x0C };             // 48.0 in 10.14
         int32_t sh = UsbAudioFb::kShiftAuto;
         uint32_t f = UsbAudioFb::Parse(b3, 3, UsbAudioFb::Nominal(48000, false), &sh);
         expect(f == 0x300000u && sh == 2, "feedback 10.14 parsed to 48.0");
-        uint8_t b4[4] = { 0x00, 0x00, 0x06, 0x00 };       // 6.0 per uframe, 16.16 (satoru)
+        uint8_t b4[4] = { 0x00, 0x00, 0x06, 0x00 };       // 6.0 per uframe, 16.16
         sh = UsbAudioFb::kShiftAuto;
         f = UsbAudioFb::Parse(b4, 4, UsbAudioFb::Nominal(48000, true), &sh);
         expect(f == 0x60000u && sh == 0, "feedback 16.16 parsed to 6.0 per uframe");
@@ -1388,4 +1435,4 @@ bool SelfTest() {
 
 } // namespace UsbAudio
 
-// end (satoru)
+// end of file.

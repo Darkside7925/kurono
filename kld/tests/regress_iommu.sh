@@ -1,32 +1,9 @@
 #!/bin/bash
-# KLD VT-d end to end regression (M7).
-#
-# Four phases, q35 with QEMU's virtual IOMMU and an emulated e1000e:
-#   A) positive: 3 boots of the ring-3 bench with translation on. Needs the
-#      domain line, a DHCP lease and the first HTTP GET, and no fault.
-#   B) negative with translation on: the container points one RX buffer at a
-#      kernel canary; the device write must fault and the canary must stay
-#      intact. The same boot proves the teardown check (context blocked,
-#      frames and page tables counted).
-#   C) the same negative test with kurono.kld.iommu=0: the canary MUST be
-#      overwritten, which proves the test can fail.
-#   D) the positive bench once with 39-bit second-level tables
-#      (kurono.kld.iommuaw=39), so both SAGAW widths run.
-#
-#   REGRESS iommu: PASS
-#   REGRESS iommu: FAIL <phase>: <reason>
-#
-# Every boot has its own directory, serial log and monitor socket under the
-# scratch root; the ISO is deleted when that boot ends. One QEMU at a time.
-#
-# env: LINUX, KLD_SCRATCH, KLD_REG_TIMEOUT (default 300), KLD_SMP (4),
-#      KLD_MEM_MB (2048)
-# end (satoru)
 set -u
 
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 KVER=$(cat "$ROOT/kld/KLD_KERNEL_VERSION")
-SCRATCH_ROOT=${KLD_SCRATCH:-/mnt/windows/Users/ibrah/kw/scratch/kld}
+SCRATCH_ROOT=${KLD_SCRATCH:-$HOME/kw/scratch/kld}
 STAMP=$(date -u +%Y%m%d_%H%M%S)_$$
 SCRATCH="$SCRATCH_ROOT/regress_iommu_$STAMP"
 TIMEOUT=${KLD_REG_TIMEOUT:-300}
@@ -35,6 +12,17 @@ GUEST_SMP=${KLD_SMP:-4}
 GUEST_RAM_MB=${KLD_MEM_MB:-2048}
 GUEST_RAM_KB=$((GUEST_RAM_MB * 1024))
 NEED_MEM_KB=$((GUEST_RAM_KB + 6 * 1024 * 1024))
+
+# the same phases run on both kinds of iommu.
+if [ "${IOMMU:-intel}" = amd ]; then
+    CPU_ARGS="EPYC,vendor=AuthenticAMD,+x2apic"
+    IOMMU_ARGS="-device amd-iommu,intremap=on,xtsup=on"
+    ON_LINE='\[kld-iommu\] amd-vi unit 0 on:'
+else
+    CPU_ARGS=host
+    IOMMU_ARGS="-device intel-iommu,caching-mode=on"
+    ON_LINE='\[kld-iommu\] vt-d on:'
+fi
 
 QP=
 HTTP_PID=
@@ -67,7 +55,7 @@ trap cleanup EXIT
 if [ -z "${LINUX:-}" ]; then
     for c in "$ROOT/../third_party/linux-$KVER" \
              "$SCRATCH_ROOT/linux-$KVER" \
-             "/mnt/windows/Users/ibrah/Downloads/OS/third_party/linux-$KVER"; do
+             "$HOME/kurono/third_party/linux-$KVER"; do
         if [ -d "$c/include/linux" ]; then LINUX="$c"; break; fi
     done
 fi
@@ -140,9 +128,9 @@ boot() {
     log=$1
     LOG=$log
     echo "[regress] booting qemu (-smp $GUEST_SMP -m ${GUEST_RAM_MB}M), log $log" >&2
-    qemu-system-x86_64 -enable-kvm -cpu host -smp "$GUEST_SMP" -m "${GUEST_RAM_MB}M" \
+    qemu-system-x86_64 -enable-kvm -cpu "$CPU_ARGS" -smp "$GUEST_SMP" -m "${GUEST_RAM_MB}M" \
         -machine q35,kernel-irqchip=split -nodefaults -device VGA,addr=0x3 \
-        -device intel-iommu,caching-mode=on -boot d -cdrom "$iso" \
+        $IOMMU_ARGS -boot d -cdrom "$iso" \
         -drive file="$SCRATCH/native.img",if=none,id=native,format=raw \
         -device nvme,serial=kurononative,drive=native,addr=0x4 \
         -netdev user,id=n0 -device e1000e,netdev=n0,addr=0x1 \
@@ -205,7 +193,7 @@ for i in 1 2 3; do
     build_iso "pos$i" 'kurono.kld=1 kurono.kld.bench=1 kurono.kld.iommu.native=1 kurono.sched=2'
     boot "$SCRATCH/pos$i.log"
     require_wait "pos$i" \
-        '\[kld-iommu\] vt-d on:' \
+        "$ON_LINE" \
         '\[kld-iommu\] domain 2 for' \
         '\[kld-iommu\] native NVMe read sector 0 PASS' \
         '\[dhcp\] lease bound' \
@@ -218,7 +206,7 @@ done
 
 # phase B: negative with translation on
 PHASE=B
-build_iso neg 'kurono.kld=auto kurono.kld.take=8086:10d3 kurono.kld.iommutest=1 kurono.kld.iommu.native=1 kurono.nettest=1 kurono.sched=2'
+build_iso neg 'kurono.kld=auto kurono.kld.take=8086:10d3 kurono.kld.iommutest=1 kurono.kld.sup=0 kurono.kld.iommu.native=1 kurono.nettest=1 kurono.sched=2'
 boot "$SCRATCH/neg.log"
 require_wait "neg" \
     '\[kld-iommu\] domain 2 for e1000e' \
@@ -234,7 +222,7 @@ echo "[regress] negative on PASS (fault at the canary, canary intact, teardown b
 
 # phase C: the same test with iommu=0
 PHASE=C
-build_iso negoff 'kurono.kld=auto kurono.kld.take=8086:10d3 kurono.kld.iommutest=1 kurono.kld.iommu=0 kurono.nettest=1 kurono.sched=2'
+build_iso negoff 'kurono.kld=auto kurono.kld.take=8086:10d3 kurono.kld.iommutest=1 kurono.kld.sup=0 kurono.kld.iommu=0 kurono.nettest=1 kurono.sched=2'
 boot "$SCRATCH/negoff.log"
 require_wait "negoff" '\[kld-iommu\] canary at .* OVERWRITTEN .* FAIL'
 grep -aq '\[kld-iommu\] fault' "$LOG" && fail "negative off: an IOMMU fault was logged with translation off"
@@ -247,7 +235,7 @@ PHASE=D
 build_iso aw39 'kurono.kld=1 kurono.kld.bench=1 kurono.kld.iommu.native=1 kurono.kld.iommuaw=39 kurono.sched=2'
 boot "$SCRATCH/aw39.log"
 require_wait "aw39" \
-    '\[kld-iommu\] vt-d on:' \
+    "$ON_LINE" \
     '\[kld-iommu\] domain 2 for .* aw=39' \
     '\[kld-iommu\] native NVMe read sector 0 PASS' \
     '\[dhcp\] lease bound' \
@@ -261,4 +249,4 @@ echo "[regress] logs kept under $SCRATCH" >&2
 echo "REGRESS iommu: PASS"
 exit 0
 
-# end (satoru)
+# end

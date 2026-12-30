@@ -2,7 +2,7 @@
 // per-second pointer/compositor diagnostics behind kurono.uidiag=1. header
 // only so the drivers, the window manager and the gui loop can note events
 // without a makefile change. counters are relaxed atomics: an input process,
-// the gui process and a syscall ui pump may note from different cpus. (satoru)
+// the gui process and a syscall ui pump may note from different cpus.
 #include "../kernel/types.h"
 #include "../drivers/timer.h"
 #include "../drivers/serial.h"
@@ -94,4 +94,4 @@ inline void MaybeLog(bool dragging) {
 
 } // namespace UiDiag
 
-// end (satoru)
+// end of file.

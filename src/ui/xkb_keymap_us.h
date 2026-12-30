@@ -2,7 +2,7 @@
 // compiled xkb keymap text (layout us, evdev keycodes), generated on the
 // build host with: xkbcli compile-keymap --layout us. sent verbatim to
 // wayland clients via wl_keyboard.keymap format=1 (XKB_V1) so gdk/firefox
-// can translate the evdev codes wl_keyboard.key carries. (satoru)
+// can translate the evdev codes wl_keyboard.key carries.
 static const unsigned char g_xkb_keymap_us[] = {
     120,107,98,95,107,101,121,109,97,112,32,123,10,120,107,98,
     95,107,101,121,99,111,100,101,115,32,34,101,118,100,101,118,
@@ -4270,5 +4270,5 @@ static const unsigned char g_xkb_keymap_us[] = {
     10,10,125,59,10,
     0
 };
-static const unsigned int g_xkb_keymap_us_len = 68214;  // incl. trailing nul (satoru)
-// end (satoru)
+static const unsigned int g_xkb_keymap_us_len = 68214;  // incl. trailing nul
+// end of file.

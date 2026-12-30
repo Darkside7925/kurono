@@ -6,20 +6,23 @@
 //  scope: one tx queue + one rx queue, advanced descriptors, polled. no
 //  interrupts, no rss, no xdp, no ptp, no tsn, no ethtool, no eee tuning.
 //  hard rule: this file only ever READS nvm-backed state (RAL0/RAH0, EECD
-//  auto-read bit). nothing here issues an nvm/flash/eeprom write or update. (satoru)
+//  auto-read bit). nothing here issues an nvm/flash/eeprom write or update.
 
 #include "igc.h"
-#include "e1000.h"   // nic command falls back to the e1000 when no igc is bound (satoru)
+#include "../kernel/pci.h"   // locked pci config access
+#include "e1000.h"   // nic command falls back to the e1000 when no igc is bound
 #include "serial.h"
 #include "../kernel/kdf.h"
 #include "../proc/scheduler.h"
+#include "../drivers/timer.h"   // GetRealMs64: tsc ms clock, valid before interrupts
 #include "../shell/shell.h"
+#include "../virt/pci_passthrough.h"   // kurono.vm.pt functions belong to a guest
 
-// pci ids (igc_hw.h / igb e1000_hw.h) (satoru)
+// pci ids (igc_hw.h / igb e1000_hw.h)
 #define IGC_VENDOR_INTEL   0x8086
-#define IGC_ID_82576       0x10C9   // qemu -device igb (satoru)
+#define IGC_ID_82576       0x10C9   // qemu -device igb
 
-// registers shared by both families (igc_regs.h) (satoru)
+// registers shared by both families (igc_regs.h)
 #define R_CTRL      0x00000
 #define R_STATUS    0x00008
 #define R_EECD      0x00010
@@ -30,7 +33,7 @@
 #define R_VET       0x00038
 #define R_RCTL      0x00100
 #define R_TCTL      0x00400
-#define R_PHPM      0x00E14   // i225 phy power management (satoru)
+#define R_PHPM      0x00E14   // i225 phy power management
 #define R_ICR       0x01500
 #define R_IMC       0x0150C
 #define R_MPC       0x04010
@@ -42,7 +45,7 @@
 #define R_MANC      0x05820
 #define R_UTA       0x0A000
 
-// bits (igc_defines.h) (satoru)
+// bits (igc_defines.h)
 #define CTRL_GIO_MASTER_DISABLE 0x00000004
 #define CTRL_SLU        0x00000040
 #define CTRL_FRCSPD     0x00000800
@@ -88,7 +91,7 @@
 #define COLLISION_DISTANCE 63
 #define COLD_SHIFT      12
 
-// mii / phy (igc_defines.h) (satoru)
+// mii / phy (igc_defines.h)
 #define PHY_CONTROL     0x00
 #define PHY_STATUS      0x01
 #define PHY_ID1         0x02
@@ -115,7 +118,7 @@
 #define ANEG_MULTIGBT_AN_CTRL 0x0020
 
 // queue register blocks. igc: 0xC000/0xE000 + n*0x40; igb (queue 0 < 4):
-// 0x2800/0x3800 + n*0x100 (igb e1000_regs.h). (satoru)
+// 0x2800/0x3800 + n*0x100 (igb e1000_regs.h).
 struct QRegs {
     uint32_t rdbal, rdbah, rdlen, rdh, rdt, srrctl, rxdctl;
     uint32_t tdbal, tdbah, tdlen, tdh, tdt, txdctl;
@@ -129,7 +132,7 @@ static const QRegs QR_IGB = { 0x2800, 0x2804, 0x2808, 0x2810, 0x2818, 0x280C, 0x
 #define SRRCTL_DESCTYPE_ADV_ONEBUF (1u << 25)
 #define RX_HDR_LEN      256
 
-// advanced descriptors (igc_base.h / igc_defines.h) (satoru)
+// advanced descriptors (igc_base.h / igc_defines.h)
 #define ADVTXD_DTYP_DATA 0x00300000u
 #define ADVTXD_DCMD_EOP  0x01000000u
 #define ADVTXD_DCMD_IFCS 0x02000000u
@@ -147,24 +150,24 @@ static const QRegs QR_IGB = { 0x2800, 0x2804, 0x2808, 0x2810, 0x2818, 0x280C, 0x
 
 // one 16-byte advanced descriptor, used for both directions. rx read format:
 // q0=pkt addr, d2/d3 = hdr addr. rx write-back: d2=status_error, d3=length(15:0).
-// tx data: q0=buffer, d2=cmd_type_len, d3=olinfo_status (write-back sets DD in d3). (satoru)
+// tx data: q0=buffer, d2=cmd_type_len, d3=olinfo_status (write-back sets DD in d3).
 struct AdvDesc {
     uint64_t q0;
     uint32_t d2;
     uint32_t d3;
 } __attribute__((packed));
 
-// driver state (all statics, nothing on the heap) (satoru)
+// driver state (all statics, nothing on the heap)
 static volatile uint8_t* g_bar = nullptr;
-static bool     g_is_igc = true;          // false = igb (82576) (satoru)
+static bool     g_is_igc = true;          // false = igb (82576)
 static const QRegs* g_q = &QR_IGC;
 static uint8_t  g_bus, g_dev, g_fn;
 static uint16_t g_devid;
 static uint64_t g_bar_phys;
 static uint8_t  g_mac[6];
-static bool     g_found = false;          // pci device located (satoru)
-static bool     g_detected = false;       // bring-up succeeded, rings live (satoru)
-static volatile bool g_running = false;   // gates Send/Poll during restart (satoru)
+static bool     g_found = false;          // pci device located
+static bool     g_detected = false;       // bring-up succeeded, rings live
+static volatile bool g_running = false;   // gates Send/Poll during restart
 static int      g_kdf_id = -1;
 static int      g_phy_addr = 0;
 static bool     g_phy_ok = false;
@@ -185,31 +188,29 @@ static uint32_t g_tx_count, g_rx_count, g_tx_bytes, g_rx_bytes, g_rx_missed;
 static uint32_t g_tx_drop = 0;
 static volatile uint32_t g_tx_lock = 0, g_rx_lock = 0;
 
-// low level helpers (satoru)
-static inline void outl(uint16_t port, uint32_t v) { __asm__ __volatile__("outl %0, %1" : : "a"(v), "Nd"(port)); }
-static inline uint32_t inl(uint16_t port) { uint32_t r; __asm__ __volatile__("inl %1, %0" : "=a"(r) : "Nd"(port)); return r; }
+// low level helpers
 
 static uint32_t PciRd(uint8_t b, uint8_t d, uint8_t f, uint8_t off) {
-    outl(0xCF8, (1u << 31) | ((uint32_t)b << 16) | ((uint32_t)d << 11) | ((uint32_t)f << 8) | (off & 0xFC));
-    return inl(0xCFC);
+    return PCI::Read32Raw((1u << 31) | ((uint32_t)b << 16) | ((uint32_t)d << 11) | ((uint32_t)f << 8) | (off & 0xFC));
 }
 static void PciWr(uint8_t b, uint8_t d, uint8_t f, uint8_t off, uint32_t v) {
-    outl(0xCF8, (1u << 31) | ((uint32_t)b << 16) | ((uint32_t)d << 11) | ((uint32_t)f << 8) | (off & 0xFC));
-    outl(0xCFC, v);
+    PCI::Write32Raw((1u << 31) | ((uint32_t)b << 16) | ((uint32_t)d << 11) | ((uint32_t)f << 8) | (off & 0xFC), v);
 }
 
 static inline uint32_t Rd(uint32_t off) { return *(volatile uint32_t*)(g_bar + off); }
 static inline void Wr(uint32_t off, uint32_t v) { *(volatile uint32_t*)(g_bar + off) = v; }
-static inline void Flush() { (void)Rd(R_STATUS); }   // wrfl() (satoru)
+static inline void Flush() { (void)Rd(R_STATUS); }   // wrfl()
 
 // clock-independent microsecond delay: an isa port 0x80 write is ~1us on real
-// hardware and does not depend on the scheduler tick (which may not run yet). (satoru)
+// hardware and does not depend on the scheduler tick (which may not run yet).
 static void DelayUs(uint32_t us) {
     for (uint32_t i = 0; i < us; i++) __asm__ __volatile__("outb %%al, $0x80" : : "a"(0));
 }
 static void DelayMs(uint32_t ms) { for (uint32_t i = 0; i < ms; i++) DelayUs(1000); }
 
-static bool Expired(uint64_t t0, uint32_t ms) { return (Scheduler::NowMs() - t0) > ms; }
+// the deadline check uses the tsc clock, because NowMs counts pit ticks and crawls
+// under a hypervisor, and igc runs before interrupts are on.
+static bool Expired(uint64_t t0, uint32_t ms) { return (Timer::GetRealMs64() - t0) > ms; }
 
 static void LogHexPad(uint32_t v, int digits) {
     char b[9]; const char* h = "0123456789ABCDEF";
@@ -231,10 +232,10 @@ static inline void LockRel(volatile uint32_t* l) { __atomic_store_n(l, 0u, __ATO
 
 // sw/fw semaphore (igc_acquire_swfw_sync_i225 / igc_get_hw_semaphore_i225).
 // linux waits up to ~1s (200 x mdelay(5)); the caps here are lower so a wedged
-// firmware cannot stall boot, and every loop also has an iteration cap. (satoru)
+// firmware cannot stall boot, and every loop also has an iteration cap.
 static bool g_clear_sem_once = true;
 
-static void PutHwSemaphore() {   // igc_put_hw_semaphore (satoru)
+static void PutHwSemaphore() {   // igc_put_hw_semaphore
     uint32_t s = Rd(R_SWSM);
     s &= ~(SWSM_SMBI | SWSM_SWESMBI);
     Wr(R_SWSM, s);
@@ -243,14 +244,14 @@ static void PutHwSemaphore() {   // igc_put_hw_semaphore (satoru)
 static bool GetHwSemaphore() {
     const int timeout = 200;
     int i;
-    uint64_t t0 = Scheduler::NowMs();
+    uint64_t t0 = Timer::GetRealMs64();
     for (i = 0; i < timeout; i++) {
         if (!(Rd(R_SWSM) & SWSM_SMBI)) break;
         DelayUs(100);
         if (Expired(t0, 100)) { i = timeout; break; }
     }
     if (i == timeout && g_clear_sem_once) {
-        // rare: semaphore already held unintentionally; clear once and retry (satoru)
+        // rare: semaphore already held unintentionally; clear once and retry
         g_clear_sem_once = false;
         PutHwSemaphore();
         for (i = 0; i < timeout; i++) {
@@ -271,7 +272,7 @@ static bool GetHwSemaphore() {
 
 static bool AcquireSwFw(uint32_t mask) {
     uint32_t fwmask = mask << 16, swmask = mask;
-    uint64_t t0 = Scheduler::NowMs();
+    uint64_t t0 = Timer::GetRealMs64();
     int i;
     for (i = 0; i < 40; i++) {
         if (!GetHwSemaphore()) return false;
@@ -295,12 +296,12 @@ static void ReleaseSwFw(uint32_t mask) {
 }
 
 // mdic phy access (igc_read_phy_reg_mdic / igc_write_phy_reg_mdic, igc_phy.c).
-// poll count 1920 x 50us like IGC_GEN_POLL_TIMEOUT. caller holds the swfw lock. (satoru)
+// poll count 1920 x 50us like IGC_GEN_POLL_TIMEOUT. caller holds the swfw lock.
 static bool MdicOp(bool write, int addr, uint32_t reg, uint16_t* val) {
     uint32_t mdic = (reg << MDIC_REG_SHIFT) | ((uint32_t)addr << MDIC_PHY_SHIFT) |
                     (write ? (MDIC_OP_WRITE | *val) : MDIC_OP_READ);
     Wr(R_MDIC, mdic);
-    uint64_t t0 = Scheduler::NowMs();
+    uint64_t t0 = Timer::GetRealMs64();
     for (int i = 0; i < 1920; i++) {
         DelayUs(50);
         mdic = Rd(R_MDIC);
@@ -314,7 +315,7 @@ static bool MdicOp(bool write, int addr, uint32_t reg, uint16_t* val) {
 }
 
 // igc_read_phy_reg_gpy: upper 16 bits of offset = mmd device (0 = clause 22),
-// otherwise go through the MMDAC/MMDAAD indirection (__igc_access_xmdio_reg). (satoru)
+// otherwise go through the MMDAC/MMDAAD indirection (__igc_access_xmdio_reg).
 static bool PhyAccess(bool write, uint32_t offset, uint16_t* val) {
     if (!g_phy_ok) return false;
     uint32_t dev = (offset >> 16) & 0xFFFF;
@@ -337,13 +338,13 @@ static bool PhyAccess(bool write, uint32_t offset, uint16_t* val) {
 static bool PhyRd(uint32_t off, uint16_t* v) { return PhyAccess(false, off, v); }
 static bool PhyWr(uint32_t off, uint16_t v) { return PhyAccess(true, off, &v); }
 
-// reset (igc_reset_hw_base / igb_reset_hw_82575) (satoru)
+// reset (igc_reset_hw_base / igb_reset_hw_82575)
 static bool ResetHw() {
     // igc_disable_pcie_master: stop bus-master requests so the reset cannot
-    // leave a half finished tlp on the link. (satoru)
+    // leave a half finished tlp on the link.
     Wr(R_CTRL, Rd(R_CTRL) | CTRL_GIO_MASTER_DISABLE);
     bool master_ok = false;
-    uint64_t t0 = Scheduler::NowMs();
+    uint64_t t0 = Timer::GetRealMs64();
     for (int i = 0; i < 800; i++) {
         if (!(Rd(R_STATUS) & STATUS_GIO_MASTER_ENABLE)) { master_ok = true; break; }
         DelayUs(100);
@@ -357,14 +358,14 @@ static bool ResetHw() {
     Flush();
     DelayMs(10);
 
-    Wr(R_CTRL, Rd(R_CTRL) | CTRL_RST);   // global reset (satoru)
+    Wr(R_CTRL, Rd(R_CTRL) | CTRL_RST);   // global reset
     Flush();
     DelayMs(2);
 
     // igc_get_auto_rd_done: wait for the hardware to finish its own nvm
-    // autoload (a READ of nvm contents into mac regs). timeout is not fatal. (satoru)
+    // autoload (a READ of nvm contents into mac regs). timeout is not fatal.
     bool auto_ok = false;
-    t0 = Scheduler::NowMs();
+    t0 = Timer::GetRealMs64();
     for (int i = 0; i < 200; i++) {
         if (Rd(R_EECD) & EECD_AUTO_RD) { auto_ok = true; break; }
         DelayUs(500);
@@ -378,14 +379,14 @@ static bool ResetHw() {
 }
 
 // phy: reset + autoneg (igc_phy_hw_reset, igc_phy_setup_autoneg,
-// igc_copper_link_autoneg, igc_power_up_phy_copper) (satoru)
+// igc_copper_link_autoneg, igc_power_up_phy_copper)
 static bool PhyProbeAddr() {
     // igc keeps phy->addr 0; igb probes from 1 (igb_get_phy_id_82575). try the
-    // family default first, then the rest, accepting the first sane id. (satoru)
+    // family default first, then the rest, accepting the first sane id.
     static const int order_igc[] = { 0, 1, 2, 3, 4, 5, 6, 7 };
     static const int order_igb[] = { 1, 0, 2, 3, 4, 5, 6, 7 };
     const int* order = g_is_igc ? order_igc : order_igb;
-    g_phy_ok = true;   // allow PhyAccess during probing (satoru)
+    g_phy_ok = true;   // allow PhyAccess during probing
     if (!AcquireSwFw(SWFW_PHY0_SM)) { g_phy_ok = false; return false; }
     for (int k = 0; k < 8; k++) {
         uint16_t id1 = 0;
@@ -401,7 +402,7 @@ static bool PhyProbeAddr() {
 }
 
 static void PhyHwReset() {
-    // MANC.BLK_PHY_RST_ON_IDE = firmware forbids phy resets (igc_check_reset_block) (satoru)
+    // MANC.BLK_PHY_RST_ON_IDE = firmware forbids phy resets (igc_check_reset_block)
     if (Rd(R_MANC) & MANC_BLK_PHY_RST_ON_IDE) {
         SerialLogger::Log("[igc] phy: reset blocked by firmware (MANC), skipping\r\n");
         return;
@@ -413,14 +414,14 @@ static void PhyHwReset() {
     uint32_t ctrl = Rd(R_CTRL);
     Wr(R_CTRL, ctrl | CTRL_PHY_RST);
     Flush();
-    DelayUs(100);                       // phy->reset_delay_us = 100 (satoru)
+    DelayUs(100);                       // phy->reset_delay_us = 100
     Wr(R_CTRL, ctrl);
     Flush();
     DelayUs(150);
     if (g_is_igc) {
-        // wait for PHPM.PHY_RST_COMP, bounded (satoru)
+        // wait for PHPM.PHY_RST_COMP, bounded
         bool done = false;
-        uint64_t t0 = Scheduler::NowMs();
+        uint64_t t0 = Timer::GetRealMs64();
         for (int i = 0; i < 10000; i++) {
             if (Rd(R_PHPM) & PHPM_PHY_RST_COMP) { done = true; break; }
             DelayUs(1);
@@ -436,7 +437,7 @@ static void PhyHwReset() {
 
 static bool PhySetupAutoneg() {
     // advertise everything the part supports: 10/100 hd+fd, 1000 fd and (igc
-    // only) 2500 fd. flow control is advertised off (see notes in the report). (satoru)
+    // only) 2500 fd. flow control is advertised off (see notes in the report).
     uint16_t adv = 0, gt = 0, mg = 0;
     if (!PhyRd(PHY_AUTONEG_ADV, &adv)) return false;
     if (!PhyRd(PHY_1000T_CTRL, &gt)) return false;
@@ -444,7 +445,7 @@ static bool PhySetupAutoneg() {
     gt &= ~(CR_1000T_HD_CAPS | CR_1000T_FD_CAPS);
     adv |= NWAY_AR_10T_HD_CAPS | NWAY_AR_10T_FD_CAPS | NWAY_AR_100TX_HD_CAPS | NWAY_AR_100TX_FD_CAPS;
     gt |= CR_1000T_FD_CAPS;
-    adv &= ~(NWAY_AR_ASM_DIR | NWAY_AR_PAUSE);   // igc_fc_none (satoru)
+    adv &= ~(NWAY_AR_ASM_DIR | NWAY_AR_PAUSE);   // igc_fc_none
     if (!PhyWr(PHY_AUTONEG_ADV, adv)) return false;
     if (!PhyWr(PHY_1000T_CTRL, gt)) return false;
     if (g_is_igc) {
@@ -453,15 +454,15 @@ static bool PhySetupAutoneg() {
         mg |= CR_2500T_FD_CAPS;
         if (!PhyWr(mgreg, mg)) return false;
     }
-    // restart autonegotiation; do not wait for it (autoneg_wait_to_complete=false) (satoru)
+    // restart autonegotiation; do not wait for it (autoneg_wait_to_complete=false)
     uint16_t pc = 0;
     if (!PhyRd(PHY_CONTROL, &pc)) return false;
-    pc &= ~MII_CR_POWER_DOWN;                       // igc_power_up_phy_copper (satoru)
+    pc &= ~MII_CR_POWER_DOWN;                       // igc_power_up_phy_copper
     pc |= MII_CR_AUTO_NEG_EN | MII_CR_RESTART_AUTO_NEG;
     return PhyWr(PHY_CONTROL, pc);
 }
 
-// link status (STATUS register, igc_check_for_copper_link's mac view) (satoru)
+// link status (STATUS register, igc_check_for_copper_link's mac view)
 static const char* SpeedStr(uint32_t st) {
     if (st & STATUS_SPEED_2500) return "2500 Mbps";
     uint32_t sp = (st >> 6) & 3;
@@ -470,7 +471,7 @@ static const char* SpeedStr(uint32_t st) {
     return "1000 Mbps";
 }
 
-static void ConfigCollisionDist() {   // igc_config_collision_dist (satoru)
+static void ConfigCollisionDist() {   // igc_config_collision_dist
     uint32_t t = Rd(R_TCTL);
     t &= ~TCTL_COLD_MASK;
     t |= (uint32_t)COLLISION_DISTANCE << COLD_SHIFT;
@@ -478,7 +479,7 @@ static void ConfigCollisionDist() {   // igc_config_collision_dist (satoru)
     Flush();
 }
 
-// receive address (igc_rar_set / igc_init_rx_addrs) (satoru)
+// receive address (igc_rar_set / igc_init_rx_addrs)
 static void RarSet(const uint8_t* a, uint32_t idx) {
     uint32_t lo = (uint32_t)a[0] | ((uint32_t)a[1] << 8) | ((uint32_t)a[2] << 16) | ((uint32_t)a[3] << 24);
     uint32_t hi = (uint32_t)a[4] | ((uint32_t)a[5] << 8);
@@ -491,7 +492,7 @@ static void RarSet(const uint8_t* a, uint32_t idx) {
 
 static void ReadMacFromRar() {
     // linux reads the permanent address back from RAL0/RAH0 after reset (the
-    // hardware autoload put the nvm mac there). read only. (satoru)
+    // hardware autoload put the nvm mac there). read only.
     uint32_t lo = Rd(R_RAL0), hi = Rd(R_RAH0);
     g_mac[0] = (uint8_t)lo; g_mac[1] = (uint8_t)(lo >> 8);
     g_mac[2] = (uint8_t)(lo >> 16); g_mac[3] = (uint8_t)(lo >> 24);
@@ -500,7 +501,7 @@ static void ReadMacFromRar() {
     bool bad = zero || (g_mac[0] & 1) || (lo == 0xFFFFFFFFu);
     if (bad) {
         // no usable mac in the nic: make a locally administered one so the
-        // stack still has an address. nothing is written to nvm. (satoru)
+        // stack still has an address. nothing is written to nvm.
         uint32_t a, d;
         __asm__ __volatile__("rdtsc" : "=a"(a), "=d"(d));
         g_mac[0] = 0x02; g_mac[1] = 0x4B; g_mac[2] = (uint8_t)a; g_mac[3] = (uint8_t)(a >> 8);
@@ -509,9 +510,9 @@ static void ReadMacFromRar() {
     }
 }
 
-// rings (igc_configure_tx_ring / igc_configure_rx_ring) (satoru)
+// rings (igc_configure_tx_ring / igc_configure_rx_ring)
 static void ProgramRings() {
-    // zero both rings, fill rx with buffers (satoru)
+    // zero both rings, fill rx with buffers
     for (int i = 0; i < NUM_RX_DESC; i++) {
         g_rx[i].q0 = g_rxbuf_phys + (uint64_t)i * BUF_SIZE;
         g_rx[i].d2 = 0;
@@ -525,7 +526,7 @@ static void ProgramRings() {
     g_rx_cur = 0; g_tx_use = 0; g_tx_clean = 0;
     __asm__ __volatile__("mfence" ::: "memory");
 
-    // tx: igc_setup_tctl then igc_configure_tx_ring. full 64-bit base. (satoru)
+    // tx: igc_setup_tctl then igc_configure_tx_ring. full 64-bit base.
     Wr(g_q->txdctl, 0);
     Flush();
     Wr(g_q->tdlen, NUM_TX_DESC * sizeof(AdvDesc));
@@ -534,16 +535,16 @@ static void ProgramRings() {
     Wr(g_q->tdh, 0);
     Wr(g_q->tdt, 0);
     // linux uses WTHRESH=16 (batched write-back); one descriptor per packet here
-    // and we poll for DD, so write back every descriptor (WTHRESH=1). (satoru)
+    // and we poll for DD, so write back every descriptor (WTHRESH=1).
     Wr(g_q->txdctl, 8u | (1u << 8) | (1u << 16) | QUEUE_ENABLE);
 
     uint32_t tctl = Rd(R_TCTL);
     tctl &= ~TCTL_CT_MASK;
     tctl |= TCTL_PSP | TCTL_RTLC | ((uint32_t)COLLISION_THRESHOLD << CT_SHIFT);
-    tctl |= TCTL_EN;   // enable transmits (satoru)
+    tctl |= TCTL_EN;   // enable transmits
     Wr(R_TCTL, tctl);
 
-    // rx: igc_configure_rx_ring (queue disabled while programming) (satoru)
+    // rx: igc_configure_rx_ring (queue disabled while programming)
     Wr(g_q->rxdctl, 0);
     Wr(g_q->rdbal, (uint32_t)(g_rx_phys & 0xFFFFFFFFu));
     Wr(g_q->rdbah, (uint32_t)(g_rx_phys >> 32));
@@ -556,8 +557,8 @@ static void ProgramRings() {
     Wr(g_q->srrctl, srr);
     Wr(g_q->rxdctl, 8u | (8u << 8) | (4u << 16) | QUEUE_ENABLE);
 
-    // wait for the queues to latch their enable bits (bounded) (satoru)
-    uint64_t t0 = Scheduler::NowMs();
+    // wait for the queues to latch their enable bits (bounded)
+    uint64_t t0 = Timer::GetRealMs64();
     for (int i = 0; i < 2000; i++) {
         if ((Rd(g_q->rxdctl) & QUEUE_ENABLE) && (Rd(g_q->txdctl) & QUEUE_ENABLE)) break;
         DelayUs(10);
@@ -565,27 +566,27 @@ static void ProgramRings() {
     }
 
     // igc_setup_rctl: enable, broadcast accept, strip crc. no lpe (frames are
-    // limited to the 2 kb buffer), no promiscuous - filtering is via RAR0. (satoru)
+    // limited to the 2 kb buffer), no promiscuous - filtering is via RAR0.
     uint32_t rctl = Rd(R_RCTL);
     rctl &= ~((3u << RCTL_MO_SHIFT) | RCTL_LBM_MASK | RCTL_SBP | RCTL_SZ_256);
     rctl |= RCTL_EN | RCTL_BAM | RCTL_SECRC;
     Wr(R_RCTL, rctl);
-    // hand every descriptor except one to the hardware (tail = last owned) (satoru)
+    // hand every descriptor except one to the hardware (tail = last owned)
     Wr(g_q->rdt, NUM_RX_DESC - 1);
 }
 
-// the whole bring-up, run under kdf (igc_probe + igc_reset + igc_open) (satoru)
+// the whole bring-up, run under kdf (igc_probe + igc_reset + igc_open)
 static bool BringUp() {
     g_running = false;
     g_detected = false;
     g_phy_ok = false;
     g_clear_sem_once = true;
-    g_init_ms = Scheduler::NowMs();
+    g_init_ms = Timer::GetRealMs64();
 
-    // pci: power state D0, memory space + bus master (pci_enable_device + pci_set_master) (satoru)
+    // pci: power state D0, memory space + bus master (pci_enable_device + pci_set_master)
     uint32_t cmd = PciRd(g_bus, g_dev, g_fn, 0x04);
     PciWr(g_bus, g_dev, g_fn, 0x04, (cmd & 0xFFFF) | 0x6);
-    if (PciRd(g_bus, g_dev, g_fn, 0x04) & (1u << 20)) {   // capability list present (satoru)
+    if (PciRd(g_bus, g_dev, g_fn, 0x04) & (1u << 20)) {   // capability list present
         uint8_t cp = (uint8_t)(PciRd(g_bus, g_dev, g_fn, 0x34) & 0xFC);
         for (int guard = 0; cp >= 0x40 && guard < 48; guard++) {
             uint32_t hd = PciRd(g_bus, g_dev, g_fn, cp);
@@ -614,21 +615,21 @@ static bool BringUp() {
     ReadMacFromRar();
     SerialLogger::Log("[igc] MAC "); LogMac(g_mac); SerialLogger::Log("\r\n");
 
-    // igc_init_hw_base: rar0 = mac, rest cleared, mta + uta zeroed (satoru)
+    // igc_init_hw_base: rar0 = mac, rest cleared, mta + uta zeroed
     RarSet(g_mac, 0);
     for (uint32_t i = 1; i < 16; i++) { Wr(R_RAL0 + i * 8, 0); Wr(R_RAH0 + i * 8, 0); }
     for (int i = 0; i < 128; i++) { Wr(R_MTA + i * 4, 0); Wr(R_UTA + i * 4, 0); }
     SerialLogger::Log("[igc] step: receive address + mta/uta programmed\r\n");
 
     // igc_setup_link -> igc_setup_copper_link_base: set link up, no forced
-    // speed/duplex, then phy autoneg. (satoru)
+    // speed/duplex, then phy autoneg.
     uint32_t ctrl = Rd(R_CTRL);
     ctrl |= CTRL_SLU;
     ctrl &= ~(CTRL_FRCSPD | CTRL_FRCDPX);
     Wr(R_CTRL, ctrl);
-    Wr(R_FCT, 0x8808);          // FLOW_CONTROL_TYPE (satoru)
-    Wr(R_FCAH, 0x00000100);     // FLOW_CONTROL_ADDRESS_HIGH (satoru)
-    Wr(R_FCAL, 0x00C28001);     // FLOW_CONTROL_ADDRESS_LOW (satoru)
+    Wr(R_FCT, 0x8808);          // FLOW_CONTROL_TYPE
+    Wr(R_FCAH, 0x00000100);     // FLOW_CONTROL_ADDRESS_HIGH
+    Wr(R_FCAL, 0x00C28001);     // FLOW_CONTROL_ADDRESS_LOW
 
     if (PhyProbeAddr()) {
         uint16_t i1 = 0, i2 = 0;
@@ -636,14 +637,14 @@ static bool BringUp() {
         SerialLogger::Log("[igc] phy addr "); SerialLogger::LogDec(g_phy_addr);
         SerialLogger::Log(" id "); LogHexPad(i1, 4); LogHexPad(i2, 4); SerialLogger::Log("\r\n");
         PhyHwReset();
-        // the reset may have changed what the id registers show; re-probe the address (satoru)
+        // the reset may have changed what the id registers show; re-probe the address
         PhyProbeAddr();
         if (g_phy_ok && PhySetupAutoneg())
             SerialLogger::Log("[igc] step: phy reset + autoneg restarted (adv 10/100/1000"
                               "/2500 as supported)\r\n");
         else
             SerialLogger::Log("[igc] step: phy autoneg setup FAILED (relying on nvm defaults)\r\n");
-        // igc_phy_has_link(COPPER_LINK_UP_LIMIT=10, 10us): short check, link usually comes later (satoru)
+        // igc_phy_has_link(COPPER_LINK_UP_LIMIT=10, 10us): short check, link usually comes later
         uint16_t ps = 0;
         for (int i = 0; g_phy_ok && i < 10; i++) {
             PhyRd(PHY_STATUS, &ps); PhyRd(PHY_STATUS, &ps);
@@ -654,14 +655,14 @@ static bool BringUp() {
         SerialLogger::Log("[igc] step: no phy answered on mdic (continuing, mac-only link)\r\n");
     }
 
-    Wr(R_VET, 0x8100);   // igc_reset: ETH_P_8021Q (satoru)
+    Wr(R_VET, 0x8100);   // igc_reset: ETH_P_8021Q
     ProgramRings();
     SerialLogger::Log("[igc] step: tx/rx rings programmed (rx ring ");
     SerialLogger::LogHex64(g_rx_phys);
     SerialLogger::Log(" tx ring "); SerialLogger::LogHex64(g_tx_phys);
     SerialLogger::Log(")\r\n");
 
-    // interrupts stay masked, we poll (igc_reset_hw_base already did IMC) (satoru)
+    // interrupts stay masked, we poll (igc_reset_hw_base already did IMC)
     Wr(R_IMC, 0xFFFFFFFFu);
     (void)Rd(R_ICR);
 
@@ -679,7 +680,7 @@ static bool BringUp() {
     return true;
 }
 
-// kdf glue (satoru)
+// kdf glue
 bool Igc::KdfInit() {
     if (!g_found) return false;
     if (!g_bar) {
@@ -705,8 +706,8 @@ bool Igc::KdfInit() {
 
 static bool IsIgcId(uint16_t d) {
     switch (d) {
-    case 0x125C: case 0x125B: case 0x125D: case 0x125E: case 0x3102: case 0x5503:   // i226 (satoru)
-    case 0x15F3: case 0x15F2: case 0x15F8: case 0x15F7: case 0x3100: case 0x3101:   // i225/i220 (satoru)
+    case 0x125C: case 0x125B: case 0x125D: case 0x125E: case 0x3102: case 0x5503:   // i226
+    case 0x15F3: case 0x15F2: case 0x15F8: case 0x15F7: case 0x3100: case 0x3101:   // i225/i220
     case 0x5502: case 0x0D9F:
         return true;
     default: return false;
@@ -715,24 +716,25 @@ static bool IsIgcId(uint16_t d) {
 
 static bool FindDevice() {
     // all 256 buses (the real laptop's nic sits on bus 0x81), functions 0-7 when
-    // the header says multifunction. (satoru)
+    // the header says multifunction.
     for (uint32_t bus = 0; bus < 256; bus++) {
         for (uint32_t dev = 0; dev < 32; dev++) {
             uint32_t id0 = PciRd((uint8_t)bus, (uint8_t)dev, 0, 0);
             if ((id0 & 0xFFFF) == 0xFFFF) continue;
             uint32_t ht = PciRd((uint8_t)bus, (uint8_t)dev, 0, 0x0C);
-            uint32_t fn_limit = ((ht >> 16) & 0x80) ? 8 : 1;   // multifunction? (satoru)
+            uint32_t fn_limit = ((ht >> 16) & 0x80) ? 8 : 1;   // multifunction?
             for (uint32_t fn = 0; fn < fn_limit; fn++) {
                 uint32_t id = PciRd((uint8_t)bus, (uint8_t)dev, (uint8_t)fn, 0);
                 if ((id & 0xFFFF) == 0xFFFF) continue;
                 uint16_t ven = id & 0xFFFF, devid = (uint16_t)(id >> 16);
                 bool is_igc = (ven == IGC_VENDOR_INTEL) && IsIgcId(devid);
                 bool is_igb = (ven == IGC_VENDOR_INTEL) && devid == IGC_ID_82576;
+                if ((is_igc || is_igb) && PCIPassthrough::IsReserved((uint8_t)bus, (uint8_t)dev, (uint8_t)fn)) continue;
                 if (is_igc || is_igb) {
                     uint32_t b0 = PciRd((uint8_t)bus, (uint8_t)dev, (uint8_t)fn, 0x10);
-                    if (b0 & 1) continue;   // io bar, not what we want (satoru)
+                    if (b0 & 1) continue;   // io bar, not what we want
                     uint64_t base = (uint64_t)(b0 & ~0xFu);
-                    if (((b0 >> 1) & 3) == 2)   // 64-bit bar: high half in bar1 (satoru)
+                    if (((b0 >> 1) & 3) == 2)   // 64-bit bar: high half in bar1
                         base |= (uint64_t)PciRd((uint8_t)bus, (uint8_t)dev, (uint8_t)fn, 0x14) << 32;
                     if (!base) continue;
                     g_bus = (uint8_t)bus; g_dev = (uint8_t)dev; g_fn = (uint8_t)fn;
@@ -780,11 +782,11 @@ bool Igc::Restart() {
     if (!g_found || g_kdf_id < 0) return false;
     SerialLogger::Log("[igc] restart: quiescing rings\r\n");
     g_running = false;
-    // wait out any sender/poller already inside the data path (bounded) (satoru)
+    // wait out any sender/poller already inside the data path (bounded)
     for (int i = 0; i < 2000000; i++) {
         if (LockTry(&g_tx_lock)) {
             if (LockTry(&g_rx_lock)) {
-                // rings off + mac reset happen inside BringUp via KDF::Start (satoru)
+                // rings off + mac reset happen inside BringUp via KDF::Start
                 bool ok = KDF::Start(g_kdf_id);
                 LockRel(&g_rx_lock);
                 LockRel(&g_tx_lock);
@@ -809,7 +811,7 @@ bool Igc::IsLinkUp() {
 
 void Igc::GetMAC(uint8_t out[6]) { for (int i = 0; i < 6; i++) out[i] = g_mac[i]; }
 
-// reclaim finished tx descriptors: dd is written back into olinfo_status (d3) (satoru)
+// reclaim finished tx descriptors: dd is written back into olinfo_status (d3)
 static void ReclaimTx() {
     while (g_tx_clean != g_tx_use) {
         volatile AdvDesc* d = &g_tx[g_tx_clean];
@@ -825,8 +827,8 @@ bool Igc::Send(const uint8_t* data, uint16_t length) {
     ReclaimTx();
     uint16_t next = (uint16_t)((g_tx_use + 1) % NUM_TX_DESC);
     if (next == g_tx_clean) {
-        // full: give the nic a bounded chance to drain (satoru)
-        uint64_t t0 = Scheduler::NowMs();
+        // full: give the nic a bounded chance to drain
+        uint64_t t0 = Timer::GetRealMs64();
         for (int i = 0; i < 100000 && next == g_tx_clean; i++) {
             __asm__ __volatile__("pause");
             ReclaimTx();
@@ -848,13 +850,13 @@ bool Igc::Send(const uint8_t* data, uint16_t length) {
     for (uint16_t i = 0; i < length; i++) buf[i] = data[i];
     volatile AdvDesc* d = &g_tx[g_tx_use];
     d->q0 = g_txbuf_phys + (uint64_t)g_tx_use * BUF_SIZE;
-    d->d3 = (uint32_t)length << ADVTXD_PAYLEN_SHIFT;     // olinfo_status, clears dd (satoru)
+    d->d3 = (uint32_t)length << ADVTXD_PAYLEN_SHIFT;     // olinfo_status, clears dd
     d->d2 = ADVTXD_DTYP_DATA | ADVTXD_DCMD_DEXT | ADVTXD_DCMD_IFCS | ADVTXD_DCMD_EOP |
             ADVTXD_DCMD_RS | length;
     g_tx_use = next;
     g_tx_count++;
     g_tx_bytes += length;
-    __asm__ __volatile__("mfence" ::: "memory");    // descriptor before doorbell (satoru)
+    __asm__ __volatile__("mfence" ::: "memory");    // descriptor before doorbell
     Wr(g_q->tdt, g_tx_use);
     LockRel(&g_tx_lock);
     return true;
@@ -863,7 +865,7 @@ bool Igc::Send(const uint8_t* data, uint16_t length) {
 void Igc::Poll() {
     if (!g_detected || !g_running) return;
 
-    // link transitions: logged once each, collision distance re-applied on up (satoru)
+    // link transitions: logged once each, collision distance re-applied on up
     uint32_t st = Rd(R_STATUS);
     bool up = (st & STATUS_LU) != 0;
     if (up != g_link_prev) {
@@ -888,12 +890,12 @@ void Igc::Poll() {
         SerialLogger::Log(" (cable/partner? autoneg keeps retrying in hardware)\r\n");
     }
 
-    if (!LockTry(&g_rx_lock)) return;   // another core is draining (satoru)
+    if (!LockTry(&g_rx_lock)) return;   // another core is draining
     if (!g_running) { LockRel(&g_rx_lock); return; }
 
     g_rx_missed += Rd(R_MPC);
 
-    // tx reclaim is under the tx lock in Send; just try here (satoru)
+    // tx reclaim is under the tx lock in Send; just try here
     if (LockTry(&g_tx_lock)) { ReclaimTx(); LockRel(&g_tx_lock); }
 
     int consumed = 0;
@@ -901,7 +903,7 @@ void Igc::Poll() {
         volatile AdvDesc* d = &g_rx[g_rx_cur];
         uint32_t stat = d->d2;
         if (!(stat & RXD_STAT_DD)) break;
-        __asm__ __volatile__("lfence" ::: "memory");     // read length after dd (satoru)
+        __asm__ __volatile__("lfence" ::: "memory");     // read length after dd
         uint16_t len = (uint16_t)(d->d3 & 0xFFFF);
         const uint8_t* buf = g_rxbuf + (uint32_t)g_rx_cur * BUF_SIZE;
         if ((stat & RXD_STAT_EOP) && len > 0 && len <= BUF_SIZE) {
@@ -910,7 +912,7 @@ void Igc::Poll() {
             if (g_handler) g_handler(buf, len);
         }
         // give the descriptor back: restore the packet address (write-back
-        // overwrote it) and zero the header address / status. (satoru)
+        // overwrote it) and zero the header address / status.
         d->q0 = g_rxbuf_phys + (uint64_t)g_rx_cur * BUF_SIZE;
         d->d3 = 0;
         d->d2 = 0;
@@ -931,7 +933,7 @@ uint32_t Igc::GetTxBytes() { return g_tx_bytes; }
 uint32_t Igc::GetRxBytes() { return g_rx_bytes; }
 uint32_t Igc::GetRxMissed() { return g_rx_missed; }
 
-// shell: `nic`, `nic status`, `nic restart` (satoru)
+// shell: `nic`, `nic status`, `nic restart`
 static int OutCat(char* out, int p, int mx, const char* s) {
     while (*s && p < mx - 1) out[p++] = *s++;
     out[p] = 0;
@@ -974,7 +976,7 @@ static int cmd_nic(KuronoShell* /*sh*/, int argc, const char** argv, char* out, 
     bool restart = false;
     if (argc >= 2 && argv[1] && argv[1][0] == 'r') restart = true;
     if (!Igc::IsDetected() && E1000::IsDetected()) {
-        // plain e1000 (qemu, older boards): same verbs, e1000 backend (satoru)
+        // plain e1000 (qemu, older boards): same verbs, e1000 backend
         int p = 0;
         if (restart) p = OutCat(out, p, mx, E1000::Restart() ? "nic restart: ok\n" : "nic restart: FAILED\n");
         p = OutCat(out, p, mx, "e1000 ");
@@ -996,4 +998,4 @@ void Igc::RegisterShellCommands() {
     KuronoShell::RegisterCommand("nic", "nic [status|restart] - igc/igb nic info, restart driver",
                                  ENV_AUTO, "system", cmd_nic);
 }
-// end (satoru)
+// end of file.

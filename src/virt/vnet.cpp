@@ -10,7 +10,7 @@
 #include "../kernel/pmm.h"
 
 namespace {
-    // the private guest link (host order) (satoru)
+    // the private guest link (host order)
     const uint32_t GW_IP    = (10u << 24) | (0u << 16) | (3u << 8) | 1u;
     const uint32_t GUEST_IP = (10u << 24) | (0u << 16) | (3u << 8) | 15u;
     const uint32_t NETMASK  = 0xFFFFFF00u;
@@ -36,13 +36,14 @@ namespace {
     };
 
     struct Frame { uint16_t len; uint8_t data[FRAME_MAX]; };
+    volatile uint64_t g_rx_bytes = 0;    // frame bytes handed to the guest, ever (the linux setup's download meter)
 
     VirtioDev g_dev;
     bool      g_up = false;
     volatile bool g_active = false;
     Spinlock  g_lock;                    // nat table + rx ring
     Nat       g_nat[NAT_MAX];
-    Frame*    g_rx = nullptr;           // 256 frames (~388 kb), vm lifetime (satoru)
+    Frame*    g_rx = nullptr;           // 256 frames (~388 kb), vm lifetime
     volatile uint32_t g_rx_w = 0, g_rx_r = 0;
     uint16_t  g_next_port = PORT_LO;
     uint8_t   g_guest_mac[6];
@@ -70,7 +71,7 @@ namespace {
     }
 
     // tcp / udp checksum over the pseudo header; a udp checksum of 0 means
-    // "none" and stays 0 (satoru)
+    // "none" and stays 0
     void fix_l4_csum(uint8_t* ip, int total) {
         int ihl = (ip[0] & 15) * 4;
         uint8_t proto = ip[9];
@@ -91,7 +92,7 @@ namespace {
         wr16(l4 + off, c);
     }
 
-    // true when a tcp/udp checksum on the wire is valid (or udp sent none) (satoru)
+    // true when a tcp/udp checksum on the wire is valid (or udp sent none)
     bool l4_csum_ok(const uint8_t* ip, int total) {
         int ihl = (ip[0] & 15) * 4;
         uint8_t proto = ip[9];
@@ -114,7 +115,7 @@ namespace {
     uint64_t now_ms() { return Timer::GetRealMs64(); }
 
     // frame for the guest (eth header included); lock held or not, both paths
-    // take it here (satoru)
+    // take it here
     bool to_guest_locked(const uint8_t* eth, int len) {
         if (len > FRAME_MAX || len < 14) return false;
         if (!g_rx) return false;
@@ -141,7 +142,7 @@ namespace {
         return false;
     }
 
-    // find or create the translation for a guest flow (lock held) (satoru)
+    // find or create the translation for a guest flow (lock held)
     Nat* nat_out(uint8_t proto, uint16_t gport, uint32_t rip, uint16_t rport, uint32_t gdst) {
         Nat* freee = nullptr;
         Nat* oldest = nullptr;
@@ -262,7 +263,7 @@ namespace {
     }
 
     void icmp_echo_local(const uint8_t* f, int len) {
-        // ping the gateway: answer here (satoru)
+        // ping the gateway: answer here
         static uint8_t r[FRAME_MAX];
         if (len > FRAME_MAX) return;
         memcpy(r, f, len);
@@ -299,7 +300,7 @@ namespace {
         if ((dst & NETMASK) == (GW_IP & NETMASK)) {
             if (dst != GW_IP) { st_drop_tx++; return; }
             if (proto == 1 && l4len >= 8 && l4[0] == 8) { icmp_echo_local(f, len); return; }
-            // dns to the gateway goes to kurono's own resolver (satoru)
+            // dns to the gateway goes to kurono's own resolver
             if ((proto == 17 || proto == 6) && l4len >= 4 && rd16(l4 + 2) == 53) {
                 real_dst = TCPStack::GetDNS();
                 if (!real_dst) real_dst = TCPStack::GetGateway();
@@ -319,7 +320,7 @@ namespace {
                     e->last_ms = now_ms();
                     if (proto == 6) {
                         uint8_t fl = l[13];
-                        if ((fl & 2) && !(fl & 16)) e->fin = 0;   // a new syn on a reused port (satoru)
+                        if ((fl & 2) && !(fl & 16)) e->fin = 0;   // a new syn on a reused port
                         if (fl & 1) e->fin |= 1;
                         if (fl & 4) e->fin |= 4;
                     }
@@ -372,7 +373,7 @@ namespace {
         } else if (l4[0] == 0) {
             e = nat_in(1, rd16(l4 + 4), src, 0);
         } else if ((l4[0] == 3 || l4[0] == 11 || l4[0] == 12) && len >= ihl + 8 + 28) {
-            // an icmp error about one of our flows: the quoted header names it (satoru)
+            // an icmp error about one of our flows: the quoted header names it
             const uint8_t* qi = l4 + 8;
             int qihl = (qi[0] & 15) * 4;
             if (len >= ihl + 8 + qihl + 8 && (qi[9] == 6 || qi[9] == 17)) {
@@ -382,7 +383,7 @@ namespace {
             }
         }
         if (!e) return false;
-        // ours, but corrupted on the wire: drop it rather than re-checksum it (satoru)
+        // ours, but corrupted on the wire: drop it rather than re-checksum it
         if ((proto == 6 || proto == 17) && !l4_csum_ok(ip, len)) { st_drop_rx++; return true; }
         e->last_ms = now_ms();
         eth_hdr(f, g_guest_mac, GW_MAC);
@@ -413,7 +414,7 @@ namespace {
         }
         fix_ip_csum(p);
         st_nat_in++;
-        to_guest_locked(f, 14 + len);   // consumed even when the queue is full (dropped) (satoru)
+        to_guest_locked(f, 14 + len);   // consumed even when the queue is full (dropped)
         return true;
     }
 
@@ -429,7 +430,7 @@ namespace {
             VirtioPush(&g_dev, 1, c.head, 0);
             n++;
         }
-        if (n) VirtioRaise(&g_dev);
+        if (n && !VirtioQuiet(&g_dev, 1)) VirtioRaise(&g_dev, 1);
     }
 
     void fill_rx() {
@@ -445,12 +446,12 @@ namespace {
             memcpy(buf + VHDR, fr.data, fr.len);
             uint32_t want = VHDR + fr.len;
             uint32_t w = (VirtioChainLen(&c, true) >= want) ? VirtioWriteChain(&c, 0, buf, want) : 0;
-            if (w) st_rx++; else st_drop_rx++;
+            if (w) { st_rx++; __atomic_add_fetch(&g_rx_bytes, (uint64_t)fr.len, __ATOMIC_RELAXED); } else st_drop_rx++;
             VirtioPush(&g_dev, 0, c.head, w);
             __atomic_store_n(&g_rx_r, g_rx_r + 1, __ATOMIC_RELEASE);
             n++;
         }
-        if (n) VirtioRaise(&g_dev);
+        if (n && !VirtioQuiet(&g_dev, 0)) VirtioRaise(&g_dev, 0);
     }
 
     void on_notify(VirtioDev* d, int qid) {
@@ -486,6 +487,7 @@ bool VNet::Init(uint8_t irq) {
     g_dev.devcfg[6] = 1;                               // VIRTIO_NET_S_LINK_UP
     g_dev.devcfg_len = 12;
     g_dev.notify = on_notify;
+    g_dev.rx_mask = 1;                                 // queue 0: empty receive buffers
     g_up = VirtioRegister(&g_dev);
     if (g_up) {
         g_tcpip_ipv4_rx_hook = rx_hook;
@@ -496,12 +498,14 @@ bool VNet::Init(uint8_t irq) {
 
 void VNet::Shutdown() {
     g_active = false;
+    void* rx = nullptr;
     {
         SpinLockGuard g(g_lock);
         for (int i = 0; i < NAT_MAX; i++) g_nat[i].used = false;
         g_rx_r = g_rx_w = 0;
+        rx = g_rx; g_rx = nullptr;       // under the lock: a frame that arrives now finds no queue
     }
-    if (g_rx) { PMM::FreeBytes(g_rx, sizeof(Frame) * RXQ); g_rx = nullptr; }
+    if (rx) PMM::FreeBytes(rx, sizeof(Frame) * RXQ);
 }
 
 void VNet::Poll() {
@@ -512,6 +516,8 @@ void VNet::Poll() {
     if (t - g_last_sweep > 1000) { g_last_sweep = t; sweep(); }
 }
 
+uint64_t VNet::RxBytes() { return __atomic_load_n(&g_rx_bytes, __ATOMIC_RELAXED); }
+bool VNet::HasWork() { return g_up && g_rx_r != g_rx_w; }   // frames for the guest
 bool VNet::HasPending() { return g_up && g_rx_r != g_rx_w && VirtioHasAvail(&g_dev, 0); }
 uint32_t VNet::GuestIP() { return GUEST_IP; }
 uint32_t VNet::GatewayIP() { return GW_IP; }
@@ -535,4 +541,4 @@ int VNet::Status(char* out, int mx) {
     return p;
 }
 
-// end (satoru)
+// end of file.

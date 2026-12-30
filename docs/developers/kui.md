@@ -47,21 +47,20 @@ same source. You can also launch one from the shell with `kapp <name>`.
 
 ## Settings is a service
 
-Settings pages used to read and write kernel globals directly, which can't work from
-ring 3. Now the kernel runs a **settings service** on a unix socket
-(`/system/run/user/1000/settings-svc`) and the ring-3 Settings talks to it. Reads come
-as snapshots of config and hardware info. Writes go through a whitelist: every key has a
-type and a range, and unknown keys or bad values are rejected. Privileged actions (adding
-a user, starting the Linux layer, display changes, and so on) call the admin gate before
-anything happens. The page code is the same source as the kernel build, compiled for the
-Wayland backend.
+Settings pages cannot read or write kernel globals directly, since that does not work from
+ring 3. Instead, the kernel runs a **settings service** on a unix socket
+(`/system/run/user/1000/settings-svc`), and the ring-3 Settings talks to it. Reads come as
+snapshots of config and hardware info. Writes go through a whitelist: every key has a type
+and a range, and unknown keys or bad values are rejected. Privileged actions (adding another
+user, changing disks, installing a kernel) call the admin gate before anything happens. Which
+ones do is the table in `src/security/action_table.h`. More in `apps/SETTINGS.md`. The page code
+is the same source as the kernel build, compiled for the Wayland backend.
 
 ## Task Manager
 
 The ring-3 Task Manager is a normal program that reads `/proc` like any Linux tool. Each
 task (user or kernel) has a numeric directory with `status`, `stat`, and threads under
-`task/<tid>`. Per-task heap numbers appear when `kurono.taskmem=1`. The Virtual Machine row shows the
-guest's real RAM.
+`task/<tid>`. Per-task heap numbers appear when `kurono.taskmem=1`.
 
 ## Text editor
 

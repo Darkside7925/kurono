@@ -1,15 +1,6 @@
-//  kurono os: kinit core: registration, target sequencing, spawn, crash
-//  monitor, shell commands, audit logging.
-//
-//  see kinit.h for the design. the honest short version: kinit supervises two
-//  unit kinds. an in-kernel unit (dbus/wayland/audio/network/logging) is tracked
-//  via start/stop/health hooks; a process unit (kpkg-daemon) is a real isolated
-//  linux user process. because Userspace::RunProcessWithArgs BLOCKS its calling
-//  kernel stack until the user process exits, each process unit gets its OWN
-//  supervisor kernel-process (Scheduler::SpawnKernelProcess) that loads the elf,
-//  runs it (concurrently with the gui via the preemptive scheduler), and posts
-//  the exit code back here when it returns. the crash monitor then applies the
-//  backoff + 5-in-60s rule. (satoru)
+// kurono os: kinit core: see kinit.h for the design. kinit supervises two kinds of unit. an in-kernel
+// unit (dbus, wayland, audio, network, logging) is tracked through start, stop and health hooks. a
+// process unit (kpkg-daemon) is a real isolated linux user process.
 
 #include "kinit.h"
 #include "kpaths.h"
@@ -25,12 +16,12 @@
 #include "../security/ksa.h"
 #include "../ui/notification.h"
 #include "../shell/shell.h"
-#include "../net/unix_socket.h"          // socket activation + sd_notify listener (satoru)
-#include "../proc/cgroup.h"              // CPUQuota -> cpu.weight, MemoryMax charge (satoru)
-#include "../kernel/heap.h"              // test memhog allocations (satoru)
-#include "../kernel/kdf.h"               // kdf-sandboxed kernel driver supervision (satoru)
-#include "../kernel/udf.h"               // udf proxy-death notification on process exit (satoru)
-#include "../kernel/kmemx.h"             // memory-pressure monitor + service shedding (satoru)
+#include "../net/unix_socket.h"          // socket activation + sd_notify listener
+#include "../proc/cgroup.h"              // CPUQuota -> cpu.weight, MemoryMax charge
+#include "../kernel/heap.h"              // test memhog allocations
+#include "../kernel/kdf.h"               // kdf-sandboxed kernel driver supervision
+#include "../kernel/udf.h"               // udf proxy-death notification on process exit
+#include "../kernel/kmemx.h"             // memory-pressure monitor + service shedding
 #include "kpkg_daemon.h"
 #include "kdaemons.h"
 
@@ -42,22 +33,22 @@ KService  g_services[KINIT_MAX_SERVICES];
 int       g_service_count = 0;
 bool      g_booted = false;
 uint32_t  g_boot_start_ms = 0;
-uint32_t  g_boot_elapsed_ms = 0;        // measured critical-path boot time (satoru)
-bool      g_boot_parallel = true;       // parallel target startup (default) (satoru)
+uint32_t  g_boot_elapsed_ms = 0;        // boot time of the critical path, in ms.
+bool      g_boot_parallel = true;       // parallel target startup (default)
 
 // the AF_UNIX datagram socket kinit binds for sd_notify. each service gets
 // NOTIFY_SOCKET=<this path> in its env; clients connect + send datagrams. an
-// in-kernel daemon bypasses the wire and calls KInit::SdNotify directly. (satoru)
+// in-kernel daemon bypasses the wire and calls KInit::SdNotify directly.
 constexpr const char* KINIT_NOTIFY_PATH = "/kurono/runtime/sockets/kinit-notify";
-int g_notify_sd = -1;                   // kinit's listening notify socket (satoru)
+int g_notify_sd = -1;                   // kinit's listening notify socket
 
-// backoff ceiling per the spec: 2s,4s,8s..max 60s. (satoru)
+// backoff ceiling: 2s,4s,8s, up to 60 s.
 constexpr uint32_t KINIT_BACKOFF_MAX_MS = 60000;
-// crash burst rule: >= this many crashes inside the window -> failed. (satoru)
+// crash burst rule: >= this many crashes inside the window -> failed.
 constexpr int      KINIT_BURST_LIMIT    = 5;
 constexpr uint32_t KINIT_BURST_WINDOW_MS = 60000;
 
-// freestanding string helpers (satoru)
+// freestanding string helpers
 int ki_len(const char* s) { int n = 0; while (s && s[n]) n++; return n; }
 
 bool ki_eq(const char* a, const char* b) {
@@ -88,7 +79,7 @@ int ki_cat_u(char* out, int p, int mx, uint32_t v) {
 
 uint32_t now_ms() { return Timer::GetRealMs(); }
 
-// does dep name `dep` appear in the space-separated after= list `list`? (satoru)
+// does dep name `dep` appear in the space-separated after= list `list`?
 bool after_lists(const char* list, const char* dep) {
     int i = 0;
     while (list[i]) {
@@ -106,28 +97,28 @@ bool after_lists(const char* list, const char* dep) {
 }
 
 // is a service "settled" for dependency purposes (running, or a completed
-// oneshot, or stopped)? deps must be settled before a dependent starts. (satoru)
+// oneshot, or stopped)? deps must be settled before a dependent starts.
 bool dep_settled(const KService* s) {
     return s->state == KSVC_RUNNING || s->state == KSVC_STOPPED;
 }
 
-// process-unit supervisor (satoru)
+// process-unit supervisor
 // each process unit gets a supervisor kernel-process pinned to one slot. the
 // supervisor loads the elf, runs it to completion (blocking on its own kernel
 // stack while the scheduler time-shares the user process against the gui), then
-// records the exit code so Tick() can apply the restart policy. (satoru)
+// records the exit code so Tick() can apply the restart policy.
 struct SupervisorSlot {
     bool      in_use;
-    int       svc_index;        // which g_services entry this drives (satoru)
-    volatile bool relaunch;     // Tick() sets this to ask for a (re)launch (satoru)
-    volatile bool running;      // true while RunProcessWithArgs is active (satoru)
-    volatile bool exited;       // set when the user process returned (satoru)
-    volatile int  exit_code;    // its exit code (satoru)
+    int       svc_index;        // which g_services entry this drives
+    volatile bool relaunch;     // Tick() sets this to ask for a (re)launch
+    volatile bool running;      // true while RunProcessWithArgs is active
+    volatile bool exited;       // set when the user process returned
+    volatile int  exit_code;    // its exit code
 };
 SupervisorSlot g_sup[KINIT_MAX_SERVICES];
 
 // build a NULL-terminated argv from a service's Exec= string. splits on spaces.
-// stores the tokens in `store` and pointers in `argv`. returns argc. (satoru)
+// stores the tokens in `store` and pointers in `argv`. returns argc.
 int build_argv(const char* exec, char* store, int store_max,
                const char** argv, int argv_max) {
     int argc = 0;
@@ -140,29 +131,22 @@ int build_argv(const char* exec, char* store, int store_max,
         while (exec[i] && exec[i] != ' ' && exec[i] != '\t' && sp < store_max - 1)
             store[sp++] = exec[i++];
         if (sp < store_max) store[sp++] = 0;
-        while (exec[i] && exec[i] != ' ' && exec[i] != '\t') i++;   // skip overflow (satoru)
+        while (exec[i] && exec[i] != ' ' && exec[i] != '\t') i++;   // skip overflow
     }
     argv[argc] = nullptr;
     return argc;
 }
 
-// apply CPUQuota + LimitNOFILE to a freshly-loaded process unit. MemoryMax now
-// has TWO enforcement layers: the poll-and-kill in Tick() (kill on breach,
-// works for in-kernel test services too) plus the cgroup memory.max charge at
-// the vmm user-page chokepoint (MapPage*InAddressSpace fails the map when the
-// charge would exceed memory.max, so a user mmap/brk sees real OOM). CPUQuota
-// is applied twice as well: as a proportional cpu.weight (percent over 100
-// scales the weight up, under 100 down) AND as an absolute cpu.max bandwidth
-// quota the scheduler tick charges + throttles against. LimitNOFILE is
-// recorded + logged (the fd-table cap is enforced by the linux fd allocator
-// per-process). every decision is logged. (satoru)
+// apply CPUQuota and LimitNOFILE to a process unit. memory max uses poll-and-kill in Tick
+// and by a charge at the vmm user-page chokepoint. cpu quota is a proportional weight plus an
+// absolute bandwidth quota. every decision is logged.
 void apply_runtime_limits(KService* svc, Process* p) {
     if (!svc || !p) return;
     if (svc->limits.cpu_quota_pct > 0) {
-        // weight = clamp(100 * pct/100, 1, 10000) = clamp(pct, 1, 10000). a 50%
-        // quota -> weight 50 (half the default 100); 200% -> 200. this is a
-        // proportional-share approximation of an absolute quota, honest given the
-        // cooperative/CFS scheduler. (satoru)
+        // the weight is clamp(pct, 1, 10000), since 100 * pct / 100 is just pct. a 50%
+        // quota gives weight 50, half the default of 100, and 200% gives 200. this is a
+        // proportional share that approximates an absolute quota on the cooperative CFS
+        // scheduler.
         uint32_t w = svc->limits.cpu_quota_pct;
         if (w < 1) w = 1;
         if (w > 10000) w = 10000;
@@ -170,11 +154,9 @@ void apply_runtime_limits(KService* svc, Process* p) {
         if (cg) {
             Cgroup::EnableController(cg, Cgroup::CTRL_CPU | Cgroup::CTRL_MEMORY);
             Cgroup::SetCpuWeight(cg, w);
-            // absolute bandwidth too: CPUQuota=N% -> cpu.max "N*1000 100000"
-            // (N% of a 100ms period). the scheduler tick charges the member
-            // tasks against this pool and throttles them when it drains, so
-            // the quota is a hard cap now, not just a proportional share.
-            // (satoru)
+            // absolute bandwidth too: CPUQuota=N% becomes cpu.max "N*1000 100000" (N% of a
+            // 100 ms period). the scheduler tick charges the member tasks against this pool
+            // and throttles them when it drains, so the quota is a hard cap.
             Cgroup::SetCpuMax(cg, (uint64_t)svc->limits.cpu_quota_pct * 1000ULL,
                               100000ULL);
             if (svc->limits.memory_max_kb)
@@ -200,7 +182,7 @@ void apply_runtime_limits(KService* svc, Process* p) {
 
 // the supervisor body for slot index passed via a small dispatch table. since
 // SpawnKernelProcess takes a void(*)() with no argument, we use a fixed set of
-// trampolines, one per slot. (satoru)
+// trampolines, one per slot.
 void supervisor_run(int slot) {
     SupervisorSlot* ss = &g_sup[slot];
     for (;;) {
@@ -208,18 +190,17 @@ void supervisor_run(int slot) {
             ss->relaunch = false;
             KService* svc = &g_services[ss->svc_index];
 
-            // resolve argv0 + args from Exec=. (satoru)
+            // resolve argv0 + args from Exec=.
             static char store[KINIT_MAX_SERVICES][KINIT_PATH_LEN];
             const char* argv[16];
             int argc = build_argv(svc->exec, store[slot], KINIT_PATH_LEN, argv, 16);
             const char* path = (argc > 0) ? argv[0] : nullptr;
 
             if (!path || !KVFS::Exists(path)) {
-                // honest failure: the daemon binary is not installed. mark it
-                // stopped (not crash-looping) and log it. (satoru)
+                // the daemon binary is not installed: mark it stopped, not crash-looping, and log it.
                 ss->running = false;
                 ss->exited  = true;
-                ss->exit_code = 127;   // command-not-found convention (satoru)
+                ss->exit_code = 127;   // command-not-found convention
                 LogEvent("spawn-missing", svc->name, path ? path : "(no exec)");
                 Scheduler::SleepMs(200);
                 continue;
@@ -229,14 +210,14 @@ void supervisor_run(int slot) {
             if (!p) {
                 ss->running = false;
                 ss->exited  = true;
-                ss->exit_code = 126;   // could-not-exec convention (satoru)
+                ss->exit_code = 126;   // could-not-exec convention
                 LogEvent("spawn-loadfail", svc->name, path);
                 Scheduler::SleepMs(200);
                 continue;
             }
 
             // record the real pid so MemoryMax accounting + a kill can find it,
-            // and apply CPUQuota/LimitNOFILE before the image runs. (satoru)
+            // and apply CPUQuota/LimitNOFILE before the image runs.
             svc->pid = (int)p->pid;
             apply_runtime_limits(svc, p);
 
@@ -246,7 +227,7 @@ void supervisor_run(int slot) {
 
             // NOTIFY_SOCKET tells a Type=notify service where to send sd_notify
             // datagrams; WATCHDOG_USEC advertises the watchdog interval (systemd
-            // convention) so the service knows how often to ping. (satoru)
+            // convention) so the service knows how often to ping.
             char notify_env[64];
             { int q = 0; q = ki_cat(notify_env, q, (int)sizeof(notify_env), "NOTIFY_SOCKET=");
               q = ki_cat(notify_env, q, (int)sizeof(notify_env), KINIT_NOTIFY_PATH); }
@@ -258,7 +239,7 @@ void supervisor_run(int slot) {
                 notify_env, (svc->watchdog_sec ? wd_env : nullptr), nullptr
             };
             // this BLOCKS until the user process exits/crashes; the scheduler
-            // time-shares it against the gui via preemption. (satoru)
+            // time-shares it against the gui via preemption.
             int rc = Userspace::RunProcessWithArgs(p, argv, envp);
 
             ss->exit_code = rc;
@@ -267,13 +248,13 @@ void supervisor_run(int slot) {
             svc->pid = 0;
             LogEvent("exited", svc->name, nullptr);
         }
-        Scheduler::SleepMs(100);   // idle until Tick() asks for a (re)launch (satoru)
+        Scheduler::SleepMs(100);   // idle until Tick() asks for a (re)launch
     }
 }
 
 // one trampoline per slot (SpawnKernelProcess has no user-arg). there must be
 // exactly KINIT_MAX_SERVICES of these or a high-slot process unit gets a null
-// entry; the static_assert below guards that. (satoru)
+// entry; the static_assert below guards that.
 #define KISUP(n) void sup_##n() { supervisor_run(n); }
 KISUP(0)  KISUP(1)  KISUP(2)  KISUP(3)  KISUP(4)  KISUP(5)  KISUP(6)  KISUP(7)
 KISUP(8)  KISUP(9)  KISUP(10) KISUP(11) KISUP(12) KISUP(13) KISUP(14) KISUP(15)
@@ -292,7 +273,7 @@ KernelProcessEntry g_sup_entry[KINIT_MAX_SERVICES] = {
 };
 static_assert(KINIT_MAX_SERVICES == 48, "supervisor trampoline table must match KINIT_MAX_SERVICES");
 
-// ensure a supervisor kernel-process exists for slot, spawning it once. (satoru)
+// ensure a supervisor kernel-process exists for slot, spawning it once.
 void ensure_supervisor(int slot) {
     if (slot < 0 || slot >= KINIT_MAX_SERVICES) return;
     if (!g_sup_entry[slot]) return;
@@ -309,29 +290,25 @@ void ensure_supervisor(int slot) {
     p = ki_cat(nm, p, (int)sizeof(nm), g_services[slot].name);
     // a daemon needs a healthy stack for ld-kurono + the user runtime, but the
     // user image lives in its OWN address space; this is just the supervisor's
-    // kernel stack. give it room. (satoru)
+    // kernel stack. give it room.
     Scheduler::SpawnKernelProcess(nm, g_sup_entry[slot], PRIO_NORMAL, 64, 16 * 1024);
 }
 
-// kdf-driver bindings (satoru)
-// each kdf-sandboxed kernel driver supervised by kinit gets a binding: its kdf
-// init entry + the kdf driver id + the kinit service index that supervises it.
-// the service's start_fn is a fixed trampoline (one per binding slot, since
-// KInkernelHook takes no argument) that re-inits the driver via KDF::Start. a
-// guard-page crash routes through NotifyDriverCrash -> the standard in-kernel
-// backoff machinery, which re-fires that trampoline. (satoru)
+// kdf driver bindings: each sandboxed kernel driver has an init entry, a driver id and the kinit
+// service that supervises it. the service start function is a fixed trampoline that re-inits the
+// driver, and a guard-page crash routes through the usual in-kernel backoff.
 constexpr int KINIT_MAX_KDF_DRIVERS = 16;
 struct KdfBinding {
     bool          in_use;
     char          name[KINIT_NAME_LEN];
     KdfDriverInit init;
-    int           kdf_id;       // KDF::RegisterDriver id (satoru)
-    int           svc_index;    // the supervising kinit service (satoru)
+    int           kdf_id;       // KDF::RegisterDriver id
+    int           svc_index;    // the supervising kinit service
 };
 KdfBinding g_kdf[KINIT_MAX_KDF_DRIVERS];
 int        g_kdf_count = 0;
 
-// (re-)init binding `slot`'s driver inside its kdf crash sandbox. (satoru)
+// (re-)init binding `slot`'s driver inside its kdf crash sandbox.
 void kdf_binding_start(int slot) {
     if (slot < 0 || slot >= g_kdf_count) return;
     KdfBinding* b = &g_kdf[slot];
@@ -340,7 +317,7 @@ void kdf_binding_start(int slot) {
     LogEvent(ok ? "kdf-init-ok" : "kdf-init-fail", b->name, nullptr);
 }
 
-// one trampoline per binding slot (the in-kernel start hook takes no arg). (satoru)
+// one trampoline per binding slot (the in-kernel start hook takes no arg).
 #define KIKDF(n) void kdf_start_##n() { kdf_binding_start(n); }
 KIKDF(0)  KIKDF(1)  KIKDF(2)  KIKDF(3)  KIKDF(4)  KIKDF(5)  KIKDF(6)  KIKDF(7)
 KIKDF(8)  KIKDF(9)  KIKDF(10) KIKDF(11) KIKDF(12) KIKDF(13) KIKDF(14) KIKDF(15)
@@ -353,13 +330,9 @@ KInkernelHook g_kdf_start_entry[KINIT_MAX_KDF_DRIVERS] = {
 };
 static_assert(KINIT_MAX_KDF_DRIVERS == 16, "kdf trampoline table must match KINIT_MAX_KDF_DRIVERS");
 
-// capability gate: a process unit that asks for a capability it cannot have is
-// refused at spawn. for now we gate on the active ken level: a service that
-// wants no elevated capability always passes; one requesting filesystem/network
-// requires at least a logged-in user session. this is intentionally light (the
-// in-kernel units already run privileged) but it is REAL: a disabled or
-// guest session blocks privileged process spawns, and every decision is logged.
-// (satoru)
+// capability gate: a process unit asking for a capability it cannot have is refused at spawn. the
+// check uses the active ken level, so a service needing filesystem or network access requires
+// least a logged-in user session. in-kernel units already run privileged.
 bool capability_gate(const KService* svc) {
     if (svc->kind != KUNIT_PROCESS && svc->kind != KUNIT_ONESHOT) return true;
     bool wants_priv = svc->caps.network || svc->caps.filesystem;
@@ -381,7 +354,7 @@ bool capability_gate(const KService* svc) {
     return ok;
 }
 
-// raise a desktop toast for a critical-service failure. (satoru)
+// raise a desktop toast for a critical-service failure.
 void notify_critical_failure(const KService* svc) {
     char body[96];
     int p = 0;
@@ -391,7 +364,7 @@ void notify_critical_failure(const KService* svc) {
 }
 
 int find_index(const char* name) {
-    if (!name || !name[0]) return -1;   // never match a tombstone (satoru)
+    if (!name || !name[0]) return -1;   // never match a tombstone
     for (int i = 0; i < g_service_count; i++)
         if (ki_eq(g_services[i].name, name)) return i;
     return -1;
@@ -400,7 +373,7 @@ int find_index(const char* name) {
 // a tombstone is a removed dir-managed slot (empty name). hot-reload removal
 // leaves these so the supervisor trampoline slots stay pinned by index; a new
 // registration reuses the lowest tombstone before growing the array. returns the
-// slot to use, or -1 if the table is full. (satoru)
+// slot to use, or -1 if the table is full.
 int alloc_slot() {
     for (int i = 0; i < g_service_count; i++)
         if (g_services[i].name[0] == 0) return i;
@@ -408,11 +381,11 @@ int alloc_slot() {
     return g_service_count++;
 }
 
-// resource-limit accounting (satoru)
+// resource-limit accounting
 // current memory of a service in kib. an in-kernel unit may register mem_probe
 // to report its own tracked allocation; a process unit is read from the
 // scheduler snapshot by pid (sum of its mapped regions + stacks). 0 = unknown.
-// (satoru)
+//
 uint32_t service_mem_kb(const KService* s) {
     if (s->mem_probe) return s->mem_probe();
     if (s->kind == KUNIT_PROCESS && s->pid > 0) {
@@ -427,7 +400,7 @@ uint32_t service_mem_kb(const KService* s) {
 // stop a unit's actual work without changing kinit's view of WHY (the caller
 // sets the new state). for an in-kernel unit this fires stop_fn (the test hog's
 // stop_fn frees its arena + idles); for a process unit it disables relaunch and,
-// if the pid is known, asks the scheduler to terminate it. (satoru)
+// if the pid is known, asks the scheduler to terminate it.
 void halt_unit_work(KService* s, int idx) {
     if (s->kind == KUNIT_INKERNEL) {
         if (s->stop_fn) s->stop_fn();
@@ -435,17 +408,17 @@ void halt_unit_work(KService* s, int idx) {
         g_sup[idx].relaunch = false;
         if (s->pid > 0) {
             Process* p = Scheduler::FindProcessByPid((uint32_t)s->pid);
-            if (p) Scheduler::MarkProcessExited(p, 137);   // 128+SIGKILL (satoru)
+            if (p) Scheduler::MarkProcessExited(p, 137);   // 128+SIGKILL
         }
     }
 }
 
-// forward decls for the supervisor-relaunch helper used by restart paths. (satoru)
+// forward decls for the supervisor-relaunch helper used by restart paths.
 void ensure_supervisor(int slot);
 
 // run a unit through the crash/backoff machinery after kinit decided to KILL it
 // (oom or watchdog). honours Restart= + the 5-in-60s burst rule exactly like a
-// real crash so a misbehaving service can't be relaunched forever. (satoru)
+// real crash so a misbehaving service can't be relaunched forever.
 void kill_and_supervise(int idx, const char* reason) {
     KService* s = &g_services[idx];
     uint32_t t = now_ms();
@@ -470,7 +443,7 @@ void kill_and_supervise(int idx, const char* reason) {
         s->state = KSVC_STOPPED;
         return;
     }
-    // schedule a backoff relaunch (same doubling/cap as the crash monitor). (satoru)
+    // schedule a backoff relaunch (same doubling/cap as the crash monitor).
     s->state = KSVC_RESTARTING;
     s->next_restart_ms = t + s->cur_backoff_ms;
     uint32_t next = s->cur_backoff_ms * 2;
@@ -480,14 +453,14 @@ void kill_and_supervise(int idx, const char* reason) {
 // enforce MemoryMax for every running unit that declares one. a unit whose
 // current memory exceeds the cap is killed + restarted (or failed) and the kill
 // is logged. called from Tick(). CPUQuota/LimitNOFILE are applied at spawn (see
-// apply_runtime_limits); MemoryMax needs continuous polling, hence here. (satoru)
+// apply_runtime_limits); MemoryMax needs continuous polling, hence here.
 void enforce_memory_limits() {
     for (int i = 0; i < g_service_count; i++) {
         KService* s = &g_services[i];
         if (s->state != KSVC_RUNNING) continue;
         if (s->limits.memory_max_kb == 0) continue;
         uint32_t kb = service_mem_kb(s);
-        if (kb == 0) continue;                       // no reading -> can't judge (satoru)
+        if (kb == 0) continue;                       // no reading -> can't judge
         if (kb > s->limits.memory_max_kb) {
             s->oom_kills++;
             char detail[80];
@@ -502,9 +475,9 @@ void enforce_memory_limits() {
     }
 }
 
-// started/running bookkeeping (satoru)
+// started/running bookkeeping
 // mark a unit RUNNING and record its boot timing (start -> running) + seed the
-// watchdog grace period. (satoru)
+// watchdog grace period.
 void mark_running(KService* s) {
     uint32_t t = now_ms();
     s->state = KSVC_RUNNING;
@@ -513,16 +486,16 @@ void mark_running(KService* s) {
     s->last_watchdog_ms = t;
 }
 
-// socket activation (satoru)
+// socket activation
 // bind + listen the AF_UNIX socket a socket-activated unit waits on. idempotent.
-// returns true if the unit now has a listening socket. (satoru)
+// returns true if the unit now has a listening socket.
 bool ensure_listen_socket(int idx) {
     KService* s = &g_services[idx];
     if (!s->listen_path[0]) return false;
     if (s->listen_sd >= 0) return true;
     int sd = UnixSocket::Create(UnixSocket::UNIX_SOCK_STREAM);
     if (sd < 0) return false;
-    // make sure the socket dir exists so a pathname bind succeeds. (satoru)
+    // make sure the socket dir exists so a pathname bind succeeds.
     KVFS::Mkdirs("/kurono/runtime/sockets");
     if (UnixSocket::Bind(sd, s->listen_path) != 0) { UnixSocket::Close(sd); return false; }
     if (UnixSocket::Listen(sd, 8) != 0) { UnixSocket::Close(sd); return false; }
@@ -531,10 +504,10 @@ bool ensure_listen_socket(int idx) {
     return true;
 }
 
-// sd_notify socket (satoru)
+// sd_notify socket
 // bind kinit's NOTIFY_SOCKET. a Type=notify process unit sends datagrams here;
 // the parser routes by peer credentials/path. for in-kernel daemons SdNotify is
-// called directly. idempotent. (satoru)
+// called directly. idempotent.
 void ensure_notify_socket() {
     if (g_notify_sd >= 0) return;
     KVFS::Mkdirs("/kurono/runtime/sockets");
@@ -548,19 +521,20 @@ void ensure_notify_socket() {
 }
 
 // drain any sd_notify datagrams that arrived on kinit's notify socket and route
-// each to the sender's service by peer pid. called from Tick(). (satoru)
+// each to the sender's service by peer pid. called from Tick().
 void poll_notify_socket() {
     if (g_notify_sd < 0) return;
     for (int guard = 0; guard < 32; guard++) {
         if (UnixSocket::PendingBytes(g_notify_sd) <= 0) break;
         char buf[256];
-        // ControlMsg grew (pin fields): this file must be recompiled with unix_socket.h (satoru)
+        // ControlMsg grew (pin fields): this file must be recompiled with unix_socket.h
         UnixSocket::ControlMsg cm;
         int n = UnixSocket::Recv(g_notify_sd, buf, (int)sizeof(buf) - 1, 0, &cm);
+        UnixSocket::DropFiles(cm);
         if (n <= 0) break;
         buf[n] = 0;
         // resolve the sender to a service by pid (creds), else broadcast to any
-        // notify unit awaiting READY (best-effort for clients with no creds). (satoru)
+        // notify unit awaiting READY (best-effort for clients with no creds).
         int svc = -1;
         if (cm.creds_valid) {
             for (int i = 0; i < g_service_count; i++)
@@ -568,7 +542,7 @@ void poll_notify_socket() {
         }
         if (svc >= 0) SdNotify(g_services[svc].name, buf);
         else {
-            // no creds: apply to the single notify unit still awaiting READY. (satoru)
+            // no creds: apply to the single notify unit still awaiting READY.
             for (int i = 0; i < g_service_count; i++) {
                 KService* s = &g_services[i];
                 if (s->type == KTYPE_NOTIFY && s->state == KSVC_STARTING) { SdNotify(s->name, buf); break; }
@@ -579,7 +553,6 @@ void poll_notify_socket() {
 
 }  // namespace
 
-// audit log
 void LogEvent(const char* event, const char* service, const char* detail) {
     char line[256];
     int p = 0;
@@ -598,7 +571,7 @@ void LogEvent(const char* event, const char* service, const char* detail) {
     if (!KVFS::Exists(path)) { KVFS::Mkdirs(KP_LOG_DIR); KVFS::CreateFile(path); }
     KVFS::AppendFile(path, line, (uint32_t)ki_len(line));
 
-    // mirror to serial for headless visibility. (satoru)
+    // mirror to serial for headless visibility.
     SerialLogger::Log("[kinit] ");
     SerialLogger::Log(line);
 }
@@ -628,7 +601,7 @@ int RegisterInkernel(const char* name, const char* desc, KTarget target,
     s->health_fn = health;
     s->state = KSVC_INACTIVE;
     s->cur_backoff_ms = s->restart_delay_ms;
-    s->listen_sd = -1;    // sentinel: no socket (0 is a valid sd) (satoru)
+    s->listen_sd = -1;    // sentinel: no socket (0 is a valid sd)
     return slot;
 }
 
@@ -660,7 +633,7 @@ int RegisterProcess(const char* name, const char* desc, KTarget target,
 
 // register a fully-populated KService (the loader builds the whole struct from
 // the parsed keys). all live-state fields are reset here so a config blob never
-// carries stale runtime state in. (satoru)
+// carries stale runtime state in.
 int RegisterService(const KService* tmpl) {
     if (!tmpl) return -1;
     if (find_index(tmpl->name) >= 0) return -1;
@@ -668,8 +641,8 @@ int RegisterService(const KService* tmpl) {
     if (slot < 0) return -1;
     KService* s = &g_services[slot];
     *s = *tmpl;
-    // reset all live state (the parser zeroed it, but be explicit + robust against
-    // a caller that reused a live struct). (satoru)
+    // reset all live state. the parser already zeroes it, but a caller may reuse a
+    // struct that is still live.
     s->state = KSVC_INACTIVE;
     s->pid = 0;
     s->start_time_ms = 0;
@@ -692,14 +665,14 @@ int RegisterService(const KService* tmpl) {
     return slot;
 }
 
-// kdf-driver registration + crash bridge (satoru)
+// kdf-driver registration + crash bridge
 int RegisterKdfDriver(const char* name, KdfDriverInit init, KTarget target,
                       bool critical, bool already_running) {
     if (!name || !name[0]) return -1;
     if (g_kdf_count >= KINIT_MAX_KDF_DRIVERS) return -1;
     // register the driver with kdf (gets its guard-page va window + crash id).
     // idempotent: nvme already registered itself during the early data-disk
-    // mount, so this reuses its existing id. (satoru)
+    // mount, so this reuses its existing id.
     int kdf_id = KDF::RegisterDriver(name, init);
     if (kdf_id < 0) return -1;
 
@@ -714,7 +687,7 @@ int RegisterKdfDriver(const char* name, KdfDriverInit init, KTarget target,
     // register the supervising kinit unit: in-kernel, restart-on-failure, with
     // this slot's trampoline as the (re-)init hook. a short backoff (1s base) so a
     // crashed driver comes back fast, but the 5-in-60s burst rule still caps a
-    // hard-looping fault. (satoru)
+    // hard-looping fault.
     char desc[64];
     int p = 0;
     p = ki_cat(desc, p, (int)sizeof(desc), "kdf driver: ");
@@ -729,7 +702,7 @@ int RegisterKdfDriver(const char* name, KdfDriverInit init, KTarget target,
     // a driver kdf already brought up (e.g. nvme, inited during the data-disk
     // mount long before kinit) is adopted as RUNNING so the boot sequence does
     // not re-run its init; only a later crash drives a restart. otherwise the
-    // unit stays INACTIVE and KInit::Boot brings it up at its target. (satoru)
+    // unit stays INACTIVE and KInit::Boot brings it up at its target.
     if (already_running) {
         g_services[svc].state = KSVC_RUNNING;
         g_services[svc].ready_time_ms = now_ms();
@@ -746,8 +719,8 @@ void NotifyDriverCrash(const char* driver, const char* reason) {
     for (int i = 0; i < g_kdf_count; i++)
         if (g_kdf[i].in_use && ki_eq(g_kdf[i].name, driver)) { slot = i; break; }
     if (slot < 0) {
-        // a kdf driver kinit doesn't supervise (or an unknown name): just audit
-        // it. kdf already quarantined + logged. (satoru)
+        // a kdf driver that kinit does not supervise, or an unknown name, is only logged.
+        // kdf has already quarantined it and logged it.
         LogEvent("kdf-crash-unmanaged", driver, reason);
         return;
     }
@@ -773,7 +746,7 @@ void NotifyDriverCrash(const char* driver, const char* reason) {
         return;
     }
     // schedule the backoff relaunch; Tick() block 4 (in-kernel RESTARTING) fires
-    // this unit's start trampoline -> KDF::Start -> driver re-init. (satoru)
+    // this unit's start trampoline -> KDF::Start -> driver re-init.
     s->state = KSVC_RESTARTING;
     s->next_restart_ms = t + s->cur_backoff_ms;
     uint32_t next = s->cur_backoff_ms * 2;
@@ -790,10 +763,10 @@ void NotifyDriverCrash(const char* driver, const char* reason) {
 // Type=notify service is NOT "running" until READY=1 arrives, so this is only
 // called once that condition is met (immediately for simple/in-kernel units). a
 // running unit also gets a watchdog grace period so the first interval is timed
-// from when it actually started. (satoru)
+// from when it actually started.
 namespace {
-void mark_running(KService* s);          // fwd (defined in anon ns below) (satoru)
-bool ensure_listen_socket(int idx);      // fwd (satoru)
+void mark_running(KService* s);          // fwd (defined in anon ns below)
+bool ensure_listen_socket(int idx);      // fwd
 }  // namespace
 
 // service control
@@ -804,9 +777,8 @@ int StartService(const char* name) {
     if (s->is_template) { LogEvent("start-skip-template", s->name, "instantiate as name@instance"); return -4; }
     if (!s->enabled) { LogEvent("start-skip-disabled", s->name, nullptr); return -2; }
     if (s->state == KSVC_RUNNING || s->state == KSVC_STARTING) return 0;
-    // memory-pressure gate: under Red+ kmemx pressure, refuse to launch a NEW
-    // non-critical service (critical units always start - the desktop must come
-    // up). this is the spec's "Red -> stop launching new services". (satoru)
+    // memory-pressure gate: under Red or higher kmemx pressure, refuse to launch a new
+    // non-critical service. critical units always start so the desktop can come up.
     if (!s->critical && KMemX::ShouldBlockNewServices()) {
         LogEvent("start-defer-pressure", s->name, "memory pressure red+; not launching");
         return -5;
@@ -818,23 +790,23 @@ int StartService(const char* name) {
 
     // socket activation: do NOT start now. ensure the listening socket exists and
     // leave the unit inactive; PollSocketActivation() spawns it on first connect.
-    // (satoru)
+    //
     if (s->listen_path[0]) {
         if (ensure_listen_socket(idx)) {
             s->state = KSVC_INACTIVE;
             LogEvent("socket-listen", s->name, s->listen_path);
             return 0;
         }
-        // fall through and start normally if the socket could not be bound. (satoru)
+        // fall through and start normally if the socket could not be bound.
         LogEvent("socket-bind-fail", s->name, s->listen_path);
     }
 
     if (s->kind == KUNIT_INKERNEL) {
         // synchronous: the subsystem is already in the kernel; the hook brings
-        // it up (or is a no-op if it was started at boot before kinit). (satoru)
+        // it up (or is a no-op if it was started at boot before kinit).
         if (s->start_fn) s->start_fn();
         // a Type=notify in-kernel unit stays "starting" until it calls SdNotify
-        // READY=1 itself; otherwise it is up as soon as the hook returns. (satoru)
+        // READY=1 itself; otherwise it is up as soon as the hook returns.
         if (s->type == KTYPE_NOTIFY) {
             LogEvent("start", s->name, "(in-kernel, awaiting READY=1)");
         } else {
@@ -845,7 +817,7 @@ int StartService(const char* name) {
     }
 
     // process unit: gate caps + runtime sandbox, then ask its supervisor to
-    // (re)launch. (satoru)
+    // (re)launch.
     if (!capability_gate(s)) {
         s->state = KSVC_FAILED;
         LogEvent("start-denied", s->name, "capability gate");
@@ -856,7 +828,7 @@ int StartService(const char* name) {
     g_sup[idx].exited    = false;
     g_sup[idx].relaunch  = true;
     // optimistic running for a simple unit; a notify unit waits for READY=1.
-    // Tick() corrects to STOPPED/FAILED on exit. (satoru)
+    // Tick() corrects to STOPPED/FAILED on exit.
     if (s->type == KTYPE_NOTIFY) {
         LogEvent("start", s->name, "(awaiting READY=1)");
     } else {
@@ -870,7 +842,7 @@ int StopService(const char* name) {
     int idx = find_index(name);
     if (idx < 0) return -1;
     KService* s = &g_services[idx];
-    // tear down a kinit-owned listening socket regardless of run state. (satoru)
+    // tear down a kinit-owned listening socket regardless of run state.
     if (s->listen_sd >= 0) { UnixSocket::Close(s->listen_sd); s->listen_sd = -1; }
     if (s->state != KSVC_RUNNING && s->state != KSVC_RESTARTING) {
         s->state = KSVC_STOPPED;
@@ -881,14 +853,13 @@ int StopService(const char* name) {
     if (s->kind == KUNIT_INKERNEL) {
         if (s->stop_fn) s->stop_fn();
     } else {
-        // a real cooperative stop of the user process would deliver SIGTERM via
-        // its linux pid; that path is not yet wired, so we record intent and
-        // stop supervising relaunches. the running image keeps going until it
-        // exits on its own. be honest about this in the log. (satoru)
+        // a cooperative stop of the user process would deliver SIGTERM via its linux pid,
+        // but that path is not wired, so we record intent and stop supervising relaunches.
+        // the running image keeps going until it exits on its own; log that.
         g_sup[idx].relaunch = false;
         if (s->pid > 0) {
             Process* p = Scheduler::FindProcessByPid((uint32_t)s->pid);
-            if (p) { Scheduler::MarkProcessExited(p, 143); }   // 128+SIGTERM (satoru)
+            if (p) { Scheduler::MarkProcessExited(p, 143); }   // 128+SIGTERM
         }
         LogEvent("stop-note", s->name, "relaunch disabled");
     }
@@ -903,7 +874,7 @@ int RestartService(const char* name) {
     if (idx < 0) return -1;
     KService* s = &g_services[idx];
     s->state = KSVC_INACTIVE;
-    s->cur_backoff_ms = s->restart_delay_ms;   // a manual restart resets backoff (satoru)
+    s->cur_backoff_ms = s->restart_delay_ms;   // a manual restart resets backoff
     LogEvent("restart", s->name, nullptr);
     return StartService(name);
 }
@@ -924,7 +895,7 @@ int DisableService(const char* name) {
     return 0;
 }
 
-// sd_notify (satoru)
+// sd_notify
 const char* NotifySocketPath() { return KINIT_NOTIFY_PATH; }
 
 bool SdNotify(const char* service, const char* msg) {
@@ -935,18 +906,18 @@ bool SdNotify(const char* service, const char* msg) {
     uint32_t t = now_ms();
 
     // parse the newline-separated sd_notify payload. unknown keys are ignored
-    // (forward-compatible, like systemd). (satoru)
+    // (forward-compatible, like systemd).
     int i = 0;
     while (msg[i]) {
         int ls = i;
         while (msg[i] && msg[i] != '\n') i++;
         int le = i;
         if (msg[i] == '\n') i++;
-        // a single "key=value" assignment in [ls,le). (satoru)
+        // a single "key=value" assignment in [ls,le).
         int eq = -1;
         for (int k = ls; k < le; k++) if (msg[k] == '=') { eq = k; break; }
         if (eq < 0) continue;
-        // compare the key. (satoru)
+        // compare the key.
         auto key_is = [&](const char* k) {
             int n = eq - ls;
             for (int j = 0; j < n; j++) if (msg[ls + j] != k[j]) return false;
@@ -956,7 +927,7 @@ bool SdNotify(const char* service, const char* msg) {
             if (msg[eq + 1] == '1') {
                 if (!s->notify_ready) {
                     s->notify_ready = true;
-                    // a notify unit only counts as started now. (satoru)
+                    // a notify unit only counts as started now.
                     if (s->state == KSVC_STARTING) mark_running(s);
                     LogEvent("ready", s->name, nullptr);
                 }
@@ -981,7 +952,7 @@ bool SdNotify(const char* service, const char* msg) {
 }
 
 void PollSocketActivation() {
-    poll_notify_socket();   // drain sd_notify datagrams too (called from Tick) (satoru)
+    poll_notify_socket();   // drain sd_notify datagrams too (called from Tick)
     for (int i = 0; i < g_service_count; i++) {
         KService* s = &g_services[i];
         if (s->listen_sd < 0) continue;
@@ -990,38 +961,38 @@ void PollSocketActivation() {
         // accept it (so the backlog drains) then spawn the service, which will
         // itself connect to the same path; the accepted peer is closed once the
         // service is up (a real server would inherit it, but our services rebind).
-        // (satoru)
+        //
         char peer[UnixSocket::UNIX_PATH_MAX];
         int cd = UnixSocket::Accept(s->listen_sd, peer, (int)sizeof(peer));
         if (cd < 0) continue;
         UnixSocket::Close(cd);
         s->socket_activated = true;
         LogEvent("socket-activated", s->name, s->listen_path);
-        // close the listener so we start exactly once, then start normally. (satoru)
+        // close the listener so we start exactly once, then start normally.
         UnixSocket::Close(s->listen_sd);
         s->listen_sd = -1;
         char saved[KINIT_SOCK_LEN];
         ki_cpy(saved, s->listen_path, sizeof(saved));
-        s->listen_path[0] = 0;          // prevent StartService re-deferring (satoru)
+        s->listen_path[0] = 0;          // prevent StartService re-deferring
         StartService(s->name);
-        ki_cpy(s->listen_path, saved, sizeof(s->listen_path));  // keep for status (satoru)
+        ki_cpy(s->listen_path, saved, sizeof(s->listen_path));  // keep for status
     }
 }
 
-// hot reload (satoru)
+// hot reload
 // is unit `idx` one managed by the system services directory (i.e. eligible for
 // add/remove/change on reload)? built-in in-kernel units, template instances,
-// and per-user session units are NOT touched by a system-dir reload. (satoru)
+// and per-user session units are NOT touched by a system-dir reload.
 bool is_dir_managed(const KService* s) {
-    if (s->name[0] == 0) return false;             // tombstone (satoru)
-    if (s->kind == KUNIT_INKERNEL) return false;   // built-in adopted subsystem (satoru)
-    if (s->is_instance) return false;              // template instance (satoru)
-    if (s->owner_user[0]) return false;            // user-session unit (satoru)
+    if (s->name[0] == 0) return false;             // tombstone
+    if (s->kind == KUNIT_INKERNEL) return false;   // built-in adopted subsystem
+    if (s->is_instance) return false;              // template instance
+    if (s->owner_user[0]) return false;            // user-session unit
     return true;
 }
 
 // has the on-disk config of `cur` changed vs the freshly-parsed `nw`? compares
-// the fields a reload can apply. (satoru)
+// the fields a reload can apply.
 bool config_differs(const KService* cur, const KService* nw) {
     if (!ki_eq(cur->exec, nw->exec)) return true;
     if (!ki_eq(cur->after, nw->after)) return true;
@@ -1041,13 +1012,13 @@ bool config_differs(const KService* cur, const KService* nw) {
 
 // remove (tombstone) a dir-managed unit: stop it, free its supervisor slot, and
 // clear the name so the slot is reusable + find_index misses it. the slot is NOT
-// compacted (supervisor trampolines are pinned by index). (satoru)
+// compacted (supervisor trampolines are pinned by index).
 void remove_service_slot(int idx) {
     KService* s = &g_services[idx];
     StopService(s->name);
     g_sup[idx].relaunch = false;
     g_sup[idx].svc_index = -1;
-    // a tombstone: empty name, inactive. (satoru)
+    // a tombstone: empty name, inactive.
     for (int i = 0; i < (int)sizeof(KService); i++) ((char*)s)[i] = 0;
     s->state = KSVC_STOPPED;
     s->enabled = false;
@@ -1057,7 +1028,7 @@ void remove_service_slot(int idx) {
 void Reload() {
     LogEvent("reload", "-", "hot diff of /kurono/system/services");
 
-    // 1) parse the current on-disk set. (satoru)
+    // 1) parse the current on-disk set.
     const char* dir = "/kurono/system/services";
     KVFS::Mkdirs(dir);
     KVFSNode* entries[64];
@@ -1094,10 +1065,10 @@ void Reload() {
     int added = 0, removed = 0, changed = 0, unchanged = 0;
 
     // 2) for each currently dir-managed unit, if it is gone from disk -> remove;
-    //    if its config changed -> apply (restart if it was running). (satoru)
+    //    if its config changed -> apply (restart if it was running).
     for (int i = 0; i < g_service_count; i++) {
         if (!is_dir_managed(&g_services[i])) continue;
-        // find the matching disk unit by name. (satoru)
+        // find the matching disk unit by name.
         int d = -1;
         for (int k = 0; k < disk_n; k++) if (ki_eq(disk[k].name, g_services[i].name)) { d = k; break; }
         if (d < 0) {
@@ -1110,14 +1081,14 @@ void Reload() {
             bool was_running = (g_services[i].state == KSVC_RUNNING ||
                                 g_services[i].state == KSVC_STARTING ||
                                 g_services[i].state == KSVC_RESTARTING);
-            // apply the new config in place, preserving runtime/socket identity. (satoru)
+            // apply the new config in place, preserving runtime/socket identity.
             KService keep = g_services[i];
             g_services[i] = disk[d];
             g_services[i].state = KSVC_INACTIVE;
             g_services[i].pid = 0;
             g_services[i].listen_sd = -1;
             g_services[i].cur_backoff_ms = g_services[i].restart_delay_ms ? g_services[i].restart_delay_ms : 2000;
-            g_services[i].crash_count = keep.crash_count;   // keep history (satoru)
+            g_services[i].crash_count = keep.crash_count;   // keep history
             LogEvent("reload-change", g_services[i].name, nullptr);
             changed++;
             if (was_running && g_services[i].enabled) {
@@ -1130,18 +1101,18 @@ void Reload() {
     }
 
     // 3) for each disk unit not yet registered -> register + start if its target
-    //    has already booted. (satoru)
+    //    has already booted.
     for (int k = 0; k < disk_n; k++) {
         if (disk[k].is_template) {
             if (find_index(disk[k].name) < 0) { RegisterService(&disk[k]); added++; }
             continue;
         }
-        if (find_index(disk[k].name) >= 0) continue;   // already present (satoru)
+        if (find_index(disk[k].name) >= 0) continue;   // already present
         int idx = RegisterService(&disk[k]);
         if (idx < 0) continue;
         added++;
         LogEvent("reload-add", disk[k].name, nullptr);
-        // if we have already booted past this unit's target, start it now. (satoru)
+        // if we have already booted past this unit's target, start it now.
         if (g_booted && g_services[idx].enabled) StartService(g_services[idx].name);
     }
 
@@ -1194,7 +1165,7 @@ const char* StateName(KServiceState s) {
 // target sequencing
 namespace {
 // is service i's whole After= list settled? deps may live in earlier targets.
-// (satoru)
+//
 bool deps_ready(int i) {
     KService* s = &g_services[i];
     if (!s->after[0]) return true;
@@ -1209,13 +1180,13 @@ bool deps_ready(int i) {
 // wait (bounded) for a just-started unit to settle (running / stopped / failed).
 // used by the sequential path so a unit is fully up before its dependent starts;
 // the parallel path waits on the whole batch instead. caps the wait so a stuck
-// service can never wedge boot. (satoru)
+// service can never wedge boot.
 void wait_settled(int i, uint32_t cap_ms) {
     uint32_t start = now_ms();
     while (now_ms() - start < cap_ms) {
         KServiceState st = g_services[i].state;
         if (st == KSVC_RUNNING || st == KSVC_STOPPED || st == KSVC_FAILED) return;
-        Tick();                          // advance notify/exit bookkeeping (satoru)
+        Tick();                          // advance notify/exit bookkeeping
         Scheduler::SleepMs(10);
     }
 }
@@ -1229,12 +1200,12 @@ void StartTarget(KTarget t, bool parallel) {
 
     // cap how long we will wait for a single unit / a batch to settle so a stuck
     // service can never deadlock boot. generous enough for the slowest real start.
-    // (satoru)
+    //
     const uint32_t SETTLE_CAP_MS = 8000;
 
     // a unit is "attempted" once we have called StartService for it this target,
     // so the fixpoint never re-tries it (a socket-activated unit deliberately
-    // stays INACTIVE waiting for a connect, and must not loop the fixpoint). (satoru)
+    // stays INACTIVE waiting for a connect, and must not loop the fixpoint).
     bool attempted[KINIT_MAX_SERVICES];
     for (int i = 0; i < g_service_count; i++) attempted[i] = false;
 
@@ -1246,7 +1217,7 @@ void StartTarget(KTarget t, bool parallel) {
         if (parallel) {
             // start EVERY dep-ready, not-yet-attempted unit in this target in one
             // pass, then wait for the batch to settle concurrently. independent slow
-            // services overlap instead of serialising. (satoru)
+            // services overlap instead of serialising.
             int batch[KINIT_MAX_SERVICES];
             int bn = 0;
             for (int i = 0; i < g_service_count; i++) {
@@ -1259,11 +1230,11 @@ void StartTarget(KTarget t, bool parallel) {
                 changed = true;
                 if (s->kind == KUNIT_ONESHOT && s->state != KSVC_FAILED) s->state = KSVC_STOPPED;
                 // a socket-activated unit stays INACTIVE on purpose; do not wait on
-                // it (it settles only when a client connects, post-boot). (satoru)
+                // it (it settles only when a client connects, post-boot).
                 if (s->state == KSVC_INACTIVE) continue;
                 batch[bn++] = i;
             }
-            // wait for the whole batch together. (satoru)
+            // wait for the whole batch together.
             uint32_t wstart = now_ms();
             bool all = false;
             while (!all && now_ms() - wstart < SETTLE_CAP_MS) {
@@ -1275,9 +1246,7 @@ void StartTarget(KTarget t, bool parallel) {
                 if (!all) { Tick(); Scheduler::SleepMs(10); }
             }
         } else {
-            // sequential: start ONE dep-ready unit, wait for it to settle, repeat.
-            // this is the historical behaviour, made honest (it actually waits).
-            // (satoru)
+            // sequential: start one dependency-ready unit, wait for it to settle, then repeat.
             for (int i = 0; i < g_service_count; i++) {
                 KService* s = &g_services[i];
                 if (s->target != t || s->name[0] == 0 || attempted[i]) continue;
@@ -1287,9 +1256,9 @@ void StartTarget(KTarget t, bool parallel) {
                 attempted[i] = true;
                 changed = true;
                 if (s->kind == KUNIT_ONESHOT && s->state != KSVC_FAILED) s->state = KSVC_STOPPED;
-                // socket-activated units do not block the sequence. (satoru)
+                // socket-activated units do not block the sequence.
                 if (s->state != KSVC_INACTIVE) wait_settled(i, SETTLE_CAP_MS);
-                break;     // re-evaluate deps from the top after each unit (satoru)
+                break;     // re-evaluate deps from the top after each unit
             }
         }
     }
@@ -1314,7 +1283,7 @@ void Tick() {
     for (int i = 0; i < g_service_count; i++) {
         KService* s = &g_services[i];
 
-        // 1) handle process-unit exits reported by the supervisor. (satoru)
+        // 1) handle process-unit exits reported by the supervisor.
         if ((s->kind == KUNIT_PROCESS || s->kind == KUNIT_ONESHOT) &&
             g_sup[i].in_use && g_sup[i].exited && !g_sup[i].running) {
             g_sup[i].exited = false;
@@ -1323,16 +1292,16 @@ void Tick() {
             // if this process was a udf (ring-3) driver, tell the user driver
             // framework its proxy died so the proxy's class ops return UDF_EDEAD
             // until it re-registers after the restart. harmless for a non-udf
-            // process (no proxy matches the pid). (satoru)
+            // process (no proxy matches the pid).
             if (s->pid > 0) UDF::NotifyProxyDied(s->pid);
 
-            // a clean oneshot is just done. (satoru)
+            // a clean oneshot is just done.
             if (s->kind == KUNIT_ONESHOT) {
                 s->state = KSVC_STOPPED;
                 continue;
             }
             // a clean exit (rc==0) of an always-restart daemon still restarts;
-            // an on-failure daemon only restarts on nonzero. (satoru)
+            // an on-failure daemon only restarts on nonzero.
             bool failure = (rc != 0);
             bool want_restart =
                 (s->restart == KRESTART_ALWAYS) ||
@@ -1340,7 +1309,7 @@ void Tick() {
 
             if (failure) {
                 s->crash_count++;
-                // rolling 60s burst window. (satoru)
+                // rolling 60s burst window.
                 if (t - s->burst_window_start_ms > KINIT_BURST_WINDOW_MS) {
                     s->burst_window_start_ms = t;
                     s->crash_burst = 0;
@@ -1371,7 +1340,7 @@ void Tick() {
             }
 
             // schedule the relaunch after the current backoff, then double it
-            // (capped at 60s). (satoru)
+            // (capped at 60s).
             s->state = KSVC_RESTARTING;
             s->next_restart_ms = t + s->cur_backoff_ms;
             char d2[48];
@@ -1386,7 +1355,7 @@ void Tick() {
         }
 
         // 2) fire a due restart for a PROCESS/ONESHOT unit (in-kernel relaunch is
-        //    block 4). (satoru)
+        //    block 4).
         if ((s->kind == KUNIT_PROCESS || s->kind == KUNIT_ONESHOT) &&
             s->state == KSVC_RESTARTING && (int32_t)(t - s->next_restart_ms) >= 0) {
             LogEvent("relaunch", s->name, nullptr);
@@ -1397,12 +1366,12 @@ void Tick() {
             s->notify_ready = false;
             s->state = (s->type == KTYPE_NOTIFY) ? KSVC_STARTING : KSVC_RUNNING;
             s->start_time_ms = t;
-            s->last_watchdog_ms = t;       // watchdog grace after relaunch (satoru)
+            s->last_watchdog_ms = t;       // watchdog grace after relaunch
             continue;
         }
 
         // 3) in-kernel health probe: if a unit went dead, treat it as a crash
-        //    and run it through the same backoff machinery. (satoru)
+        //    and run it through the same backoff machinery.
         if (s->kind == KUNIT_INKERNEL && s->state == KSVC_RUNNING && s->health_fn) {
             if (!s->health_fn()) {
                 s->crash_count++;
@@ -1420,7 +1389,7 @@ void Tick() {
                 }
                 if (s->restart != KRESTART_NO) {
                     // in-kernel restart is immediate via the hook (no fork); we
-                    // still honour the backoff delay before re-running it. (satoru)
+                    // still honour the backoff delay before re-running it.
                     s->state = KSVC_RESTARTING;
                     s->next_restart_ms = t + s->cur_backoff_ms;
                     uint32_t next = s->cur_backoff_ms * 2;
@@ -1432,14 +1401,14 @@ void Tick() {
         }
 
         // 4) an in-kernel unit due for a backoff relaunch just re-runs its
-        //    start hook. (satoru)
+        //    start hook.
         if (s->kind == KUNIT_INKERNEL && s->state == KSVC_RESTARTING &&
             (int32_t)(t - s->next_restart_ms) >= 0) {
             if (s->start_fn) s->start_fn();
             s->notify_ready = false;
-            s->last_watchdog_ms = t;          // grace period after relaunch (satoru)
+            s->last_watchdog_ms = t;          // grace period after relaunch
             // a notify in-kernel unit re-arms to STARTING until it re-sends READY=1.
-            // (satoru)
+            //
             s->state = (s->type == KTYPE_NOTIFY) ? KSVC_STARTING : KSVC_RUNNING;
             LogEvent("relaunch", s->name, "(in-kernel)");
         }
@@ -1447,7 +1416,7 @@ void Tick() {
         // 5) watchdog: a running unit with WatchdogSec= must send WATCHDOG=1 at
         //    least once per interval. if the last ping is older than the interval
         //    it is killed + restarted (via the same backoff machinery as a crash).
-        //    (satoru)
+        //
         if (s->state == KSVC_RUNNING && s->watchdog_sec > 0) {
             uint32_t budget = s->watchdog_sec * 1000u;
             if ((int32_t)(t - s->last_watchdog_ms) > (int32_t)budget) {
@@ -1462,21 +1431,21 @@ void Tick() {
         }
     }
 
-    // cross-service enforcement after the per-unit pass. (satoru)
+    // cross-service enforcement after the per-unit pass.
     enforce_memory_limits();
     PollSocketActivation();
 
     // kmemx idle compression fallback driver: the bsp syscall exit is the
     // primary one, but when this monitor does run it contributes a bounded scan
     // pass (BackgroundTick self-throttles to ~4hz and no-ops when disabled).
-    // (satoru)
+    //
     KMemX::BackgroundTick();
 
     // kmemx memory-pressure monitor, throttled to ~1hz (Tick runs ~4hz). kmemx
     // recomputes pressure + compresses guests at Orange+; here kinit applies the
     // pressure-driven service policy: at Critical, gracefully terminate the
     // lowest-priority RUNNING services (highest boot target first) to free
-    // memory. new-service launches are gated separately in StartService. (satoru)
+    // memory. new-service launches are gated separately in StartService.
     {
         static uint32_t last_pressure_ms = 0;
         if (t - last_pressure_ms >= 1000) {
@@ -1485,7 +1454,7 @@ void Tick() {
             if (KMemX::ShouldShedServices()) {
                 // shed one service from the highest (latest) boot target down,
                 // skipping critical units. one per second so the system can
-                // recover between kills rather than mass-terminating. (satoru)
+                // recover between kills rather than mass-terminating.
                 for (int tgt = (int)KTGT_COUNT - 1; tgt >= (int)KTGT_USER; tgt--) {
                     bool shed = false;
                     for (int i = 0; i < g_service_count; i++) {
@@ -1494,7 +1463,7 @@ void Tick() {
                             (int)s->target == tgt && s->kind == KUNIT_PROCESS) {
                             LogEvent("pressure-shed", s->name, "critical memory pressure");
                             kill_and_supervise(i, "kmemx: critical memory pressure");
-                            s->state = KSVC_STOPPED;   // do not auto-restart while critical (satoru)
+                            s->state = KSVC_STOPPED;   // do not auto-restart while critical
                             shed = true;
                             break;
                         }
@@ -1507,7 +1476,7 @@ void Tick() {
     }
 }
 
-// the crash-monitor kernel-process: calls Tick() ~4x/sec. (satoru)
+// the crash-monitor kernel-process: calls Tick() ~4x/sec.
 namespace {
 [[noreturn]] void monitor_entry() {
     SerialLogger::Log("[kinit] crash monitor online\r\n");
@@ -1522,47 +1491,41 @@ namespace {
 namespace {
 // health probes for the in-kernel units. they return true if the subsystem
 // still looks alive. kept conservative: when unsure, report healthy so the
-// monitor never thrashes a working desktop. (satoru)
-bool health_klog()  { return true; }                       // logging is passive (satoru)
-bool health_knet()  { return true; }                       // net process always present (satoru)
-bool health_kdbus() { return true; }                       // bus listener stays bound (satoru)
-bool health_kwl()   { return true; }                       // compositor owns the gui loop (satoru)
-bool health_kaudio(){ return true; }                       // mixer pump always present (satoru)
+// monitor never thrashes a working desktop.
+bool health_klog()  { return true; }                       // logging is passive
+bool health_knet()  { return true; }                       // net process always present
+bool health_kdbus() { return true; }                       // bus listener stays bound
+bool health_kwl()   { return true; }                       // compositor owns the gui loop
+bool health_kaudio(){ return true; }                       // mixer pump always present
 
 // the user.target daemons have REAL health probes (their workers track liveness
-// + last self-test result). (satoru)
-bool health_kpkg()  { return true; }                       // worker loops forever; idle is healthy (satoru)
+// + last self-test result).
+bool health_kpkg()  { return true; }                       // worker loops forever; idle is healthy
 bool health_kupd()  { return KUpdate::IsHealthy(); }
 bool health_ksec()  { return KSecurity::IsHealthy(); }
 
-// in-kernel "start" hooks: the core subsystems (klog/knet/kdbus/kwayland/kaudio)
-// are brought up by the kernel BEFORE kinit runs (DBusServer::Init,
-// WaylandServer::Init, the kernel_processes, etc), kinit ADOPTS them as
-// already-running units rather than re-initialising and risking a double-init,
-// so their start hooks are no-ops. the user.target daemons, by contrast, are
-// genuinely started here via their Init(). (satoru)
+// the kernel brings the core subsystems up before kinit, so kinit adopts them as
+// running units and their start hooks are no-ops.
 void noop_start() {}
 void noop_stop()  {}
 void start_kpkg() { KpkgDaemon::Init(); }
 void start_kupd() { KUpdate::Init(); }
 void start_ksec() { KSecurity::Init(); }
 
-// headless self-test services (satoru)
-// these in-kernel units exist ONLY to exercise the new supervision paths under a
-// bounded headless boot (gated by EnableTestServices / kurono.kinit.test). they
-// touch no hardware. each is an honest in-kernel worker, the same shape as the
-// real kpkg/kupdate daemons. (satoru)
+// headless self-test services. these in-kernel units exist only to exercise the
+// supervision paths under a bounded headless boot (gated by EnableTestServices
+// or kurono.kinit.test). they touch no hardware and match the kpkg and kupdate daemons.
 uint32_t g_test_bits = 0;
 
 // (1) memhog: grows its heap past MemoryMax so kinit's enforce_memory_limits
 // kills it. mem_probe reports the tracked allocation; stop_fn frees + idles.
-// (satoru)
-volatile uint32_t g_memhog_kb = 0;       // current tracked allocation (satoru)
-volatile bool     g_memhog_run = false;  // worker grows while true (satoru)
+//
+volatile uint32_t g_memhog_kb = 0;       // current tracked allocation
+volatile bool     g_memhog_run = false;  // worker grows while true
 void** g_memhog_chunks = nullptr;
 int    g_memhog_nchunks = 0;
-constexpr int  KMEMHOG_CHUNK_KB = 1024;  // 1 MiB per chunk (satoru)
-constexpr int  KMEMHOG_MAX_CHUNKS = 256; // ceiling so a runaway can't OOM the box (satoru)
+constexpr int  KMEMHOG_CHUNK_KB = 1024;  // 1 MiB per chunk
+constexpr int  KMEMHOG_MAX_CHUNKS = 256; // ceiling so a runaway can't OOM the box
 
 uint32_t memhog_mem_probe() { return g_memhog_kb; }
 
@@ -1572,7 +1535,7 @@ uint32_t memhog_mem_probe() { return g_memhog_kb; }
         if (g_memhog_run && g_memhog_nchunks < KMEMHOG_MAX_CHUNKS) {
             void* blk = KernelHeap::Alloc((size_t)KMEMHOG_CHUNK_KB * 1024);
             if (blk) {
-                // touch the pages so the allocation is real, not lazy. (satoru)
+                // touch the pages so the allocation is real, not lazy.
                 volatile uint8_t* b = (volatile uint8_t*)blk;
                 for (int o = 0; o < KMEMHOG_CHUNK_KB * 1024; o += 4096) b[o] = 0xA5;
                 if (g_memhog_chunks) g_memhog_chunks[g_memhog_nchunks++] = blk;
@@ -1590,11 +1553,11 @@ void memhog_start() {
         Scheduler::SpawnKernelProcess("kt-memhog", memhog_worker, PRIO_LOW, 64, 8192);
         g_memhog_started = true;
     }
-    g_memhog_run = true;     // (re)start growing on each start/relaunch (satoru)
+    g_memhog_run = true;     // (re)start growing on each start/relaunch
 }
 void memhog_stop() {
     // a kill stops growth and frees the arena so the next run starts clean. the
-    // worker kernel-process stays parked (idle) and is reused. (satoru)
+    // worker kernel-process stays parked (idle) and is reused.
     g_memhog_run = false;
     if (g_memhog_chunks) {
         for (int i = 0; i < g_memhog_nchunks; i++) if (g_memhog_chunks[i]) KernelHeap::Free(g_memhog_chunks[i]);
@@ -1605,9 +1568,9 @@ void memhog_stop() {
 
 // (2) watchdog test: two notify units that ping WATCHDOG=1. wd-good keeps
 // pinging; wd-bad stops after a few pings so the watchdog kills + restarts it.
-// each is its own kernel-process; a relaunch re-arms the ping counter. (satoru)
+// each is its own kernel-process; a relaunch re-arms the ping counter.
 volatile int g_wdbad_pings_left = 0;
-volatile int g_wdbad_restart_gen = 0;     // bumps each relaunch so the worker re-arms (satoru)
+volatile int g_wdbad_restart_gen = 0;     // bumps each relaunch so the worker re-arms
 volatile int g_wdbad_kills = 0;
 
 [[noreturn]] void wd_good_worker() {
@@ -1622,7 +1585,7 @@ void wd_good_start() {
 [[noreturn]] void wd_bad_worker() {
     int gen = -1;
     for (;;) {
-        if (gen != g_wdbad_restart_gen) {     // (re)armed: ping a few times then go silent (satoru)
+        if (gen != g_wdbad_restart_gen) {     // (re)armed: ping a few times then go silent
             gen = g_wdbad_restart_gen;
             g_wdbad_pings_left = 3;
         }
@@ -1630,33 +1593,33 @@ void wd_good_start() {
             SdNotify("kt-wd-bad", "WATCHDOG=1");
             g_wdbad_pings_left--;
         }
-        // once pings_left hits 0 it stops pinging -> kinit's watchdog fires. (satoru)
+        // once pings_left hits 0 it stops pinging -> kinit's watchdog fires.
         Scheduler::SleepMs(800);
     }
 }
 bool g_wdbad_started = false;
 void wd_bad_start() {
     SdNotify("kt-wd-bad", "READY=1");
-    g_wdbad_restart_gen++;                    // re-arm the ping burst on each (re)start (satoru)
-    if (g_wdbad_started) g_wdbad_kills++;     // count relaunches after the first (satoru)
+    g_wdbad_restart_gen++;                    // re-arm the ping burst on each (re)start
+    if (g_wdbad_started) g_wdbad_kills++;     // count relaunches after the first
     if (!g_wdbad_started) { Scheduler::SpawnKernelProcess("kt-wd-bad", wd_bad_worker, PRIO_LOW, 64, 8192); g_wdbad_started = true; }
 }
 
 // (3) socket-activated test unit. start hook just marks it up (it would normally
 // bind its own service socket); the point under test is that it does NOT start
 // until something connects to ListenStream. a client kernel-process connects
-// after a delay to trigger activation. (satoru)
+// after a delay to trigger activation.
 volatile bool g_sock_started = false;
 void sock_start() { g_sock_started = true; SerialLogger::Log("[kinit-test] socktest started (activated)\r\n"); }
 [[noreturn]] void sock_client_worker() {
-    // wait for the desktop to settle, then connect to the activation socket. (satoru)
+    // wait for the desktop to settle, then connect to the activation socket.
     Scheduler::SleepMs(6000);
     int cd = UnixSocket::Create(UnixSocket::UNIX_SOCK_STREAM);
     if (cd >= 0) {
         int rc = UnixSocket::Connect(cd, "/kurono/runtime/sockets/kt-socktest");
         SerialLogger::Log(rc == 0 ? "[kinit-test] socktest client connected\r\n"
                                   : "[kinit-test] socktest client connect failed\r\n");
-        // leave the socket; PollSocketActivation accepts then closes it. (satoru)
+        // leave the socket; PollSocketActivation accepts then closes it.
     }
     for (;;) Scheduler::SleepMs(60000);
 }
@@ -1665,11 +1628,11 @@ void sock_start() { g_sock_started = true; SerialLogger::Log("[kinit-test] sockt
 // that sleeps SLOW_MS then signals READY. independent (no After= among them) so
 // the parallel path overlaps the SLOW_MS waits; the sequential path serialises
 // them. each worker re-arms on a per-unit generation counter so the units can be
-// re-run to compare both modes. (satoru)
+// re-run to compare both modes.
 constexpr uint32_t KPAR_SLOW_MS = 500;
 constexpr int      KPAR_COUNT   = 4;
 const char* g_par_names[KPAR_COUNT] = { "kt-par-1", "kt-par-2", "kt-par-3", "kt-par-4" };
-volatile int g_par_gen[KPAR_COUNT]    = { 0, 0, 0, 0 };   // bumped on each (re)start (satoru)
+volatile int g_par_gen[KPAR_COUNT]    = { 0, 0, 0, 0 };   // bumped on each (re)start
 volatile int g_par_seen[KPAR_COUNT]   = { -1, -1, -1, -1 };
 bool         g_par_started[KPAR_COUNT] = { false, false, false, false };
 
@@ -1677,7 +1640,7 @@ bool         g_par_started[KPAR_COUNT] = { false, false, false, false };
     for (;;) {
         if (g_par_seen[which] != g_par_gen[which]) {
             g_par_seen[which] = g_par_gen[which];
-            Scheduler::SleepMs(KPAR_SLOW_MS);          // the "slow start" work (satoru)
+            Scheduler::SleepMs(KPAR_SLOW_MS);          // the "slow start" work
             SdNotify(g_par_names[which], "READY=1");
         }
         Scheduler::SleepMs(20);
@@ -1690,7 +1653,7 @@ void par_w3() { par_worker_generic(3); }
 KernelProcessEntry g_par_entry[KPAR_COUNT] = { par_w0, par_w1, par_w2, par_w3 };
 void par_start_n(int n) {
     if (n < 0 || n >= KPAR_COUNT) return;
-    g_par_gen[n]++;     // (re)arm: the worker will sleep then signal READY again (satoru)
+    g_par_gen[n]++;     // (re)arm: the worker will sleep then signal READY again
     if (!g_par_started[n]) {
         char nm[16]; int q = 0; q = ki_cat(nm, q, (int)sizeof(nm), "ktp"); q = ki_cat_u(nm, q, (int)sizeof(nm), (uint32_t)n);
         Scheduler::SpawnKernelProcess(nm, g_par_entry[n], PRIO_NORMAL, 64, 8192);
@@ -1705,18 +1668,15 @@ void par_start_3() { par_start_n(3); }
 void register_test_services() {
     if (g_test_bits == 0) return;
 
-    // the memhog / watchdog / socket / parallel test units rely on their worker
-    // kernel-processes, which only run after Scheduler::Start(). they are therefore
-    // registered DISABLED so the (pre-Start) boot sequence skips them; RunSelfTests
-    // enables + starts them once the scheduler is live. boot stays fast + identical
-    // to a normal boot. the CYCLE units are noop (instant) and DO run at boot, to
-    // prove a circular After= does not deadlock the boot sequence. (satoru)
+    // the memhog, watchdog, socket and parallel tests need worker kernel processes, so
+    // they start disabled until RunSelfTests runs them. the CYCLE units run at boot
+    // to prove a circular After= does not deadlock.
 
     if (g_test_bits & KTEST_MEMLIMIT) {
         int idx = RegisterInkernel("kt-memhog", "test: 64M memory hog (oom-killed)", KTGT_USER,
                                    memhog_start, memhog_stop, nullptr, "", KRESTART_NO, 2000, false);
         if (idx >= 0) {
-            g_services[idx].limits.memory_max_kb = 64 * 1024;   // 64 MiB (satoru)
+            g_services[idx].limits.memory_max_kb = 64 * 1024;   // 64 MiB
             g_services[idx].mem_probe = memhog_mem_probe;
             g_services[idx].enabled = false;
         }
@@ -1744,7 +1704,7 @@ void register_test_services() {
     }
     if (g_test_bits & KTEST_CYCLE) {
         // a deliberate cycle: cyc-a After=cyc-b, cyc-b After=cyc-a. these run at
-        // boot (enabled) so the test proves boot does not deadlock. (satoru)
+        // boot (enabled) so the test proves boot does not deadlock.
         RegisterInkernel("kt-cyc-a", "test: cyclic dep A", KTGT_USER,
                          noop_start, noop_stop, nullptr, "kt-cyc-b", KRESTART_NO, 2000, false);
         RegisterInkernel("kt-cyc-b", "test: cyclic dep B", KTGT_USER,
@@ -1753,7 +1713,7 @@ void register_test_services() {
     if (g_test_bits & KTEST_SANDBOX) {
         // a dedicated service for the runtime capability sandbox: declares
         // filesystem but NOT network, so CheckCapability can assert a granted
-        // capability passes (session-gated) and an undeclared one is denied. (satoru)
+        // capability passes (session-gated) and an undeclared one is denied.
         int idx = RegisterInkernel("kt-cap", "test: runtime capability sandbox", KTGT_USER,
                                    noop_start, noop_stop, nullptr, "", KRESTART_NO, 2000, false);
         if (idx >= 0) {
@@ -1767,7 +1727,7 @@ void register_test_services() {
     // these are process units (Exec=...) whose binaries do not exist, which is
     // fine: the checks exercise registration / instantiation / the reload diff,
     // not the (missing) program. written disabled so boot does not try to spawn
-    // them. (satoru)
+    // them.
     KVFS::Mkdirs("/kurono/system/services");
     KVFS::WriteString("/kurono/system/services/kt-tmpl@.kservice",
         "[Service]\nName=kt-tmpl@\nDescription=test template for %i\n"
@@ -1781,32 +1741,24 @@ void register_test_services() {
 }
 
 void register_builtins() {
-    // kernel.target: logging + crash handling. (satoru)
+    // kernel.target: logging + crash handling.
     RegisterInkernel("klog", "Runtime logging service", KTGT_KERNEL,
                      noop_start, noop_stop, health_klog, "", KRESTART_ALWAYS, 2000, false);
-    // network.target: knet (the in-kernel network kernel-process + tcp/ip). (satoru)
+    // network.target: knet (the in-kernel network kernel-process + tcp/ip).
     RegisterInkernel("knet", "Network (DHCP/routing/TCP-IP)", KTGT_NETWORK,
                      noop_start, noop_stop, health_knet, "klog", KRESTART_ALWAYS, 2000, false);
-    // dbus.target: kdbus (the AF_UNIX session bus). critical. (satoru)
+    // dbus.target: kdbus (the AF_UNIX session bus). critical.
     RegisterInkernel("kdbus", "D-Bus session bus", KTGT_DBUS,
                      noop_start, noop_stop, health_kdbus, "knet", KRESTART_ALWAYS, 2000, true);
     // desktop.target: kwayland (compositor) + kaudio (audio server). kwayland
-    // is critical. (satoru)
+    // is critical.
     RegisterInkernel("kwayland", "Wayland compositor", KTGT_DESKTOP,
                      noop_start, noop_stop, health_kwl, "kdbus", KRESTART_ALWAYS, 2000, true);
     RegisterInkernel("kaudio", "Audio server", KTGT_DESKTOP,
                      noop_start, noop_stop, health_kaudio, "kdbus", KRESTART_ON_FAILURE, 2000, false);
 
-    // user.target: kurono's own service daemons. these wrap real kernel
-    // functionality (package install, update-checking, policy self-test) and run
-    // as dedicated worker kernel-processes so they never block the gui. they are
-    // registered as in-kernel units because that is what they HONESTLY are today
-    //, an in-kernel worker, not a separate linux address space. the matching
-    // .kservice files on disk document the eventual fully-isolated process form
-    // (Exec=/kurono/system/bin/<name>); kinit will run that form once those
-    // binaries are built + installed. critical=false: a failed updater/security
-    // watcher must not toast on every boot, but ksecurity self-test failures DO
-    // alert from inside its worker. (satoru)
+    // the user.target services run real kernel work as worker kernel processes so they
+    // never block the gui. critical is false for updaters, while security failures still alert.
     RegisterInkernel("kpkg-daemon", "Package install daemon", KTGT_USER,
                      start_kpkg, noop_stop, health_kpkg, "kdbus knet",
                      KRESTART_ON_FAILURE, 2000, false);
@@ -1820,7 +1772,7 @@ void register_builtins() {
 
 // drop example .kservice unit files into /kurono/system/services so the parser
 // + `kinit reload` have real files to load, and so the format is documented
-// on-disk. only written if absent (never clobbers a user's edits). (satoru)
+// on-disk. only written if absent (never clobbers a user's edits).
 void seed_example_units() {
     const char* dir = "/kurono/system/services";
     KVFS::Mkdirs(dir);
@@ -1881,16 +1833,16 @@ void Init() {
     // load any user-authored .kservice units on top of the built-ins. the built
     // in kpkg-daemon/kupdate already exist by name, so the seeded duplicates are
     // skipped by RegisterProcess's dedup; user units with new names are added.
-    // (satoru)
+    //
     LoadServiceDir();
 
     // register the headless test services if the boot token asked for them. these
     // exercise MemoryMax/watchdog/socket-activation/parallel paths and are gated so
-    // a normal boot is unaffected. (satoru)
+    // a normal boot is unaffected.
     register_test_services();
 
     // detect + break any circular After= dependency so boot can never deadlock.
-    // (satoru)
+    //
     DetectAndBreakCycles();
 
     SerialLogger::Log("[kinit] init: ");
@@ -1906,13 +1858,13 @@ void Boot() {
     LogEvent("boot", "-", "sequencing targets");
 
     // bind kinit's sd_notify socket before any notify service starts so READY=1
-    // datagrams are never dropped. (satoru)
+    // datagrams are never dropped.
     ensure_notify_socket();
 
     // sequence the boot stages in order; each StartTarget brings up that stage's
     // services once their deps are settled. targets run with parallel intra-target
     // startup by default (independent units overlap; direct After= deps still
-    // ordered). (satoru)
+    // ordered).
     uint32_t bs = now_ms();
     StartTarget(KTGT_KERNEL);
     StartTarget(KTGT_NETWORK);
@@ -1923,7 +1875,7 @@ void Boot() {
 
     // start the crash monitor kernel-process. it relaunches dead daemons with
     // backoff, probes in-kernel health, enforces MemoryMax/watchdog, drains
-    // sd_notify, and services socket activation. (satoru)
+    // sd_notify, and services socket activation.
     Scheduler::SpawnKernelProcess("kinit-monitor", monitor_entry, PRIO_LOW, 64, 4096);
 
     char bd[32];
@@ -1947,14 +1899,10 @@ void Shutdown() {
     StopTarget(KTGT_KERNEL);
 }
 
-// dependency cycle detection (satoru)
-// the After= graph is small (<= KINIT_MAX_SERVICES nodes). we run an iterative
-// DFS with a colour array (0=white,1=grey,2=black). a grey->grey back-edge is a
-// cycle: we log it and BREAK it by clearing the offending name out of the
-// dependent's After= list, so StartTarget's fixpoint can always make progress.
-// returns the number of back-edges broken. (satoru)
+// this finds a cycle in the After= graph with an iterative dfs and removes the
+// back-edge from the list so the start fixpoint can progress.
 namespace {
-// remove dep `victim` from service idx's After= list, in place. (satoru)
+// remove dep `victim` from service idx's After= list, in place.
 void strip_after(int idx, const char* victim) {
     KService* s = &g_services[idx];
     char rebuilt[KINIT_DEP_LEN];
@@ -1966,10 +1914,10 @@ void strip_after(int idx, const char* victim) {
         int tok = i;
         while (s->after[i] && s->after[i] != ' ' && s->after[i] != '\t' && s->after[i] != ',') i++;
         int toklen = i - tok;
-        // does this token equal victim? (satoru)
+        // does this token equal victim?
         bool match = ((int)ki_len(victim) == toklen);
         if (match) for (int k = 0; k < toklen; k++) if (s->after[tok + k] != victim[k]) { match = false; break; }
-        if (match) continue;            // drop it (satoru)
+        if (match) continue;            // drop it
         if (w > 0 && w < KINIT_DEP_LEN - 1) rebuilt[w++] = ' ';
         for (int k = 0; k < toklen && w < KINIT_DEP_LEN - 1; k++) rebuilt[w++] = s->after[tok + k];
     }
@@ -1983,7 +1931,7 @@ int DetectAndBreakCycles() {
     for (int i = 0; i < g_service_count; i++) color[i] = 0;
     int broken = 0;
 
-    // iterative DFS stack of (node, next-neighbour-cursor). (satoru)
+    // iterative DFS stack of (node, next-neighbour-cursor).
     for (int root = 0; root < g_service_count; root++) {
         if (g_services[root].name[0] == 0) continue;
         if (color[root] != 0) continue;
@@ -1995,17 +1943,17 @@ int DetectAndBreakCycles() {
 
         while (sp >= 0) {
             int u = stack[sp];
-            // find the next dependency of u (a node v such that u After= v). (satoru)
+            // find the next dependency of u (a node v such that u After= v).
             int v = -1;
             for (int j = cursor[sp]; j < g_service_count; j++) {
                 if (j == u || g_services[j].name[0] == 0) continue;
                 if (after_lists(g_services[u].after, g_services[j].name)) { v = j; cursor[sp] = j + 1; break; }
                 cursor[sp] = j + 1;
             }
-            if (v < 0) { color[u] = 2; sp--; continue; }   // done with u (satoru)
+            if (v < 0) { color[u] = 2; sp--; continue; }   // done with u
             if (color[v] == 1) {
                 // back-edge u->v: a cycle. break it by removing v from u's After=.
-                // (satoru)
+                //
                 char d[96];
                 int q = 0;
                 q = ki_cat(d, q, (int)sizeof(d), g_services[u].name);
@@ -2016,11 +1964,11 @@ int DetectAndBreakCycles() {
                 RuntimeLog::LogSystem("kinit", d);
                 strip_after(u, g_services[v].name);
                 broken++;
-                // do not descend the back-edge. (satoru)
+                // do not descend the back-edge.
             } else if (color[v] == 0) {
                 color[v] = 1; sp++; stack[sp] = v; cursor[sp] = 0;
             }
-            // color[v]==2 (black): already fully explored, skip. (satoru)
+            // color[v]==2 (black): already fully explored, skip.
         }
     }
     if (broken > 0) {
@@ -2033,8 +1981,8 @@ int DetectAndBreakCycles() {
     return broken;
 }
 
-// service templates (satoru)
-// substitute every "%i" in src with inst, into dst (bounded). (satoru)
+// service templates
+// substitute every "%i" in src with inst, into dst (bounded).
 namespace {
 void subst_instance(char* dst, int dmax, const char* src, const char* inst) {
     int w = 0;
@@ -2052,13 +2000,13 @@ void subst_instance(char* dst, int dmax, const char* src, const char* inst) {
 
 int InstantiateTemplate(const char* tmpl_at_inst) {
     if (!tmpl_at_inst) return -1;
-    // split on the LAST '@': "foo@bar" -> tmpl="foo@", inst="bar". (satoru)
+    // split on the LAST '@': "foo@bar" -> tmpl="foo@", inst="bar".
     int at = -1;
     for (int i = 0; tmpl_at_inst[i]; i++) if (tmpl_at_inst[i] == '@') at = i;
     if (at < 0) return -1;
     char tmpl_name[KINIT_NAME_LEN];
     char inst[KINIT_NAME_LEN];
-    int tn = at + 1;                 // include the '@' so it matches the template (satoru)
+    int tn = at + 1;                 // include the '@' so it matches the template
     if (tn > (int)sizeof(tmpl_name) - 1) tn = (int)sizeof(tmpl_name) - 1;
     for (int k = 0; k < tn; k++) tmpl_name[k] = tmpl_at_inst[k];
     tmpl_name[tn] = 0;
@@ -2070,7 +2018,7 @@ int InstantiateTemplate(const char* tmpl_at_inst) {
         LogEvent("template-missing", tmpl_at_inst, tmpl_name);
         return -1;
     }
-    // already instantiated? (satoru)
+    // already instantiated?
     if (find_index(tmpl_at_inst) >= 0) return find_index(tmpl_at_inst);
 
     KService inst_svc = g_services[ti];
@@ -2078,7 +2026,7 @@ int InstantiateTemplate(const char* tmpl_at_inst) {
     inst_svc.is_instance = true;
     ki_cpy(inst_svc.name, tmpl_at_inst, sizeof(inst_svc.name));
     ki_cpy(inst_svc.instance, inst, sizeof(inst_svc.instance));
-    // substitute %i into exec + description. (satoru)
+    // substitute %i into exec + description.
     char tmp[KINIT_PATH_LEN];
     subst_instance(tmp, sizeof(tmp), g_services[ti].exec, inst);
     ki_cpy(inst_svc.exec, tmp, sizeof(inst_svc.exec));
@@ -2097,10 +2045,10 @@ int InstantiateTemplate(const char* tmpl_at_inst) {
     return idx;
 }
 
-// user-session services (satoru)
+// user-session services
 // per-user units live in /kurono/user/home/<user>/.config/kinit/*.kservice. on
 // login they are parsed, tagged with owner_user, registered + started; on logout
-// they are stopped + removed. (satoru)
+// they are stopped + removed.
 namespace {
 void user_kinit_dir(const char* user, char* out, int mx) {
     int p = 0;
@@ -2117,16 +2065,15 @@ int StartUserSession(const char* user) {
     user_kinit_dir(user, dir, sizeof(dir));
     KVFS::Mkdirs(dir);
 
-    KVFSNode* entries[64];
-    int n = KVFS::Listdir(dir, entries, 64);
-    if (n <= 0) { LogEvent("user-session", user, "no per-user units"); return 0; }
+    int n = 0;
+    KVFSEntry* entries = KVFS::ListCopy(dir, &n);   // the home may be a mounted volume
+    if (!entries) { LogEvent("user-session", user, "no per-user units"); return 0; }
 
     int started = 0;
     static char buf[8192];
     char path[256];
     for (int e = 0; e < n; e++) {
-        if (!entries[e]) continue;
-        const char* fname = entries[e]->name;
+        const char* fname = entries[e].name;
         int fl = ki_len(fname);
         if (fl < 10) continue;
         bool ext_ok = true;
@@ -2145,7 +2092,7 @@ int StartUserSession(const char* user) {
         if (!ParseKService(buf, got, &svc)) continue;
         ki_cpy(svc.owner_user, user, sizeof(svc.owner_user));
         // namespace the registered name as "<user>:<unit>" so two users can run the
-        // same-named unit without colliding. (satoru)
+        // same-named unit without colliding.
         char qual[KINIT_NAME_LEN];
         int q = 0;
         q = ki_cat(qual, q, (int)sizeof(qual), user);
@@ -2173,7 +2120,7 @@ int StopUserSession(const char* user) {
         if (s->name[0] == 0) continue;
         if (!ki_eq(s->owner_user, user)) continue;
         StopService(s->name);
-        // tombstone the slot so a re-login re-registers cleanly. (satoru)
+        // tombstone the slot so a re-login re-registers cleanly.
         g_sup[i].relaunch = false;
         g_sup[i].svc_index = -1;
         for (int b = 0; b < (int)sizeof(KService); b++) ((char*)s)[b] = 0;
@@ -2190,7 +2137,7 @@ int StopUserSession(const char* user) {
     return stopped;
 }
 
-// kinit analyze (satoru)
+// kinit analyze
 int Analyze(char* out, int mx) {
     int p = 0;
     p = ki_cat(out, p, mx, "kinit analyze: boot took ");
@@ -2200,7 +2147,7 @@ int Analyze(char* out, int mx) {
     p = ki_cat(out, p, mx, " target startup)\n\n");
 
     // per-service start->running time, sorted slowest first (selection sort over
-    // the small table). (satoru)
+    // the small table).
     p = ki_cat(out, p, mx, "per-service start time (slowest first):\n");
     int order[KINIT_MAX_SERVICES];
     int m = 0;
@@ -2224,7 +2171,7 @@ int Analyze(char* out, int mx) {
     }
 
     // text dependency graph: each unit and its After= edges, grouped by target.
-    // (satoru)
+    //
     p = ki_cat(out, p, mx, "\ndependency graph (unit <- After=):\n");
     for (int t = 0; t < KTGT_COUNT; t++) {
         bool any = false;
@@ -2247,19 +2194,14 @@ int Analyze(char* out, int mx) {
     return p;
 }
 
-// runtime capability sandboxing (satoru)
-// enforce a service's declared [Capabilities] at RUNTIME via KEN. an in-kernel
-// service calls this before a privileged op; a process unit can route a request
-// here too. the decision combines (1) what the .kservice GRANTED the unit and
-// (2) the live KEN session level (a guest/disabled session cannot exercise a
-// privileged capability even if the unit declared it). every denial is audited.
-// this is enforced at the points documented in KINIT.md. (satoru)
+// this enforces a service's declared capabilities through KEN, combining the unit
+// grant with the live session level. every denial is logged.
 bool CheckCapability(const char* service, uint32_t cap) {
     int idx = find_index(service);
     if (idx < 0) return false;
     const KService* s = &g_services[idx];
 
-    // (1) did the unit declare this capability? (satoru)
+    // (1) did the unit declare this capability?
     bool declared =
         (cap == KCAP_NETWORK    && s->caps.network) ||
         (cap == KCAP_FILESYSTEM && s->caps.filesystem) ||
@@ -2272,7 +2214,7 @@ bool CheckCapability(const char* service, uint32_t cap) {
     }
 
     // (2) for the privileged capabilities, require a live logged-in KEN session.
-    // gui is not privileged (any session may draw). (satoru)
+    // gui is not privileged (any session may draw).
     if (cap == KCAP_NETWORK || cap == KCAP_FILESYSTEM) {
         int sid = KEN::GetCurrentSession();
         KENLevel lvl = (sid >= 0) ? KEN::GetLevel(sid) : KEN_GUEST;
@@ -2285,32 +2227,32 @@ bool CheckCapability(const char* service, uint32_t cap) {
     return true;
 }
 
-// headless self-test harness (satoru)
+// headless self-test harness
 void EnableTestServices(uint32_t bits) { g_test_bits = bits; }
 
 namespace {
 // reset the parallel-measurement units to INACTIVE so they can be re-run, and
-// re-arm their workers (par_start_n bumps the generation). (satoru)
+// re-arm their workers (par_start_n bumps the generation).
 void par_reset() {
     for (int i = 0; i < KPAR_COUNT; i++) {
         int idx = find_index(g_par_names[i]);
         if (idx < 0) continue;
-        g_services[idx].enabled = true;   // they register disabled; enable for the measurement (satoru)
+        g_services[idx].enabled = true;   // they register disabled; enable for the measurement
         g_services[idx].state = KSVC_INACTIVE;
         g_services[idx].notify_ready = false;
-        g_par_seen[i] = g_par_gen[i];   // mark current arming consumed so a fresh start re-arms (satoru)
+        g_par_seen[i] = g_par_gen[i];   // mark current arming consumed so a fresh start re-arms
     }
 }
 
 // time how long until all KPAR_COUNT units reach RUNNING, starting them either
 // all-at-once (parallel) or one-after-the-other-waiting (sequential). returns ms.
-// (satoru)
+//
 uint32_t par_measure(bool parallel) {
     par_reset();
     uint32_t start = now_ms();
     if (parallel) {
         for (int i = 0; i < KPAR_COUNT; i++) StartService(g_par_names[i]);
-        // wait for all four READY (bounded). (satoru)
+        // wait for all four READY (bounded).
         uint32_t w = now_ms();
         for (;;) {
             int up = 0;
@@ -2338,14 +2280,14 @@ uint32_t par_measure(bool parallel) {
 
 void RunSelfTests() {
     if (g_test_bits == 0) return;
-    SerialLogger::Log("\r\n[kinit-test] ===== kinit self-tests begin =====\r\n");
+    SerialLogger::Log("\r\n[kinit-test] kinit self-tests begin\r\n");
 
     // give boot-time scenarios time to fire (memhog grows + gets oom-killed; the
     // wd-bad unit goes silent + gets watchdog-restarted; socket client connects).
     // we poll the relevant state up to a bounded deadline and log PASS/FAIL. all
-    // bounded so a stuck test can never hang the box. (satoru)
+    // bounded so a stuck test can never hang the box.
 
-    // (A) parallel vs sequential measurement (always run if PARALLEL bit set). (satoru)
+    // (A) parallel vs sequential measurement (always run if PARALLEL bit set).
     if (g_test_bits & KTEST_PARALLEL) {
         uint32_t par = par_measure(true);
         uint32_t seq = par_measure(false);
@@ -2360,7 +2302,7 @@ void RunSelfTests() {
     }
 
     // (B) memory limit: enable + start the hog, then wait for the MemoryMax kill.
-    // (satoru)
+    //
     if (g_test_bits & KTEST_MEMLIMIT) {
         int idx = find_index("kt-memhog");
         if (idx >= 0) { EnableService("kt-memhog"); StartService("kt-memhog"); }
@@ -2380,7 +2322,7 @@ void RunSelfTests() {
     }
 
     // (C) watchdog: enable + start both units; kt-wd-bad must be killed+restarted,
-    // kt-wd-good must not. (satoru)
+    // kt-wd-good must not.
     if (g_test_bits & KTEST_WATCHDOG) {
         int bad = find_index("kt-wd-bad");
         int good = find_index("kt-wd-good");
@@ -2406,15 +2348,15 @@ void RunSelfTests() {
 
     // (D) socket activation: enable + start the unit (which only ARMS the
     // listening socket and stays inactive); it must run only after the client
-    // connects. (satoru)
+    // connects.
     if (g_test_bits & KTEST_SOCKET) {
         int idx = find_index("kt-socktest");
         if (idx >= 0) { EnableService("kt-socktest"); StartService("kt-socktest"); }
-        // it must be inactive now (no connect yet) ... (satoru)
+        // it must be inactive now (no connect yet) ...
         bool was_inactive = (idx >= 0 && g_services[idx].state == KSVC_INACTIVE);
         SerialLogger::Log(was_inactive ? "[kinit-test] socktest pre-connect: inactive (good)\r\n"
                                        : "[kinit-test] socktest pre-connect: already running (bad)\r\n");
-        // spawn the client that connects after a delay. (satoru)
+        // spawn the client that connects after a delay.
         Scheduler::SpawnKernelProcess("kt-sockcli", sock_client_worker, PRIO_LOW, 64, 8192);
         bool activated = false;
         uint32_t w = now_ms();
@@ -2427,11 +2369,11 @@ void RunSelfTests() {
                                     : "[kinit-test] SOCKET  FAIL (never activated)\r\n");
     }
 
-    // (E) cycle: boot did not deadlock (we are here) + a cycle was broken. (satoru)
+    // a dependency cycle in the test targets.
     if (g_test_bits & KTEST_CYCLE) {
         int a = find_index("kt-cyc-a");
         int b = find_index("kt-cyc-b");
-        // both should have started (the cycle was broken so neither blocks). (satoru)
+        // both should start, since the broken cycle means neither one blocks.
         bool a_ok = (a >= 0 && (g_services[a].state == KSVC_RUNNING || g_services[a].state == KSVC_STOPPED));
         bool b_ok = (b >= 0 && (g_services[b].state == KSVC_RUNNING || g_services[b].state == KSVC_STOPPED));
         LogEvent("test-cycle", "-", (a_ok && b_ok) ? "both started; no deadlock" : "cycle blocked startup");
@@ -2440,14 +2382,14 @@ void RunSelfTests() {
     }
 
     // (F) templates: reload to pick up the seeded kt-tmpl@ template, then
-    // instantiate kt-tmpl@inst1 and check %i was substituted. (satoru)
+    // instantiate kt-tmpl@inst1 and check %i was substituted.
     {
-        Reload();   // registers the seeded kt-tmpl@ template unit (satoru)
+        Reload();   // registers the seeded kt-tmpl@ template unit
         int ti = find_index("kt-tmpl@");
         int ii = InstantiateTemplate("kt-tmpl@inst1");
         bool ok = (ti >= 0 && g_services[ti].is_template && ii >= 0 &&
                    g_services[ii].is_instance);
-        // verify the %i substitution landed in the instance's Exec. (satoru)
+        // verify the %i substitution landed in the instance's Exec.
         bool subst_ok = false;
         if (ii >= 0) {
             const char* ex = g_services[ii].exec;
@@ -2461,7 +2403,7 @@ void RunSelfTests() {
     }
 
     // (G) hot reload: add a new unit file + reload (must appear), then delete it +
-    // reload (must be removed), leaving the rest untouched. (satoru)
+    // reload (must be removed), leaving the rest untouched.
     {
         const char* addp = "/kurono/system/services/kt-reload-add.kservice";
         KVFS::WriteString(addp,
@@ -2469,7 +2411,7 @@ void RunSelfTests() {
             "Enabled=no\nWantedBy=user.target\n");
         Reload();
         bool added = (find_index("kt-reload-add") >= 0);
-        // capture an unchanged unit's identity to confirm reload leaves it alone. (satoru)
+        // capture an unchanged unit's identity to confirm reload leaves it alone.
         int kp = find_index("kpkg-daemon");
         KServiceState kp_state = (kp >= 0) ? g_services[kp].state : KSVC_INACTIVE;
         KVFS::Unlink(addp);
@@ -2483,7 +2425,7 @@ void RunSelfTests() {
     }
 
     // (H) user session: start the seeded per-user unit on login, stop on logout.
-    // (satoru)
+    //
     {
         int started = StartUserSession("user");
         bool reg = (find_index("user:kt-usersvc") >= 0);
@@ -2501,23 +2443,23 @@ void RunSelfTests() {
 
     // (J) runtime capability sandbox: a capability the unit did NOT declare is
     // denied regardless of session (deterministic); a declared one is gated on the
-    // session. kt-cap declares filesystem but not network. (satoru)
+    // session. kt-cap declares filesystem but not network.
     if (g_test_bits & KTEST_SANDBOX) {
-        bool net_denied = !CheckCapability("kt-cap", KCAP_NETWORK);   // not declared -> always denied (satoru)
-        bool fs_result  =  CheckCapability("kt-cap", KCAP_FILESYSTEM); // declared -> session-gated (satoru)
+        bool net_denied = !CheckCapability("kt-cap", KCAP_NETWORK);   // not declared -> always denied
+        bool fs_result  =  CheckCapability("kt-cap", KCAP_FILESYSTEM); // declared -> session-gated
         char d[64];
         int q = 0;
         q = ki_cat(d, q, (int)sizeof(d), "net-denied="); q = ki_cat(d, q, (int)sizeof(d), net_denied ? "1" : "0");
         q = ki_cat(d, q, (int)sizeof(d), " fs-allowed="); q = ki_cat(d, q, (int)sizeof(d), fs_result ? "1" : "0");
         LogEvent("test-sandbox", "-", d);
         SerialLogger::Log("[kinit-test] SANDBOX "); SerialLogger::Log(d);
-        // the load-bearing assertion is that an undeclared capability is denied at
-        // runtime; the declared one's grant depends on the live session. (satoru)
+        // the check that matters is that an undeclared capability is denied at runtime.
+        // the declared one's grant depends on the live session.
         SerialLogger::Log(net_denied ? "  PASS (undeclared capability denied at runtime)\r\n"
                                      : "  FAIL\r\n");
     }
 
-    SerialLogger::Log("[kinit-test] ===== kinit self-tests end =====\r\n");
+    SerialLogger::Log("[kinit-test] kinit self-tests end\r\n");
 }
 
 // shell command: kinit <action> [svc]
@@ -2531,9 +2473,9 @@ const char* kind_short(KUnitKind k) {
     }
 }
 
-// print a one-line status row for a service. (satoru)
+// print a one-line status row for a service.
 int print_status_row(char* out, int p, int mx, const KService* s) {
-    // state column padded to keep names aligned. (satoru)
+    // state column padded to keep names aligned.
     const char* st = s->is_template ? "template" : StateName(s->state);
     p = ki_cat(out, p, mx, "  ");
     p = ki_cat(out, p, mx, st);
@@ -2543,7 +2485,7 @@ int print_status_row(char* out, int p, int mx, const KService* s) {
     p = ki_cat(out, p, mx, kind_short(s->kind));
     for (int k = ki_len(kind_short(s->kind)); k < 10; k++) p = ki_cat(out, p, mx, " ");
     p = ki_cat(out, p, mx, s->description);
-    // annotate notable attributes so status is self-describing. (satoru)
+    // annotate notable attributes so status is self-describing.
     if (s->type == KTYPE_NOTIFY) p = ki_cat(out, p, mx, s->notify_ready ? "  [notify:ready]" : "  [notify]");
     if (s->limits.memory_max_kb) { p = ki_cat(out, p, mx, "  [mem<="); p = ki_cat_u(out, p, mx, s->limits.memory_max_kb); p = ki_cat(out, p, mx, "K]"); }
     if (s->watchdog_sec)         { p = ki_cat(out, p, mx, "  [wd="); p = ki_cat_u(out, p, mx, s->watchdog_sec); p = ki_cat(out, p, mx, "s]"); }
@@ -2560,7 +2502,7 @@ int CmdKinit(void* sh, int argc, const char** argv, char* out, int mx) {
     int p = 0;
 
     if (argc < 2 || ki_eq(argv[1], "status")) {
-        // overview + per-service table grouped by target. (satoru)
+        // overview + per-service table grouped by target.
         int live = 0;
         for (int i = 0; i < g_service_count; i++) if (g_services[i].name[0]) live++;
         p = ki_cat(out, p, mx, "kinit service manager   running ");
@@ -2590,12 +2532,12 @@ int CmdKinit(void* sh, int argc, const char** argv, char* out, int mx) {
         return ki_cat(out, 0, mx, "kinit: hot-reloaded .kservice units (see 'kinit logs' for the diff)\n");
     }
 
-    // analyze: boot timing + slowest services + dependency graph. (satoru)
+    // analyze: boot timing + slowest services + dependency graph.
     if (ki_eq(action, "analyze")) {
         return Analyze(out, mx);
     }
 
-    // logs [svc]: dump services.log (optionally filtered to one service). (satoru)
+    // logs [svc]: dump services.log (optionally filtered to one service).
     if (ki_eq(action, "logs")) {
         const char* filt = (argc >= 3) ? argv[2] : nullptr;
         static char buf[8192];
@@ -2603,14 +2545,14 @@ int CmdKinit(void* sh, int argc, const char** argv, char* out, int mx) {
         if (got <= 0) return ki_cat(out, 0, mx, "kinit: no service log yet\n");
         buf[got] = 0;
         if (!filt) { ki_cpy(out, buf, mx); return ki_len(out); }
-        // line-filter on the service token. (satoru)
+        // line-filter on the service token.
         int i = 0;
         while (i < got && p < mx - 1) {
             int ls = i;
             while (i < got && buf[i] != '\n') i++;
             int le = i;
             if (i < got) i++;
-            // crude contains-check for the service name. (satoru)
+            // crude contains-check for the service name.
             bool hit = false;
             for (int k = ls; k + ki_len(filt) <= le; k++) {
                 bool m = true;
@@ -2635,7 +2577,7 @@ int CmdKinit(void* sh, int argc, const char** argv, char* out, int mx) {
 
     const char* name = argv[2];
 
-    // template instantiation: "start foo@bar" auto-instantiates from "foo@". (satoru)
+    // template instantiation: "start foo@bar" auto-instantiates from "foo@".
     if (ki_eq(action, "start") && find_index(name) < 0) {
         int at = -1;
         for (int i = 0; name[i]; i++) if (name[i] == '@') at = i;
@@ -2694,4 +2636,4 @@ void RegisterShellCommands(void* shell) {
 
 }  // namespace KInit
 
-// end (satoru)
+// ControlMsg has passed_dmabuf (kurono.kld.dri) from unix_socket.h.

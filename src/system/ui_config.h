@@ -46,7 +46,7 @@ public:
     static bool Save();
 
 private:
-    static const int MAX_ENTRIES = 128;
+    static const int MAX_ENTRIES = 256;
     static const int MAX_KEY_LEN = 48;
     static const int MAX_VAL_LEN = 48;
 

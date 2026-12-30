@@ -1,18 +1,3 @@
-//  kurono os - guest memory manager
-//  manages physical memory layout for a virtual machine guest.
-//  allocates ram, sets up ept/npt mappings, handles mmio regions,
-//  provides the e820 memory map for the guest bios/kernel.
-//
-//  standard pc memory layout (for guest):
-//    0x00000000 - 0x0009ffff  640 kb  conventional ram
-//    0x000a0000 - 0x000bffff  128 kb  vga framebuffer (mmio)
-//    0x000c0000 - 0x000fffff  256 kb  rom area (bios, video rom)
-//    0x00100000 - 0x0xffffff  ~15 mb  extended ram (up to guest size)
-//    0xfec00000 - 0xfec003ff  1 kb    i/o apic (mmio)
-//    0xfed00000 - 0xfed003ff  1 kb    hpet (mmio)
-//    0xfee00000 - 0xfee00fff  4 kb    local apic (mmio)
-//
-//  reference: e820 specification, intel sdm vol 3c chapter 28
 #pragma once
 #include <stdint.h>
 #include <stddef.h>
@@ -43,11 +28,11 @@ constexpr uint64_t GUEST_LOW_RAM_END  = 0x000A0000ULL; // 640 kb
 constexpr uint64_t GUEST_HIGH_RAM_START = 0x00100000ULL; // 1 mb
 
 constexpr uint32_t GUEST_DEFAULT_RAM_MB = 64;
-constexpr uint32_t GUEST_MAX_RAM_MB     = 3008; // stays below the 0xC0000000 vpci window (satoru)
-// high ram is allocated as physically contiguous chunks of this size (satoru)
+constexpr uint32_t GUEST_MAX_LOW_MB     = 3008; // the part below the 0xC0000000 vpci window
+constexpr uint32_t GUEST_MAX_RAM_MB     = 49152; // the rest sits from 4 gb up, well below the 64-bit bar window at 64 gb
+// high ram is allocated as physically contiguous chunks of this size
 constexpr uint32_t GUEST_HI_CHUNK       = 4u * 1024 * 1024;
-constexpr uint32_t GUEST_MAX_HI_CHUNKS  = 1536;
-// lazy (dynamic) mode: smaller chunks that are allocated when first touched (satoru)
+// lazy (dynamic) mode: smaller chunks that are allocated when first touched
 constexpr uint32_t GUEST_HI_CHUNK_LAZY  = 2u * 1024 * 1024;
 constexpr uint32_t GUEST_MIN_RAM_MB     = 4;
 
@@ -75,20 +60,29 @@ class GuestMemoryManager {
 public:
     static void Init(uint32_t ram_mb);
     // lazy high ram: host frames are allocated when the guest (or a device model) first
-    // touches a 2 mb chunk instead of all at once. set before Init. (satoru)
+    // touches a 2 mb chunk instead of all at once. set before Init.
     static void SetLazy(bool on);
     static bool IsLazy();
     // make sure the chunk holding guest_phys is backed; returns its gpa/host/size.
-    // false if guest_phys is not high ram or the host is out of contiguous memory (satoru)
+    // false if guest_phys is not high ram or the host is out of contiguous memory
     static bool EnsureHighChunk(uint64_t guest_phys, uint64_t* cgpa, uint8_t** host, uint32_t* size);
-    static uint32_t ResidentChunks();              // chunks with host frames now (satoru)
-    static uint32_t ChunkBytes();                  // current high ram chunk size (satoru)
+    static uint32_t ResidentChunks();              // chunks with host frames now
+    static uint32_t ChunkBytes();                  // current high ram chunk size
     static uint32_t ChunkIndex(uint64_t guest_phys);
     static uint64_t ResidentBytes();
-    static bool     ReleaseHighChunk(uint32_t i, uint64_t* cgpa, uint32_t* size);
+    static bool     IsRam(uint64_t guest_phys);    // ram above 1 mb, on either side of the pci hole
+    static uint64_t TotalBytes();
+    static bool     TakeStarved();                 // was a touch refused for want of host memory since the last call
+    // giving memory back: out of the tables first, freed after the caller flushed the ept
+    static bool     DetachChunk(uint32_t i, uint8_t** run, uint8_t*** pages);
+    static void     AttachChunk(uint32_t i, uint8_t* run, uint8_t** pages);   // the hm refused the unmap: keep it
+    static uint32_t FreeDetached(uint32_t i, uint8_t* run, uint8_t** pages);
+    static bool     MakeSplit(uint32_t i);
+    static uint8_t* DetachPage(uint32_t i, uint32_t page);
+    static void     FreePage(uint8_t* host);
     static bool     HighChunkBacked(uint32_t i);
-    // 4 kb fallback backing for a chunk when no 2 mb contiguous block exists (satoru)
-    static void     SetForceSplit(int mode);       // kurono.vm.splitmem (test) (satoru)
+    // 4 kb fallback backing for a chunk when no 2 mb contiguous block exists
+    static void     SetForceSplit(int mode);       // kurono.vm.splitmem (test)
     static uint32_t SplitChunks();
     static bool     IsSplit(uint32_t i);
     static bool     SplitPage(uint32_t i, uint32_t page, uint8_t** host);
@@ -97,8 +91,8 @@ public:
     static bool AllocateGuestRAM(uint32_t ram_mb);
     static void FreeGuestRAM();
 
-    // translate guest physical address → host virtual pointer.
-    // returns nullptr if address is not mapped.
+    // translates a guest physical address to a host virtual pointer.
+    // returns nullptr if the address is not mapped.
     static uint8_t* GuestPhysToHost(uint64_t guest_phys);
     static bool     WriteGuestPhys(uint64_t guest_phys, const void* data,
                                     uint32_t size);
@@ -119,10 +113,10 @@ public:
     static void      SetupBDA();
     static void      SetupIVT();
 
-    // high ram is a list of host-contiguous chunks (see GUEST_HI_CHUNK) (satoru)
+    // high ram is a list of host-contiguous chunks (see GUEST_HI_CHUNK)
     static uint32_t  GetHighChunkCount();
     static bool      GetHighChunk(uint32_t i, uint64_t* gpa, uint8_t** host, uint32_t* size);
-    // bytes from guest_phys to the end of its host-contiguous piece, 0 if unmapped (satoru)
+    // bytes from guest_phys to the end of its host-contiguous piece, 0 if unmapped
     static uint32_t  ContigBytes(uint64_t guest_phys);
 
     static uint8_t*  GetLowRAM()       { return low_ram; }

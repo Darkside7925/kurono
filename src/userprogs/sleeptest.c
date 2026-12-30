@@ -1,10 +1,6 @@
-// interruptible-sleep self-test for the kurono linux abi. proves nanosleep,
-// usleep, clock_nanosleep(ABSTIME) sleep for the requested wall-clock time, that
-// a handled SIGALRM ends the sleep with -EINTR + a sane rem, that an ignored
-// SIGALRM does not, and that an invalid timespec is EINVAL. the whole suite also
-// runs from 3 pthreads at once. prints "[sleeptest] PASS/FAIL ..." lines and a
-// final "SLEEPTEST PASS" (or FAIL n) to stderr (com1 under the cli runner).
-// built musl-static, same shape as signal_test.c. (satoru)
+// a self-test for interruptible sleeps: nanosleep, usleep and clock_nanosleep must
+// sleep for the requested time, a handled signal ends them with interrupted and a
+// remaining time, and an ignored signal does not.
 #include <errno.h>
 #include <pthread.h>
 #include <signal.h>
@@ -47,7 +43,7 @@ static int check_elapsed(const char* name, long got, long want, long tol) {
     return ok;
 }
 
-// per-thread: a signal handler runs on the thread the signal was posted to. (satoru)
+// per-thread: a signal handler runs on the thread the signal was posted to.
 static __thread volatile sig_atomic_t alrm_seen;
 static pthread_mutex_t sig_mu = PTHREAD_MUTEX_INITIALIZER;
 
@@ -134,7 +130,7 @@ static void test_alarm_ignored(void) {
 }
 
 // tv_sec near 2^63 must not wrap to a short sleep: it clamps to "forever" and
-// is still ended by a signal with -EINTR and a huge rem. (satoru)
+// is still ended by a signal with -EINTR and a huge rem.
 static void test_infinite_eintr(void) {
     pthread_mutex_lock(&sig_mu);
     struct sigaction sa;
@@ -158,7 +154,7 @@ static void test_infinite_eintr(void) {
     pthread_mutex_unlock(&sig_mu);
 }
 
-// clock_nanosleep relative also reports the remaining time on EINTR. (satoru)
+// clock_nanosleep relative also reports the remaining time on EINTR.
 static void test_clock_relative_eintr(void) {
     pthread_mutex_lock(&sig_mu);
     struct sigaction sa;
@@ -180,7 +176,7 @@ static void test_clock_relative_eintr(void) {
     pthread_mutex_unlock(&sig_mu);
 }
 
-// TIMER_ABSTIME must leave rem untouched when a signal ends the wait. (satoru)
+// TIMER_ABSTIME must leave rem untouched when a signal ends the wait.
 static void test_clock_abstime_rem(void) {
     pthread_mutex_lock(&sig_mu);
     struct sigaction sa;
@@ -204,7 +200,7 @@ static void test_clock_abstime_rem(void) {
 }
 
 // a BLOCKED SIGALRM must not end the sleep either; it is delivered once the
-// mask is lifted (at that syscall boundary). (satoru)
+// mask is lifted (at that syscall boundary).
 static void test_alarm_blocked(void) {
     pthread_mutex_lock(&sig_mu);
     struct sigaction sa;
@@ -260,7 +256,7 @@ static void test_invalid(void) {
 }
 
 // the complete suite. run once on the main thread and once per worker thread,
-// so three copies sleep concurrently. (satoru)
+// so three copies sleep concurrently.
 static void run_suite(const char* tag) {
     logs("[sleeptest] suite "); logs(tag); logs(" start\n");
     test_sleep_secs("sleep7", 7);
@@ -302,4 +298,4 @@ int main(void) {
     logs("SLEEPTEST PASS\n");
     return 0;
 }
-// end (satoru)
+// end of file.

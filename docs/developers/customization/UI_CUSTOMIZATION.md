@@ -104,6 +104,22 @@ kurono reload
 
 It writes a fresh default file on the next reload.
 
+## Lock screen
+
+The lock screen and sign-in (`src/ui/lockscreen.cpp`, drawing in `src/ui/lock_fx.cpp`) read
+`/etc/kurono/lockscreen.conf`. It is written with documented defaults the first time the lock
+screen opens; [lockscreen.conf.example](lockscreen.conf.example) is the same file. It sets:
+
+- the background: the procedural smoke (default), a solid colour, or your own png/jpeg with a
+  fill mode, plus blur behind the clock and behind the sign-in, and a dim;
+- the clock (position, 12/24 h, seconds, size) and the date pattern;
+- where the sign-in sits (center, left, right) and its accent colour;
+- the animation speed, or no animations at all.
+
+A bad or missing value keeps its default and is noted in the serial log (`[lock] lockscreen.conf:
+ignoring ...`), so the file can never stop a sign-in. Settings > Appearance > Lock screen covers the
+common choices; it stores them as `lock.*` keys in `ui.conf`, and those win over the file.
+
 ## More
 
 - `system/UI_CONFIG.md` full config reference

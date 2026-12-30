@@ -1,0 +1,9 @@
+# igb family properties, read by kld/tools/gen_match_table.sh and baked
+# into the generated match table the kernel embeds.
+name igb
+# the 82576 has an MSI-X table in its BAR0 page: a container may map that page.
+needs_msix_table_page 1
+# the driver takes a pci INTx line through the broker (igb_main's request_irq);
+# QEMU's igb raises it. MSI/MSI-X is the normal path.
+line_irq pci
+# end

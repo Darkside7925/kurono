@@ -1,17 +1,18 @@
 #pragma once
-//  kurono os - gpu probe & hybrid gpu support
-//  early pci scan for all display controllers (intel igpu, nvidia dgpu,
-//  amd apu/dgpu). detects optimus/powerxpress hybrid setups and identifies
-//  which gpu owns the display panel.
+// kurono os - gpu probe and hybrid gpu support.
 //
-//  critical for laptops:
-//  - nvidia optimus (muxless): igpu drives panel, grub fb → igpu stolen mem
-//  - amd powerxpress: apu drives panel, discrete gpu is offload-only
-//  - advanced optimus / mux: either gpu may drive panel
-//  - single-gpu desktops: one vga controller, straightforward
+// An early pci scan of all display controllers (intel igpu, nvidia dgpu, amd apu and dgpu). It
+// detects optimus and powerxpress hybrid setups and finds which gpu owns the panel.
 //
-//  this module must run before graphics::init so we can validate/fix the
-//  framebuffer address that multiboot/grub reported.
+// On laptops the cases are:
+// - nvidia optimus (muxless): the igpu drives the panel, and the grub framebuffer sits in igpu
+//   stolen memory
+// - amd powerxpress: the apu drives the panel, the discrete gpu is for offload only
+// - advanced optimus or mux: either gpu may drive the panel
+// - single-gpu desktops: one vga controller, straightforward
+//
+// This module must run before graphics::init, so it can check and fix the framebuffer address
+// grub reported.
 #include "../kernel/types.h"
 
 // pci class codes for display controllers
@@ -43,7 +44,7 @@ enum GpuRole {
 // hybrid gpu topology
 enum GpuTopology {
     GPU_TOPO_SINGLE = 0,         // single gpu (desktop or single-gpu laptop)
-    GPU_TOPO_OPTIMUS_MUXLESS,    // intel igpu + nvidia dgpu, no mux (panel → igpu only)
+    GPU_TOPO_OPTIMUS_MUXLESS,    // intel igpu and nvidia dgpu, no mux, panel on the igpu only
     GPU_TOPO_OPTIMUS_MUX,        // intel + nvidia with mux switch
     GPU_TOPO_POWERXPRESS,        // amd apu + amd/nvidia discrete
     GPU_TOPO_DUAL_DISCRETE,      // two discrete gpus (workstation)
@@ -81,9 +82,9 @@ struct GpuProbeResult {
     uintptr_t   validated_fb_addr;  // corrected fb address (or same if ok)
 };
 
-//  intel igpu display surface register offsets
-//  used to read/verify the active framebuffer address from intel gpu mmio.
-//  these are exposed via pci bar0 (gttmmaddr).
+// intel igpu display surface register offsets.
+// The active framebuffer address is read and verified from intel gpu mmio, which is exposed through
+// pci bar0 (gttmmaddr).
 
 // pipe a display plane registers (gen 4+)
 #define INTEL_DSPCNTR_A     0x70180  // display plane a control
@@ -99,7 +100,7 @@ struct GpuProbeResult {
 // skl+ (gen9+) universal plane registers - pipe a, plane 0
 #define INTEL_PLANE_CTL_A    0x70180  // plane control
 #define INTEL_PLANE_STRIDE_A 0x70188  // plane stride (in 64b units)
-#define INTEL_PLANE_SURF_A   0x7019C  // plane surface address (bits 31:12 → phys addr)
+#define INTEL_PLANE_SURF_A   0x7019C  // plane surface address, bits 31:12 are the physical address
 #define INTEL_PLANE_SIZE_A   0x70190  // plane size (height:16 | width:16)
 
 // pipe config
@@ -127,6 +128,8 @@ public:
 
     // log all discovered gpus to serial output
     static void LogAll();
+
+    static bool DevSelfTest();   // kurono.devself=1 framebuffer-correction bounds
 
     // log diagnostic info to the early framebuffer text renderer
     static void LogToEarlyFB();

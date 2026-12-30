@@ -25,7 +25,7 @@ namespace {
     const uint32_t IN_MAX = 512 * 1024;         // largest guest frame + slack
     const uint32_t OUT_MAX = 1024 * 1024;       // queued host -> guest bytes
     const uint32_t BLOB_MAX = 4u << 20;
-    const uint64_t POOL_BUDGET = 768ull << 20;  // all bridged pools together (satoru)
+    const uint64_t POOL_BUDGET = 768ull << 20;  // all bridged pools together
     const uint32_t PART_MAX = 65536;            // partial guest message held per client
 
     struct Pool { bool used; uint32_t id; uint8_t* base; uint32_t size, cap; };
@@ -42,7 +42,7 @@ namespace {
 
     // a server wl_data_source.send was turned into a guest clipboard pull: the
     // fd is the host side of the pipe the compositor reads, the guest streams
-    // its source data back in T_CLIP_CHUNK frames. (satoru)
+    // its source data back in T_CLIP_CHUNK frames.
     struct ClipOut {
         bool     used;
         uint16_t cid;
@@ -54,7 +54,7 @@ namespace {
         uint64_t deadline;
     };
     // a guest data_offer.receive asks the compositor for its stored payload;
-    // it is streamed to the guest in chunks to stay inside the out ring. (satoru)
+    // it is streamed to the guest in chunks to stay inside the out ring.
     struct ClipResult {
         bool     used;
         uint16_t cid;
@@ -71,7 +71,7 @@ namespace {
 
     Client  g_cl[MAX_CLIENTS];
     // 512 kb + 1 mb of bridge rings, only while a guest windows session is
-    // actually talking to this compositor. (satoru)
+    // actually talking to this compositor.
     uint8_t* g_in = nullptr; uint32_t g_in_len = 0;
     uint8_t* g_out = nullptr; uint32_t g_out_len = 0;
 
@@ -99,11 +99,11 @@ namespace {
     void bury(uint8_t* p) {
         if (!p) return;
         // the compositor may still be inside a blit of this pool on another cpu:
-        // free it a few seconds later (satoru)
+        // free it a few seconds later
         uint64_t t = Timer::GetRealMs64();
         for (auto& d : g_dead) if (!d.p) { d.p = p; d.when = t; return; }
         // graveyard full: leak it rather than free memory the compositor may
-        // still be reading (satoru)
+        // still be reading
         static bool s_logged = false;
         if (!s_logged) { s_logged = true; SerialLogger::Log("[wlbridge] pool graveyard full, leaking\r\n"); }
     }
@@ -114,7 +114,7 @@ namespace {
     }
 
     // queue one frame for the guest; partial console writes are fine, the
-    // channel is a byte stream (satoru)
+    // channel is a byte stream
     bool frame(uint8_t type, uint8_t nfd, uint16_t cid, const void* a, uint32_t alen, const void* b = nullptr, uint32_t blen = 0) {
         uint32_t len = alen + blen;
         if (!EnsureBuffers()) return false;
@@ -146,7 +146,7 @@ namespace {
         return nullptr;
     }
 
-    // clipboard relay (satoru)
+    // clipboard relay
 
     ClipOut* cout_find(uint32_t xid) {
         for (auto& c : g_cout) if (c.used && c.xid == xid) return &c;
@@ -197,6 +197,7 @@ namespace {
                 int r = UnixSocket::Send(c.fd, c.buf + c.off, (int)(c.len - c.off), 0);
                 if (r <= 0) break;
                 c.off += (uint32_t)r;
+                c.deadline = now + 12000;   // still moving: only a stall ends it
             }
             if (c.off >= c.len) {
                 if (c.buf) { KernelHeap::Free(c.buf); c.buf = nullptr; }
@@ -240,7 +241,7 @@ namespace {
     }
 
     // the compositor wants data from a guest source: replace its fd-carrying
-    // wl_data_source.send with a T_CLIP_PULL and keep the pipe. (satoru)
+    // wl_data_source.send with a T_CLIP_PULL and keep the pipe.
     void clip_pull(Client* c, const uint8_t* msg, uint32_t r, int fd) {
         if (!c || r < 12) { if (fd >= 0) UnixSocket::Close(fd); return; }
         uint32_t obj = le32(msg);
@@ -267,7 +268,7 @@ namespace {
         slot->buf = nullptr;
         slot->len = slot->cap = slot->off = 0;
         slot->ending = false;
-        slot->deadline = Timer::GetRealMs64() + 8000;
+        slot->deadline = Timer::GetRealMs64() + 12000;
         SerialLogger::Log("[wlbridge] clip pull cid="); SerialLogger::LogDec((int)c->cid);
         SerialLogger::Log(" mime="); SerialLogger::Log(mime);
         SerialLogger::Log("\r\n");
@@ -312,7 +313,7 @@ namespace {
     }
 
     // retire a pool: the compositor forgets its base first, then the memory goes
-    // to the graveyard (satoru)
+    // to the graveyard
     void retire(Client* c, Pool* p) {
         if (!p->used) return;
         int ssd = (c->sd >= 0) ? UnixSocket::PeerSd(c->sd) : -1;
@@ -330,7 +331,7 @@ namespace {
             SerialLogger::Log(" closed: "); SerialLogger::Log(why); SerialLogger::Log("\r\n");
         }
         // close the client's windows with it: the compositor alone frees the
-        // slot but leaves the windows on screen (satoru)
+        // slot but leaves the windows on screen
         if (c->sd >= 0) WaylandServer::DropClientOfSd(UnixSocket::PeerSd(c->sd));
         for (auto& p : c->pools) if (p.used) { bury(p.base); g_pool_bytes -= p.cap; p.used = false; }
         if (c->sd >= 0) UnixSocket::Close(c->sd);
@@ -360,7 +361,13 @@ namespace {
             }
         }
         int sd = UnixSocket::Create(UnixSocket::UNIX_SOCK_STREAM);
-        if (sd < 0 || UnixSocket::Connect(sd, g_path) < 0) {
+        int cr = sd < 0 ? -1 : UnixSocket::Connect(sd, g_path);
+        if (cr == UnixSocket::UNIX_NEED_KLS) {   // the compositor's client table, same rule as a send
+            LinuxSyscall::LayerLock();
+            cr = UnixSocket::Connect(sd, g_path);
+            LinuxSyscall::LayerUnlock();
+        }
+        if (cr < 0) {
             if (sd >= 0) UnixSocket::Close(sd);
             SerialLogger::Log("[wlbridge] connect to the compositor failed\r\n");
             frame(T_CLOSE, 0, cid, nullptr, 0);
@@ -396,7 +403,7 @@ namespace {
     // forward whole wayland messages only, and never a wl_shm_pool.resize on a
     // bridged pool: the compositor would grow pool_size past the host buffer
     // and read beyond it. a guest is not trusted with the compositor's
-    // bookkeeping (satoru)
+    // bookkeeping
     void on_data(Client* c, uint8_t nfd, const uint8_t* p, uint32_t len) {
         c->in_bytes += len;
         if (c->part_len + len > PART_MAX) { drop(c, true, "message larger than 64 kb"); return; }
@@ -418,7 +425,7 @@ namespace {
         if (!fn && !nfd) return;
         int r;
         if (nfd) {
-            // ControlMsg grew (pin fields): this file must be recompiled with unix_socket.h (satoru)
+            // ControlMsg grew (pin fields): this file must be recompiled with unix_socket.h
             UnixSocket::ControlMsg cm = {};
             int k = 0;
             while (k < nfd && k < c->npend && k < UnixSocket::UNIX_MAX_PASSED_FD) {
@@ -432,14 +439,14 @@ namespace {
             for (int i = k; i < c->npend; i++) c->pend[i - k] = c->pend[i];
             c->npend -= k;
             r = UnixSocket::SendMsg(c->sd, fw, (int)fn, 0, &cm);
-            if (r == UnixSocket::UNIX_NEED_KLS) {   // the compositor's handler runs under the linux layer lock (satoru)
+            if (r == UnixSocket::UNIX_NEED_KLS) {   // the compositor's handler runs under the linux layer lock
                 LinuxSyscall::LayerLock();
                 r = UnixSocket::SendMsg(c->sd, fw, (int)fn, 0, &cm);
                 LinuxSyscall::LayerUnlock();
             }
         } else {
             r = UnixSocket::Send(c->sd, fw, (int)fn, 0);
-            if (r == UnixSocket::UNIX_NEED_KLS) {   // same retry as the syscall layer's unix_send_k (satoru)
+            if (r == UnixSocket::UNIX_NEED_KLS) {   // same retry as the syscall layer's unix_send_k
                 LinuxSyscall::LayerLock();
                 r = UnixSocket::Send(c->sd, fw, (int)fn, 0);
                 LinuxSyscall::LayerUnlock();
@@ -453,7 +460,7 @@ namespace {
     }
 
     // copy len bytes out of guest ram into pool `id` at doff. the source is the
-    // listed guest pages in order, starting soff bytes into the first (satoru)
+    // listed guest pages in order, starting soff bytes into the first
     void on_sync(Client* c, const uint8_t* p, uint32_t len) {
         if (len < 20) { st_bad++; return; }
         uint32_t id = le32(p), doff = le32(p + 4), n = le32(p + 8), soff = le32(p + 12), npfn = le32(p + 16);
@@ -492,7 +499,7 @@ namespace {
         memset(b + pl->size, 0, cap - pl->size);
         bury(pl->base);
         pl->base = b; pl->size = size; pl->cap = cap;
-        // the server keeps the pool's base pointer: hand it the new one (satoru)
+        // the server keeps the pool's base pointer: hand it the new one
         int ssd = UnixSocket::PeerSd(c->sd);
         if (ssd >= 0) WaylandServer::RegisterPoolMemory(ssd, id, b, size);
     }
@@ -528,14 +535,14 @@ namespace {
                 if (len >= 8) {
                     uint32_t xid = le32(p);
                     ClipOut* o = cout_find(xid);
-                    if (o) o->deadline = Timer::GetRealMs64() + 8000;
+                    if (o) o->deadline = Timer::GetRealMs64() + 12000;
                 }
                 break;
             }
             case T_CLIP_CHUNK: {
                 if (len >= 4) {
                     ClipOut* o = cout_find(le32(p));
-                    if (o) cout_queue(*o, p + 4, len - 4);
+                    if (o) { o->deadline = Timer::GetRealMs64() + 12000; cout_queue(*o, p + 4, len - 4); }
                 }
                 break;
             }
@@ -575,7 +582,7 @@ void WLBridge::OnGuestBytes(int idx, const uint8_t* data, int n) {
             const uint8_t* h = g_in + pos;
             uint32_t len = le32(h + 4);
             if (len > IN_MAX - 8) {
-                // out of sync: nothing sane can follow. start over (satoru)
+                // out of sync: nothing sane can follow. start over
                 SerialLogger::Log("[wlbridge] bad frame from the guest, resetting the bridge\r\n");
                 for (auto& c : g_cl) if (c.used) drop(&c, true);
                 g_in_len = 0;
@@ -590,6 +597,15 @@ void WLBridge::OnGuestBytes(int idx, const uint8_t* data, int n) {
     }
 }
 
+bool WLBridge::HasWork() {
+    if (g_out_len) return true;
+    for (auto& c : g_cout) if (c.used) return true;
+    for (auto& r : g_cres) if (r.used) return true;
+    for (auto& d : g_dead) if (d.p) return true;
+    for (auto& c : g_cl) if (c.used && (UnixSocket::Readiness(c.sd) & (UnixSocket::UN_READY_IN | UnixSocket::UN_READY_HUP | UnixSocket::UN_READY_RDHUP))) return true;
+    return false;
+}
+
 void WLBridge::Poll() {
     flush_out();
     cout_pump();
@@ -599,6 +615,7 @@ void WLBridge::Poll() {
         for (int guard = 0; guard < 8 && g_out_len < OUT_MAX / 2; guard++) {
             UnixSocket::ControlMsg cm = {};
             int r = UnixSocket::Recv(c.sd, g_rx, sizeof(g_rx), 0, &cm);
+            UnixSocket::DropFiles(cm);
             if (r == -11) break;
             if (r <= 0) { drop(&c, true, r == 0 ? "compositor hung up" : "recv error"); break; }
             int blobs = 0;
@@ -606,7 +623,7 @@ void WLBridge::Poll() {
             // the fd-carrying wl_data_source.send is the FIRST message of the
             // read (ring_read stops at its frame offset); later events may
             // share the buffer, so parse the first size instead of requiring
-            // the whole read to be one message. (satoru)
+            // the whole read to be one message.
             uint32_t first_size = (r >= 8) ? (((uint32_t)le32(g_rx + 4)) >> 16) : 0;
             uint32_t clip_len = 0;
             for (int i = 0; i < cm.passed_fd_count; i++) {
@@ -618,7 +635,7 @@ void WLBridge::Poll() {
                 }
                 const uint8_t* b = (const uint8_t*)(uintptr_t)cm.passed_shm_base[i];
                 uint64_t sz = cm.passed_shm_size[i];
-                if (!b || !sz || sz > BLOB_MAX) { b = nullptr; sz = 0; }   // still one fd for the client (satoru)
+                if (!b || !sz || sz > BLOB_MAX) { b = nullptr; sz = 0; }   // still one fd for the client
                 if (!frame(T_BLOB, 0, c.cid, b, (uint32_t)sz)) break;
                 blobs++;
             }
@@ -639,6 +656,10 @@ void WLBridge::Poll() {
     clip_result_pump();
     sweep_dead();
 }
+
+// Reset buries the windows of a guest that stops, and Sweep frees them even while no guest
+// runs; otherwise up to 768 mb stays taken until the next start.
+void WLBridge::Sweep() { sweep_dead(); }
 
 int WLBridge::ClientCount() {
     int n = 0;
@@ -664,4 +685,4 @@ int WLBridge::Status(char* out, int mx) {
     return p;
 }
 
-// end (satoru)
+// ControlMsg has passed_dmabuf (kurono.kld.dri) from unix_socket.h.

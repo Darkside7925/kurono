@@ -1,7 +1,7 @@
 // platform self-test, gated by kurono.platformtest=1: the crypto known
 // answers, the password hash round trip (new and legacy forms) and the other
 // platform pieces' offline checks. prints "[ptest] <name> PASS|FAIL" lines and
-// a final "[ptest] done fails=N". never touches real accounts or disks. (satoru)
+// a final "[ptest] done fails=N". never touches real accounts or disks.
 #include "platform_test.h"
 #include "user_mgmt.h"
 #include "../security/kcrypto.h"
@@ -28,7 +28,7 @@ void verdict(const char* name, bool ok) {
 namespace {
 // KLD bridge (only when the container owns the radio, kurono.kld=iwlwifi): a
 // sample wifi_scan file must come back as a sorted, de-duplicated list. the
-// file is left in place so the picker can be looked at. (satoru)
+// file is left in place so the picker can be looked at.
 void kld_bridge_test() {
     if (!WiFi::KldBridge()) return;
     const char* sample =
@@ -46,7 +46,7 @@ void kld_bridge_test() {
               w[0].signal_strength == -48 && w[1].signal_strength == -67 && w[2].security == WIFI_OPEN;
     PlatformTest::Register("wifi-kld-scan-parse", ok);
 }
-// keyboard layouts: the de table and keymap, then back to the saved choice. (satoru)
+// keyboard layouts: the de table and keymap, then back to the saved choice.
 void layout_test() {
     char keep[16];
     const char* cur = UIConfig::Str("kbd.layout", "us");
@@ -75,7 +75,7 @@ void layout_test() {
 
 namespace PlatformTest {
 
-// add one line per module self-test. (satoru)
+// add one line per module self-test.
 TestFn kExtra[] = { WifiStore::SelfTest, kld_bridge_test, layout_test };
 const int kExtraCount = (int)(sizeof(kExtra) / sizeof(kExtra[0]));
 
@@ -98,7 +98,7 @@ int Run() {
     verdict("pw-verify-good", UserManager::VerifyPassword(salt, "correct horse", h));
     verdict("pw-verify-bad", !UserManager::VerifyPassword(salt, "correct horsf", h));
     verdict("pw-verify-empty", !UserManager::VerifyPassword(salt, "", h));
-    // legacy: hex sha-256(salt || password). (satoru)
+    // legacy: hex sha-256(salt || password).
     {
         KCrypto::Sha256 c; KCrypto::Sha256Init(&c);
         int sl = 0; while (salt[sl]) sl++;
@@ -119,4 +119,4 @@ int Run() {
 
 }  // namespace PlatformTest
 
-// end (satoru)
+// end of file.

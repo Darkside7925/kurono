@@ -80,6 +80,16 @@ pool offset, compressed size, CRC32 of the original page, the original leaf PTE
 permission bits, a dedup reference count, the generation at compression time, a
 lock bit, and flags (raw / guest / deduped).
 
+**It is allocated lazily.** `Init()` at boot reserves only the tiny scratch buffers (16 KB + three
+pages). The table (5 MB at 1 GB, 10 MB at 2 GB and up) is `PMM::AllocBytes`'d the first time real
+work appears: `EnsureMetaTable()`, called from the kinit pressure tick at Yellow or higher, from
+`ScanAndCompress`, or from an explicit `kmemx compress`. So a boot that never leaves Green holds no
+metadata RAM at all. One CPU claims the allocation with an atomic exchange, and a loser defers to
+its next tick. A failed allocation is retried at most once a second, because a bitmap scan of the
+whole block every 10 ms tick would cost more than the engine saves. The table's size comes from the
+pool cap through `meta_target_cap()`, so the status text and `PoolCapBytes()` report the right bound
+before and after it exists. `ReleaseResources()` hands it back when the engine is switched off.
+
 ### Page aging (PTE bits)
 
 x86_64 leaves bits 52-58 software-available on a present 4 KB leaf. KMemX parks a
@@ -95,20 +105,32 @@ page.
 ### The worker process
 
 `SpawnKernelProcess("kmemx", ..., PRIO_HIGH, ...)` (a high kernel-process
-priority, below only the realtime scheduler heartbeat). Every 10 ms it:
+priority, below only the realtime scheduler heartbeat). It sleeps 50 ms while the
+machine is Green (nothing to do but read pressure) and 10 ms under pressure. Each
+tick it:
 
 1. recomputes pressure from live free RAM,
-2. acquires a token-bucket budget of 1-16 pages by pressure,
-3. yields immediately under Green/Yellow if the compositor has pending frames (a
-   non-destructive `Graphics::UIDirtyCount()` peek), so a scan never delays a
-   render,
-4. scans for aged candidates and compresses up to the budget,
-5. runs a bounded low-priority dedup pass every ~2 s.
+2. runs the adaptive pool policy (grow under pressure, shrink after it clears,
+   reclaim orphaned entries),
+3. **returns immediately at Green** - no aging, no compression, no dedup, no pte
+   writes, no shootdown: an idle machine costs no CPU and allocates nothing,
+4. under Yellow+ acquires a budget of 512 (Yellow) / 1024 (Orange) / 2048
+   (Red, Critical) pages, yields if the compositor has pending frames at
+   Green/Yellow (a `Graphics::UIDirtyCount()` peek), scans for aged candidates
+   and compresses up to the budget,
+5. runs a bounded dedup pass every ~2 s (only when there is something pooled).
 
-One 4 KB compress is ~1 us, so even the 16-page budget is ~16 us of a 10 ms tick,
-about 0.16% of one core; the token bucket guarantees the 1-5% CPU cap holds
-regardless of how many candidates exist. The worker never holds the engine lock
-across a sleep, never blocks, and does no I/O.
+One 4 KB compress is ~1 us, so 1024 pages is ~1 ms of a 10 ms tick (10% of one
+core) and frees ~4 MB of input per tick, ~400 MB/s at 100 ticks/s. The old
+2-16 pages/tick (~6 MB/s) could not outrun a faulting allocator, which is why the
+engine could never keep up under real pressure. The worker never holds the engine
+lock across a sleep, never blocks, and does no I/O.
+
+A **low watermark** (`max(ram/128, 32 MB)`, at most 256 MB) stops the scan before
+it takes the last free frames: a fault that decompresses a page needs a fresh
+frame, so compressing down to zero free frames turns the next cold touch into an
+OOM panic. This is the zswap low-watermark rule and it is what makes the
+over-RAM test safe.
 
 ### The fault path (decompression)
 
@@ -122,13 +144,17 @@ decompress is counted in `decomp_over_10us`).
 
 ## Adaptive pressure
 
-| Level    | Free RAM | CPU | Threshold | Action                                |
-|----------|----------|-----|-----------|---------------------------------------|
-| Green    | > 50%    | ~1% | base (8)  | compress oldest only                  |
-| Yellow   | 30-50%   | ~2% | 6         |                                       |
-| Orange   | 15-30%   | ~4% | 4         | + compress guests                     |
-| Red      | 5-15%    | ~5% | 2         | + kinit stops launching new services  |
-| Critical | < 5%     | max | 1         | + kinit sheds lowest-priority services|
+| Level    | Free RAM | Budget/tick | Threshold | Action                                |
+|----------|----------|-------------|-----------|---------------------------------------|
+| Green    | > 50%    | 0           | -         | nothing at all (no aging, no scan)    |
+| Yellow   | 30-50%   | 512         | gen >= 2  | start compressing cold anon pages     |
+| Orange   | 15-30%   | 1024        | gen >= 1  | compress guests too                    |
+| Red      | 5-15%    | 2048        | gen >= 1  | + kinit stops launching new services  |
+| Critical | < 5%     | 2048        | gen >= 1  | + kinit sheds lowest-priority services|
+
+Threshold 1 means a page not touched since the previous sweep is already a
+candidate; waiting for gen > 8 took seconds of pressure before the first page
+moved and let a fast allocator win.
 
 kinit's crash monitor calls `KMemX::PressureTick()` once per second; it
 recomputes the level, compresses guests at Orange+, and lets kinit gate new
@@ -153,6 +179,26 @@ processes.
   checked by backing physical frame: kernel core, page tables, the compositor
   framebuffer, active DMA rings, KSA EPT regions, interrupt stacks, and KMemX's
   own pool / metadata / scratch.
+- Only anonymous private 4 KB pages with PMM refcount 1, no `PTE_SHARED` and no
+  PTE_PCD/PWT are candidates: file-backed, shared (memfd/shm) and COW frames are
+  skipped, so fork/COW can never see a compressed leaf.
+- **Only quiescent address spaces are scanned by default** (`kurono.kmxactive=1`
+  restores the old scan of spaces with a running task). A space is eligible only
+  when no task in it is Running or current on any cpu. This is the one rule that
+  keeps a process that is actively executing from having its live pages taken;
+  the historic single-cpu lost-store corruption was seen with the active-space
+  scan, not with this one.
+- Live stack windows of every thread are excluded (a 1 MB window around each
+  `rsp`), because a parked thread can resume and store through a still-cached
+  translation.
+- A compressed page's frame is **not** freed immediately. It parks until a fully
+  acknowledged all-cpu TLB shootdown proves no core can still hold the old
+  translation; the frame is then re-CRC'd and, if it changed, the compression is
+  undone (the leaf is pointed back at the original frame, keeping the newer
+  bytes). A fault that arrives before that proof forces the proof first. This is
+  the guard against the lost-store class.
+- The scanner stops at a free-frame low watermark, so it can never take the
+  frames a fault needs to decompress a page.
 - The decompressor bounds-checks every token, so a corrupt blob cannot overflow.
 - Every compression / decompression error is logged.
 
@@ -167,6 +213,14 @@ processes.
   pool=NNMB` or `[KMemX] disabled by user configuration`.
 - `kmemx enable` / `kmemx disable` show the disclaimer; disable decompresses
   every pooled page back into RAM first.
+- Boot flags for A/B:
+  - `kurono.kmemx=0` - hard-off for the whole boot (nothing reserved).
+  - `kurono.kmxzero=1` - only all-zero pages, the old conservative mode.
+  - `kurono.kmxactive=1` - also scan address spaces with a running task (the old,
+    riskier mode; default is quiescent spaces only).
+  - `kurono.kmxidle=1` - re-enable the kinit/syscall-exit scan (off by default).
+  - `kurono.kmemalloc=1 [.mb=] [.chunk=] [.settle=]` - the over-RAM fill+verify
+    gate described under Measurements.
 - The Kurono Setup wizard offers KMemX as a checkbox (default ON), with a
   recommendation tailored by system RAM, persisted to `kmemx.enabled`.
 - Settings -> System -> Memory Compression shows physical RAM, pool size, ratio,
@@ -193,10 +247,9 @@ kmemx benchmark              compress/decompress throughput + ratio by page type
 
 ## Verification
 
-KMemX ships an in-kernel self-test gated by the `kurono.kmemxtest` boot token
-(add `kurono.kmemx.poweroff=1` for headless CI). It logs `KMEMX-TEST:` PASS/FAIL
-lines to serial and runs entirely without the GUI. Latest in-kernel run
-(headless, `-m 2G`, KVM): **SUMMARY 7/7**.
+KMemX has an in-kernel self-test, enabled by the `kurono.kmemxtest` boot token (add
+`kurono.kmemx.poweroff=1` for headless CI). It logs `KMEMX-TEST:` PASS and FAIL lines to serial and
+runs without the GUI. Latest in-kernel run (headless, `-m 2G`, KVM): **SUMMARY 7/7**.
 
 | Test                     | Result | Notes                                                        |
 |--------------------------|--------|--------------------------------------------------------------|
@@ -218,7 +271,7 @@ slice-by-8 CRC32 is bit-identical to the byte-wise reference (the standard
 
 ## Benchmarks
 
-Measured on the development host (QEMU/KVM, `-m 2G`, `-smp 2`).
+Run on the development host, QEMU/KVM with `-m 2G` and `-smp 2`.
 
 ### Fault decompression latency (idle host)
 
@@ -245,16 +298,83 @@ Note: under heavy host load the virtualized TSC inflates these (mean climbs to
 The mixed 1000-page self-test corpus (which deliberately includes incompressible
 random pages) averages ~2.2:1.
 
-### What is not yet measured
+### What it does, measured
 
-The full-system targets in the spec (Kurono base ~55 KB; Firefox 500 MB ->
-< 50 MB; Alpine idle 50 MB -> < 15 MB; Debian idle 200 MB -> < 60 MB; full system
-< 150 MB) are aspirational and require booting those real workloads under the
-engine. The native compress/fault pipeline they depend on is fully verified
-(fault_roundtrip 64/64 byte-exact). The hypervisor guest-compression path
-(stage 9) is built and wired into the EPT-violation handler but cannot be
-exercised headless without a running Alpine/Debian guest, so it is unverified
-end-to-end on this host.
+**Why the engine did nothing.** In a stock boot it compressed zero pages. `[kmxstat] live=0` for a
+whole 3 GB devtest and a whole 3 GB churn run, and `[kmxbg] live=0` too. There were three causes:
+
+1. `g_zero_only = true`: only all-zero *resident* pages were candidates. Almost every zero page in
+   the system is demand-zero and has no physical frame, so nearly nothing qualified.
+2. The kinit and syscall-exit scan was off by default (`kurono.kmxidle=0`) after a Claude Code crash,
+   which left only the cooperative worker.
+3. The worker's budget was 2 to 16 pages per 10 ms tick, about 6 MB/s at best. A faulting allocator
+   is far faster, so even with candidates the worker could not matter. At Green it still scanned,
+   paying for aging and broadcasts that found nothing.
+
+**End-to-end gate: `kurono.kmemalloc=1`** (`src/userprogs/kmemalloc.c`). The
+program maps and fills more anonymous memory than the machine has RAM, yielding
+between 16 MB chunks so the scanner can move settled chunks into the pool, then
+reads every byte back chunk by chunk, munmapping each chunk after it verifies so
+later chunks have frames to decompress into. Its pattern is 256 distinct 8-byte
+words repeated twice per page, seeded by the page VA: ~2:1 for LZ4, and a page
+that comes back from another frame is a mismatch. It verifies **newest chunk
+first**: the fill deliberately ends at the frame floor, and the newest chunk is
+still resident (reading it faults nothing) while the oldest is the most
+compressed (reading it needs a full chunk of fresh frames). Newest-first reads
+the resident tail for free and hands frames back one chunk at a time before any
+compressed chunk is touched; oldest-first OOM'd on ~half of runs even though the
+whole fill had fit.
+
+QEMU/KVM, `-m 1G -smp 4`, on a loaded host (`nproc 20`, other builds running):
+
+| run | config | result |
+|-----|--------|--------|
+| control | `kurono.kmemx=0`, target 1040 MB | OOM after 912 MB filled, process SIGSEGV (rc=139) |
+| engine on | target 1040 MB | **PASS, mb=1040, bad=0**, ~130k pages compressed over the run, ratio 1.96:1, pool peak ~180 MB |
+| engine on | target 1100 MB | fill OOM after 1040 MB (past the 20% pool cap's worth of savings) |
+
+So with the default 20% pool cap, a 1 GB machine holds **~1040 MB of live
+anonymous data instead of ~912 MB: about +128 MB, +14%**. The bound is the pool
+cap: 178 MB of pool at 1.96:1 saves ~170 MB, and the fill needs a little headroom
+for its own faults. Raising `kmemx.pool_pct` (10-40%) raises the ceiling (it is
+also bounded by half of free memory, so it can never be what drives the machine
+into critical).
+
+Other runs on the same kernel, engine on by default:
+
+- `kurono.kmemxtest=1` `-m 2G`: **SUMMARY 9/9** (lz4, pool, aging, real-fault roundtrip, dedup,
+  adaptive pool).
+- `kurono.devtest=1` `-m 2G`: `KSELFTEST: PASS 4/4`, no user faults.
+- `kurono.uatest=1` `-m 2G`: `[uatest] OVERALL PASS`.
+- **Concurrent stress and compression** (`-m 1G`): `pthtest` (8 thread groups, FUTEXTORTURE, 4 cpus)
+  and `kurono.kmemalloc=1 .mb=960 .settle=150` at once. FUTEXTORTURE passed all phases while the
+  engine compressed 53,248 pages (pool 108 MB, ratio 1.96:1, press=orange), and the fill verified
+  960 MB clean. This run exercises the proof-gated frees, the all-cpu shootdown and the fresh-frame
+  allocation on the fault path under real multi-core faults. An idle scan never reaches those paths.
+- Idle `-m 2G` boot: never leaves Green, `[kmxstat] live=0 poolkb=0/0 in=0`. The worker takes about
+  0.1 to 0.3% of one core (50 ms wakeups, and it returns before touching a page). With the lazy
+  table an idle boot reports `pmm_free_mb=1972`, the same as `kurono.kmemx=0` and the untouched tree.
+  It has no `metadata table allocated` line, `live=0` and no pool, so the idle cost is zero.
+- Under pressure the table costs what it needs: at `-m 1G` it is 5 MB (`meta_kb=5120`). It is
+  allocated when pressure first reaches Yellow, 13 ms before the first page is compressed.
+
+Decompression latency on the loaded host: mean ~24-36 us, max over 1 s. Host CPU contention
+explains the difference from an idle host, where the code path measured about 4 us. The per-fault
+cost is dominated by allocating a fresh frame and the CRC, not by LZ4.
+
+### Not measured and open
+
+- Firefox and the guests under this engine: the guest (EPT) path is unchanged and not yet verified end
+  to end on this host, because the rig has no Alpine or Debian disk. Firefox was not run in this
+  session. The spec targets, such as Firefox going from 500 MB to under 50 MB, are not proven yet.
+- A Claude Code crash (small integers in pointer fields, one case at SMP=1) was seen with the
+  *active-space* scan. The default is quiescent-only scanning, a different mode, and the workload that
+  showed the crash has not been run with it again. `kurono.kmxactive=1` selects the active-space mode
+  for an A/B test if it recurs.
+- The metadata table is **lazy** (see above). It costs nothing on a boot that stays Green, and costs
+  5 MB at 1 GB or 10 MB at 2 GB and up once the engine has work to do. The worker itself does nothing
+  at Green.
+- `-m 1G` with `kurono.churn=1` and FUTEXTORTURE were run for stability, not a memory gain.
 
 ## Implementation stages
 

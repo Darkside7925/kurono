@@ -1,6 +1,6 @@
 // editor_text.h: the document model behind the kurono text editor. one gap buffer per document,
 // an incrementally maintained line start index, selection by absolute offset and a multi level
-// undo stack of inverse edits. header only so both the kernel and the ring 3 build use it. (satoru)
+// undo stack of inverse edits. header only so both the kernel and the ring 3 build use it.
 #pragma once
 
 #include "../../kui/kui.h"
@@ -42,6 +42,7 @@ struct Doc {
     char path[EDX_PATH_MAX];
     bool named;
     bool modified;
+    bool crlf;          // the file had windows line ends, it is saved with them again
 
     int cur;
     int anchor;
@@ -449,7 +450,7 @@ static inline void edx_init(Doc* d) {
     d->saved_hash = edx_hash(d);
 }
 
-// header only shorthand for the common case: replace the active selection or insert at the cursor. (satoru)
+// header only shorthand for the common case: replace the active selection or insert at the cursor.
 static inline void edx_insert_text(Doc* d, const char* s, int n, bool merge) {
     int a, b;
     if (edx_has_sel(d)) {
@@ -495,4 +496,4 @@ static inline void edx_clear(Doc* d) {
 
 }  // namespace ed
 
-// end (satoru)
+// end of file.

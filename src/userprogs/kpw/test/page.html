@@ -1,0 +1,41 @@
+<!doctype html><meta charset=utf-8><title>cast test</title>
+<style>body{font:16px sans-serif;margin:12px}video{width:620px;background:#333}button{font-size:22px;padding:8px 20px}</style>
+<button id=b>Share the screen</button> <span id=s>idle</span><br><video id=v autoplay muted playsinline></video> <video id=r autoplay muted playsinline></video>
+<script>
+// shares, counts the pictures that arrive by the number drawn into them, checks the four colours, then sends the same
+// stream through a loopback peer connection and checks the far side.
+window.R={step:'idle'};const $=i=>document.getElementById(i);
+function show(){$('s').textContent=JSON.stringify(R);}
+const near=(a,b,t)=>Math.abs(a[0]-b[0])<t&&Math.abs(a[1]-b[1])<t&&Math.abs(a[2]-b[2])<t;
+async function watch(v,secs,tol){
+  const c=document.createElement('canvas'),g=c.getContext('2d',{willReadFrequently:true});
+  let nums=new Set,frames=0,good=0,bad=0,torn=0,first=null,last=null,size='';const t0=performance.now();
+  await new Promise(done=>{const f=()=>{
+    const w=v.videoWidth,h=v.videoHeight;
+    if(w){size=w+'x'+h;if(c.width!=w||c.height!=h){c.width=w;c.height=h;}g.drawImage(v,0,0);
+      const p=(x,y)=>g.getImageData(x|0,y|0,1,1).data;
+      const k=w/(R.full||w);let a=0,b=0;for(let i=0;i<8;i++){if(p((i*32+16)*k,16*k)[0]>128)a|=1<<i;if(p((i*32+16)*k,h-16*k)[0]>128)b|=1<<i;}
+      frames++;if(a!=b)torn++;else nums.add(a);
+      const ok=near(p(w/4,60*k),[0xE0,0x20,0x20],tol)&&near(p(w*3/4,60*k),[0x20,0xC0,0x20],tol)&&near(p(w/4,h-60*k),[0x20,0x40,0xE0],tol)&&near(p(w*3/4,h-60*k),[0xF0,0xF0,0xF0],tol);
+      ok?good++:bad++;if(!ok)first=[...p(w/4,60*k),...p(w*3/4,60*k)];}
+    if(performance.now()-t0>secs*1000)done();else v.requestVideoFrameCallback?v.requestVideoFrameCallback(f):requestAnimationFrame(f);};
+    setTimeout(done,secs*1000+3000);f();});
+  return{size,frames,different:nums.size,good,bad,torn,sample:first,secs};}
+async function go(){
+  try{R.step='asking';show();
+    const s=await navigator.mediaDevices.getDisplayMedia({video:{frameRate:30},audio:false});
+    window.S=s;const t=s.getVideoTracks()[0];R.label=t.label;R.settings=t.getSettings();t.onended=()=>{R.ended=true;show();};
+    $('v').srcObject=s;await $('v').play();R.step='watching';show();
+    R.local=await watch($('v'),5,24);R.full=$('v').videoWidth;show();
+    const a=new RTCPeerConnection,b=new RTCPeerConnection;a.onicecandidate=e=>b.addIceCandidate(e.candidate);b.onicecandidate=e=>a.addIceCandidate(e.candidate);
+    b.ontrack=e=>{$('r').srcObject=e.streams[0];$('r').play();};
+    a.addTrack(t,s);await a.setLocalDescription(await a.createOffer());await b.setRemoteDescription(a.localDescription);
+    await b.setLocalDescription(await b.createAnswer());await a.setRemoteDescription(b.localDescription);R.step='rtc';show();
+    await new Promise(r=>setTimeout(r,4000));R.rtc=await watch($('r'),5,60);R.rtcstate=b.connectionState;
+    if(!location.hash.includes('keep')){t.stop();a.close();b.close();$('v').srcObject=null;}
+    R.step='done';show();
+  }catch(e){R.step='error';R.error=String(e);show();}
+  fetch('/result',{method:'POST',body:JSON.stringify(R)}).catch(()=>0);
+}
+$('b').onclick=go;
+</script>

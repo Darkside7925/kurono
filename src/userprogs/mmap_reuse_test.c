@@ -1,23 +1,3 @@
-// mmap_reuse_test.c - L2 mmap hole reuse tests (musl static, like pthread_test).
-//
-// T1: thread churn. 8 threads x 100000 anonymous mmap/fill/verify/munmap rounds
-//     with the sizes the llvmpipe workload uses (plus 4k..1m).
-// T2: stale-TLB across cpus. A maps and writes pattern1, B reads it so its cpu
-//     caches the translation, A munmaps and immediately remaps the same size;
-//     when the address comes back the same, B must read zero and then pattern2,
-//     never pattern1. 100000 rounds.
-// T3: thread stacks. 20000 pthreads in batches of 16; each recurses 32 frames
-//     with a local canary.
-//
-// pool2 / share: wl_shm pool pin tests for kurono.wl.poolfree=1 (a raw-protocol
-// client, like wl_shm_test). pool2: two pools on one memfd, the owner closes its
-// fd, destroy one pool, the other must still display, then destroy it. share:
-// the memfd also goes to a second receiver over SCM_RIGHTS; after the owner
-// closes and the compositor drops its pool the receiver's copy must still read
-// the pattern.
-//
-// T4: a dying thread must not write into a reused mapping (clear_child_tid).
-// usage: mmap_reuse_test [t1|t2|t3|t4|all|pool2|share]   (all = t1 t2 t3; default all)
 #define _GNU_SOURCE
 #include <pthread.h>
 #include <sched.h>
@@ -40,7 +20,7 @@
 #define T3_BATCH   16
 
 // musl's sched_getcpu() reads its rseq area (the kernel does not implement
-// rseq here), so use the getcpu syscall directly. (satoru)
+// rseq here), so use the getcpu syscall directly.
 static int test_cpu(void) {
     unsigned c = 0;
     long r = syscall(SYS_getcpu, &c, 0, 0);
@@ -131,7 +111,7 @@ static void* t2_a(void* ap) {
 static void* t2_b(void* ap) {
     struct t2_ctl* c = (struct t2_ctl*)ap;
     // try to run on a cpu other than A's. If the call is ignored the test still
-    // checks the values, just without a guaranteed second TLB. (satoru)
+    // checks the values, just without a guaranteed second TLB.
     cpu_set_t set;
     CPU_ZERO(&set);
     CPU_SET(1, &set);
@@ -243,15 +223,12 @@ static int run_t3(void) {
     return bad || made != T3_THREADS;
 }
 
-// T4: a dying thread must never write into a mapping that reused its address
-// (clear_child_tid). mapper threads mmap the sizes the exiting threads used, fill
-// every word with a nonzero pattern, yield, verify and unmap; a stray zero word
-// is a bad. 20000 detached threads exit meanwhile (T4a). T4b: threads point
-// set_tid_address into an mmap'd page, unmap it and exit raw, so the kernel's
-// exit-time clear_child_tid write must not land in whatever got the address next. (satoru)
+// tests that a dying thread never writes into a mapping that reused its address.
+// mapper threads fill and verify pages while detached threads exit, and a second case
+// unmaps a clear-child-tid page before exiting.
 static atomic_int t4_stop, t4_done;
 static atomic_ullong t4_bad, t4_maps;
-static atomic_ullong t4_fb_addr, t4_fb_val, t4_fb_exp;   // first bad word (satoru)
+static atomic_ullong t4_fb_addr, t4_fb_val, t4_fb_exp;   // first bad word
 static atomic_int t4_fb_set;
 static const size_t t4_sizes[] = { 0xD000, 0x11000, 0x10000, 0x2000 };
 
@@ -296,14 +273,14 @@ static void* t4_raw(void* ap) {
     syscall(SYS_set_tid_address, pg);
     munmap(pg, sz);
     atomic_fetch_add(&t4_done, 1);
-    // stay alive long enough for the freed range to be proven and handed to the
-    // mappers: only then does the exit-time write have something to corrupt. (satoru)
+    // stay alive long enough for the freed range to be handed to the mappers. only then
+    // does the exit-time write have something to corrupt.
     for (int y = 0; y < 200; y++) sched_yield();
     usleep(4000);
     syscall(SYS_exit, 0);                      // the kernel clears *pg now
     return 0;
 }
-// creation can fail with EAGAIN while the kernel still reaps earlier exits: wait and retry. (satoru)
+// creation can fail with EAGAIN while the kernel still reaps earlier exits: wait and retry.
 static int t4_create(pthread_t* t, const pthread_attr_t* at, void* (*fn)(void*)) {
     int r = 0;
     for (int k = 0; k < 2000; k++) {
@@ -359,7 +336,7 @@ static int run_t4(void) {
 }
 
 // bench: cost of one auto-placed mmap+munmap pair with a Firefox-sized thread group
-// (64 sleeping threads), 100000 pairs. prints ns per pair. (satoru)
+// (64 sleeping threads), 100000 pairs. prints ns per pair.
 static atomic_int bench_stop;
 static void* bench_sleeper(void* ap) { (void)ap; while (!atomic_load(&bench_stop)) usleep(20000); return 0; }
 static int run_bench(void) {
@@ -385,7 +362,7 @@ static int run_bench(void) {
     return fail != 0;
 }
 
-// wl_shm pool pin tests (raw wayland client) (satoru)
+// wl_shm pool pin tests (raw wayland client)
 #define PW 320
 #define PH 240
 #define PSTRIDE (PW * 4)
@@ -442,7 +419,7 @@ static void w_pump(int ms) {
     uint8_t buf[8192];
     long end = w_ms() + ms;
     while (w_ms() < end) {
-        int n = (int)recv(w_fd, buf, sizeof(buf), MSG_DONTWAIT);   // never block: the clock decides (satoru)
+        int n = (int)recv(w_fd, buf, sizeof(buf), MSG_DONTWAIT);   // never block: the clock decides
         if (n <= 0) { usleep(2000); continue; }
         int off = 0;
         while (n - off >= 8) {
@@ -519,9 +496,10 @@ static int w_memfd(uint32_t** px_out) {
     *px_out = px;
     return fd;
 }
-// two pools on one memfd. the owner closes and unmaps, so the compositor's
-// passes are the only references; destroying pool 1 must not free the backing
-// pool 2 still shows. the driver screenshots during the "[mmrt] pool2 shown" window.
+// two pools on one memfd. the client closes and unmaps its fd, so the compositor's
+// passes are the only references. destroying pool 1 must not free the backing that
+// pool 2 still shows. the driver takes screenshots during the "[mmrt] pool2 shown"
+// window.
 static int run_pool2(void) {
     if (!w_connect()) { printf("[mmrt] pool2 connect failed\n"); return 1; }
     uint32_t* px;
@@ -593,7 +571,7 @@ static int run_share(void) {
     w_show(W_BUF1);
     w_pump(1500);
     munmap(px, PPOOL);
-    close(fd);                                        // the owner is gone
+    close(fd);                                        // the client is done with the fd.
     w_send(W_BUF1, 0, 0, 0);
     w_send(W_POOL1, 1, 0, 0);                         // the compositor drops its pass
     w_pump(1500);
@@ -615,13 +593,9 @@ static int run_share(void) {
     return bad != 0;
 }
 
-// gc: spidermonkey's gc chunk allocator (js/src/gc/Memory.cpp, esr140)
-// FindAddressLimit probes 1<<bit hints, then MapAlignedPagesRandom maps 1 mb
-// chunks at random 1 mb aligned hints below 2^46 (no MAP_FIXED, any address
-// accepted), aligns an unaligned result by trimming, falls back to the slow
-// map-2mb-and-trim path, writes the chunk header and touches every page.
-// a fault the kernel cannot resolve hangs this test at the first store, the
-// laptop firefox symptom. (satoru)
+// mimics the browser's garbage collector chunk allocator. it probes address hints,
+// maps 1 mb chunks at random aligned addresses, trims to align and touches every page.
+// a fault the kernel cannot resolve hangs the test.
 static uint64_t gc_seed = 0x9E3779B97F4A7C15ULL;
 static uint64_t gc_rand64(void) { return (rng_next(&gc_seed) << 31) ^ rng_next(&gc_seed); }
 static void* gc_map_at(uint64_t hint, size_t len) {
@@ -642,7 +616,7 @@ static int run_gc(void) {
     const size_t CH = 1u << 20;
     gc_seed ^= (uint64_t)time(0);
     uint64_t highest = 0; int bits = 0;
-    for (int hb = 47; hb >= 30; hb--) {       // FindAddressLimit, coarse (satoru)
+    for (int hb = 47; hb >= 30; hb--) {       // FindAddressLimit, coarse
         for (int t = 0; t < 4; t++) {
             uint64_t h = (1ULL << hb) + ((gc_rand64() % (1ULL << hb)) & ~0xFFFFULL);
             void* p = gc_map_at(h, 0x10000);
@@ -662,7 +636,7 @@ static int run_gc(void) {
             p = (uint8_t*)gc_map_at(hint, CH);
             if (!p) { fail++; continue; }
             if ((uint64_t)p == hint) exact++; else moved++;
-            if ((uint64_t)p & (CH - 1)) {                  // TryToAlignChunk: trim, else retry (satoru)
+            if ((uint64_t)p & (CH - 1)) {                  // TryToAlignChunk: trim, else retry
                 munmap(p, CH);
                 p = (uint8_t*)gc_slow(CH, CH);
                 slow++;
@@ -674,11 +648,11 @@ static int run_gc(void) {
             if (!p) { fail++; continue; }
         }
         loops++;
-        ((uint64_t*)p)[1] = 0x1234;                        // the faulting store's slot (satoru)
+        ((uint64_t*)p)[1] = 0x1234;                        // the faulting store's slot
         for (size_t o = 0; o < CH; o += 4096) p[o + 7] = (uint8_t)(o >> 12);
         for (size_t o = 0; o < CH; o += 4096) if (p[o + 7] != (uint8_t)(o >> 12)) bad++;
         if (((uint64_t*)p)[1] != 0x1234) bad++;
-        if (i % 3 == 0) {                                  // decommit + reuse, like the gc (satoru)
+        if (i % 3 == 0) {                                  // decommit + reuse, like the gc
             madvise(p + CH / 2, CH / 2, MADV_DONTNEED);
             for (size_t o = CH / 2; o < CH; o += 4096) if (p[o + 7] != 0) bad++;
             p[CH - 1] = 1;
@@ -707,13 +681,13 @@ int main(int argc, char** argv) {
     if (!strcmp(which, "t1") || !strcmp(which, "all")) fail |= run_t1();
     if (!strcmp(which, "t2") || !strcmp(which, "all")) fail |= run_t2(expect_reuse);
     if (!strcmp(which, "t3") || !strcmp(which, "all")) fail |= run_t3();
-    if (!strcmp(which, "t4")) fail |= run_t4();   // its own run: 22000 more threads (satoru)
+    if (!strcmp(which, "t4")) fail |= run_t4();   // its own run: 22000 more threads
     if (!strcmp(which, "bench")) fail |= run_bench();
     if (!strcmp(which, "pool2")) fail |= run_pool2();
     if (!strcmp(which, "share")) fail |= run_share();
-    if (!strcmp(which, "gc")) fail |= run_gc();   // gc chunk allocator mimic (satoru)
+    if (!strcmp(which, "gc")) fail |= run_gc();   // gc chunk allocator mimic
     printf("[mmrt] %s\n", fail ? "FAIL" : "PASS");
     fflush(stdout);
     return fail ? 1 : 0;
 }
-// end (satoru)
+// end of file.

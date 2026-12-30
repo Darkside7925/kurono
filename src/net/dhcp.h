@@ -1,26 +1,18 @@
 #pragma once
-//  minimal dhcp client (rfc 2131) for eth0. the kernel had none: eth0 always
-//  used a hard-coded 10.0.2.15 (qemu slirp), which is useless on a real lan.
-//  non-blocking state machine driven from the network process: it waits for
-//  link, broadcasts discover/request, applies the lease to TCPStack + eth0,
-//  and restarts whenever the link comes back (cable replug, late autoneg).
-//  until a lease arrives the static defaults stay in force. (satoru)
-//
-//  lease lifecycle follows rfc 2131: bound -> renewing at t1 (unicast request
-//  to the server) -> rebinding at t2 (broadcast request) -> discover again when
-//  the lease expires. a link flap while bound revalidates the old address
-//  instead of throwing it away. (satoru)
+// a minimal dhcp client for eth0: it waits for a link, sends discover and request,
+// and applies the lease. it renews at t1, rebinds at t2 and revalidates after a flap.
 
 #include "../kernel/types.h"
 
 class Dhcp {
 public:
-    static void Tick();                                   // call every ~10 ms (satoru)
-    // returns true if the frame was a dhcp reply for us (consumed) (satoru)
+    static void Tick();                                   // call every ~10 ms
+    static void Restart();   // the uplink changed
+    // returns true if the frame was a dhcp reply for us (consumed)
     static bool OnFrame(const uint8_t* data, uint16_t length);
     static bool IsBound();
 
-    // status for the settings page + diagnostics (satoru)
+    // status for the settings page + diagnostics
     static const char* StateString();
     static uint32_t LeaseSeconds();
     static uint32_t LeaseRemainingSeconds();
@@ -28,4 +20,4 @@ public:
     static uint32_t GetPrimaryDNS();
     static uint32_t GetSecondaryDNS();
 };
-// end (satoru)
+// end of file.

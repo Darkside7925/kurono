@@ -1,14 +1,5 @@
-//  kurono os - 802.11i security self-test (satoru)
-//  see ieee80211_test.h. asserts the wpa2 crypto core against published vectors:
-//   - sha1 (rfc 3174), hmac-sha1 (rfc 2202)
-//   - pbkdf2-hmac-sha1: the 802.11i wpa-psk vector (ssid "IEEE", pass "password"
-//     -> pmk f42c6fc52df0ebef9ebb4b90b38a5f90...) - task-mandated. (satoru)
-//   - aes-128 (fips-197 c.1), aes-cmac (rfc 4493), aes key wrap (rfc 3394)
-//   - the ieee 802.11 prf-384 ptk derivation vector
-//   - ccmp (aes-ctr + cbc-mac): rfc 3610 packet vector #1 + mic verify + a
-//     decrypt round-trip + tamper rejection.
-//  every one is verified byte-exact; together they prove the security core
-//  independent of any radio. (satoru)
+// this self-test checks wpa2 against published vectors for sha1, hmac-sha1,
+// pbkdf2, aes, aes-cmac, key wrap, prf-384 and ccmp.
 
 #include "ieee80211_test.h"
 #include "wifi_crypto.h"
@@ -18,7 +9,7 @@ using namespace WifiCrypto;
 
 namespace {
 
-// compare n bytes of buf against a hex string (2 chars/byte). (satoru)
+// compare n bytes of buf against a hex string (2 chars/byte).
 static bool eq_hex(const uint8_t* buf, int n, const char* hex) {
     auto nib = [](char c) -> int {
         if (c >= '0' && c <= '9') return c - '0';
@@ -53,14 +44,14 @@ int Ieee80211Test::RunAll() {
     int pass = 0, total = 0;
     SerialLogger::Log("WIFI-TEST: 802.11i security core vectors\r\n");
 
-    // sha1 (rfc 3174) (satoru)
+    // sha1 (rfc 3174)
     {
         uint8_t d[20];
         Sha1((const uint8_t*)"abc", 3, d);
         bool ok = eq_hex(d, 20, "a9993e364706816aba3e25717850c26c9cd0d89d");
         log_result("sha1(\"abc\")", ok); total++; pass += ok;
     }
-    // hmac-sha1 (rfc 2202 case 1) (satoru)
+    // hmac-sha1 (rfc 2202 case 1)
     {
         uint8_t key[20]; i_memset(key, 0x0b, 20);
         uint8_t mac[20];
@@ -68,8 +59,8 @@ int Ieee80211Test::RunAll() {
         bool ok = eq_hex(mac, 20, "b617318655057264e28bc0b6fb378c8ef146be00");
         log_result("hmac-sha1 (rfc2202 #1)", ok); total++; pass += ok;
     }
-    // pbkdf2-hmac-sha1: the wpa-psk vector (TASK-MANDATED) (satoru)
-    //   ssid "IEEE", passphrase "password", 4096 iters -> 256-bit pmk. (satoru)
+    // pbkdf2-hmac-sha1: the wpa-psk vector (TASK-MANDATED)
+    //   ssid "IEEE", passphrase "password", 4096 iters -> 256-bit pmk.
     {
         uint8_t pmk[32];
         Pbkdf2HmacSha1((const uint8_t*)"password", 8, (const uint8_t*)"IEEE", 4, 4096, pmk, 32);
@@ -77,7 +68,7 @@ int Ieee80211Test::RunAll() {
             "f42c6fc52df0ebef9ebb4b90b38a5f902e83fe1b135a70e23aed762e9710a12e");
         log_result("pbkdf2 wpa-psk (ssid=IEEE pass=password)", ok); total++; pass += ok;
     }
-    // aes-128 encrypt (fips-197 appendix c.1) (satoru)
+    // aes-128 encrypt (fips-197 appendix c.1)
     {
         uint8_t key[16] = {0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x0a,0x0b,0x0c,0x0d,0x0e,0x0f};
         uint8_t pt[16]  = {0x00,0x11,0x22,0x33,0x44,0x55,0x66,0x77,0x88,0x99,0xaa,0xbb,0xcc,0xdd,0xee,0xff};
@@ -86,12 +77,12 @@ int Ieee80211Test::RunAll() {
         Aes128EncryptBlock(&c, pt, ct);
         bool ok = eq_hex(ct, 16, "69c4e0d86a7b0430d8cdb78070b4c55a");
         log_result("aes-128 encrypt (fips-197 c.1)", ok); total++; pass += ok;
-        // and decrypt back (satoru)
+        // and decrypt back
         uint8_t dec[16]; Aes128DecryptBlock(&c, ct, dec);
         bool ok2 = i_memcmp(dec, pt, 16) == 0;
         log_result("aes-128 decrypt round-trip", ok2); total++; pass += ok2;
     }
-    // aes-cmac (rfc 4493) (satoru)
+    // aes-cmac (rfc 4493)
     {
         uint8_t key[16] = {0x2b,0x7e,0x15,0x16,0x28,0xae,0xd2,0xa6,0xab,0xf7,0x15,0x88,0x09,0xcf,0x4f,0x3c};
         uint8_t mac[16];
@@ -104,8 +95,8 @@ int Ieee80211Test::RunAll() {
         bool ok2 = eq_hex(mac2, 16, "070a16b46b4d4144f79bdd9dd04a287c");
         log_result("aes-cmac 16B (rfc4493)", ok2); total++; pass += ok2;
     }
-    // aes key wrap / unwrap (rfc 3394 §4.1) (satoru)
-    //   used to unwrap the gtk from eapol-key msg 3. (satoru)
+    // aes key wrap / unwrap (rfc 3394 §4.1)
+    //   it unwraps the gtk from eapol-key msg 3.
     {
         uint8_t kek[16]; for (int i = 0; i < 16; i++) kek[i] = (uint8_t)i;
         uint8_t key[16] = {0x00,0x11,0x22,0x33,0x44,0x55,0x66,0x77,0x88,0x99,0xaa,0xbb,0xcc,0xdd,0xee,0xff};
@@ -118,9 +109,9 @@ int Ieee80211Test::RunAll() {
         bool ok2 = AesUnwrap(kek, wrapped, 24, unw, &ul) && ul == 16 && i_memcmp(unw, key, 16) == 0;
         log_result("aes key-unwrap round-trip", ok2); total++; pass += ok2;
     }
-    // ieee 802.11 prf-384 ptk derivation (TASK-MANDATED) (satoru)
+    // ieee 802.11 prf-384 ptk derivation (TASK-MANDATED)
     //   pmk = the wpa-psk pmk above; fixed macs + nonces -> 48-byte ptk. the
-    //   expected value was cross-checked against a reference hmac-sha1 prf. (satoru)
+    //   expected value was cross-checked against a reference hmac-sha1 prf.
     {
         uint8_t pmk[32];
         Pbkdf2HmacSha1((const uint8_t*)"password", 8, (const uint8_t*)"IEEE", 4, 4096, pmk, 32);
@@ -131,13 +122,13 @@ int Ieee80211Test::RunAll() {
         uint8_t ptk[48];
         DerivePtk(pmk, aa, spa, anonce, snonce, ptk, 48);
         bool ok = eq_hex(ptk, 48,
-            "bfb8b9c38fb0f99e920055b6c4fbf27d"   // kck (satoru)
-            "1804af1f7b17d3fc9e86c4d45b400e25"   // kek (satoru)
-            "add073ac91c9e01a3bcb320dbc2b1b2a"); // tk  (satoru)
+            "bfb8b9c38fb0f99e920055b6c4fbf27d"   // kck
+            "1804af1f7b17d3fc9e86c4d45b400e25"   // kek
+            "add073ac91c9e01a3bcb320dbc2b1b2a"); // tk
         log_result("prf-384 ptk derivation", ok); total++; pass += ok;
     }
-    // ccmp (aes-ctr + cbc-mac): rfc 3610 packet vector #1 (satoru)
-    //   m=8 l=2 (== ccmp). 8-byte aad header, 23-byte payload. (satoru)
+    // ccmp (aes-ctr + cbc-mac): rfc 3610 packet vector #1
+    //   m=8 l=2 (== ccmp). 8-byte aad header, 23-byte payload.
     {
         uint8_t key[16]   = {0xC0,0xC1,0xC2,0xC3,0xC4,0xC5,0xC6,0xC7,0xC8,0xC9,0xCA,0xCB,0xCC,0xCD,0xCE,0xCF};
         uint8_t nonce[13] = {0x00,0x00,0x00,0x03,0x02,0x01,0x00,0xA0,0xA1,0xA2,0xA3,0xA4,0xA5};
@@ -149,17 +140,17 @@ int Ieee80211Test::RunAll() {
         bool okm = eq_hex(out + 23, 8, "17e8d12cfdf926e0");
         log_result("ccmp encrypt (rfc3610 pv#1 ciphertext)", okp); total++; pass += okp;
         log_result("ccmp encrypt (rfc3610 pv#1 mic)", okm); total++; pass += okm;
-        // decrypt + mic-verify round-trip (satoru)
+        // decrypt + mic-verify round-trip
         uint8_t dec[23];
         bool okd = CcmpDecrypt(key, nonce, aad, 8, out, 31, dec) && i_memcmp(dec, pt, 23) == 0;
         log_result("ccmp decrypt + mic-verify", okd); total++; pass += okd;
-        // tamper one ciphertext byte: the mic check MUST reject it (satoru)
+        // tamper one ciphertext byte: the mic check MUST reject it
         out[3] ^= 0x01;
         bool oktamper = !CcmpDecrypt(key, nonce, aad, 8, out, 31, dec);
         log_result("ccmp tamper rejected by mic", oktamper); total++; pass += oktamper;
     }
 
-    // summary (satoru)
+    // summary
     SerialLogger::Log("WIFI-TEST: SUMMARY ");
     {
         char buf[24]; int p = 0;
@@ -175,4 +166,4 @@ int Ieee80211Test::RunAll() {
     (void)i_strlen;
     return pass;
 }
-// end (satoru)
+// end of file.

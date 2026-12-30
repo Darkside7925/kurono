@@ -10,7 +10,7 @@
 // The cost is one syscall per id_table entry during enumeration; the benefit is a
 // boundary that cannot be abused with a crafted pointer.
 //
-// end (satoru)
+// end
 
 #include <linux/kernel.h>
 
@@ -18,14 +18,18 @@
 #include "lx_broker.h"
 
 // every broker call passes through here; --kld-ids proves it made none.
-// (satoru)
+//
 unsigned long lx_broker_call_count;
 
-// raw syscall: musl's syscall() wrapper is not reachable from kernel-context
-// code (header collision), so issue it directly. (satoru)
+// --kld-ids and --kld-fw run with no broker, so lx_broker_available is false.
+static int g_host_mode;
+void lx_broker_set_host_mode(int on) { g_host_mode = on; }
+
 long lx_broker_call(unsigned int op, unsigned long a0, unsigned long a1,
                     unsigned long a2, unsigned long a3)
 {
+    if (g_host_mode)
+        return -38;   /* -ENOSYS: no broker exists under --kld-ids */
     long ret;
     lx_broker_call_count++;
     register unsigned long r10 __asm__("r10") = a2;
@@ -42,16 +46,14 @@ long lx_broker_call(unsigned int op, unsigned long a0, unsigned long a1,
     return ret;
 }
 
-// register mapping: the x86_64 syscall ABI passes rdi, rsi, rdx, r10, r8, r9
-// and Kurono's SYS_KLD_CALL case reads them as (op, a0, a1, a2, a3). THE FIRST
-// VERSION OF THIS WRAPPER put a3 in r10 and dropped a2 entirely, so every
-// 4-argument op (pci_write_config_*) sent the value as the width and garbage as
-// the value. reads worked, which is why it went unnoticed. (satoru)
+// register mapping: the x86_64 syscall abi passes rdi, rsi, rdx, r10, r8, r9 and
+// Kurono's SYS_KLD_CALL case reads them as (op, a0, a1, a2, a3), so a wrapper must
+// keep that order.
 
 int lx_broker_available(void)
 {
     // STATUS on an ungranted pid returns a grant count (0), never an error, so a
-    // non-negative result proves the broker is present and reachable. (satoru)
+    // non-negative result proves the broker is present and reachable.
     return lx_broker_call(LX_KLD_OP_STATUS, 0, 0, 0, 0) >= 0;
 }
 
@@ -92,10 +94,10 @@ long lx_broker_bar_size(unsigned int bdf, unsigned int idx)
 }
 
 // test-only (kurono.kld.iommutest=1): the kernel's canary physical address.
-// (satoru)
+//
 long lx_broker_test_canary(void)
 {
     return lx_broker_call(LX_KLD_OP_TEST_CANARY, 0, 0, 0, 0);
 }
 
-// end (satoru)
+// end of file.

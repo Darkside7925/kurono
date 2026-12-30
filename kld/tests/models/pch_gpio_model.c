@@ -1,5 +1,5 @@
 // pch_gpio_model: behavioural Intel PCH GPIO communities at the MMIO seam.
-// (satoru)
+//
 
 #include <linux/kernel.h>
 #include <linux/types.h>
@@ -9,7 +9,7 @@
 #include "kimpl/lx_kshim.h"
 #include "pch_gpio_model.h"
 
-// register offsets inside one community (pinctrl-intel.c / MTP defines). (satoru)
+// register offsets inside one community (pinctrl-intel.c / MTP defines).
 #define REVID		0x000
 #define CAPLIST		0x004
 #define PADBAR		0x00C
@@ -35,7 +35,7 @@
 #define PAD_REGS		4
 #define PAD_STRIDE		(PAD_REGS * 4)
 
-// the driver's own community tables (pinctrl-meteorpoint.c, mtps_*). (satoru)
+// the driver's own community tables (pinctrl-meteorpoint.c, mtps_*).
 struct pch_grp {
     unsigned short base, size;
     unsigned char reg_num;
@@ -103,6 +103,8 @@ static int pch_group_of(const struct pch_comm *c, int pin)
     return -1;
 }
 
+int pch_gpio_model_deaf;     // 1: the next raise is lost, the line stays up: a dead level line. 2: every one is
+
 static void pch_update_line(struct pch_comm *c)
 {
     int any = 0;
@@ -112,7 +114,10 @@ static void pch_update_line(struct pch_comm *c)
             any = 1;
     if (any && !c->line) {
         c->line = 1;
-        if (c->irq >= 0) {
+        if (pch_gpio_model_deaf && c->irq >= 0) {
+            if (pch_gpio_model_deaf == 1)
+                pch_gpio_model_deaf = 0;
+        } else if (c->irq >= 0) {
             lx_irq_raise_soft((unsigned int)c->irq);
             c->raises++;
         }
@@ -213,6 +218,11 @@ static void pch_write(void *ctx, unsigned long off, int size, u64 val)
     if (off >= GPI_IS && off - GPI_IS < 8 * 4) {
         // write 1 to clear
         c->groups[(off - GPI_IS) / 4].is &= ~(u32)val;
+        // a level pad that is still asserted latches again at once, like the chip
+        for (int i = 0; i < c->npins; i++)
+            if ((c->pads[i].cfg[0] & PADCFG0_RXEVCFG_MASK) == PADCFG0_RXEVCFG_LEVEL &&
+                pch_group_of(c, c->pin_base + i) == (int)((off - GPI_IS) / 4))
+                pch_eval_pad(c, i);
         pch_update_line(c);
         return;
     }
@@ -228,7 +238,7 @@ static void pch_write(void *ctx, unsigned long off, int size, u64 val)
         int reg = (int)((rel % PAD_STRIDE) / 4);
 
         if (reg == 0) {
-            // RX state is read-only; everything else is configuration. (satoru)
+            // RX state is read-only; everything else is configuration.
             c->pads[pad].cfg[0] = (u32)val & ~PADCFG0_GPIORXSTATE;
             pch_eval_pad(c, pad);
         } else {
@@ -267,8 +277,8 @@ void pch_gpio_model_init(int idx, u64 base, unsigned long len)
         c->hostown[i] = 0xffffffffu;    // host owns every pad by default
         c->groups[i].is = c->groups[i].ie = 0;
     }
-    // measured on this host: GPP_I_8 (pin 310) has PADCFG0 0x80800102 and
-    // its TX lock set; everything else is the assumed reset value. (satoru)
+    // On this host, GPP_I_8 (pin 310) has PADCFG0 0x80800102 and its TX lock set. Every
+    // other pad keeps the assumed reset value.
     if (idx == 4) {
         int pad = 310 - c->pin_base;
         int gi = pch_group_of(c, 310), off = 310 - c->grps[gi].base;
@@ -277,7 +287,7 @@ void pch_gpio_model_init(int idx, u64 base, unsigned long len)
         c->pads[pad].level = !!(c->pads[pad].cfg[0] & PADCFG0_GPIORXSTATE);
         c->padcfg_lock[gi][1] = 1u << off;     // PADCFGLOCKTX
         // GPP_I_9 (pin 311) is left in ACPI mode on purpose: the driver must
-        // refuse to use it as an IRQ. (satoru)
+        // refuse to use it as an IRQ.
         c->hostown[gi] &= ~(1u << (311 - c->grps[gi].base));
     }
     if (lx_mmio_sim_claim((void *)(unsigned long)base, len,
@@ -405,4 +415,4 @@ unsigned long pch_gpio_model_irqs(void)
     return n;
 }
 
-// end (satoru)
+// end of file.

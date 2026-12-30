@@ -1,0 +1,15 @@
+sleep 8
+shot 1
+key alt-f
+sleep 3
+shot menu
+key esc
+sleep 1
+key ctrl-o
+sleep 4
+shot dialog
+key esc
+sleep 2
+type hello kurono
+sleep 3
+shot typed

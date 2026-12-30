@@ -4,17 +4,17 @@
 # the host scratch filesystem is a Windows mount that refuses the three kernel
 # files named aux.c/aux.h, so the tree lives in an ext4 image loop-mounted
 # under scratch/kld. this script makes that mount survive a reboot; it is
-# idempotent and does nothing when the tree is already mounted. (satoru)
+# idempotent and does nothing when the tree is already mounted.
 #
 #   usage: kld/tools/mount_linux_tree.sh [image] [mountpoint]
 #
 # defaults:
-#   image      /mnt/windows/Users/ibrah/kw/scratch/kld/linuxfs.img
-#   mountpoint /mnt/windows/Users/ibrah/kw/scratch/kld/linux-6.12.99
-# end (satoru)
+#   image      $HOME/kw/scratch/kld/linuxfs.img
+#   mountpoint $HOME/kw/scratch/kld/linux-6.12.99
+# end
 set -u
 
-SCRATCH=${KLD_SCRATCH:-/mnt/windows/Users/ibrah/kw/scratch/kld}
+SCRATCH=${KLD_SCRATCH:-$HOME/kw/scratch/kld}
 IMG=${1:-$SCRATCH/linuxfs.img}
 MNT=${2:-$SCRATCH/linux-6.12.99}
 
@@ -36,4 +36,4 @@ sudo -n mount -o loop,rw "$IMG" "$MNT" || {
 }
 echo "mount_linux_tree: $IMG mounted at $MNT"
 
-# end (satoru)
+# end

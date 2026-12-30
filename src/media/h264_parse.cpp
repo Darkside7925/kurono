@@ -1,26 +1,23 @@
-// kurono os - h.264 bitstream metadata parser
-// see h264_parse.h for the api surface.
+// kurono os - h.264 bitstream metadata parser. see h264_parse.h for the api.
 //
-// implements:
+// it implements:
 //   * annex-b start-code scanner with leading-zero coalescing
 //   * mp4 length-prefixed nal walker (1 / 2 / 4 byte length)
-//   * emulation-prevention byte removal (0x000003 → 0x0000)
+//   * emulation-prevention byte removal (0x000003 gives 0x0000)
 //   * exp-golomb (ue / se) decoders
 //   * sps parser per iso/iec 14496-10 §7.3.2.1.1
 //   * avcC blob parser per iso/iec 14496-15 §5.2.4.1
 //
-// freestanding, integer-only.
+// freestanding and integer only.
 #include "h264_parse.h"
 #include "mplat.h"
 
 namespace H264 {
 
-// ----------------------------------------------------------------------
 // emulation-prevention byte removal - many parsers do this in-place but
 // we want immutable input, so we copy into a small heap scratch buffer
 // and operate from there.  the rbsp is always shorter than the ebsp,
 // so the same length is a safe upper bound.
-// ----------------------------------------------------------------------
 static uint8_t* StripEPB(const uint8_t* ebsp, uint32_t in_len, uint32_t* out_len) {
     uint8_t* out = (uint8_t*)MPlat::Alloc(in_len ? in_len : 1);
     if (!out) { *out_len = 0; return nullptr; }
@@ -38,9 +35,7 @@ static uint8_t* StripEPB(const uint8_t* ebsp, uint32_t in_len, uint32_t* out_len
     return out;
 }
 
-// ----------------------------------------------------------------------
 // bit reader for exp-golomb codes
-// ----------------------------------------------------------------------
 struct BitReader {
     const uint8_t* data;
     uint32_t       size;
@@ -74,9 +69,7 @@ struct BitReader {
     }
 };
 
-// ----------------------------------------------------------------------
 // scaling list skipper (used by SPS for high-profile encodings)
-// ----------------------------------------------------------------------
 static void SkipScalingList(BitReader& br, uint32_t size) {
     int32_t last_scale = 8, next_scale = 8;
     for (uint32_t i = 0; i < size; i++) {
@@ -88,9 +81,7 @@ static void SkipScalingList(BitReader& br, uint32_t size) {
     }
 }
 
-// ----------------------------------------------------------------------
 // annex-b walker
-// ----------------------------------------------------------------------
 uint32_t WalkAnnexB(const uint8_t* data, uint32_t size,
                     NalCallback cb, void* user) {
     if (!data || size < 4) return 0;
@@ -131,9 +122,7 @@ uint32_t WalkAnnexB(const uint8_t* data, uint32_t size,
     return emitted;
 }
 
-// ----------------------------------------------------------------------
 // length-prefixed walker
-// ----------------------------------------------------------------------
 uint32_t WalkLengthPrefixed(const uint8_t* data, uint32_t size,
                             uint32_t nal_length_size,
                             NalCallback cb, void* user) {
@@ -165,9 +154,7 @@ uint32_t WalkLengthPrefixed(const uint8_t* data, uint32_t size,
     return emitted;
 }
 
-// ----------------------------------------------------------------------
 // sps parser
-// ----------------------------------------------------------------------
 bool ParseSPS(const uint8_t* rbsp, uint32_t rbsp_len, SPS& out) {
     if (!rbsp || rbsp_len < 4) return false;
     out = SPS{};
@@ -265,9 +252,7 @@ bool ParseSPS(const uint8_t* rbsp, uint32_t rbsp_len, SPS& out) {
     return true;
 }
 
-// ----------------------------------------------------------------------
 // avcC parser
-// ----------------------------------------------------------------------
 bool ParseAvcC(const uint8_t* avcC, uint32_t avcC_len,
                StreamInfo& info, uint8_t* out_nal_length_size) {
     if (!avcC || avcC_len < 7) return false;

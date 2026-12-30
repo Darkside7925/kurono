@@ -1,26 +1,24 @@
-// media_audio.h: the audio output the media player needs, as a thin adapter over kui::Audio (satoru)
-// the player hands over whole decoded buffers; the adapter converts to s16, opens one kui::Audio stream and
-// feeds it from Pump() (called every loop pass from the window's OnTick), so output keeps flowing while the
-// window is hidden. only the backend name in the status line is kernel specific. (satoru)
+// media_audio.h: what the music player needs to turn a file into sound
+// ring 3 runs /usr/bin/ffmpeg as the decoder and streams its wav output into one kui::Audio
+// stream, so long files and every format ffmpeg knows play without being held in memory. the
+// in-kernel fallback build cannot run programs: it decodes wav, mp3 and flac itself.
 #pragma once
 #include <stdint.h>
 
 namespace MpAudio {
 
-// queue interleaved pcm for output. bits 8 (unsigned), 16 or 32 (signed little endian). false if
-// there is no output device. replaces anything that was playing. (satoru)
-bool PlayPCM(const uint8_t* data, int len, int rate, int bits, int channels);
+bool Start(const char* path, int at_sec);   // replaces what plays; false = see Error()
+void Pump();                    // keep the stream fed; cheap, safe every loop pass
+void Stop();                    // end the stream and the decoder
+void Pause(bool on);
+void SetMasterVolume(int pct);  // 0..100 of this stream
 
-void Pump();                    // keep the stream fed; cheap, safe every loop pass (satoru)
-void Stop();                    // end the stream and free its buffer (satoru)
-void Pause(bool on);            // pause or resume without dropping the queue (satoru)
-void SetMasterVolume(int pct);  // 0..100 (satoru)
-
-const char* BackendName();      // "HDA", "AC97", ... or "No Audio" (satoru)
-const char* StatusText();       // "Stopped", "Paused", "Playing (HDA)" for the status line (satoru)
-int  SampleRateHz();            // hz shown next to the codec badge, 0 = none (satoru)
-bool Drained();                 // everything given to the device has been played (satoru)
+bool Active();                  // something is loaded, playing or paused
+bool Finished();                // the whole file has been heard
+int  PositionMs();
+int  DurationMs();              // 0 = not known
+const char* Error();            // "" or why the file cannot be played, short
 
 }  // namespace MpAudio
 
-// end (satoru)
+// end of file.

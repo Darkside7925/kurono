@@ -38,7 +38,7 @@ Apps. A kui app (calculator, editor, files, ...) is either a kernel window or a 
 program, depending on `kurono.r3apps`. Same source, two backends. See
 `developers/kui.md`.
 
-## Don't, on day one
+## Mistakes to avoid at the start
 
 - don't read every driver file
 - don't start in the archived folders

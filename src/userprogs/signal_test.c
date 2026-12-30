@@ -1,11 +1,6 @@
-// signal-delivery self-test for the kurono KLS. proves REAL syscall-boundary
-// signal delivery: rt_sigaction stores handlers, kill/tkill/tgkill post them,
-// rt_sigprocmask blocks/unblocks, and the handler round-trips through the rt
-// sigframe + rt_sigreturn the kernel builds. built musl-static (x86_64 SYSCALL),
-// so it exercises the SyscallEntryX64 delivery path. prints a single "SIGTEST
-// PASS" to stderr (com1) on success and exit(0); any failure prints "SIGTEST
-// FAIL <what>" and a nonzero exit. mirrors the pthread_test.c oracle style.
-// (satoru)
+// a self-test for signal delivery at a syscall boundary. it installs handlers,
+// sends signals, blocks and unblocks them, and lets a handler return through the
+// signal frame, then prints pass or fail.
 #define _GNU_SOURCE
 #include <signal.h>
 #include <unistd.h>
@@ -14,6 +9,7 @@
 #include <ucontext.h>
 #include <sys/wait.h>
 #include <stdlib.h>
+#include <time.h>
 
 static volatile sig_atomic_t usr1_count = 0;
 static volatile sig_atomic_t alrm_count = 0;
@@ -24,12 +20,12 @@ static void logs(const char* s) { write(2, s, strlen(s)); }
 static void on_usr1(int s) { usr1_count++; last_signo = s; }
 static void on_alrm(int s) { alrm_count++; last_signo = s; }
 
-// sigaltstack: the SA_ONSTACK handler records where its own frame lives. (satoru)
+// sigaltstack: the SA_ONSTACK handler records where its own frame lives.
 static char altstk[65536] __attribute__((aligned(16)));
 static volatile uintptr_t alt_sp_seen = 0;
 static volatile int alt_flags_seen = -1;
 // a handler that corrupts its saved rip: rt_sigreturn must refuse it with a
-// SIGSEGV instead of handing a non-canonical address to iretq. (satoru)
+// SIGSEGV instead of handing a non-canonical address to iretq.
 static void on_bad(int s, siginfo_t* si, void* ctx) {
     (void)s; (void)si;
     ucontext_t* uc = (ucontext_t*)ctx;
@@ -48,31 +44,31 @@ int main(void) {
 
     struct sigaction sa;
 
-    // register SIGUSR1 handler (satoru)
+    // register SIGUSR1 handler
     memset(&sa, 0, sizeof(sa));
     sa.sa_handler = on_usr1;
     sigemptyset(&sa.sa_mask);
     if (sigaction(SIGUSR1, &sa, 0) != 0) { logs("SIGTEST FAIL sigaction-usr1\n"); return 1; }
 
-    // register SIGALRM handler (satoru)
+    // register SIGALRM handler
     memset(&sa, 0, sizeof(sa));
     sa.sa_handler = on_alrm;
     sigemptyset(&sa.sa_mask);
     if (sigaction(SIGALRM, &sa, 0) != 0) { logs("SIGTEST FAIL sigaction-alrm\n"); return 1; }
 
     // 1) raise(SIGUSR1): musl blocks-tkill-unblocks; the handler must fire at the
-    //    unblock boundary with the right signum. (satoru)
+    //    unblock boundary with the right signum.
     last_signo = 0;
     raise(SIGUSR1);
     if (usr1_count != 1 || last_signo != SIGUSR1) { logs("SIGTEST FAIL raise\n"); return 2; }
 
-    // 2) kill(getpid(), SIGUSR1): posts to the process, delivered at the boundary. (satoru)
+    // 2) kill(getpid(), SIGUSR1): posts to the process, delivered at the boundary.
     last_signo = 0;
     kill(getpid(), SIGUSR1);
     if (usr1_count != 2 || last_signo != SIGUSR1) { logs("SIGTEST FAIL kill\n"); return 3; }
 
     // 3) sigprocmask blocking: block SIGUSR1, raise it (must NOT deliver), then
-    //    unblock (must deliver the now-pending signal). (satoru)
+    //    unblock (must deliver the now-pending signal).
     sigset_t block, old;
     sigemptyset(&block);
     sigaddset(&block, SIGUSR1);
@@ -83,13 +79,13 @@ int main(void) {
     if (usr1_count != 3) { logs("SIGTEST FAIL no-delivery-after-unblock\n"); return 5; }
 
     // 4) a second distinct signal (SIGALRM) via kill, to prove the handler table
-    //    is per-signal. (satoru)
+    //    is per-signal.
     last_signo = 0;
     kill(getpid(), SIGALRM);
     if (alrm_count != 1 || last_signo != SIGALRM) { logs("SIGTEST FAIL alrm\n"); return 6; }
 
     // 5) sigaltstack: an SA_ONSTACK handler runs on the alternate stack, sees
-    //    SS_ONSTACK while there, and the main stack is back after return. (satoru)
+    //    SS_ONSTACK while there, and the main stack is back after return.
     stack_t ss;
     memset(&ss, 0, sizeof(ss));
     ss.ss_sp = altstk;
@@ -115,7 +111,55 @@ int main(void) {
     if (sigaltstack(&ss, 0) != 0) { logs("SIGTEST FAIL altstack-disable\n"); return 9; }
     logs("SIGTEST altstack ok\n");
 
-    // 6) a corrupt sigreturn context kills only the child, with SIGSEGV. (satoru)
+    // tests sigsuspend. it blocks a signal, raises it so it stays pending, then calls
+    // sigsuspend with an empty mask: the handler runs and the call returns interrupted
+    // with the old mask restored. busybox wait uses this call.
+    {
+        sigset_t blk, empty;
+        sigemptyset(&blk); sigaddset(&blk, SIGUSR1);
+        sigemptyset(&empty);
+        if (sigprocmask(SIG_BLOCK, &blk, 0) != 0) { logs("SIGTEST FAIL sigsuspend-block\n"); return 11; }
+        int before = usr1_count;
+        raise(SIGUSR1);                       // pending: SIGUSR1 is blocked
+        if (usr1_count != before) { logs("SIGTEST FAIL sigsuspend-delivered-while-blocked\n"); return 11; }
+        int r = sigsuspend(&empty);           // empties the mask -> SIGUSR1 lands
+        if (r != -1) { logs("SIGTEST FAIL sigsuspend-return\n"); return 11; }
+        if (usr1_count != before + 1) { logs("SIGTEST FAIL sigsuspend-no-handler\n"); return 11; }
+        // the original mask must be back: SIGUSR1 blocked again, so a second
+        // raise stays pending and must not deliver.
+        raise(SIGUSR1);
+        if (usr1_count != before + 1) { logs("SIGTEST FAIL sigsuspend-mask-not-restored\n"); return 11; }
+        if (sigprocmask(SIG_UNBLOCK, &blk, 0) != 0) { logs("SIGTEST FAIL sigsuspend-unblock\n"); return 11; }
+        if (usr1_count != before + 2) { logs("SIGTEST FAIL sigsuspend-unblock-delivery\n"); return 11; }
+        logs("SIGTEST sigsuspend ok\n");
+    }
+
+    // tests a signal from a child while the parent loops in sigsuspend. the call can
+    // return interrupted before the signal arrives, so the test loops until it lands,
+    // with an alarm as a backstop.
+    {
+        int before = usr1_count, abefore = alrm_count;
+        alarm(2);
+        pid_t sp = fork();
+        if (sp == 0) {
+            struct timespec d = { 0, 200 * 1000 * 1000 };
+            nanosleep(&d, 0);
+            kill(getppid(), SIGUSR1);
+            _exit(0);
+        }
+        if (sp < 0) { alarm(0); logs("SIGTEST FAIL sigsuspend-loop-fork\n"); return 12; }
+        while (usr1_count == before && alrm_count == abefore) {
+            sigset_t em; sigemptyset(&em);
+            if (sigsuspend(&em) != -1) { alarm(0); logs("SIGTEST FAIL sigsuspend-loop-return\n"); return 12; }
+        }
+        alarm(0);
+        if (usr1_count != before + 1) { logs("SIGTEST FAIL sigsuspend-loop-not-woken\n"); return 12; }
+        int st2 = 0;
+        if (waitpid(sp, &st2, 0) != sp) { logs("SIGTEST FAIL sigsuspend-loop-waitpid\n"); return 12; }
+        logs("SIGTEST sigsuspend-loop ok\n");
+    }
+
+    // 6) a corrupt sigreturn context kills only the child, with SIGSEGV.
     pid_t ch = fork();
     if (ch == 0) {
         struct sigaction b;
@@ -138,4 +182,4 @@ int main(void) {
     logs("SIGTEST PASS\n");
     return 0;
 }
-// end (satoru)
+// end of file.

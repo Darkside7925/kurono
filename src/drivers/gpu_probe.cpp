@@ -1,21 +1,17 @@
-//  kurono os - gpu probe & hybrid gpu support
-//  scans pci bus for all display controllers, classifies hybrid gpu
-//  topologies (optimus, powerxpress, mux, etc.), and validates/corrects
-//  the framebuffer address for the gpu that actually drives the display.
-//
-//  this is the fix for black screens on optimus laptops:
-//  the multiboot framebuffer address from grub always points to the gpu
-//  that uefi gop initialized - on muxless optimus, that's the intel igpu.
-//  but if the address is stale or the display plane was reconfigured,
-//  we can read intel's dspsurf register to get the real scanout address.
+// kurono os - gpu probe and hybrid gpu support. Scans the pci bus for all display controllers and
+// classifies hybrid gpu topologies (optimus, powerxpress, mux and so on). It then validates, and
+// corrects if needed, the framebuffer address for the gpu that drives the display. On optimus laptops
+// the multiboot framebuffer address from grub points to the gpu that uefi gop initialized.
 #include "gpu_probe.h"
+#include "../kernel/pci.h"   // locked pci config access
 #include "serial.h"
-#include "../kernel/vmm.h"   // map the (possibly high 64-bit) igpu bar before deref (satoru)
+#include "../kernel/vmm.h"   // map the (possibly high 64-bit) igpu bar before deref
+#include "../kernel/pmm.h"   // a corrected absolute fb has to be real ram
 
 // identity-map a bar's register window as uncached mmio before any access.
 // the intel gttmmaddr bar is 64-bit and can land above the boot identity map,
 // so IntelReadMMIO would #pf unmapped. mirrors nvme.cpp / virtio_gpu.cpp; caps
-// at 16mb (the display register block fits) and is idempotent. (satoru)
+// at 16mb (the display register block fits) and is idempotent.
 static void gpuprobe_map_bar_window(uint64_t base, uint64_t size) {
     if (base == 0) return;
     uint64_t window = size ? size : 0x1000000ULL; // default 16mb if size unknown
@@ -31,27 +27,16 @@ GpuProbeResult GpuProbe::result = {};
 
 //  pci configuration space access
 
-static inline void _out32(uint16_t port, uint32_t val) {
-    __asm__ __volatile__("outl %0, %w1" : : "a"(val), "Nd"(port));
-}
-static inline uint32_t _in32(uint16_t port) {
-    uint32_t val;
-    __asm__ __volatile__("inl %w1, %0" : "=a"(val) : "Nd"(port));
-    return val;
-}
-
 uint32_t GpuProbe::PciRead(uint8_t bus, uint8_t dev, uint8_t func, uint8_t offset) {
     uint32_t addr = (1u << 31) | ((uint32_t)bus << 16) | ((uint32_t)dev << 11)
                   | ((uint32_t)func << 8) | (offset & 0xFC);
-    _out32(0xCF8, addr);
-    return _in32(0xCFC);
+    return PCI::Read32Raw(addr);
 }
 
 void GpuProbe::PciWrite(uint8_t bus, uint8_t dev, uint8_t func, uint8_t offset, uint32_t val) {
     uint32_t addr = (1u << 31) | ((uint32_t)bus << 16) | ((uint32_t)dev << 11)
                   | ((uint32_t)func << 8) | (offset & 0xFC);
-    _out32(0xCF8, addr);
-    _out32(0xCFC, val);
+    PCI::Write32Raw(addr, val);
 }
 
 uint64_t GpuProbe::ReadBAR(uint8_t bus, uint8_t dev, uint8_t func, uint8_t bar_idx) {
@@ -155,6 +140,8 @@ const char* GpuProbe::IntelIdentify(uint16_t did) {
         did == 0xA7AC || did == 0xA7AD)
         return "Intel UHD (Raptor Lake)";
 
+    if (did == 0x7D41 || did == 0x7D51 || did == 0x7D67 || did == 0x7DD1)   // linux i915: arrow lake
+        return "Intel Graphics (Arrow Lake)";
     if (did >= 0x7D00 && did <= 0x7DFF)
         return "Intel Xe (Meteor Lake)";
 
@@ -316,7 +303,8 @@ void GpuProbe::ScanAll() {
                         gpu.is_igpu = false;
                         _scpy(gpu.desc, "NVIDIA GPU 0x", sizeof(gpu.desc));
                         // append device id hex
-                        {
+                        if (device == 0x2F58) _scpy(gpu.desc, "NVIDIA GeForce RTX 5070 Ti Laptop", sizeof(gpu.desc));   // kernel/kld_nvidia.h
+                        else {
                             const char* hex = "0123456789ABCDEF";
                             char hex_buf[5];
                             hex_buf[0] = hex[(device >> 12) & 0xF];
@@ -420,11 +408,10 @@ void GpuProbe::ClassifyTopology() {
     if (has_virtual && result.count == 1) {
         result.topology = GPU_TOPO_VIRTUAL;
     } else if (has_intel && has_nvidia) {
-        // intel igpu + nvidia dgpu → optimus
-        // on muxless: nvidia is class 0x0302 (3d controller, not vga)
-        //   → panel wired to intel only
-        // on muxed: both are class 0x0300 (vga compatible)
-        //   → mux can route to either
+        // an intel igpu with an nvidia dgpu makes optimus.
+        // on muxless: nvidia is class 0x0302 (3d controller, not vga), and the panel is wired to intel
+        // only.
+        // on muxed: both are class 0x0300 (vga compatible), and the mux can route to either.
         bool nvidia_is_vga = false;
         for (int i = 0; i < result.count; i++) {
             if (result.gpus[i].vendor_id == GPU_VENDOR_NVIDIA && result.gpus[i].is_vga)
@@ -548,7 +535,7 @@ uintptr_t GpuProbe::ValidateFramebuffer(uintptr_t mb_fb_addr, uint32_t width,
 
         // map the bar window before any IntelReadMMIO below - a high 64-bit bar
         // isn't covered by the boot identity map and would #pf otherwise.
-        // (satoru)
+        //
         gpuprobe_map_bar_window(primary.bar0, primary.bar0_size);
 
         // read actual display surface address from mmio
@@ -610,19 +597,26 @@ uintptr_t GpuProbe::ValidateFramebuffer(uintptr_t mb_fb_addr, uint32_t width,
                 SerialLogger::LogHex((uint32_t)(fb_from_gmadr & 0xFFFFFFFF));
                 SerialLogger::Log("\r\n");
 
-                // try the alternatives in priority order:
-                // 1. if gmadr+surf is a valid physical address, use it
-                if (gmadr != 0 && fb_from_gmadr != 0 && fb_from_gmadr != mb_fb_addr) {
+                // try the alternatives in priority order. DSPSURF on modern Intel
+                // is a GGTT offset, so only a candidate that lies inside BAR2 with
+                // the whole picture behind it (or a real ram absolute address when
+                // there is no BAR2) is believable. otherwise keep multiboot.
+                uint64_t fb_bytes = (uint64_t)pitch * (uint64_t)height;
+                bool fit_gmadr = gmadr != 0 && gmadr_size != 0 && fb_bytes != 0 &&
+                                 hw_surface < gmadr_size &&
+                                 fb_bytes <= gmadr_size - hw_surface;
+                bool fit_abs = gmadr == 0 && hw_surface >= 0x80000000 &&
+                               fb_bytes != 0 && hw_surface != mb_fb_addr &&
+                               (uint64_t)hw_surface + fb_bytes <= 0x100000000ull &&
+                               PMM::IsRamFrame(hw_surface) &&
+                               (uint64_t)hw_surface + fb_bytes <= PMM::GetPhysTop();
+                if (fit_gmadr && fb_from_gmadr != mb_fb_addr) {
                     SerialLogger::Log("[GpuProbe] → Trying GMADR + DSPSURF offset\r\n");
                     result.validated_fb_addr = fb_from_gmadr;
-                }
-                // 2. if dspsurf is already a reasonable physical address
-                else if (hw_surface >= 0x80000000 && hw_surface != mb_fb_addr) {
+                } else if (fit_abs) {
                     SerialLogger::Log("[GpuProbe] → Trying DSPSURF as absolute address\r\n");
                     result.validated_fb_addr = hw_surface;
-                }
-                // 3. fall back to multiboot address (might still work)
-                else {
+                } else {
                     SerialLogger::Log("[GpuProbe] → Keeping Multiboot FB (no better alternative)\r\n");
                     result.validated_fb_addr = mb_fb_addr;
                 }
@@ -643,7 +637,7 @@ uintptr_t GpuProbe::ValidateFramebuffer(uintptr_t mb_fb_addr, uint32_t width,
         // read plane stride for debugging
         uint32_t stride = IntelReadMMIO(primary.bar0, INTEL_DSPSTRIDE_A);
         // DSPSTRIDE_A is in 64-byte units on the display engine, like the idisp
-        // probe prints it; show the byte stride so the pitch check is readable. (satoru)
+        // probe prints it; show the byte stride so the pitch check is readable.
         SerialLogger::Log("[GpuProbe] Intel DSPSTRIDE_A = ");
         SerialLogger::LogDec((int)(stride * 64));
         SerialLogger::Log(" bytes (expected ");
@@ -689,7 +683,7 @@ uintptr_t GpuProbe::ValidateFramebuffer(uintptr_t mb_fb_addr, uint32_t width,
 //  logging
 
 void GpuProbe::LogAll() {
-    SerialLogger::Log("[GpuProbe] === GPU Inventory ===\r\n");
+    SerialLogger::Log("[GpuProbe] GPU Inventory\r\n");
     for (int i = 0; i < result.count; i++) {
         const GpuInfo& g = result.gpus[i];
         if (!g.present) continue;
@@ -727,7 +721,7 @@ void GpuProbe::LogAll() {
     SerialLogger::Log("  Topology: ");
     SerialLogger::Log(topo_names[(int)result.topology]);
     SerialLogger::Log("\r\n");
-    SerialLogger::Log("[GpuProbe] === End ===\r\n");
+    SerialLogger::Log("[GpuProbe] End\r\n");
 }
 
 //  query methods
@@ -770,6 +764,51 @@ int GpuProbe::GetPrimaryGpuIndex() {
 }
 
 void GpuProbe::LogToEarlyFB() {
-    // early-FB text renderer lives in graphics.cpp (owned by another module);
-    // declaration kept for ABI, body intentionally empty.
+    // the early framebuffer text renderer lives in graphics.cpp, in another module. This declaration is
+    // kept for the ABI, and its body is empty on purpose.
 }
+
+bool GpuProbe::DevSelfTest() {
+    GpuProbeResult saved = result;
+    const uint64_t frames = 0x72;   // 0x72000 bytes covers the pipe a/b registers
+    uint64_t phys = PMM::AllocContiguous(frames);
+    if (!phys) return false;
+    volatile uint32_t* mm = (volatile uint32_t*)PMM::PhysToVirt(phys);
+    for (uint64_t i = 0; i < frames * PAGE_SIZE / 4; i++) mm[i] = 0;
+    mm[INTEL_DSPCNTR_A / 4] = 1u << 31;
+    mm[INTEL_DSPSURF_A / 4] = 0x1000;
+
+    result = GpuProbeResult{};
+    result.count = 1;
+    result.primary_idx = 0;
+    GpuInfo& p = result.gpus[0];
+    p.present = true;
+    p.vendor_id = GPU_VENDOR_INTEL;
+    p.bar0 = phys;
+    p.bar0_size = 0x72000;
+    p.bar2 = 0;
+    p.bar2_size = 0;
+    const uintptr_t mb = 0x10000000;
+
+    bool ok = true;
+    uintptr_t r1 = ValidateFramebuffer(mb, 64, 64, 256, 32);
+    if (r1 != mb) ok = false;
+    p.bar2 = 0xE0000000;
+    p.bar2_size = 0x2000;
+    uintptr_t r2 = ValidateFramebuffer(mb, 64, 64, 256, 32);
+    if (r2 != mb) ok = false;
+    p.bar2_size = 0x100000;
+    uintptr_t r3 = ValidateFramebuffer(mb, 64, 64, 256, 32);
+    if (r3 != (uintptr_t)0xE0001000) ok = false;
+    p.bar2 = 0;
+    mm[INTEL_DSPSURF_A / 4] = 0xFFFF0000u;
+    uintptr_t r4 = ValidateFramebuffer(mb, 64, 64, 0x100000, 32);
+    if (r4 != mb) ok = false;
+
+    PMM::FreeContiguous(phys, frames);
+    result = saved;
+    SerialLogger::Log(ok ? "[devself] gpu probe framebuffer bounds: ok\r\n"
+                         : "[devself] gpu probe framebuffer bounds: FAIL\r\n");
+    return ok;
+}
+

@@ -1,17 +1,20 @@
-// recovery: Kurono Recovery, a boot mode of the same kernel
-// (kurono.mode=recovery, chosen by the EFI loader: asked once, two boots in a
-// row that never reached the desktop, or R / F8 held at power-on). no
-// desktop, no Linux drivers, software drawing on the firmware framebuffer,
-// keyboard only. home: fix last issue, drivers, restore, files & disks,
-// terminal, export diagnostics, start normally, start with drivers disabled.
-// it writes only the KURONO partition files (KBOOT.CFG, KDRIVERS.CFG,
-// KDIAGnnn.TXT) and anything else only from its terminal. (satoru)
+// Kurono Recovery is a boot mode of the same kernel, entered by the loader, two
+// failed boots, R or F8, or a repeat panic. it has no desktop, and its pages cover
+// repair, disk check, shell and boot flags. kurono.mode=recovery selects it and
+// kurono.recovery.page=<name> opens a page.
 #pragma once
 #include "../kernel/types.h"
 
 namespace Recovery {
-// reason: 0 unknown, 1 asked, 2 two failed boots, 3 key held. (satoru)
-[[noreturn]] void Run(int reason);
+// reason: 0 unknown, 1 asked, 2 two failed boots, 3 key held, 4 repeat panic,
+// 5 recovery itself failed (text menu), 6 the kernel's own decision.
+[[noreturn]] void Run(int reason);        // 7: the rebuild chosen on the fault screen
+// a record from KPANIC.LOG in plain words, for the fault screen. rec may be null.
+// failed_starts: it is about starts that did not work, not about one crash.
+const char* Describe(const char* rec, bool freeze, bool failed_starts = false);
+// the plain blue text menu used as a loop guard and as the fallback when the
+// full ui cannot start. never returns.
+[[noreturn]] void RunTextMenu(int reason);
 }
 
-// end (satoru)
+// end of file.

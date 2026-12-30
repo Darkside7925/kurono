@@ -4,7 +4,7 @@
 //  unmodified linux elf binaries to run inside kurono os.
 
 #include "../kernel/types.h"
-#include "../proc/smp.h"        // SMP_MAX_CPUS - current_proc is per-cpu (smp 3d) (satoru)
+#include "../proc/smp.h"        // SMP_MAX_CPUS - current_proc is per-cpu (smp 3d)
 
 struct InterruptFrame;
 struct Process;
@@ -120,7 +120,7 @@ struct Process;
 #define LSYS_KCMP           312
 #define LSYS_USERFAULTFD    516
 #define LSYS_PIVOT_ROOT     519
-#define LSYS_SIGALTSTACK    520   // i386=186, x64=131 (satoru)
+#define LSYS_SIGALTSTACK    520   // i386=186, x64=131
 #define LSYS_CHROOT          61
 #define LSYS_SETHOSTNAME     74
 #define LSYS_SETDOMAINNAME  121
@@ -152,10 +152,10 @@ struct Process;
 #define LSYS_MEMBARRIER        556
 #define LSYS_RSEQ              557
 
-// x86_64 ABI completeness build-out - internal IDs (satoru)
+// x86_64 ABI completeness build-out - internal IDs
 // fresh 600+ block so these never collide with the i386-style numbers used as
 // dispatch keys above.  each is routed from the real x86_64 number in
-// linux_syscall_x64.cpp (kNrMap) and handled in Dispatch. (satoru)
+// linux_syscall_x64.cpp (kNrMap) and handled in Dispatch.
 #define LSYS_VMSPLICE          600
 #define LSYS_OPENAT2           601
 #define LSYS_SYNC_FILE_RANGE   602
@@ -260,8 +260,29 @@ struct Process;
 #define LSYS_PIDFD_OPEN_       700
 #define LSYS_PIDFD_SEND_SIG    701
 #define LSYS_GETPRIORITY_DONE  702
-#define LSYS_CHOWN_PATH        7003  // chown/lchown(path) (satoru)
-#define LSYS_FLOCK             703   // whole-file advisory lock (satoru)
+#define LSYS_CHOWN_PATH        7003  // chown/lchown(path)
+#define LSYS_FLOCK             703   // whole-file advisory lock
+#define LSYS_TIMER_CREATE      710   // posix timers
+#define LSYS_TIMER_SETTIME     711
+#define LSYS_TIMER_GETTIME     712
+#define LSYS_TIMER_GETOVERRUN  713
+#define LSYS_TIMER_DELETE      714
+#define LSYS_SHMGET            900   // system v ipc
+#define LSYS_SHMAT             901
+#define LSYS_SHMCTL            902
+#define LSYS_SHMDT             903
+#define LSYS_SEMGET            904
+#define LSYS_SEMOP             905
+#define LSYS_SEMTIMEDOP        906
+#define LSYS_SEMCTL            907
+#define LSYS_MSGGET            908
+#define LSYS_MSGSND            909
+#define LSYS_MSGRCV            910
+#define LSYS_MSGCTL            911
+#define LSYS_UTIME             912
+#define LSYS_UTIMES            913
+#define LSYS_SETTIMEOFDAY      914
+#define LSYS_READV_X64         704   // amd64 readv: a blocking readv parks and re-issues as nr 19
 
 // AF_UNIX socket family - internal IDs.  Dispatch also accepts the
 // Linux x86_64 numbers (41..55) where they don't collide.
@@ -339,12 +360,8 @@ struct LinuxStat {
     uint32_t __unused5;
 } __attribute__((packed));
 
-// x86_64 `struct stat` - the layout an unmodified amd64 musl/glibc binary
-// expects from stat/fstat/lstat/newfstatat.  This is NOT the i386 layout above:
-// fields are 64-bit, st_mode/uid/gid are 32-bit, and there is a __pad0 word
-// before st_rdev.  Verified field-for-field against
-// sources/linux-ref/arch/x86/include/uapi/asm/stat.h (the !__i386__ branch).
-// Total size is exactly 144 bytes. (satoru)
+// the x86_64 stat layout that an unmodified amd64 musl or glibc binary expects. fields
+// are 64-bit except mode, uid and gid, and the total size is 144 bytes.
 struct LinuxStat64 {
     uint64_t st_dev;
     uint64_t st_ino;
@@ -386,7 +403,7 @@ struct LinuxUtsname {
 } __attribute__((packed));
 
 struct LinuxIovec {
-    uint64_t iov_base;   // 64-bit user pointer (x86_64 iovec layout) (satoru)
+    uint64_t iov_base;   // 64-bit user pointer (x86_64 iovec layout)
     uint64_t iov_len;
 } __attribute__((packed));
 
@@ -435,7 +452,8 @@ struct LinuxStatx {
 #define LF_SEAL_WRITE     0x0008
 #define LF_SEAL_FUTURE_WRITE 0x0010
 
-#define LINUX_MAX_FDS      256
+#define LINUX_PATH_MAX     4096
+#define LINUX_MAX_FDS      1024
 #define LINUX_FD_STDIN      0
 #define LINUX_FD_STDOUT     1
 #define LINUX_FD_STDERR     2
@@ -447,41 +465,75 @@ enum LinuxFdType {
     LFD_NONE = 0,
     LFD_KVFS,        // backed by kurono kvfs
     LFD_EXT4,        // backed by ext4 driver
-    LFD_CONSOLE,     // stdin/stdout/stderr → terminal
+    LFD_CONSOLE,     // stdin, stdout and stderr all go to the terminal.
     LFD_PIPE,
     LFD_DEVNULL,
-    LFD_DEVURANDOM,  // /dev/urandom + /dev/random - reads return crng bytes (satoru)
-    LFD_DEVKSHELL,   // /dev/kshell - write a diagnostic cmdline, read its output (satoru)
-    LFD_BLOCKDEV,    // /dev/sda, /dev/sda1, /dev/nvme0n1p1 - raw block access (satoru)
+    LFD_DEVURANDOM,  // /dev/urandom + /dev/random - reads return crng bytes
+    LFD_DEVKSHELL,   // /dev/kshell - write a diagnostic cmdline, read its output
+    LFD_BLOCKDEV,    // /dev/sda, /dev/sda1, /dev/nvme0n1p1 - raw block access
     LFD_PROC,        // /proc virtual files
     LFD_SOCKET,      // AF_UNIX socket - backend_fd = UnixSocket sd
     LFD_MEMFD,       // memfd_create - backend_fd = kvfs anon file fd
     LFD_URING,       // io_uring instance - backend_fd = ring id (stub)
     LFD_LANDLOCK,    // landlock ruleset (stub)
     LFD_FANOTIFY,    // fanotify group (stub)
-    LFD_EPOLL,       // epoll instance - backend_fd = epoll table slot (satoru)
-    LFD_EVENTFD,     // eventfd - backend_fd = eventfd table slot (satoru)
-    LFD_TIMERFD,     // timerfd - backend_fd = timerfd table slot (satoru)
-    LFD_SIGNALFD,    // signalfd - harmless stub, never fires (satoru)
-    LFD_INET,        // AF_INET tcp/udp - backend_fd = LinuxNetBridge slot (satoru)
-    LFD_PTY_MASTER,  // /dev/ptmx - backend_fd = kpty pair index (satoru)
-    LFD_DEVKEXEC,    // /dev/kexec - the terminal exec bridge, backend_fd = launcher slot + 1 (satoru)
-    LFD_PTY_SLAVE,   // /dev/pts/N and a terminal's stdio - backend_fd = kpty pair index (satoru)
-    LFD_DRM,         // /dev/dri/cardN served by the drm container - backend_fd = kernel file id (kurono.kld.dri) (satoru)
-    LFD_DMABUF,      // a dma-buf (prime) fd - backend_fd = kernel dma-buf id (kurono.kld.dri) (satoru)
+    LFD_EPOLL,       // epoll instance - backend_fd = epoll table slot
+    LFD_EVENTFD,     // eventfd - backend_fd = eventfd table slot
+    LFD_TIMERFD,     // timerfd - backend_fd = timerfd table slot
+    LFD_SIGNALFD,    // signalfd - harmless stub, never fires
+    LFD_INET,        // AF_INET tcp/udp - backend_fd = LinuxNetBridge slot
+    LFD_PTY_MASTER,  // /dev/ptmx - backend_fd = kpty pair index
+    LFD_DEVKEXEC,    // /dev/kexec - the terminal exec bridge, backend_fd = launcher slot + 1
+    LFD_PTY_SLAVE,   // /dev/pts/N and a terminal's stdio - backend_fd = kpty pair index
+    LFD_DRM,         // /dev/dri/cardN served by the drm container - backend_fd = kernel file id (kurono.kld.dri)
+    LFD_DMABUF,      // a dma-buf (prime) fd - backend_fd = kernel dma-buf id (kurono.kld.dri)
+    LFD_KLKL,        // a file or dir under /mnt/<label> served by an LKL server - backend_fd = mount, bgen = its gen
+    LFD_KLKLDEV,     // /dev/klkl, an LKL server's handle - backend_fd = its mount or -1
+    LFD_SYNCFILE,    // an opaque container fd exported by an ioctl (syncobj handle->fd) - backend_fd = kernel sync-fd id
+    LFD_INOTIFY,     // inotify instance - backend_fd = ls_inotify slot
+    LFD_NETLINK,     // af_netlink route dump socket, state in offset/seals
+    LFD_V4L,         // /dev/videoN served by the camera container - backend_fd = file id
+    LFD_KCAST,       // /dev/kcast screen sharing - backend_fd = device file slot
 };
 
 // memfd seal bits live alongside the LinuxFd so fcntl can interrogate.
 struct LinuxMemfdSeal { uint32_t seals; };
 
+struct FdLongPath;
 struct LinuxFd {
     LinuxFdType type;
     int backend_fd;     // underlying kvfs or ext4 fd
-    char path[256];     // for stat purposes
+    char path[40];      // short paths inline, longer ones live in lpath: 1024 slots stay 80 KB
+    FdLongPath* lpath;
     uint32_t flags;
+    uint32_t bgen;      // LFD_EXT4: the backend slot's generation at open (fills the old padding hole)
+                        // LFD_SOCKET: 1 = an end made by pipe(), which fstat must not call a socket
     uint64_t offset;
     bool     open;
     uint32_t seals;     // memfd seal bits
+    uint32_t ofile;     // id of the open file, 0 = this is its only entry
+};
+static_assert(sizeof(LinuxFd) == 88, "LinuxFd layout changed (satoru)");
+const char* fd_path(const LinuxFd* f);
+bool fd_set_path(LinuxFd* f, const char* s);
+void fd_path_retain(LinuxFd* f);
+void fd_release_path(LinuxFd* f);
+void fd_clear(LinuxFd* f);         // release any live long path, then zero the slot
+void fd_path_reap(int max_free);   // heartbeat drains expired delayed-free long paths
+struct FdPathStats { uint32_t live; uint32_t pending; uint64_t allocs; };
+void fd_path_stats(FdPathStats* out);
+// owner of one FdLongPath reference for stack snapshots and delayed readers
+struct FdPathRef {
+    FdLongPath* p;
+    FdPathRef() : p(nullptr) {}
+    explicit FdPathRef(FdLongPath* q) : p(q) {}
+    ~FdPathRef();
+    FdPathRef(const FdPathRef&) = delete;
+    FdPathRef& operator=(const FdPathRef&) = delete;
+    void adopt(FdLongPath* q);              // take over an already owned reference
+    void retain_from(const LinuxFd* f);     // add one reference from f, under its fd lock
+    FdLongPath* release();                 // hand the reference to a table slot
+    void reset();                           // drop the held reference
 };
 
 struct LinuxProcess {
@@ -489,13 +541,13 @@ struct LinuxProcess {
     uint32_t ppid;
     uint32_t uid, gid;
     uint32_t euid, egid;
-    char     cwd[256];
+    char     cwd[LINUX_PATH_MAX];
     char     name[64];
     // heap-allocated fd table. CLONE_FILES threads share ONE table (the leader's)
     // so a multithreaded app's threads see each other's fds -- required by e.g.
-    // firefox's WaylandProxy + GTK threads. allocated in CreateProcess. (satoru)
+    // firefox's WaylandProxy + GTK threads. allocated in CreateProcess.
     LinuxFd* fds;
-    uint64_t brk_base;     // heap addresses are 64-bit so a high pie heap fits (satoru)
+    uint64_t brk_base;     // heap addresses are 64-bit so a high pie heap fits
     uint64_t brk_current;
     uint64_t brk_max;
     bool     active;
@@ -506,35 +558,37 @@ struct LinuxProcess {
     // poll/ppoll cooperative-block state: a user thread that blocks in poll
     // deschedules to a sibling and re-runs the syscall on wake; poll_blocking
     // marks that an in-progress block owns poll_deadline_ms (absolute ms; ~UINT64_MAX
-    // for an infinite -1 timeout) so the deadline survives the re-runs. (satoru)
+    // for an infinite -1 timeout) so the deadline survives the re-runs.
     bool     poll_blocking;
     uint64_t poll_deadline_ms;
+    // a blocking send that parked half way: see sendprog_take
+    uint32_t snd_inst;
+    uint64_t snd_base, snd_total, snd_done;
 
-    // signal state (simplified)
     uint32_t signal_mask;
     uint32_t pending_signals;
 
-    // real signal delivery state (satoru): 64-bit pending + blocked masks.
-    // signals are delivered STRICTLY at the syscall-return boundary (no async
-    // preemption injection) by DeliverPendingSignals(). the legacy uint32
-    // signal_mask/pending_signals above are retained for source compatibility
-    // (fork/clone copy them) but the honest delivery path reads these two. (satoru)
-    uint64_t sig_pending;   // signals posted, awaiting delivery (bit = signo) (satoru)
-    uint64_t sig_blocked;   // rt_sigprocmask blocked mask (satoru)
+    // signal delivery state: 64-bit pending and blocked masks. signals are delivered only at
+    // the syscall return boundary, never by async preemption, through DeliverPendingSignals().
+    // the legacy signal_mask and pending_signals above stay for fork and clone.
+    uint64_t sig_pending;   // signals posted, awaiting delivery (bit = signo)
+    uint64_t sig_blocked;   // rt_sigprocmask blocked mask
 
     // session / process group / controlling terminal (POSIX session model)
     uint32_t sid;          // session id (0 = none)
     uint32_t pgid;         // process group id
     int      ctty_pgrp;    // foreground process group on the controlling tty
     bool     is_session_leader;
+    bool     preload_exec; // execve environment carried LD_PRELOAD
+    bool     traced;       // a debugger/tracer attached (ptrace is not implemented today)
 };
 
 //  linuxsyscall - the syscall handler
 
-#define LINUX_MAX_PROCS  256   // 64->256: firefox (multi-thread parent + fork
+#define LINUX_MAX_PROCS  768   // 64->256: firefox (multi-thread parent + fork
                                // server + 8 content procs w/ threads) exceeds 64
                                // live tasks; clone then fails and a critical
-                               // launch thread never spawns -> deadlock. (satoru)
+                               // launch thread never spawns -> deadlock.
 
 class LinuxSyscall {
 public:
@@ -544,181 +598,216 @@ public:
     static int  CreateProcess(const char* name, uint32_t uid, uint32_t gid);
     static void DestroyProcess(int pid_idx);
     // record the argv vector for /proc/<pid>/cmdline. kernel copies it; pass
-    // nullptr for an empty cmdline (a kernel task). (satoru)
+    // nullptr for an empty cmdline (a kernel task).
     static void SetProcessCmdline(int pid_idx, const char* const* argv);
-    // free slots of terminated + reaped tasks (killed groups never exit). (satoru)
+    // free slots of terminated + reaped tasks (killed groups never exit).
     static int  ReapDeadSlots();
     static LinuxProcess* GetProcess(int pid_idx);
-    static int SlotOf(const LinuxProcess* p);   // table slot of a record, -1 if none (satoru)
-    static void PostSignalIdx(int pid_idx, int sig);   // set a pending signal (task manager foreground end-task) (satoru)
+    static int SlotOf(const LinuxProcess* p);   // table slot of a record, -1 if none
+    static int Umask(uint32_t m);   // umask(2), per process
+    static void PostSignalIdx(int pid_idx, int sig);   // set a pending signal (task manager foreground end-task)
     static LinuxProcess* Current();
     static int  GetCurrentIndex();
+    // security: did this task's image come from a loader run with LD_PRELOAD,
+    // or is a debugger attached?
+    static bool PreloadedByTask(const Process* task);
+    static bool TracedByTask(const Process* task);
     static void SetCurrent(int pid_idx);
     // point this cpu's linux "current process" at the LinuxProcess owning `task`.
     // an application processor that RESUMES a scheduler thread (smp thread
     // dispatch) must sync this before the thread runs, or LinuxSyscall::Current()
     // is null on that cpu and syscalls (mremap stack-probe, etc.) misbehave in a
-    // loop. no-op if the task has no LinuxProcess. (satoru)
+    // loop. no-op if the task has no LinuxProcess.
     static void SyncCurrentToTask(Process* task);
     // take / drop the global syscall-layer serializer (kls) from kernel code
     // outside a syscall. sched=2's detached launcher creates and destroys
     // LinuxProcess slots from a kernel proc while other cpus run syscall bodies
-    // that walk the same table. never sleep while holding it. (satoru)
-    // kurono.klsprof=1: per-syscall kls hold/contention profile, [klsprof] every 10 s. (satoru)
+    // that walk the same table. never sleep while holding it.
+    // kurono.klsprof=1: per-syscall kls hold/contention profile, [klsprof] every 10 s.
     static void SetKlsProf(bool on);
-    static bool KlsProfOn();   // kurono.klsprof=1 is on (the [guihold] probe reads it) (satoru)
-    static void SetWritePrefetch(bool on);   // kurono.wrprefetch=0 reverts (satoru)
-    static void SetReadUnlock(bool on);      // kurono.rdunlock=0 reverts (satoru)
-    static void SetMmapPrefetch(bool on);   // kurono.mmapprefetch=0: lazy-file mmap reads under the kls again (satoru)
-    static void SetMmapPrefetchVerify(bool on);   // test only: compare every prefetched page with an inline read (satoru)
-    static void SetKlsGlobal(bool on);    // kurono.kls=global: no kls elision, the old single lock (a/b) (satoru)
-    static void SetSchedTrace(bool on);   // kurono.schedtrace=1 [stasks]/[swait] dumps (satoru)
+    static bool KlsProfOn();   // kurono.klsprof=1 is on (the [guihold] probe reads it)
+    static void SetWritePrefetch(bool on);   // kurono.wrprefetch=0 reverts
+    static void SetReadUnlock(bool on);      // kurono.rdunlock=0 reverts
+    static void SetMmapPrefetch(bool on);   // kurono.mmapprefetch=0: lazy-file mmap reads under the kls again
+    static void SetMmapPrefetchVerify(bool on);   // test only: compare every prefetched page with an inline read
+    static void SetKlsGlobal(bool on);    // kurono.kls=global: no kls elision, the old single lock (a/b)
+    static void SetSchedTrace(bool on);   // kurono.schedtrace=1 [stasks]/[swait] dumps
     // sched=2: a parked waiter whose whole fd set is producer-woken gets a long timer
-    // backstop instead of the 2-16 tick repoll; kurono.schedpoll=0 turns it off. (satoru)
+    // backstop instead of the 2-16 tick repoll; kurono.schedpoll=0 turns it off.
     static void SetPollLongWait(bool on);
-    static void SetSwitchStrict(bool on);   // kurono.schedswitch=0 restores the stranding contract (a/b) (satoru)
-    static void FinishIrqKills();   // sched=2: heartbeat side of the async fatal signals (satoru)
-    static void ReapTick();   // sched=2: retire exited threads from the scheduler heartbeat (satoru)
+    static void SetTimerfdPollWake(bool on);   // kurono.polltd=0 stops timerfd expiry from waking pollers.
+    static void SetInetPollOut(bool on);       // kurono.pollinet=0: inet POLLOUT is uncovered again
+    static void SetPtyPollOut(bool on);        // kurono.pollpty=0: pty POLLOUT is uncovered again
+    static void SetSwitchStrict(bool on);   // kurono.schedswitch=0 restores the stranding contract (a/b)
+    static void SetIrqKillSelf(bool on);   // kurono.irqkillself=0: a fatal irq signal does not kill its own group.
+    static void FinishIrqKills();   // sched=2: heartbeat side of the async fatal signals
+    static void QueueFaultKill(Process* task, int sig);   // a contained user fault: the parent's wait4 sees the signal
+    static void ReapTick();   // sched=2: retire exited threads from the scheduler heartbeat
+    static bool ScmDup(void* control_msg);   // UnixSocket::ControlMsg
+    static void ScmDrop(uint32_t file, int sd = -1);   // a file in a unix socket message nobody takes; any lock may be held
+    static uint64_t PollRestartCount();   // measurement: parked-poll syscall re-entries so far
+    static uint64_t PollRestartUs();      // measurement: us spent in parked-poll re-entries so far
+    static void TimerfdTick();   // heartbeat: advance due timerfds and wake their pollers
     static void LayerLock();
     static void LayerUnlock();
+    static bool LayerTryLock();   // false at once when another cpu holds it
     // admin gate: fully release / re-take the kls around a blocking security
     // prompt. returns the depth released so it can be restored exactly. used
-    // only from the admin gate, which runs inside a syscall body. (satoru)
+    // only from the admin gate, which runs inside a syscall body.
     static int  KlsDropAll();
-    // kurono.kld.dri: helpers for src/linux/dri_dev.cpp, defined at the end of linux_syscall.cpp (satoru)
-    static bool DriUserOk(LinuxProcess* p, uint64_t ptr, uint64_t len, bool write);
+    // kurono.kld.dri: helpers for src/linux/dri_dev.cpp, defined at the end of linux_syscall.cpp
     static bool DriFatalPending(LinuxProcess* p);
-    static int64_t DriPark(uint32_t slot, bool (*ready)(uint32_t));
+    static int  DriInstallFd(LinuxProcess* p, int lfd_type, int backend, uint32_t flags);   // new fd of the dri fd kinds, -errno
+    static int  KCastInstallFd(LinuxProcess* p, int backend, uint32_t flags);   // new fd of one /dev/kcast stream handle
+    // SYNCOBJ_EVENTFD bridge (src/kernel/kld_dri.cpp): the container holds a ctx on ONE of the
+    // request's caller's eventfds and may signal it long after the ioctl returned. fdref pins the
+    // slot against the caller's close; evfd_signal matches the write() path; evfd_put drops one.
+    static int  DriEventfdFdget(LinuxProcess* p, int fd);   // slot number (>0) or -errno
+    static void DriEventfdSignal(int slot);                 // an eventfd_signal on the slot
+    static void DriEventfdPut(int slot);                    // one container reference less
+    static int64_t VcpuPark(uint32_t k);   // a guest cpu's thread sleeps until it is woken
+    static int64_t DriPark(uint32_t slot, bool (*ready)(uint32_t), uint8_t key_kind = 9);
+    // /mnt/<label> served by an LKL server (klkl_mount.cpp): the x86_64 intercept,
+    // whether any mount exists, and a user path resolved into one
+    static bool KlklX64(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3,
+                        uint64_t a4, uint64_t a5, int64_t* ret);
+    static bool KlklLive();
+    static bool KlklPath(LinuxProcess* p, int dirfd, uint64_t upath, char* resolved, int cap, int* m, const char** rel);
     static int64_t MapForeignFrames(Process* task, uint64_t addr, uint64_t len, uint32_t prot,
-                                    uint32_t flags, const uint64_t* frames, uint64_t n);
-    static bool KlsHeldHere();   // this cpu holds kls (Scheduler::CondResched must not switch then) (satoru)
+                                    uint32_t flags, const uint64_t* frames, uint64_t n, uint64_t pte_attr = 0);
+    static bool KlsHeldHere();   // this cpu holds kls (Scheduler::CondResched must not switch then)
+    // freeze recorder: kls owner, hold time and waiters
+    static uint32_t KlsOwnerCpu();
+    static uint64_t KlsHoldMs(uint32_t cpu);
+    static uint32_t KlsWaitingMask();
+    static void SetTestNoKlsSteal(bool on);   // kurono.freezetest=2 only
     static void KlsRestore(int depth);
     // sched=2: release the LinuxProcess records of a dead group's members that
     // never ran their own sys_exit (group kill, fault containment). caller holds
-    // LayerLock. returns how many were released. (satoru)
+    // LayerLock. returns how many were released.
     static int ReleaseDeadGroupRecords(const Process* leader, uint64_t as);
     static bool HandlePageFault(InterruptFrame* frame);
-    // crash census diagnostics (satoru): a silent per-address-space module map
+    // crash census diagnostics: a silent per-address-space module map
     // (every file-backed offset-0 image map + ld-kurono's own loads), so a user
     // fault or a wedge snapshot can name module+offset instead of a raw va.
     static void NoteModule(uint64_t as, uint64_t base, uint64_t len, const char* name);
-    static void ResetFirefoxCache();   // relaunch: forget the old firefox address space (satoru)
+    static void ResetFirefoxCache();   // relaunch: forget the old firefox address space
     // print "name+0xoff" for va in as (or the raw va). safe from the #pf path:
-    // reads only kernel tables. (satoru)
+    // reads only kernel tables.
     static void LogSymAddr(uint64_t as, uint64_t va);
+    // the `kos crash` record of a contained ring-3 fault (KPANIC.LOG): process,
+    // registers, rip and stack return addresses as module+offset, the last log
+    // lines. exception context: kernel tables and the serial ring only.
+    static void RecordUserFault(Process* task, const InterruptFrame* f);
     // one user fault, symbolized: thread, rip, stack return addresses, and a
-    // gecko MOZ_CRASH reason when the bytes before rip are the crash sequence. (satoru)
+    // gecko MOZ_CRASH reason when the bytes before rip are the crash sequence.
     static void DumpUserFault(Process* task, uint64_t rip, uint64_t rsp, uint64_t cr2);
-    // every thread of an address space: name, state, rip + stack, symbolized. (satoru)
+    // every thread of an address space: name, state, rip + stack, symbolized.
     static void DumpThreadsSymbolized(uint64_t as, const char* why);
-    static void DumpAllUserThreads(const char* why);   // kurono.usnap=N, all address spaces (satoru)
+    static void DumpAllUserThreads(const char* why);   // kurono.usnap=N, all address spaces
 
-    // real signal delivery, called by BOTH syscall entry paths (int 0x80 and the
-    // x86_64 SYSCALL fast path) right before returning to ring-3. if a handled,
-    // unblocked signal is pending it rewrites the saved user frame to enter the
-    // handler on a freshly-built rt sigframe (siginfo + ucontext); rt_sigreturn
-    // undoes it. delivery happens ONLY at this boundary - never injected
-    // asynchronously - so a process with no registered handler is unaffected.
-    // public because the entry stubs that call it are free/extern-C functions, not
-    // members. (satoru)
-    static void DeliverPendingSignals(InterruptFrame* frame);
-    // register the irq0 timer-preemption handler (round-robins user threads). (satoru)
+    // real signal delivery at a syscall boundary. a handled pending signal rewrites the
+    // saved user frame to enter the handler on a fresh rt sigframe, and rt_sigreturn undoes
+    // it. delivery is never asynchronous.
+    static void DeliverPendingSignals(InterruptFrame* frame, bool handled_only = false);
+    static bool FaultSignal(InterruptFrame* frame);     // a ring-3 exception goes to the program's handler
+    static void IrqSignalExit(InterruptFrame* frame);   // a handled signal at an interrupt's return to ring 3
+    // register the irq0 timer-preemption handler (round-robins user threads).
     static void EnableTimerPreemption();
 
-    // the main syscall dispatcher
-    // called when int 0x80 fires from a linux elf binary, or from the
-    // x86_64 SYSCALL fast path. the syscall number stays small but the
-    // arg registers carry full 64-bit user pointers/addresses (a pie
-    // binary loaded above 4gb must round-trip its pointers intact), and
-    // the return value is widened so a >4gb mmap result is not truncated
-    // or sign-mangled on the way back to userspace (satoru)
+    // the main syscall dispatcher, used by both the interrupt and the syscall fast path.
+    // argument registers carry full 64-bit user pointers, and the return value is widened
+    // so large mmaps survive.
     static int64_t DispatchInner(uint64_t eax, uint64_t ebx, uint64_t ecx,
                                  uint64_t edx, uint64_t esi, uint64_t edi);
     static int64_t Dispatch(uint64_t eax, uint64_t ebx, uint64_t ecx,
                             uint64_t edx, uint64_t esi, uint64_t edi);
 
+    // diag: the in-flight syscall's number and its user return address, for a
+    // socket read that came back with a zero length (the wayland proxy turns
+    // that into a fatal dead-compositor read). nr < 0 when no frame.
+    static int64_t CurrentSyscallNr();
+    static uint64_t CurrentSyscallUserRip();
+
     // crypto-grade random bytes (chacha20 crng keyed from rdseed/rdrand) -
     // the single entropy source behind getrandom(2) AND /dev/(u)random.
-    // implemented in linux_syscall_x64.cpp. (satoru)
+    // implemented in linux_syscall_x64.cpp.
     static int64_t GetRandomBytes(void* buf, uint64_t n);
 
     // public so the x86_64 SYSCALL path can route mmap straight here with the
     // full 64-bit file offset (a5/r9) - the i386 dispatch drops it, which breaks
-    // file-backed mmap of .so segments at non-zero offsets. (satoru)
+    // file-backed mmap of .so segments at non-zero offsets.
     static int64_t sys_mmap(uintptr_t addr, uint64_t length, uint32_t prot,
                             uint32_t flags, int fd, uint64_t offset);
 
-    // x86_64-ABI stat family: same kvfs/ext4 resolution as the i386
-    // sys_stat/sys_fstat handlers, but they fill the 64-bit
-    // `struct LinuxStat64` layout and validate the user statbuf pointer.
-    // Called directly from the SYSCALL fast path (linux_syscall_x64.cpp) so
-    // an amd64 binary gets the struct it expects; the int 0x80 path keeps the
-    // 32-bit layout via sys_stat/sys_fstat. (satoru)
+    // the amd64 stat family. it uses the same kvfs and ext4 resolution as the i386
+    // handlers but fills the wide stat layout and validates the user buffer.
     static int32_t sys_stat64(uintptr_t pathname, uintptr_t statbuf);
-    static int32_t sys_lstat64(uintptr_t pathname, uintptr_t statbuf);   // (satoru)
-    static const char* LinuxPathOfLinkTarget(const char* t, char* out, int mx);   // (satoru)
+    static int32_t sys_lstat64(uintptr_t pathname, uintptr_t statbuf);
+    static const char* LinuxPathOfLinkTarget(const char* t, char* out, int mx);
     static int32_t sys_fstat64(int fd, uintptr_t statbuf);
     static int32_t sys_fstatat64(int dirfd, uintptr_t pathname,
                                  uintptr_t statbuf, int flags);
+    // statx(332): the same kvfs->ext4 resolution as the stat64 family, into the
+    // `struct LinuxStatx` layout. the user block goes out through UAccess.
+    static int32_t sys_statx(int dirfd, uintptr_t pathname, uint32_t flags,
+                              uintptr_t statxbuf);
 
-    // readlink resolution shared by the x86_64 readlink/readlinkat handlers.
-    // handles /proc/self/exe, /proc/self/fd/N, real kvfs symlinks, and - crucially
-    // - returns -EINVAL (not -ENOENT) for a path that EXISTS but is not a symlink,
-    // because musl's realpath() walks each path component with readlink and treats
-    // ENOENT as "path missing" (which aborts gecko's XRE_GetFileFromPath -> the
-    // -profile path). writes up to bufsiz bytes (no nul); returns count or -errno.
-    // (satoru)
+    // readlink resolution for x86_64. it handles /proc/self/exe, /proc/self/fd and real
+    // symlinks, and returns -EINVAL for an existing non-symlink because musl's realpath
+    // treats ENOENT as missing.
     static int ReadlinkResolve(const char* path, char* buf, int bufsiz);
-    static int ReadlinkUser(const char* path, char* buf, int bufsiz);   // readlink(2) entry: dst checked before the copy (satoru)
+    static int ReadlinkUser(const char* path, char* buf, int bufsiz);   // readlink(2) entry: dst checked before the copy
 
     // readv (x86_64 nr 19) - the read counterpart of writev. there is no i386
     // dispatch entry for it, so the SYSCALL fast path (linux_syscall_x64.cpp)
-    // calls this directly; public for the same reason sys_mmap is. (satoru)
+    // calls this directly; public for the same reason sys_mmap is.
     static int32_t sys_readv(int fd, uintptr_t iov, uint64_t iovcnt);
 
-    // permanent, rate-limited "[kls] ENOSYS nr=<n> <name>" trace. an unknown or
-    // unimplemented x86_64 number routes here from BOTH the i386 dispatch default
-    // and the x64 translation miss, so a strace-equivalent audit of any real
-    // binary shows exactly which numbers it still needs. rate-limited so a busy
-    // poll loop on a missing nr cannot flood COM1. (satoru)
+    // logs a rate-limited "[kls] ENOSYS nr=<n> <name>" line. the rate limit stops a busy poll loop on
+    // a missing nr from flooding COM1.
     static void LogEnosys(uint64_t nr, const char* name);
-    // x64 sleep: correct 64-bit timespec semantics + a real deschedule (Blocked,
-    // wall-clock deadline, ap park). called from the x64 dispatcher (case 35/230);
-    // kls-exempt path only - see task 17. rem/rem_width carry the caller's
-    // remaining-time timespec (0/0 for TIMER_ABSTIME, 8 for an i386-style
-    // timespec, 16 for x86_64) and are written on a signal wake only. (satoru)
+    // x64 sleep: 64-bit timespec semantics and a deschedule (Blocked, wall-clock
+    // deadline, ap park), kls-exempt, case 35/230 of the x64 dispatcher.
+    // rem/rem_width: 0/0 for TIMER_ABSTIME, 8 for i386, 16 for x86_64; set on signal wake.
     static int32_t SleepMs64(uint64_t ms, uintptr_t rem = 0, uint8_t rem_width = 0);
     // timespec64_valid + saturating ms conversion shared with the x64 direct
-    // nanosleep cases. returns 0 or -EINVAL. (satoru)
+    // nanosleep cases. returns 0 or -EINVAL.
     static int TimespecToMs(int64_t sec, int64_t nsec, uint64_t* out_ms);
 
     // stats
     static int  ActiveProcessCount();
-    static int  ActiveRegionCount(Process* p);   // inline + extension regions (item 10) (satoru)
+    static int  ActiveRegionCount(Process* p);   // inline + extension regions (item 10)
     static void CensusCounts(int* recs_active, int* recs_exited,
-                             int* shm_slots, uint64_t* shm_bytes);   // kurono.memcensus=1 (satoru)
+                             int* shm_slots, uint64_t* shm_bytes);   // kurono.memcensus=1
     // memfd reference kinds for the wl_shm leak census: slots/bytes pinned by an
     // SCM_RIGHTS pass (the receiver holds the bare base) and slots that are only
-    // borrowed re-wraps of a sender's object. (satoru)
+    // borrowed re-wraps of a sender's object.
     static void ShmKinds(int* pinned_slots, uint64_t* pinned_bytes, int* borrowed_slots);
     // drop one SCM_RIGHTS pass pin (slot + the pass id captured at receive).
     // releases only the object's own frame refs when it was the last pin;
-    // mapped frames and open fds keep theirs. kurono.wl.poolfree=1 path. (satoru)
+    // mapped frames and open fds keep theirs. kurono.wl.poolfree=1 path.
     static void ShmUnpinPin(uint32_t slot, uint32_t pin);
+    // live wallpaper rings (ui/live_wallpaper.cpp): pin the CURRENT process's
+    // memfd `fd` for a kernel reader, independent of kurono.wl.poolfree. the
+    // backing stays until KernelUnpinMemfd(slot, gen), even after the process
+    // exits. false when fd is not a memfd with a backing.
+    static bool KernelPinMemfd(int fd, uint8_t** base, uint64_t* size, uint32_t* slot, uint32_t* gen);
+    static void KernelUnpinMemfd(uint32_t slot, uint32_t gen);
     // kurono.vmatrace=1 L1 map instrumentation: mmap/munmap counters + size
-    // histograms, printed by the memcensus beside the page-table trace. (satoru)
+    // histograms, printed by the memcensus beside the page-table trace.
     static void SetMapTrace(bool on);
     static void MapStatsDump();
-    // L2 mmap hole reuse (kurono.mmap.reuse=1, default off). (satoru)
+    // L2 mmap hole reuse (kurono.mmap.reuse=1, default off).
     static void SetMmapReuse(bool on);
-    static void SetGroupBump(bool on);     // kurono.mmap.groupbump=0 reverts (satoru)
-    static void SetCtidBelt(bool on);      // TEST-ONLY kurono.mmap.ctidbelt=0 (satoru)
-    static void SetMmapAudit(bool on);     // kurono.mmap.audit=1 (satoru)
+    static void SetGroupBump(bool on);     // kurono.mmap.groupbump=0 reverts
+    static void SetCtidBelt(bool on);      // TEST-ONLY kurono.mmap.ctidbelt=0
+    static void SetMmapAudit(bool on);
     static void MmapAuditDump();
-    static void SetMmapNoCtid(bool on);    // TEST-ONLY kurono.mmap.reuse.noctid=1 (satoru)
-    static void SetPoolFree(bool on);      // kurono.wl.poolfree=1: enables the pass unpin paths (satoru)
-    static uint32_t ShmUntracked();        // passes beyond the 16 tracked pin ids (satoru)
-    static void SetMmapNoFlush(bool on);   // TEST-ONLY kurono.mmap.reuse.noflush=1 (satoru)
+    static void SetMmapNoCtid(bool on);    // TEST-ONLY kurono.mmap.reuse.noctid=1
+    static void SetPoolFree(bool on);      // kurono.wl.poolfree=1: enables the pass unpin paths
+    static uint32_t ShmUntracked();        // passes beyond the 16 tracked pin ids
+    static void SetMmapNoFlush(bool on);   // TEST-ONLY kurono.mmap.reuse.noflush=1
     static bool MmapReuseEnabled();
     static void MmapReuseDump();
     static bool MmapHoleSelfTest(uint64_t ops, uint64_t* done_out, uint64_t* fail_out);
@@ -728,36 +817,36 @@ public:
     static void ClearConsoleOutput();
 
     // true when stdin has buffered, unread bytes - used by the poll/epoll
-    // readiness logic to report EPOLLIN on fd 0 (satoru)
+    // readiness logic to report EPOLLIN on fd 0
     static bool StdinReadable();
 
     static void InjectStdin(const char* data, int len);
-    // post a signal to the thread-group leaders of a process group (tty ^C, SIGWINCH, hangup). (satoru)
+    // post a signal to the thread-group leaders of a process group (tty ^C, SIGWINCH, hangup).
     static void SignalGroup(int pgid, int sig);
     // pty table support (kpty.cpp calls these). PtyWake: kind 0 = the slave side became
     // readable, 1 = the master side did. TtyHangupSession: the controlling tty of session
-    // `sid` hung up (SIGHUP then SIGCONT to the session). (satoru)
+    // `sid` hung up (SIGHUP then SIGCONT to the session).
     static void PtyWake(int t, int kind);
     static void TtyHangupSession(int sid);
-    // kurono.pty=0 keeps the old single-session console (LFD_CONSOLE + capture ring) for a/b. (satoru)
+    // kurono.pty=0 keeps the old single-session console (LFD_CONSOLE + capture ring) for a/b.
     static void SetPtyLegacy(bool legacy);
     static bool PtyLegacy();
-    static void SetPtyTrace(bool on);   // kurono.ptytrace=1 (satoru)
+    static void SetPtyTrace(bool on);   // kurono.ptytrace=1
     // where the NEXT program the calling kernel proc launches gets its stdio: a Terminal
     // window's pair, which also becomes the program's controlling tty. -1 clears. a
     // launch with no pair and no console capture gets /dev/null-like console fds, a new
-    // session and no controlling tty (the desktop launch). (satoru)
+    // session and no controlling tty (the desktop launch).
     static void SetTerminalTty(int t);
     static int  TerminalTty();
     // the exec bridge: while a launcher kernel proc runs a built-in for a terminal's shell, its
-    // programs get that pair as stdio (no session change, no ctty). -1 clears. (satoru)
+    // programs get that pair as stdio (no session change, no ctty). -1 clears.
     static void SetBridgeTty(int t);
     static int  BridgeTty();
-    // a kernel-side exit hook: the session leader's tty is released (disassociate_ctty). (satoru)
+    // a kernel-side exit hook: the session leader's tty is released (disassociate_ctty).
     static void SessionLeaderExit(int pid_idx);
-    // sessions and job control, for the gui side: processes alive in a session. (satoru)
+    // sessions and job control, for the gui side: processes alive in a session.
     static int  SessionMembers(int sid);
-    // working directory the NEXT CreateProcess gives its process (consumed once); "" clears. (satoru)
+    // working directory the NEXT CreateProcess gives its process (consumed once); "" clears.
     static void SetNextProcessCwd(const char* cwd);
 
     // creates a process, runs the named builtin, and returns output
@@ -768,13 +857,13 @@ public:
     // representative syscall from each tier through Dispatch and logs PASS/FAIL
     // per check to serial, in the kurono.kfstest/kjtest style. proves the new
     // tier 1-11 handlers are wired and return sane values without a GUI run.
-    // returns the number of FAILED checks (0 == all pass). (satoru)
+    // returns the number of FAILED checks (0 == all pass).
     static int  SelfTest();
 
 private:
     static LinuxProcess procs[LINUX_MAX_PROCS];
-    // the "current linux process" is per-cpu so each core resolves its own caller
-    // when running user threads in parallel; -1 = none. (smp phase 3d) (satoru)
+    // the current linux process is per-cpu so each core resolves its own caller when
+    // running user threads in parallel; -1 means none.
     static int current_proc_cpu[SMP_MAX_CPUS];
 
     // console output ring buffer (syscall writes land here)
@@ -789,12 +878,9 @@ private:
     static int  stdin_head;
     static int  stdin_tail;
 
-    // individual syscall handlers.
-    // user pointers/addresses widened to uintptr_t and the paired
-    // sizes/lengths/offsets to uint64_t so >4gb user memory round-trips;
-    // genuine 32-bit values (fd, mode, flags, prot, whence, exit codes,
-    // pid/status/options) stay 32-bit. mmap/brk/getcwd return an address,
-    // so their return type is widened to int64_t to avoid truncation (satoru)
+    // the individual syscall handlers. user pointers and paired sizes are wide enough
+    // for memory above 4gb round-trips, while genuine 32-bit values stay 32-bit and
+    // address returns are widened.
     static int32_t sys_exit(uint32_t code);
     static int32_t sys_fork();
     static int32_t sys_read(int fd, uintptr_t buf, uint64_t count);
@@ -804,6 +890,10 @@ private:
     static int32_t sys_waitpid(uint32_t pid, uintptr_t status, uint32_t options);
     static int32_t sys_waitid(int idtype, int32_t id, uint64_t infop, uint32_t options);
     static int32_t sys_execve(uintptr_t filename, uintptr_t argv, uintptr_t envp);
+public:
+    static int32_t sys_execveat(int dirfd, uint64_t upath, uint64_t argv, uint64_t envp, uint32_t flags);
+    static uint32_t PidOfTask(uint32_t task_pid);
+private:
     static int32_t sys_lseek(int fd, int32_t offset, uint32_t whence);
     static int64_t sys_brk(uintptr_t addr);
     static int32_t sys_getpid();
@@ -814,13 +904,16 @@ private:
     static int32_t sys_getppid();
     static int32_t sys_stat(uintptr_t pathname, uintptr_t statbuf);
     static int32_t sys_fstat(int fd, uintptr_t statbuf);
+    static int32_t stat32(uintptr_t pathname, struct LinuxStat* st);   // into kernel memory
+    static int32_t fstat32(int fd, struct LinuxStat* st);
     static int32_t sys_uname(uintptr_t buf);
     static int64_t sys_getcwd(uintptr_t buf, uint64_t size);
     static int32_t sys_chdir(uintptr_t pathname);
     static int32_t sys_mkdir(uintptr_t pathname, uint32_t mode);
     static int32_t sys_rmdir(uintptr_t pathname);
     static int32_t sys_unlink(uintptr_t pathname);
-    static int32_t sys_access(uintptr_t pathname, uint32_t mode);
+    static int32_t sys_rename(uintptr_t oldpath, uintptr_t newpath);
+    static int32_t sys_access(uintptr_t pathname, uint32_t mode, uint32_t flags, int dirfd = -100);
     static int32_t sys_dup(int oldfd);
     static int32_t sys_dup2(int oldfd, int newfd);
     static int32_t sys_ioctl(int fd, uint32_t cmd, uint64_t arg);
@@ -839,6 +932,6 @@ private:
     static void InitStdFds(LinuxProcess* p);
 
     // path resolution: translates linux paths to kurono paths
-    static void ResolvePath(const char* linux_path, char* kurono_path,
+    static int ResolvePath(const char* linux_path, char* kurono_path,
                             int max_len, LinuxProcess* p);
 };

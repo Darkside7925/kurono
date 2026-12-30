@@ -4,7 +4,7 @@
 
 #include "installer_gui.h"
 #include "installer.h"
-#include "installer_disk.h"      // other-os detection for the disk and summary screens (satoru)
+#include "installer_disk.h"      // other-os detection for the disk and summary screens
 #include "../drivers/blockdev.h"
 #include "user_mgmt.h"
 #include "../drivers/graphics.h"
@@ -20,11 +20,11 @@
 #include "../kernel/time.h"
 #include "input_manager.h"
 #include "gpu_driver_installer.h"
-#include "system_update.h"            // queue debian-install for the reboot flow (satoru)
-#include "../net/network.h"           // wired link probe + wifi config screen (satoru)
-#include "../kernel/kmemx.h"          // memory-compression install option (satoru)
-#include "../kernel/pmm.h"            // total ram for the kmemx recommendation (satoru)
-#include "ui_config.h"                // persist the kmemx.enabled install choice (satoru)
+#include "system_update.h"            // queue debian-install for the reboot flow
+#include "../net/network.h"           // wired link probe + wifi config screen
+#include "../kernel/kmemx.h"          // memory-compression install option
+#include "../kernel/pmm.h"            // total ram for the kmemx recommendation
+#include "ui_config.h"                // persist the kmemx.enabled install choice
 
 InstallerGUI::Screen InstallerGUI::current_screen = InstallerGUI::SCR_WELCOME;
 int  InstallerGUI::progress_pct = 0;
@@ -58,23 +58,23 @@ char g_install_log[256]   = {0};
 bool g_chosen_live_boot   = false;
 
 // what the scan found on each listed disk, filled once when the wizard starts,
-// plus the second confirmation for a disk that holds another os. (satoru)
+// plus the second confirmation for a disk that holds another os.
 InstallerDisk::DiskSafety g_sf[4];
 bool g_sf_ok[4]           = {false, false, false, false};
 bool g_os_ack             = false;
 
-// hostname + basic prefs screen (satoru)
+// hostname + basic prefs screen
 char g_hostname[32]       = "kurono";
 int  g_hostname_len       = 6;
 int  g_tz_idx             = 0;   // index into TIMEZONES
 bool g_pref_dark          = true;
 bool g_pref_24h           = true;
-// KMemX memory compression - offered as an install option, default ON
-// (recommended). persisted to kmemx.enabled when the install applies prefs. (satoru)
-bool g_pref_kmemx         = true;
+// kmemx memory compression is offered as an install option and is off by default,
+// because it can lose data. the choice is saved to kmemx.enabled when the install
+// applies its prefs.
+bool g_pref_kmemx         = false;   // off by default, it can lose data
 
-// network setup screen state (satoru). wired link is real (e1000/virtio); wifi
-// is an honest config UI with no radio to drive it yet - see scr_wifi.
+// network setup screen state. the wired link is real (e1000 or virtio). see scr_wifi.
 char g_wifi_ssid[NET_MAX_SSID] = {0};
 int  g_wifi_ssid_len      = 0;
 char g_wifi_pw[64]        = {0};
@@ -84,7 +84,7 @@ bool g_wifi_attempted     = false;
 bool g_wifi_connected     = false;
 
 // optional linux guests / packages offered at install. each entry maps onto the
-// same kpkg + system-update reboot flow used by `kpkg install debian`. (satoru)
+// same kpkg + system-update reboot flow used by `kpkg install debian`.
 struct GuestOption { const char* name; const char* desc; const char* pkg; bool reboot_flow; };
 GuestOption GUESTS[3] = {
     { "Debian (minbase)", "Full glibc userland guest via the linux bridge",   "debian", true  },
@@ -218,13 +218,13 @@ struct ScreenHit {
     int field_user_x, field_user_y, field_user_w, field_user_h;
     int field_pw_x,   field_pw_y,   field_pw_w,   field_pw_h;
     int field_cf_x,   field_cf_y,   field_cf_w,   field_cf_h;
-    // checkbox rows (guests screen) + a generic secondary action button. (satoru)
+    // checkbox rows (guests screen) + a generic secondary action button.
     int cb_x, cb_y[16], cb_w, cb_h;
     int alt_x, alt_y, alt_w, alt_h;
 };
 static ScreenHit g_hit;
 
-// a labeled checkbox row used by the guests screen. returns true on click. (satoru)
+// a labeled checkbox row used by the guests screen. returns true on click.
 static void draw_checkbox_row(int x, int y, int w, int h, const char* title, const char* sub, bool checked){
     int mx, my; Mouse::GetPosition(mx, my);
     bool hover = point_in(mx, my, x, y, w, h - 6);
@@ -288,12 +288,8 @@ static void scr_keyboard(){
     }
 }
 
-// network
-// Honest network setup. The wired path is real: we probe the live NICs via
-// WiFi::DetectedLink() + Network::GetInterfaces() and show carrier / IP. There
-// is NO wifi radio driver in this build (e1000 / virtio-net only), so the wifi
-// button leads to a config screen that records an SSID/password and reports the
-// stub honestly rather than pretending to associate. (satoru)
+// wired probing shows carrier and IP. there is no wifi radio driver here, so the
+// wifi page records SSID and password and marks it as not implemented.
 static void scr_network(){
     draw_title("Set up networking", "Kurono needs a connection to install guests and updates");
 
@@ -348,7 +344,7 @@ static void scr_network(){
             "No wireless radio driver yet - wired networking is recommended.", 0xC0FFFFFF);
     }
 
-    // configure-wifi button (always offered; honest about the stub)
+    // the configure-wifi button, always shown, since wifi is still a stub.
     g_hit.alt_x = px + 24; g_hit.alt_y = py + ph - 60; g_hit.alt_w = 220; g_hit.alt_h = 44;
     if (draw_button(g_hit.alt_x, g_hit.alt_y, g_hit.alt_w, g_hit.alt_h, "Configure Wi-Fi", 0xFF555570, false)){
         InstallerGUI::current_screen = InstallerGUI::SCR_WIFI;
@@ -370,7 +366,7 @@ static void scr_wifi(){
     draw_pill(x, y,    w, h, g_wifi_ssid, g_wifi_ssid_len, g_wifi_field==0, false,         "Network name (SSID)");
     draw_pill(x, y+58, w, h, g_wifi_pw,   g_wifi_pw_len,   g_wifi_field==1, !g_show_password, "Password");
 
-    // honest status line about the radio
+    // status line about the radio.
     const char* chip = WiFi::WirelessChipName();
     bool have_radio = (WiFi::DetectedLink() == WiFi::LINK_WIFI) || (chip && chip[0]);
     if (g_wifi_attempted){
@@ -387,12 +383,12 @@ static void scr_wifi(){
         "Your SSID/password are stored for /etc/network so a future radio driver can use them.",
         0xC0FFFFFF);
 
-    // connect button drives the real WiFi API (which honestly returns false here)
+    // the connect button calls the real WiFi API, which returns false right now.
     g_hit.alt_x = x; g_hit.alt_y = y + 200; g_hit.alt_w = 200; g_hit.alt_h = 44;
     if (g_wifi_ssid_len > 0 && draw_button(g_hit.alt_x, g_hit.alt_y, g_hit.alt_w, g_hit.alt_h, "Connect", 0xFF2ECC71, true)){
         g_wifi_attempted = true;
         WiFi::Enable();
-        // real call - returns false on the wired-only build; we record the result. (satoru)
+        // real call - returns false on the wired-only build; we record the result.
         g_wifi_connected = WiFi::Connect(g_wifi_ssid, g_wifi_pw);
     }
 
@@ -428,7 +424,7 @@ static void scr_disk(){
         for (const char* s = sch; *s; s++) info[p++]=*s;
         info[p++]=' '; info[p++]='-'; info[p++]=' ';
         for (const char* s = drv; *s; s++) info[p++]=*s;
-        // a short tag for what already lives on this disk (satoru)
+        // a short tag for what already lives on this disk
         if (i < 4 && g_sf_ok[i]){
             const char* tag = g_sf[i].running ? " - in use"
                 : (g_sf[i].os_mask & KIN_OS_WINDOWS) ? " - has Windows"
@@ -543,13 +539,12 @@ static void scr_hostname(){
     // record the second checkbox's x so the click handler can tell them apart
     g_hit.alt_x = x + w/2 + 8; g_hit.alt_y = pby; g_hit.alt_w = w/2 - 8; g_hit.alt_h = 44;
 
-    // KMemX memory compression - a full-width option below, default on. its hit
-    // rect is recorded in cb_y[2]. a one-line note carries the recommendation,
-    // tailored by system RAM (the spec's installer disclaimer in brief). (satoru)
+    // KMemX memory compression: a full-width option below, default on. its hit rect is
+    // recorded in cb_y[2]. a one-line note tailored by system RAM carries the recommendation.
     int kmy = pby + 52;
     g_hit.cb_y[2] = kmy;
     draw_checkbox_row(x, kmy, w, 44, "Memory compression (KMemX)",
-                      "Recommended - run more apps in the same RAM (~1-5% CPU)", g_pref_kmemx);
+                      "Experimental - more apps in the same RAM, a program may crash", g_pref_kmemx);
     {
         uint64_t ram_mb = PMM::GetTotalMemory() / (1024 * 1024);
         const char* note = (ram_mb < 512)
@@ -571,7 +566,7 @@ static void scr_hostname(){
 // Offers optional linux guests + native packages. Selecting Debian queues the
 // same `debian-install` system-update action that `kpkg install debian` uses,
 // so it shares the reboot/apt-update flow. Alpine + python are scaffolded the
-// same way (markers the post-install/desktop path can act on). (satoru)
+// same way (markers the post-install/desktop path can act on).
 static void scr_guests(){
     draw_title("Add Linux guests and packages", "Optional - you can also install these later from the Terminal");
 
@@ -606,7 +601,7 @@ static void scr_summary(){
     };
     InstallerDiskInfo* d = Installer::GetDisk(g_disk_idx);
     char szs[32]; format_size(d ? (uint64_t)d->total_lba * d->sector_size : 0, szs);
-    // assemble a compact guests summary string (satoru)
+    // assemble a compact guests summary string
     char guests[96]; int gp = 0;
     for (int i = 0; i < g_guest_count; i++){
         if (!g_guest_sel[i]) continue;
@@ -634,7 +629,7 @@ static void scr_summary(){
     }
 
     // another os on this disk: say so, and ask for a second confirmation before
-    // the install button works. a disk kurono runs from is refused outright. (satoru)
+    // the install button works. a disk kurono runs from is refused outright.
     bool sf_ok = (g_disk_idx >= 0 && g_disk_idx < 4 && g_sf_ok[g_disk_idx]);
     bool blocked = false;
     if (sf_ok && g_sf[g_disk_idx].running){
@@ -781,9 +776,8 @@ static void scr_drivers(){
             "fetching packages, and loading the kernel module.",
             0xA0FFFFFF);
 
-        // run actually - this blocks per-frame is OK because Setup runs
-        // synchronously and writes to status as it goes.  We kick it off
-        // exactly once.
+        // the run blocks the frame, which is fine here. setup runs synchronously and
+        // writes its status as it goes. it is started exactly once.
         if (!g_drv_started){
             g_drv_started = true;
             DriverDistro distro = DRV_DISTRO_ALPINE;
@@ -834,7 +828,7 @@ static void scr_success(){
     draw_title("Installation complete", "Kurono OS has been successfully installed");
     int cy = g_h/2;
     Graphics::FillCircle(g_w/2, cy - 30, 50, 0xFF2ECC71);
-    FontTTF::DrawString(g_w/2 - 16, cy - 14, 60.0f, "v", 0xFFFFFFFF); // checkmark-ish
+    FontTTF::DrawString(g_w/2 - 16, cy - 14, 60.0f, "v", 0xFFFFFFFF); // the check mark, drawn as the letter v.
     FontTTF::DrawString(g_w/2 - 200, cy + 60, 14.0f, "Remove the installation media and restart your computer.", 0xC0FFFFFF);
     g_hit.next_x = g_w/2 - 100; g_hit.next_y = g_h - 100; g_hit.next_w = 200; g_hit.next_h = 50;
     if (draw_button(g_hit.next_x, g_hit.next_y, g_hit.next_w, g_hit.next_h, "Restart Now", 0xFF5C8AFF, true)){
@@ -855,11 +849,10 @@ static void scr_success(){
 // Steps each frame so the UI keeps drawing the progress bar.
 static void install_step(){
     if (g_install_done || g_install_failed) return;
-    // We need an ESP and an ext4 partition.  Run rescan first, then call the
-    // existing CLI installer.  In Erase All mode, we don't yet have a real
-    // GPT writer for arbitrary disks - so we fall back to picking the first
-    // ext4 partition produced by Installer::Init().  This still performs all
-    // the real per-file deploy and keeps the UI honest about what happened.
+    // installs need an ESP and an ext4 partition. rescan first, then run the cli
+    // installer. in erase-all mode there is no GPT writer for arbitrary disks yet, so
+    // the first ext4 partition from Installer::Init() is used. the per-file deploy
+    // still runs in full, and the status line reports what really happened.
     switch (g_install_step){
         case 1:
             scpy(InstallerGUI::progress_status, "Scanning disks and partitions...", 128);
@@ -871,10 +864,9 @@ static void install_step(){
         case 2: {
             scpy(InstallerGUI::progress_status, "Locating target ext4 partition...", 128);
             InstallerGUI::progress_pct = 15;
-            // no ext4 disk (e.g. live/CD session with no provisioned target): skip
-            // the on-disk deploy and still provision the account/host/guests via
-            // KVFS so first-setup is useful without a disk. honest, not a hard
-            // failure. (satoru)
+            // with no ext4 disk, as in a live or CD session with no target, the on-disk
+            // deploy is skipped. the account, host and guests are still set up through KVFS,
+            // so first setup is useful without a disk. this is not a failure.
             int p = Installer::FindFirstExt4PartitionOnDisk(g_disk_idx);
             if (p < 0){
                 scpy(InstallerGUI::progress_status, "No ext4 target - provisioning in memory...", 128);
@@ -918,12 +910,12 @@ static void install_step(){
             scpy(InstallerGUI::progress_status, "Applying hostname, network and preferences...", 128);
             InstallerGUI::progress_pct = 90;
             KVFS::Mkdirs("/etc");
-            // hostname (satoru)
+            // hostname
             char hn[40]; int hp = 0;
             for (int i = 0; g_hostname[i]; i++) hn[hp++] = g_hostname[i];
             hn[hp++] = '\n'; hn[hp] = 0;
             KVFS::WriteString("/etc/hostname", hn);
-            // basic prefs (satoru)
+            // basic prefs
             char prefs[160]; int pp = 0;
             const char* ph = "timezone=";
             while (*ph) prefs[pp++] = *ph++;
@@ -936,12 +928,12 @@ static void install_step(){
             KVFS::WriteString("/etc/kurono-prefs", prefs);
             // kmemx memory-compression choice -> UIConfig + /kurono/system/config/
             // kmemx.conf, so the first booted desktop honours the installer pick
-            // (ApplyConfig reads kmemx.enabled at boot). (satoru)
-            UIConfig::SetInt("kmemx.enabled", g_pref_kmemx ? 1 : 0, true);
+            // (ApplyConfig reads kmemx.enabled at boot).
+            UIConfig::SetInt("kmemx.on", g_pref_kmemx ? 1 : 0, true);
             UIConfig::Save();
             KMemX::SetEnabled(g_pref_kmemx);
             KMemX::WriteConfFile();
-            // network config: record wired + any wifi credentials honestly. (satoru)
+            // network config: record wired and any wifi credentials.
             KVFS::Mkdirs("/etc/network");
             char netc[160]; int np = 0;
             const char* nh = "mode=";
@@ -962,7 +954,7 @@ static void install_step(){
             InstallerGUI::progress_pct = 95;
             // queue optional guests/packages. Debian shares the same system-update
             // reboot flow as `kpkg install debian`; the rest drop a marker the
-            // post-install/desktop path can act on. (satoru)
+            // post-install/desktop path can act on.
             if (g_guest_sel[0]){      // debian
                 SystemUpdate::QueueUpdate("debian-install", "none");
                 KVFS::Mkdirs("/var/lib/kurono");
@@ -976,7 +968,7 @@ static void install_step(){
                 KVFS::Mkdirs("/var/lib/kurono");
                 KVFS::WriteString("/var/lib/kurono/pkg-python", "queued=true\n");
             }
-            // installation marker (satoru)
+            // installation marker
             char marker[256]; int m = 0;
             const char* hdr = "# Kurono installation marker\ninstalled=true\nlang=";
             while (*hdr) marker[m++] = *hdr++;
@@ -1018,7 +1010,7 @@ bool InstallerGUI::Run(int start_screen){
     Keyboard::FlushBuffers();
     InputManager::Init();
     Installer::Init();
-    Installer::Rescan();   // populate disks so the disk screen has live data (satoru)
+    Installer::Rescan();   // populate disks so the disk screen has live data
     for (int i = 0; i < 4; i++) {
         g_sf_ok[i] = false;
         InstallerDiskInfo* di = Installer::GetDisk(i);
@@ -1031,7 +1023,7 @@ bool InstallerGUI::Run(int start_screen){
     // open on the requested screen (defaults to welcome). out-of-range falls
     // back to welcome so a bad cmdline can't break the wizard. capped at the
     // summary screen - the progress/success screens must be reached via the
-    // real install button, never jumped to directly. (satoru)
+    // real install button, never jumped to directly.
     current_screen = (start_screen >= SCR_WELCOME && start_screen <= SCR_SUMMARY)
                      ? (Screen)start_screen : SCR_WELCOME;
     g_chosen_live_boot = false;
@@ -1128,10 +1120,10 @@ bool InstallerGUI::Run(int start_screen){
                         if (point_in(mx, my, g_hit.radio_x, g_hit.radio_y[i], g_hit.radio_w, g_hit.radio_h - 6))
                             g_tz_idx = i;
                     }
-                    // dark-theme checkbox (cb_x) vs 24h checkbox (alt_x) - distinguished by x. (satoru)
+                    // dark-theme checkbox (cb_x) vs 24h checkbox (alt_x) - distinguished by x.
                     if (point_in(mx, my, g_hit.cb_x,  g_hit.cb_y[0], g_hit.cb_w,  g_hit.cb_h - 6)) g_pref_dark = !g_pref_dark;
                     if (point_in(mx, my, g_hit.alt_x, g_hit.alt_y,   g_hit.alt_w, g_hit.alt_h - 6)) g_pref_24h  = !g_pref_24h;
-                    // kmemx full-width checkbox (cb_y[2], full width from cb_x). (satoru)
+                    // kmemx full-width checkbox (cb_y[2], full width from cb_x).
                     if (point_in(mx, my, g_hit.cb_x,  g_hit.cb_y[2], g_hit.cb_w,  g_hit.cb_h - 6)) g_pref_kmemx = !g_pref_kmemx;
                     break;
                 case SCR_SUMMARY:

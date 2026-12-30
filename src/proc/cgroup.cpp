@@ -1,5 +1,5 @@
 #include "cgroup.h"
-#include "scheduler.h"          // Attach stamps Process::cgroup_id + nice (satoru)
+#include "scheduler.h"          // Attach stamps Process::cgroup_id + nice
 #include "../fs/kvfs.h"
 #include "../drivers/serial.h"
 #include "spinlock.h"
@@ -10,17 +10,13 @@ namespace {
     uint32_t     g_next_id = 1;
     Spinlock     g_lock;
 
-    // per-address-space charge ledger: how many user-page bytes each address
-    // space charged, and against which cgroup, so frees + teardown uncharge
-    // exactly what was charged regardless of which task performs them. slots
-    // are few (one live user address space per process, threads share). on
-    // overflow accounting for the extra space is skipped - honest degradation,
-    // never a leak of charges (nothing was charged). protected by g_lock via
-    // the ledger entry points. (satoru)
+    // a per-address-space charge ledger. it records how many user page bytes a space
+    // charged and to which cgroup, so a free uncharges the right account from any task.
+    // overflow skips accounting, and nothing is charged there.
     struct AsLedger {
-        uint64_t root;      // cr3 / pml4 phys of the address space (satoru)
-        uint32_t cg;        // cgroup the bytes were charged to (satoru)
-        uint64_t bytes;     // outstanding charged bytes (satoru)
+        uint64_t root;      // cr3 / pml4 phys of the address space
+        uint32_t cg;        // cgroup the bytes were charged to
+        uint64_t bytes;     // outstanding charged bytes
         bool     in_use;
     };
     const int AS_LEDGER_MAX = 128;
@@ -29,7 +25,7 @@ namespace {
     // map a cgroup cpu.weight (default 100) onto the scheduler's nice scale
     // (default 0): each ~1.25x multiplicative step of weight away from 100 is
     // one nice step, matching the kNiceW cfs weight table's ratio. clamped to
-    // [-20, 19]. (satoru)
+    // [-20, 19].
     inline int weight_to_nice(uint32_t weight) {
         if (weight < 1) weight = 1;
         if (weight > 10000) weight = 10000;
@@ -90,7 +86,7 @@ void Init() {
     root.enabled_ctrls = CTRL_MEMORY | CTRL_CPU | CTRL_PIDS | CTRL_IO;
     root.cpu_weight = 100;
     root.io_weight  = 100;
-    root.cpu_period_us = 100000;   // 100ms default period, quota "max" (satoru)
+    root.cpu_period_us = 100000;   // 100ms default period, quota "max"
     g_count = 1;
 
     SerialLogger::Log("Cgroup: v2 unified hierarchy initialized (root=/sys/fs/cgroup)\r\n");
@@ -136,7 +132,7 @@ uint32_t Create(uint32_t parent_id, const char* name) {
     n.enabled_ctrls = parent->enabled_ctrls;
     n.cpu_weight    = 100;
     n.io_weight     = 100;
-    n.cpu_period_us = 100000;   // default 100ms period, quota unlimited (satoru)
+    n.cpu_period_us = 100000;   // default 100ms period, quota unlimited
     g_count++;
 
     // Reflect in KVFS so userspace can ls /sys/fs/cgroup.
@@ -189,12 +185,8 @@ bool Attach(uint32_t cgroup_id, uint32_t pid) {
     if (target->pids_max && target->pids_current >= target->pids_max) return false;
     target->pids_current++;
 
-    // membership was previously never recorded on the task - Attach bumped a
-    // counter and threw the pid away, so no enforcement path could ever find
-    // the cgroup. stamp Process::cgroup_id (the scheduler tick + the memory
-    // charge chokepoint key off it), release the old cgroup's pid slot, and
-    // translate cpu.weight into the task's cfs nice weight so the weight knob
-    // biases the user pick for real. (satoru)
+    // attach a process to a cgroup. this stamps the cgroup id on the task so the scheduler
+    // and memory chokepoint find it, releases the old slot, and maps cpu weight to the task's share.
     Process* p = Scheduler::FindProcessByPid(pid);
     if (p) {
         if (p->cgroup_id && p->cgroup_id != cgroup_id) {
@@ -210,7 +202,7 @@ bool Attach(uint32_t cgroup_id, uint32_t pid) {
             p->nice = weight_to_nice(target->cpu_weight);
         }
         // fresh membership starts with an empty local slice; the first tick
-        // acquires from the pool. (satoru)
+        // acquires from the pool.
         p->cgroup_quota_left_us = 0;
         p->cgroup_throttle_until_ms = 0;
     }
@@ -242,16 +234,16 @@ bool SetCpuWeight(uint32_t id, uint32_t weight) {
 bool SetCpuMax(uint32_t id, uint64_t quota_us, uint64_t period_us) {
     Node* n = Get(id);
     if (!n) return false;
-    if (period_us < 1000)    period_us = 1000;      // 1ms floor (satoru)
-    if (period_us > 1000000) period_us = 1000000;   // 1s ceiling (satoru)
+    if (period_us < 1000)    period_us = 1000;      // 1ms floor
+    if (period_us > 1000000) period_us = 1000000;   // 1s ceiling
     {
         SpinLockGuard guard(g_lock);
         n->cpu_quota_us  = quota_us;
         n->cpu_period_us = period_us;
-        n->cpu_pool_us   = quota_us;   // fresh pool; period restarts on first charge (satoru)
+        n->cpu_pool_us   = quota_us;   // fresh pool; period restarts on first charge
         n->cpu_period_start_ms = 0;
     }
-    // mirror into the knob file so `cat cpu.max` shows the live value (satoru)
+    // mirror into the knob file so `cat cpu.max` shows the live value
     char text[48]; text[0] = 0;
     if (quota_us == 0) {
         scat(text, "max ", sizeof(text));
@@ -270,7 +262,7 @@ bool SetCpuMax(uint32_t id, uint64_t quota_us, uint64_t period_us) {
 
 bool ParseCpuMax(uint32_t id, const char* text) {
     if (!text) return false;
-    // linux format: "max [period]" or "<quota_us> [period_us]" (satoru)
+    // linux format: "max [period]" or "<quota_us> [period_us]"
     int i = 0;
     while (text[i] == ' ' || text[i] == '\t') i++;
     uint64_t quota = 0;
@@ -283,7 +275,7 @@ bool ParseCpuMax(uint32_t id, const char* text) {
             i++; any = true;
         }
         if (!any) return false;
-        if (quota == 0) quota = 1;   // an explicit 0 quota still throttles (satoru)
+        if (quota == 0) quota = 1;   // an explicit 0 quota still throttles
     }
     while (text[i] == ' ' || text[i] == '\t') i++;
     uint64_t period = 100000;
@@ -300,7 +292,7 @@ bool ParseCpuMax(uint32_t id, const char* text) {
 bool CpuHasQuota(uint32_t cgroup_id) {
     // lock-free chain read: single-word loads, staleness bounded by the next
     // tick. the common case (cgroup_id 0 / no quota anywhere) is a handful of
-    // loads. (satoru)
+    // loads.
     for (Node* cur = Get(cgroup_id); cur; cur = Get(cur->parent)) {
         if (cur->cpu_quota_us) return true;
     }
@@ -313,12 +305,12 @@ uint64_t CpuAcquireSlice(uint32_t cgroup_id, uint64_t want_us,
     if (want_us == 0) return 0;
     SpinLockGuard guard(g_lock);
     Node* n = Get(cgroup_id);
-    if (!n) return want_us;   // unknown cgroup: never throttle (satoru)
+    if (!n) return want_us;   // unknown cgroup: never throttle
 
     // pass 1: refill rolled-over periods, then find the tightest grant the
     // whole ancestor chain can honour. an exhausted node forces grant 0 and
     // contributes its period end; the caller must wait for the LATEST of
-    // those (every exhausted ancestor has to refill). (satoru)
+    // those (every exhausted ancestor has to refill).
     uint64_t grant = want_us;
     uint64_t wait_until = 0;
     for (Node* cur = n; cur; cur = Get(cur->parent)) {
@@ -343,7 +335,7 @@ uint64_t CpuAcquireSlice(uint32_t cgroup_id, uint64_t want_us,
         if (throttle_until_ms_out) *throttle_until_ms_out = wait_until;
         return 0;
     }
-    // pass 2: commit the grant against every quota'd pool on the chain (satoru)
+    // pass 2: commit the grant against every quota'd pool on the chain
     for (Node* cur = n; cur; cur = Get(cur->parent)) {
         if (!cur->cpu_quota_us) continue;
         cur->cpu_pool_us = (cur->cpu_pool_us >= grant) ? (cur->cpu_pool_us - grant) : 0;
@@ -379,7 +371,7 @@ bool EnableController(uint32_t id, uint32_t ctrl_bits) {
 
 // lock-free bodies shared by the public entry points (which take g_lock) and
 // the address-space ledger (which already holds it). taking g_lock twice on
-// the non-recursive spinlock would self-deadlock. (satoru)
+// the non-recursive spinlock would self-deadlock.
 static bool memory_charge_nolock(uint32_t cgroup_id, uint64_t bytes) {
     Node* n = Get(cgroup_id);
     // Pre-check entire ancestor chain so a partial charge is impossible.
@@ -415,7 +407,7 @@ void MemoryUncharge(uint32_t cgroup_id, uint64_t bytes) {
     memory_uncharge_nolock(cgroup_id, bytes);
 }
 
-// per-address-space charge ledger (satoru)
+// per-address-space charge ledger
 static AsLedger* ledger_find_nolock(uint64_t root) {
     for (int i = 0; i < AS_LEDGER_MAX; i++) {
         if (g_as_ledger[i].in_use && g_as_ledger[i].root == root)
@@ -425,7 +417,7 @@ static AsLedger* ledger_find_nolock(uint64_t root) {
 }
 
 bool ChargeUserPages(uint64_t as_root, uint32_t cgroup_id, uint64_t bytes) {
-    if (!cgroup_id || !as_root || !bytes) return true;   // no cgroup: free pass (satoru)
+    if (!cgroup_id || !as_root || !bytes) return true;   // no cgroup: free pass
     SpinLockGuard guard(g_lock);
     AsLedger* e = ledger_find_nolock(as_root);
     if (!e) {
@@ -440,11 +432,10 @@ bool ChargeUserPages(uint64_t as_root, uint32_t cgroup_id, uint64_t bytes) {
             }
         }
         // ledger full: skip accounting rather than fail user allocations -
-        // nothing is charged, so nothing will leak on teardown. (satoru)
+        // nothing is charged, so nothing will leak on teardown.
         if (!e) return true;
     }
-    // first charger owns the ledger's cgroup binding; a page mapped by a task
-    // from another cgroup into this space still charges the owner. (satoru)
+    // first charger owns the ledger's cgroup binding;
     if (!memory_charge_nolock(e->cg, bytes)) return false;
     e->bytes += bytes;
     return true;
@@ -469,7 +460,7 @@ void ReleaseAddressSpace(uint64_t as_root) {
     e->bytes = 0;
     e->in_use = false;
 }
-// end ledger (satoru)
+// end ledger
 
 void PublishToKVFS() {
     KVFS::Mkdirs("/sys/fs/cgroup");

@@ -7,9 +7,9 @@
 //
 // nowait runs the load on system_wq and calls the driver's continuation there,
 // like the kernel firmware loader. -ENOENT is passed through faithfully; the
-// iwlwifi firmware-name fallback depends on it. (satoru)
+// iwlwifi firmware-name fallback depends on it.
 //
-// end (satoru)
+// end
 
 #include <linux/kernel.h>
 #include <linux/firmware.h>
@@ -23,8 +23,15 @@
 
 #define LX_FW_DIR "/lib/firmware/"
 
+// a family may run without one of its files even when it is installed.
+__attribute__((weak)) int lx_family_fw_skip(const char *name) { (void)name; return 0; }
+
+int lx_fw_loaded;   // firmware files a card starts from, not the country rules
+
 static int lx_fw_load(const struct firmware **fw_out, const char *name)
 {
+    if (name && lx_family_fw_skip(name))
+        return -ENOENT;
     char path[256];
     long size;
     void *data;
@@ -33,7 +40,7 @@ static int lx_fw_load(const struct firmware **fw_out, const char *name)
     if (!fw_out || !name)
         return -EINVAL;
     *fw_out = NULL;
-    // reject a path that escapes /lib/firmware. (satoru)
+    // reject a path that escapes /lib/firmware.
     if (!name[0] || name[0] == '/' || strstr(name, "..")) {
         lx_log("[lx_fw] ");
         lx_log(name);
@@ -71,11 +78,17 @@ static int lx_fw_load(const struct firmware **fw_out, const char *name)
     fw->data = data;
     fw->priv = NULL;
     *fw_out = fw;
+    if (!strstr(name, "regulatory"))
+        lx_fw_loaded++;
     lx_log("[lx_fw] ");
     lx_log(name);
     lx_log(" -> ok ");
     lx_log_u((unsigned long)size);
     lx_log(" bytes\n");
+    // the file is a ram copy kurono made from its store, and it makes a new one
+    // when asked again: do not keep 64 mb of gsp firmware twice.
+    if (size > (8l << 20) && lx_os_remove_file(path) != 0)
+        lx_log("[lx_fw] the big file copy stays in memory\n");
     return 0;
 }
 
@@ -158,4 +171,4 @@ int request_firmware_nowait(struct module *module, bool uevent,
     return 0;
 }
 
-// end (satoru)
+// end of file.

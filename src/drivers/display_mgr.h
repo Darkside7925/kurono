@@ -64,7 +64,7 @@ struct MonitorInfo {
 
     // multi-monitor: virtual desktop placement + owning display controller.
     // monitors are laid out left-to-right so window_manager can map a
-    // global x to a specific output. (satoru)
+    // global x to a specific output.
     int32_t  origin_x;       // top-left of this monitor in the virtual desktop
     int32_t  origin_y;
     uint16_t pci_bus;        // display controller that backs this output
@@ -73,7 +73,7 @@ struct MonitorInfo {
     uint16_t vendor_id;      // gpu vendor (0 if unknown / single-fb fallback)
 };
 
-// upper bound on independently tracked display outputs. (satoru)
+// upper bound on independently tracked display outputs.
 #define DISPLAY_MAX_MONITORS  4
 
 class DisplayManager {
@@ -118,20 +118,20 @@ public:
     // multi-monitor: scan all pci display controllers and build the monitor
     // list. monitors[0] is always the primary (mirrors GetMonitorInfo()).
     // safe to call after Init(); Init() calls it automatically. returns the
-    // number of monitors detected. (satoru)
+    // number of monitors detected.
     static int DetectDisplays();
     static int GetMonitorCount();
-    // per-index monitor descriptor; nullptr if index out of range. (satoru)
+    // per-index monitor descriptor; nullptr if index out of range.
     static const MonitorInfo* GetMonitor(int index);
     // per-index framebuffer. index 0 is the primary scanout; index >= 1 are
     // secondary virtual framebuffers (ram-backed). nullptr if out of range
-    // or that output has no framebuffer. (satoru)
+    // or that output has no framebuffer.
     static const FramebufferInfo* GetFramebuffer(int index);
 
     // backend info
     static DisplayBackend GetBackend();
     // the KLD bridge owns the backend while its output is primary; returns the
-    // previous backend so the caller can restore it. (satoru)
+    // previous backend so the caller can restore it.
     static DisplayBackend SetBackend(DisplayBackend b);
     static const char* GetBackendName();
 
@@ -156,7 +156,7 @@ private:
 
     // multi-monitor state. monitors[0] mirrors `monitor`; fb_secondary is a
     // ram-backed framebuffer exposed for a second usable display controller
-    // (index 1). (satoru)
+    // (index 1).
     static MonitorInfo monitors[DISPLAY_MAX_MONITORS];
     static int monitor_count;
     static FramebufferInfo fb_secondary;

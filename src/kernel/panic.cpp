@@ -1,5 +1,7 @@
-#include "../drivers/cpu_detect.h"   // tsc rate for the countdown (satoru)
-#include "kscreen.h"   // recovery R9 red screen (satoru)
+#include "../hotswap/hotswap.h"
+#include "../hyper/load.h"
+#include "../drivers/cpu_detect.h"   // tsc rate for the countdown
+#include "kscreen.h"   // recovery R9 red screen
 #include "panic.h"
 #include "pmm.h"
 #include "multiboot.h"
@@ -8,8 +10,20 @@
 #include "../drivers/rtc.h"
 #include "../fs/kvfs.h"
 #include "../proc/kernel_locks.h"   // g_vfs_lock - panic-path deadlock guard
-#include "../drivers/disklog.h"    // save the log to KURONO.LOG before the reboot (satoru)
-#include "../proc/smp.h"           // the panicking cpu for the nmi park (satoru)
+#include "../drivers/disklog.h"    // save the log to KURONO.LOG before the reboot
+#include "../proc/smp.h"           // the panicking cpu for the nmi park
+#include "kcrash.h"                // KPANIC.LOG crash record for `kos crash`
+#include "../system/warmswitch.h"  // warm switch: panic returns to linux
+#include "vmm.h"
+#include "../proc/scheduler.h"
+#include "../drivers/timer.h"
+#include "../system/bootcfg.h"      // panic -> reboot -> a second early panic -> Recovery
+#include "../linux/linux_syscall.h"  // KlsHeldHere for the "Held:" field
+#include "../proc/lockcheck.h"     // g_lockcheck_on
+extern "C" uint8_t kernel_text_start;   // boot/kurono_linker.ld
+extern "C" uint8_t kernel_text_end;
+// proc/lockcheck.cpp: the locks a cpu holds by lockcheck's side table
+int LockCheckPanicHeld(uint32_t cpu, char* out, int cap);
 #include "../../logo.h"
 
 namespace MiniDump {
@@ -18,7 +32,15 @@ namespace MiniDump {
 
 namespace {
     volatile bool g_panicking = false;
-    volatile uint32_t g_panic_cpu = 0xFFFFFFFFu;   // who set g_panicking (satoru)
+    volatile uint32_t g_panic_cpu = 0xFFFFFFFFu;   // who set g_panicking
+    // the first cpu that gets here owns the crash, all others stop. a second one that failed in the same moment
+    // wrote its registers over the first one's, or both stopped each other and nobody restarted
+    volatile uint32_t g_owner = 0;                 // cpu index + 1
+    bool own_panic() {
+        const uint32_t me = SMP::CpuIndex() + 1u;
+        uint32_t e = 0;
+        return __atomic_compare_exchange_n(&g_owner, &e, me, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) || e == me;
+    }
 
     struct PanicFramebuffer {
         uint64_t addr;
@@ -48,7 +70,7 @@ namespace {
         uint64_t rbp;
         // r8-r15 captured from the interrupt frame so the minidump records the
         // true fault-context extended registers (not the dump path's live
-        // values); zero for direct kebugcheckex calls. (satoru)
+        // values); zero for direct kebugcheckex calls.
         uint64_t r8;
         uint64_t r9;
         uint64_t r10;
@@ -57,7 +79,7 @@ namespace {
         uint64_t r13;
         uint64_t r14;
         uint64_t r15;
-        bool     have_extended;   // 1 when r8-r15 above came from a frame (satoru)
+        bool     have_extended;   // 1 when r8-r15 above came from a frame
         uint64_t param1;
         uint64_t param2;
         uint64_t param3;
@@ -69,13 +91,11 @@ namespace {
 
     PanicFramebuffer g_fb = {};
     PanicDump g_dump = {};
-    bool g_classic = false;                       // kurono.panic.classic=1 (satoru)
-    uint32_t g_recovered_stop = 0xFFFFFFFFu;     // LastRecoveredStopCode (satoru)
+    bool g_classic = false;                       // kurono.panic.classic=1
+    uint32_t g_recovered_stop = 0xFFFFFFFFu;     // LastRecoveredStopCode
 
-    // recovery R9: the red ":(" screen. details=false is the instant first
-    // frame (before the dump work), true adds the technical line. (satoru)
     // one real second for the countdown: the tsc rate the boot calibrated,
-    // else the old pause loop. (satoru)
+    // else the old pause loop.
     static void panic_wait_1s() {
         uint64_t f = CPUDetect::GetInfo().frequency.tsc_frequency;
         if (f < 1000000ull || f > 20000000000ull) {
@@ -86,46 +106,10 @@ namespace {
         __asm__ __volatile__("rdtsc" : "=a"(lo), "=d"(hi));
         uint64_t t0 = ((uint64_t)hi << 32) | lo;
         for (;;) {
+            Hyper::Beat();      // still at work, not hung
             __asm__ __volatile__("pause; rdtsc" : "=a"(lo), "=d"(hi));
             if ((((uint64_t)hi << 32) | lo) - t0 >= f) return;
         }
-    }
-
-    __attribute__((force_align_arg_pointer))
-    static void kscreen_panic(bool details, int countdown) {
-        if (!g_fb.valid) return;
-        KScreen::Fb fb;
-        fb.addr = g_fb.addr; fb.pitch = g_fb.pitch; fb.width = g_fb.width;
-        fb.height = g_fb.height; fb.bpp = g_fb.bpp;
-        KScreen::Screen s;
-        KScreen::InitScreen(s);
-        s.tone = KScreen::TONE_RED;
-        s.headline = "Kurono ran into a problem it couldn't recover from and needs to restart.";
-        s.body = "A crash report was saved. When Kurono starts again it will show what happened.";
-        char code[16];
-        KScreen::PanicStopCode(g_dump.stop_code, code);
-        s.code = code;
-        static char tech[200];
-        int p = 0;
-        auto put = [&](const char* t) { while (t && *t && p < 190) tech[p++] = *t++; };
-        auto hex = [&](uint64_t v) {
-            static const char* h = "0123456789abcdef";
-            put("0x");
-            bool lead = true;
-            for (int i = 15; i >= 0; i--) {
-                int d = (int)((v >> (i * 4)) & 0xF);
-                if (d || !lead || i == 0) { lead = false; if (p < 190) tech[p++] = h[d]; }
-            }
-        };
-        if (details) {
-            put(g_dump.reason ? g_dump.reason : "kernel error");
-            put("  rip="); hex(g_dump.rip);
-            if (g_dump.vector == 14) { put("  cr2="); hex(g_dump.cr2); }
-        }
-        tech[p] = 0;
-        s.tech = tech;
-        s.countdown = countdown;
-        KScreen::Draw(fb, s);
     }
 
     static inline void outb(uint16_t port, uint8_t value) {
@@ -160,7 +144,7 @@ namespace {
         const uint32_t trigger_edge = 0u;
         const uint32_t shorthand_all_but_self = (3u << 18);
         if (apic_base & (1ULL << 10)) {
-            // x2apic (locked on): the mmio window is dead, the icr is msr 0x830 (satoru)
+            // x2apic (locked on): the mmio window is dead, the icr is msr 0x830
             uint64_t v = delivery_mode_nmi | level_assert | trigger_edge | shorthand_all_but_self;
             asm volatile("wrmsr" : : "a"((uint32_t)v), "d"((uint32_t)(v >> 32)), "c"(0x830u));
             return;
@@ -499,22 +483,22 @@ namespace {
     // we write a flat KuronoMiniDump to a fixed identity-mapped physical page
     // so a freshly-booted kernel can recover it from ram (kvfs is wiped on the
     // reboot the panic triggers). everything here is freestanding and avoids the
-    // heap. (satoru)
+    // heap.
 
-    // freestanding byte fill (no libc in the kernel). (satoru)
+    // freestanding byte fill (no libc in the kernel).
     static void dump_memset(void* dst, uint8_t val, uint32_t len) {
         volatile uint8_t* p = (volatile uint8_t*)dst;
         for (uint32_t i = 0; i < len; i++) p[i] = val;
     }
 
-    // freestanding byte copy. (satoru)
+    // freestanding byte copy.
     static void dump_memcpy(void* dst, const void* src, uint32_t len) {
         volatile uint8_t* d = (volatile uint8_t*)dst;
         const uint8_t* s = (const uint8_t*)src;
         for (uint32_t i = 0; i < len; i++) d[i] = s[i];
     }
 
-    // copy a c-string into a fixed field, truncating and zero-padding. (satoru)
+    // copy a c-string into a fixed field, truncating and zero-padding.
     static void dump_copy_field(char* dst, uint32_t cap, const char* src) {
         uint32_t i = 0;
         if (src) {
@@ -523,9 +507,8 @@ namespace {
         for (; i < cap; i++) dst[i] = 0;
     }
 
-    // x86-64 canonical-address test: bits 63..47 must all match bit 47, so a
-    // valid pointer is either <= 0x00007FFF_FFFFFFFF or >= 0xFFFF8000_00000000.
-    // used to stop the stack walk on garbage. (satoru)
+    // x86-64 canonical address test: bits 63..47 must all match bit 47. A valid pointer is either
+    // <= 0x00007FFF_FFFFFFFF or >= 0xFFFF8000_00000000. The stack walk stops at anything else.
     static bool dump_is_canonical(uint64_t a) {
         uint64_t hi = a >> 47;
         return hi == 0 || hi == 0x1FFFFu;
@@ -533,7 +516,7 @@ namespace {
 
     // days-from-epoch helpers, mirrored from timemanager::to_unix_s so the dump
     // is self-contained and does not depend on timer state that may be unsafe to
-    // touch mid-panic. (satoru)
+    // touch mid-panic.
     static bool dump_is_leap(uint16_t y) {
         return ((y % 4) == 0 && (y % 100) != 0) || ((y % 400) == 0);
     }
@@ -553,65 +536,36 @@ namespace {
         return days * 86400u + (uint32_t)h * 3600u + (uint32_t)m * 60u + (uint32_t)s;
     }
 
-    // pull the tail of the mirrored serial log out of kvfs (still intact at
-    // panic time - it is only lost on the reboot we are about to trigger). this
-    // is the best "recent serial lines" source available because seriallogger
-    // exposes no in-memory ring buffer. returns bytes copied; sets *truncated if
-    // older bytes were dropped. (satoru)
+    // the last lines of the serial log, from its ring in memory. they were read out of kvfs, which allocates and
+    // takes locks: a cpu that was stopped with the heap lock in its hand kept them for ever, and the machine
+    // never started again. returns bytes copied; *truncated: older ones were left out
     static uint32_t dump_collect_serial_tail(char* out, uint32_t cap, uint8_t* truncated) {
         *truncated = 0;
         if (cap == 0) return 0;
-        out[0] = 0;
-
-        // This runs from the panic path, which can fire from an exception that
-        // interrupted a process holding g_vfs_lock. Every KVFS call below now
-        // takes that (non-recursive) lock, so we'd self-deadlock the dying CPU
-        // and never finish the minidump. Probe with TryLock: IF is already
-        // cleared by KeBugCheckEx (cli) on this uniprocessor, so if the probe
-        // succeeds nothing can grab the lock under us - release immediately and
-        // let the normal locked KVFS calls re-acquire. If the probe fails the
-        // lock is held by the interrupted context, so skip the (best-effort)
-        // serial tail rather than hang. (satoru)
-        if (!g_vfs_lock.TryLock()) return 0;
-        g_vfs_lock.Unlock();
-
-        if (!KVFS::GetRoot()) return 0;
-
-        // the runtime logger mirrors all seriallogger output to these files;
-        // try the in-os path first, then the system path. (satoru)
-        const char* candidates[2] = { "/kurono/var/log/serial.log", "/system/logs/serial.log" };
-        for (int c = 0; c < 2; c++) {
-            int sz = KVFS::GetFileSize(candidates[c]);
-            if (sz <= 0) continue;
-
-            uint32_t fsize = (uint32_t)sz;
-            uint32_t want = cap - 1;
-            uint32_t start = 0;
-            if (fsize > want) { start = fsize - want; *truncated = 1; }
-
-            int fd = KVFS::Open(candidates[c], 1 /* read */);
-            if (fd < 0) continue;
-            KVFS::Seek(fd, (int32_t)start, 0 /* set */);
-            int got = KVFS::Read(fd, out, want);
-            KVFS::Close(fd);
-            if (got < 0) got = 0;
-            out[got] = 0;
-            return (uint32_t)got;
-        }
-        return 0;
+        const uint64_t tot = SerialLogger::StreamTotal();
+        const uint32_t want = cap - 1;
+        if (tot > want) *truncated = 1;
+        const uint32_t got = SerialLogger::StreamRead(tot > want ? tot - want : 0, out, tot > want ? want : (uint32_t)tot);
+        out[got] = 0;
+        return got;
     }
 
     // walk the rbp chain: frame layout is [rbp] = saved rbp, [rbp+8] = return
-    // address. stop on a null/non-canonical/non-increasing frame pointer. (satoru)
+    // address. stop on a null/non-canonical/non-increasing frame pointer.
     static uint32_t dump_walk_stack(uint64_t start_rbp, uint64_t* out, uint32_t max) {
         uint32_t n = 0;
         uint64_t rbp = start_rbp;
         uint64_t prev = 0;
+        uint64_t cr3;
+        __asm__ __volatile__("movq %%cr3, %0" : "=r"(cr3));
+        // -O2 code keeps no frame pointers: rbp can hold any value, so only what the live tables map
+        auto there = [&](uint64_t a) { return KernelVMM::QueryMappingInAddressSpace(cr3 & 0x000FFFFFFFFFF000ull, a & ~0xFFFull) != 0; };
         while (n < max && rbp != 0 && dump_is_canonical(rbp) && (rbp & 0x7) == 0) {
             // frame pointers grow downward as we recurse, so each saved rbp must
             // be strictly greater than the previous one; a non-increasing value
-            // means we've fallen off into garbage. (satoru)
+            // means we've fallen off into garbage.
             if (prev != 0 && rbp <= prev) break;
+            if (!there(rbp) || !there(rbp + 15)) break;
             uint64_t ret = ((const uint64_t*)(uintptr_t)rbp)[1];
             if (ret == 0 || !dump_is_canonical(ret)) break;
             out[n++] = ret;
@@ -625,11 +579,11 @@ namespace {
     // panic screen renders but before reboot. registers that g_dump already
     // captured from the interrupt frame are preferred (they reflect the actual
     // fault context); r8-r15 and cr0/cr3/cr4 are read live here because g_dump
-    // does not carry them. (satoru)
+    // does not carry them.
     static void write_minidump() {
         // live register capture - used for r8-r15 unconditionally, and as a
         // fallback for the gp regs / rsp / rbp when this is a direct
-        // kebugcheckex call (no interrupt frame, so g_dump's gp regs are 0). (satoru)
+        // kebugcheckex call (no interrupt frame, so g_dump's gp regs are 0).
         uint64_t l_rax, l_rbx, l_rcx, l_rdx, l_rsi, l_rdi, l_rbp, l_rsp;
         uint64_t l_r8, l_r9, l_r10, l_r11, l_r12, l_r13, l_r14, l_r15;
         __asm__ __volatile__("movq %%rax, %0" : "=r"(l_rax));
@@ -649,14 +603,14 @@ namespace {
         __asm__ __volatile__("movq %%r14, %0" : "=r"(l_r14));
         __asm__ __volatile__("movq %%r15, %0" : "=r"(l_r15));
 
-        // control registers read live (cr2 also lives in g_dump). (satoru)
+        // control registers read live (cr2 also lives in g_dump).
         uint64_t l_cr0, l_cr2, l_cr3, l_cr4;
         __asm__ __volatile__("movq %%cr0, %0" : "=r"(l_cr0));
         __asm__ __volatile__("movq %%cr2, %0" : "=r"(l_cr2));
         __asm__ __volatile__("movq %%cr3, %0" : "=r"(l_cr3));
         __asm__ __volatile__("movq %%cr4, %0" : "=r"(l_cr4));
 
-        // the dump lives at a fixed identity-mapped physical address. (satoru)
+        // the dump lives at a fixed identity-mapped physical address.
         KuronoMiniDump* d = (KuronoMiniDump*)(uintptr_t)MiniDump::PhysAddr();
         dump_memset(d, 0, sizeof(KuronoMiniDump));
 
@@ -664,7 +618,7 @@ namespace {
         d->size      = (uint32_t)sizeof(KuronoMiniDump);
         d->stop_code = g_dump.stop_code;
 
-        // timestamp from the rtc - self-contained cmos read. (satoru)
+        // timestamp from the rtc - self-contained cmos read.
         RTC::Date rd; RTC::Time rt;
         if (RTC::ReadDateTime(rd, rt)) {
             d->time_valid = 1;
@@ -681,7 +635,7 @@ namespace {
 
         // prefer fault-context gp regs from g_dump (populated from the interrupt
         // frame); fall back to live values for direct bugchecks where they are
-        // zero. (satoru)
+        // zero.
         const bool have_frame = (g_dump.rip != 0 || g_dump.rsp != 0);
         d->rax = have_frame ? g_dump.rax : l_rax;
         d->rbx = have_frame ? g_dump.rbx : l_rbx;
@@ -692,7 +646,7 @@ namespace {
         d->rbp = have_frame ? g_dump.rbp : l_rbp;
         d->rsp = have_frame ? g_dump.rsp : l_rsp;
         // r8-r15 come from the fault frame when bugcheckfrominterrupt captured
-        // them; otherwise fall back to the live values read above. (satoru)
+        // them; otherwise fall back to the live values read above.
         const bool have_ext = g_dump.have_extended;
         d->r8  = have_ext ? g_dump.r8  : l_r8;
         d->r9  = have_ext ? g_dump.r9  : l_r9;
@@ -711,17 +665,17 @@ namespace {
         d->cr4 = l_cr4;
 
         // stack trace: walk from the fault-context rbp when we have a frame,
-        // else from the live rbp captured above. (satoru)
+        // else from the live rbp captured above.
         uint64_t walk_rbp = have_frame ? g_dump.rbp : l_rbp;
         d->frame_count = dump_walk_stack(walk_rbp, d->stack_trace, MiniDump::STACK_FRAMES);
 
-        // recent serial log tail (best-effort; see helper). (satoru)
+        // recent serial log tail (best-effort; see helper).
         d->serial_len = dump_collect_serial_tail(d->serial_tail,
                                                  MiniDump::SERIAL_BYTES,
                                                  &d->serial_truncated);
 
         // publish the magic last so a reader never sees a half-written dump, and
-        // flush caches so the post-reboot kernel observes the bytes. (satoru)
+        // flush caches so the post-reboot kernel observes the bytes.
         __asm__ __volatile__("sfence" ::: "memory");
         d->magic = MiniDump::MAGIC;
         __asm__ __volatile__("sfence; wbinvd" ::: "memory");
@@ -731,6 +685,354 @@ namespace {
         SerialLogger::Log(", serial=");
         SerialLogger::LogDec((int)d->serial_len);
         SerialLogger::Log(")\r\n");
+    }
+
+    // the kos crash record names what crashed, where, the build and the kernel text
+    // addresses. a second fault before it is written leaves only g_dump.
+    volatile bool g_recorded = false;
+    static void write_crash_record(bool brief) {
+        static char rec[KPanicLog::SLOT_BYTES];
+        KPanicLog::Buf o{rec, 0, sizeof(rec)};
+        KPanicLog::Header(o, "panic");
+        o.s("build "); o.x16(KPanicLog::BuildId()); o.c('\n');
+        RTC::Date rd; RTC::Time rt;
+        o.s("time ");
+        if (RTC::ReadDateTime(rd, rt) && rd.year > 2000) {   // a vm without a set rtc reads 2000-00-00
+            o.u(rd.year); o.c('-'); if (rd.mon < 10) o.c('0'); o.u(rd.mon); o.c('-'); if (rd.dom < 10) o.c('0'); o.u(rd.dom);
+            o.c(' '); if (rt.h < 10) o.c('0'); o.u(rt.h); o.c(':'); if (rt.m < 10) o.c('0'); o.u(rt.m); o.c(':'); if (rt.s < 10) o.c('0'); o.u(rt.s);
+        } else o.s("unknown");
+        uint64_t up = Scheduler::NowMs();   // the clock of the log's [ms] stamps and ktest's uptime
+        o.s(" uptime "); o.u(up / 1000); o.c('.'); o.u((up / 100) % 10); o.s(" s\n");
+        o.s("reason "); o.s(g_dump.reason ? g_dump.reason : "(none)");
+        o.s(" (stop "); o.x(g_dump.stop_code); o.s(", vector "); o.u(g_dump.vector);
+        if (g_dump.file && !g_dump.have_extended) { o.s(", "); o.s(g_dump.file); o.c(':'); o.u(g_dump.line); }   // a fault frame's file is panic.cpp itself
+        o.s(")\n");
+        o.s("cpu "); o.u(g_panic_cpu); o.c('\n');
+        Process* p = brief ? nullptr : Scheduler::GetCurrentProcess();
+        o.s("process ");
+        if (brief) o.s("(a second fault while this was written)");
+        else if (p) { o.sn(p->name, 32); o.s(" pid "); o.u(p->pid); if (p->exe_path[0]) { o.s(" exe "); o.sn(p->exe_path, 120); } }
+        else o.s("(kernel, no current process)");
+        o.c('\n');
+        o.s("rip "); o.x(g_dump.rip); o.s(" cs "); o.x(g_dump.cs); o.s(" rflags "); o.x(g_dump.rflags);
+        o.s(" rsp "); o.x(g_dump.rsp); o.s(" ss "); o.x(g_dump.ss); o.c('\n');
+        uint64_t cr3; __asm__ __volatile__("movq %%cr3, %0" : "=r"(cr3));
+        o.s("cr2 "); o.x(g_dump.cr2); o.s(" err "); o.x(g_dump.error_code); o.s(" cr3 "); o.x(cr3); o.c('\n');
+        o.s("regs rax="); o.x(g_dump.rax); o.s(" rbx="); o.x(g_dump.rbx); o.s(" rcx="); o.x(g_dump.rcx); o.s(" rdx="); o.x(g_dump.rdx);
+        o.s(" rsi="); o.x(g_dump.rsi); o.s(" rdi="); o.x(g_dump.rdi); o.s(" rbp="); o.x(g_dump.rbp);
+        if (g_dump.have_extended) {
+            o.s(" r8="); o.x(g_dump.r8); o.s(" r9="); o.x(g_dump.r9); o.s(" r10="); o.x(g_dump.r10); o.s(" r11="); o.x(g_dump.r11);
+            o.s(" r12="); o.x(g_dump.r12); o.s(" r13="); o.x(g_dump.r13); o.s(" r14="); o.x(g_dump.r14); o.s(" r15="); o.x(g_dump.r15);
+        }
+        o.c('\n');
+        o.s("params "); o.x(g_dump.param1); o.c(' '); o.x(g_dump.param2); o.c(' '); o.x(g_dump.param3); o.c(' '); o.x(g_dump.param4); o.c('\n');
+        // kernel text addresses on the stack, newest first: -O2 code keeps no
+        // frame pointers, so a scan is the unwinder (stale frames show up too).
+        // only through pages the live tables map.
+        {
+            uint64_t ts = (uint64_t)(uintptr_t)&kernel_text_start, te = (uint64_t)(uintptr_t)&kernel_text_end;
+            o.s("stack");
+            int hits = 0;
+            if ((g_dump.cs & 3) == 0 && g_dump.rip >= ts && g_dump.rip < te) { o.c(' '); o.x(g_dump.rip); hits++; }
+            uint64_t sp = g_dump.rsp & ~7ull, page = ~0ull;
+            bool ok = !brief && dump_is_canonical(sp) && sp >= 0x1000;
+            for (int w = 0; ok && w < 4096 && hits < 28; w++, sp += 8) {
+                if ((sp & ~0xFFFull) != page) {
+                    page = sp & ~0xFFFull;
+                    if (!KernelVMM::QueryMappingInAddressSpace(cr3 & 0x000FFFFFFFFFF000ull, page)) break;
+                }
+                uint64_t v = *(const volatile uint64_t*)(uintptr_t)sp;
+                if (v >= ts && v < te) { o.c(' '); o.x(v); hits++; }
+            }
+            o.c('\n');
+        }
+        // the record head goes to the serial log, the log tail is the lines above it
+        uint32_t head = o.p;
+        SerialLogger::Log("=== KCRASH RECORD ===\r\n");
+        {
+            char line[256]; uint32_t l = 0;
+            for (uint32_t i = 0; i < head; i++) {
+                if (rec[i] == '\n' || l + 1 >= sizeof(line)) { line[l] = 0; SerialLogger::Log(line); SerialLogger::Log("\r\n"); l = 0; if (rec[i] == '\n') continue; }
+                line[l++] = rec[i];
+            }
+        }
+        SerialLogger::Log("=== END KCRASH ===\r\n");
+        o.s("log\n");
+        KPanicLog::LogTail(o, 40);   // the 40 lines before this crash's dump
+        KPanicLog::Commit(rec, o.p, true);
+        g_recorded = true;
+    }
+    // KPANIC.LOG for `kos crash`, and KBOOT.CFG: this boot failed; a second early panic after a panic sends
+    // the next boot to Recovery (bootcfg.h PanicNote).
+    static void record_and_note(bool brief) {
+        write_crash_record(brief);
+        const int pn = BootCfg::PanicNote(g_dump.stop_code, Scheduler::NowMs());
+        SerialLogger::Log(pn == 2 ? "KeBugCheckEx: KBOOT.CFG noted, the next boot starts Recovery\r\n"
+                        : pn == 1 ? "KeBugCheckEx: KBOOT.CFG noted\r\n"
+                                  : "KeBugCheckEx: KBOOT.CFG not noted (no file or busy)\r\n");
+    }
+    static PanicDump g_first;      // the crash itself, a second fault writes over g_dump
+
+    // the text-mode panic screen: the gui vanishes and the machine drops to text,
+    // flat dark red with light grey 8x16 vga text, left aligned, and an inverse
+    // KURONO block. drawn straight into the framebuffer: no heap, no locks, no compositor.
+    KScreen::Text g_tx;
+    bool g_tx_on = false;          // the base screen is up
+    int  g_tx_L = 2, g_tx_W = 72;  // left column, wrap width
+    int  g_tx_status = 0;          // first of the four status rows
+    uint64_t g_caller_rip = 0, g_caller_rsp = 0;   // a direct KeBugCheckEx call
+
+    struct TxBuf {
+        char b[200]; int p = 0;
+        TxBuf() { b[0] = 0; }
+        void c(char ch) { if (p < 198) { b[p++] = ch; b[p] = 0; } }
+        void s(const char* t) { while (t && *t) c(*t++); }
+        void sn(const char* t, int n) { for (int i = 0; i < n && t && t[i]; i++) c(t[i]); }
+        void u(uint64_t v) { char t[24]; int k = 0; if (!v) t[k++] = '0'; while (v) { t[k++] = (char)('0' + v % 10); v /= 10; } while (k) c(t[--k]); }
+        void x(uint64_t v) { s("0x"); static const char h[] = "0123456789ABCDEF"; bool on = false; for (int i = 15; i >= 0; i--) { int d = (int)((v >> (i * 4)) & 15); if (d || on || i == 0) { c(h[d]); on = true; } } }
+        void x16(uint64_t v) { static const char h[] = "0123456789ABCDEF"; for (int i = 15; i >= 0; i--) c(h[(v >> (i * 4)) & 15]); }
+    };
+
+    // the cause as a capitalised name, from the stop code (cpu vectors mirror
+    // the vector number).
+    static const char* tx_cause(uint32_t sc) {
+        switch (sc) {
+            case StopCode::DIVIDE_BY_ZERO:        return "KERNEL_DIVIDE_ERROR";
+            case StopCode::DEBUG_EXCEPTION:       return "KERNEL_DEBUG_TRAP";
+            case StopCode::NMI:                   return "NMI_HARDWARE_FAILURE";
+            case StopCode::BREAKPOINT:            return "KERNEL_BREAKPOINT";
+            case StopCode::OVERFLOW:              return "KERNEL_OVERFLOW_TRAP";
+            case StopCode::BOUND_RANGE_EXCEEDED:  return "KERNEL_BOUND_RANGE_EXCEEDED";
+            case StopCode::INVALID_OPCODE:        return "KERNEL_INVALID_OPCODE";
+            case StopCode::DEVICE_NOT_AVAILABLE:  return "KERNEL_FPU_NOT_AVAILABLE";
+            case StopCode::DOUBLE_FAULT:          return "KERNEL_DOUBLE_FAULT";
+            case StopCode::INVALID_TSS:           return "KERNEL_INVALID_TSS";
+            case StopCode::SEGMENT_NOT_PRESENT:   return "KERNEL_SEGMENT_NOT_PRESENT";
+            case StopCode::STACK_SEGMENT_FAULT:   return "KERNEL_STACK_SEGMENT_FAULT";
+            case StopCode::GENERAL_PROTECTION:    return "KERNEL_MODE_GENERAL_PROTECTION";
+            case StopCode::PAGE_FAULT:            return "KERNEL_MODE_PAGE_FAULT";
+            case StopCode::X87_FP_EXCEPTION:      return "KERNEL_X87_FLOATING_POINT";
+            case StopCode::ALIGNMENT_CHECK:       return "KERNEL_ALIGNMENT_CHECK";
+            case StopCode::MACHINE_CHECK:         return "MACHINE_CHECK_EXCEPTION";
+            case StopCode::SIMD_FP_EXCEPTION:     return "KERNEL_SIMD_FLOATING_POINT";
+            case StopCode::VIRT_EXCEPTION:        return "VIRTUALIZATION_EXCEPTION";
+            case StopCode::CONTROL_PROTECTION:    return "CONTROL_PROTECTION_FAULT";
+            case StopCode::SECURITY_EXCEPTION:    return "SECURITY_EXCEPTION";
+            case StopCode::HEAP_CORRUPTION:       return "KERNEL_HEAP_CORRUPTION";
+            case StopCode::STACK_OVERFLOW_FAULT:  return "KERNEL_STACK_OVERFLOW";
+            case StopCode::NULL_DEREFERENCE:      return "KERNEL_NULL_POINTER_DEREFERENCE";
+            case StopCode::ASSERTION_FAILED:      return "KERNEL_ASSERTION_FAILED";
+            case StopCode::OUT_OF_MEMORY:         return "KERNEL_OUT_OF_MEMORY";
+            case StopCode::DRIVER_FAULT:          return "DRIVER_FAULT_IN_KERNEL";
+            case StopCode::IRQ_NOT_LESS_OR_EQUAL: return "IRQ_NOT_LESS_OR_EQUAL";
+            case StopCode::SCHEDULER_FAULT:       return "SCHEDULER_STATE_CORRUPT";
+            case StopCode::VFS_CORRUPTION:        return "VFS_STATE_CORRUPT";
+            case StopCode::VMM_FAULT:             return "VIRTUAL_MEMORY_FAULT";
+            case StopCode::KMEMX_CORRUPTION:      return "KMEMX_PAGE_CORRUPTION";
+            case StopCode::KERNEL_FATAL:          return "KERNEL_FATAL_ERROR";
+            case StopCode::MANUAL_CRASH:          return "MANUALLY_INITIATED_CRASH";
+            case StopCode::TRIPLE_FAULT_IMMINENT: return "FAULT_DURING_CRASH_HANDLING";
+            case StopCode::WATCHDOG_TIMEOUT:      return "KERNEL_WATCHDOG_TIMEOUT";
+            default: return "KERNEL_STOP";
+        }
+    }
+
+    static bool tx_streq(const char* a, const char* b) { while (*a && *a == *b) { a++; b++; } return *a == *b; }
+
+    // the plain description and the one hint for this cause.
+    static void tx_explain(const PanicDump& d, const char* who, char* out, int cap) {
+        int p = 0;
+        auto put = [&](const char* t) { while (t && *t && p < cap - 1) out[p++] = *t++; };
+        bool test = who && (tx_streq(who, "panictest"));
+        switch (d.stop_code) {
+            case StopCode::PAGE_FAULT:
+                put((d.error_code & 0x10) ? "The kernel jumped to memory that is not mapped while running "
+                  : (d.error_code & 0x2) ? "The kernel wrote to memory that is not mapped while running "
+                  : "The kernel read memory that is not mapped while running ");
+                put(who); put(".");
+                break;
+            case StopCode::GENERAL_PROTECTION: put("The kernel used an invalid address or segment while running "); put(who); put("."); break;
+            case StopCode::INVALID_OPCODE:     put("The kernel ran an instruction the processor does not accept while running "); put(who); put("."); break;
+            case StopCode::DOUBLE_FAULT:       put("The kernel faulted while it was handling a fault, running "); put(who); put("."); break;
+            case StopCode::MACHINE_CHECK:      put("The processor reported a hardware error."); break;
+            case StopCode::NMI:                put("A non-maskable interrupt reported a hardware error."); break;
+            default:
+                put(d.reason && d.reason[0] ? d.reason : "The kernel stopped itself"); put(" (running "); put(who); put(").");
+                break;
+        }
+        put("\n");
+        if (test) { put("This stop was asked for on purpose (kurono.panictest=1). Nothing needs to be repaired."); }
+        else switch (d.stop_code) {
+            case StopCode::PAGE_FAULT:
+            case StopCode::NULL_DEREFERENCE:
+                put("If this screen appears again, restart with kurono.kls=global and check the disk with fsck from Recovery."); break;
+            case StopCode::GENERAL_PROTECTION:
+            case StopCode::INVALID_OPCODE:
+                put("If this screen appears again, start the previous kernel from Recovery."); break;
+            case StopCode::DOUBLE_FAULT:
+            case StopCode::STACK_SEGMENT_FAULT:
+            case StopCode::STACK_OVERFLOW_FAULT:
+                put("If this screen appears again, start in Safe mode from Recovery."); break;
+            case StopCode::MACHINE_CHECK:
+            case StopCode::NMI:
+                put("If this screen appears again, check the cooling and test the memory."); break;
+            case StopCode::HEAP_CORRUPTION:
+            case StopCode::OUT_OF_MEMORY:
+            case StopCode::VMM_FAULT:
+            case StopCode::KMEMX_CORRUPTION:
+                put("If this screen appears again, start in Safe mode from Recovery and check the disk with fsck."); break;
+            case StopCode::DRIVER_FAULT:
+                put("If this screen appears again, Startup Repair in Recovery can turn the driver off."); break;
+            case StopCode::SCHEDULER_FAULT:
+            case StopCode::WATCHDOG_TIMEOUT:
+                put("If this screen appears again, restart with kurono.kls=global or start in Safe mode from Recovery."); break;
+            default:
+                put("If this screen appears again, Startup Repair in Recovery can look for the cause."); break;
+        }
+        out[p] = 0;
+    }
+
+    // a qword of kernel memory, only through pages the live tables map.
+    static bool tx_peek(uint64_t cr3, uint64_t va, uint64_t* v) {
+        if (!dump_is_canonical(va) || va < 0x1000 || (va & 7)) return false;
+        if (!KernelVMM::QueryMappingInAddressSpace(cr3 & 0x000FFFFFFFFFF000ull, va & ~0xFFFull)) return false;
+        *v = *(const volatile uint64_t*)(uintptr_t)va;
+        return true;
+    }
+
+    // the whole screen for `d`. details=false is the instant first frame
+    // (nothing read from memory); details=true adds the process line and the
+    // raw stack. the status rows stay empty until tx_status.
+    __attribute__((force_align_arg_pointer))
+    static void tx_draw(const PanicDump& d, bool details, uint64_t rip, uint64_t rsp) {
+        if (!g_fb.valid) return;
+        if (!details || !g_tx_on) {
+            KScreen::Fb fb;
+            fb.addr = g_fb.addr; fb.pitch = g_fb.pitch; fb.width = g_fb.width;
+            fb.height = g_fb.height; fb.bpp = g_fb.bpp;
+            KScreen::TextInit(g_tx, fb, KScreen::PANIC_BG, KScreen::TEXT_FG);
+            if (!g_tx.cols) return;
+            g_tx_L = g_tx.cols >= 90 ? 2 : 1;
+            g_tx_W = g_tx.cols - g_tx_L - 1;
+            if (g_tx_W > 72) g_tx_W = 72;
+            KScreen::TextClear(g_tx);
+            g_tx_on = true;
+        }
+        const KScreen::Text& t = g_tx;
+        const int L = g_tx_L, W = g_tx_W;
+        int row = 1;
+        KScreen::TextPut(t, L, row, " KURONO ", true);
+        row += 2;
+        row = KScreen::TextWrap(t, L, row, "A fault has been detected and Kurono has been stopped to prevent damage to your files and disks.", W);
+        row++;
+        KScreen::TextPut(t, L, row++, tx_cause(d.stop_code));
+        row++;
+        Process* p = details ? Scheduler::GetCurrentProcess() : nullptr;
+        char who[40]; int wn = 0;
+        if (p && p->name[0]) { for (int i = 0; i < 32 && p->name[i] && wn < 38; i++) who[wn++] = p->name[i]; }
+        else { const char* k = "the kernel"; while (*k) who[wn++] = *k++; }
+        who[wn] = 0;
+        static char expl[512];
+        tx_explain(d, who, expl, sizeof(expl));
+        // the detail frame lays out everything from here down again (the
+        // explanation may wrap to more rows than the first frame kept).
+        if (details) for (int r = row; r < t.rows; r++) KScreen::TextClearRow(t, r);
+        if (details) row = KScreen::TextWrap(t, L, row, expl, W);
+        else row += 3;
+        row++;
+        KScreen::TextPut(t, L, row++, "Technical information:");
+        row++;
+        char code[16];
+        KScreen::PanicStopCode(d.stop_code, code);
+        {
+            TxBuf b;
+            b.s("*** STOP: "); b.s(code); b.s(" ("); b.x(d.param1); b.s(", "); b.x(d.param2);
+            b.s(", "); b.x(d.param3); b.s(", "); b.x(d.param4); b.s(")");
+            KScreen::TextPut(t, L, row++, b.b);
+        }
+        uint64_t ts = (uint64_t)(uintptr_t)&kernel_text_start, te = (uint64_t)(uintptr_t)&kernel_text_end;
+        {
+            TxBuf b;
+            b.s("***  kurono_base.elf - Address "); b.x16(rip); b.s(" base at "); b.x16(ts);
+            KScreen::TextPut(t, L, row++, b.b);
+        }
+        {
+            TxBuf b;
+            b.s("***  ");
+            if (rip >= ts && rip < te) { b.s("kurono_base.elf+"); b.x(rip - ts); }
+            else b.s("outside the kernel image");
+            if (d.file && !d.have_extended) {   // a fault frame's file is panic.cpp itself
+                const char* f = d.file;
+                for (const char* q = d.file; *q; q++) if (*q == '/') f = q + 1;
+                b.s("  "); b.s(f); b.c(':'); b.u(d.line);
+            }
+            if (d.stop_code == StopCode::PAGE_FAULT) { b.s("  cr2 "); b.x(d.cr2); b.s(" err "); b.x(d.error_code); }
+            b.s("   build "); b.x16(KPanicLog::BuildId());
+            KScreen::TextPut(t, L, row++, b.b);
+        }
+        row++;
+        if (details) {
+            TxBuf b;
+            b.s("Process: ");
+            if (p) {
+                b.sn(p->name[0] ? p->name : "?", 32);
+                if (p->flags & PROCESS_FLAG_THREAD) { b.s("   PID "); b.u(p->parent_pid); b.s("   TID "); b.u(p->pid); }
+                else { b.s("   PID "); b.u(p->pid); b.s("   TID "); b.u(p->pid); }
+            } else b.s("(kernel, no current process)");
+            b.s("   CPU "); b.u(g_panic_cpu); b.s(" of "); b.u(SMP::CpuCount());
+            b.s("   Held: ");
+            char held[96]; held[0] = 0;
+            int nh = LockCheckPanicHeld(g_panic_cpu, held, sizeof(held));
+            bool kls = LinuxSyscall::KlsHeldHere();
+            if (kls) b.s("kls");
+            if (nh) { if (kls) b.s(", "); b.s(held); }
+            if (!kls && !nh) b.s("none known");
+            KScreen::TextPut(t, L, row, b.b);
+        }
+        row += 2;
+        if (details) {
+            uint64_t cr3; __asm__ __volatile__("movq %%cr3, %0" : "=r"(cr3));
+            uint64_t sp = rsp & ~7ull;
+            for (int r = 0; r < 3; r++, row++) {
+                TxBuf b;
+                b.x16(sp + (uint64_t)r * 32); b.s(":");
+                bool any = false;
+                for (int k = 0; k < 4; k++) {
+                    uint64_t v = 0;
+                    b.s("  ");
+                    if (tx_peek(cr3, sp + (uint64_t)r * 32 + (uint64_t)k * 8, &v)) { b.x16(v); any = true; }
+                    else b.s("????????????????");
+                }
+                if (r == 0 && !any) { KScreen::TextPut(t, L, row, "(the stack is not readable)"); continue; }
+                KScreen::TextPut(t, L, row, b.b);
+            }
+        } else row += 3;
+        row++;
+        if (row > t.rows - 4) row = t.rows - 4;
+        if (row < 0) row = 0;
+        g_tx_status = row;
+        __asm__ __volatile__("sfence; mfence" ::: "memory");
+    }
+
+    // one of the four status rows under the dump.
+    __attribute__((force_align_arg_pointer))
+    static void tx_status(int i, const char* text) {
+        if (!g_tx_on) return;
+        KScreen::TextClearRow(g_tx, g_tx_status + i);
+        KScreen::TextPut(g_tx, g_tx_L, g_tx_status + i, text);
+    }
+
+    // "Dumping physical memory to disk:  NN", the real progress of the crash
+    // persistence steps (minidump page, KPANIC.LOG, KBOOT.CFG, KURONO.LOG).
+    static void tx_dump(int pct) {
+        if (pct > 100) pct = 100;
+        TxBuf b;
+        b.s("Dumping physical memory to disk: ");
+        if (pct < 100) b.c(' ');
+        if (pct < 10) b.c(' ');
+        b.u((uint64_t)pct);
+        tx_status(1, b.b);
+        SerialLogger::Log("KeBugCheckEx: dump "); SerialLogger::LogDec(pct); SerialLogger::Log("\r\n");
     }
 
     static void draw_logo_small(uint32_t x, uint32_t y, uint32_t size) {
@@ -909,12 +1211,13 @@ namespace {
     }
 
     // wait until `secs` real seconds after t0 (tsc, interrupts off), so a slow
-    // full-screen redraw does not stretch the countdown. (satoru)
+    // full-screen redraw does not stretch the countdown.
     static void panic_wait_until(uint64_t t0, uint32_t secs) {
         uint64_t f = CPUDetect::GetInfo().frequency.tsc_frequency;
         if (f < 1000000ull || f > 20000000000ull) { panic_wait_1s(); return; }
         uint32_t lo, hi;
         for (;;) {
+            Hyper::Beat();
             __asm__ __volatile__("pause; rdtsc" : "=a"(lo), "=d"(hi));
             if ((((uint64_t)hi << 32) | lo) - t0 >= f * secs) return;
         }
@@ -923,27 +1226,29 @@ namespace {
     [[noreturn]] static void reboot_or_halt() {
         asm volatile("cli");
         // a fault during the countdown or a reset method re-enters here: go on
-        // with the next reset method, no second countdown. (satoru)
+        // with the next reset method, no second countdown.
         static volatile uint32_t s_entered = 0;
         if (__atomic_exchange_n(&s_entered, 1u, __ATOMIC_ACQ_REL)) HAL::PanicReset();
         // bare metal has no serial port: get the log (panic dump included) onto
-        // the kurono partition before the auto reboot wipes the screen. (satoru)
+        // the kurono partition before the auto reboot wipes the screen.
         DiskLog::PanicFlush();
         if (!g_classic && g_fb.valid) {
-            // the red screen counts down 10 real seconds, then restarts. (satoru)
+            // the text screen stays 10 real seconds (time to read or photograph
+            // it), then says "Restarting." and resets. no countdown: the dump
+            // counter is the only thing that moves.
             uint32_t lo, hi;
             __asm__ __volatile__("rdtsc" : "=a"(lo), "=d"(hi));
             uint64_t t0 = ((uint64_t)hi << 32) | lo;
-            for (int secs = 10; secs > 0; secs--) {
-                kscreen_panic(true, secs);
-                panic_wait_until(t0, (uint32_t)(11 - secs));
-            }
+            panic_wait_until(t0, 10);
+            tx_status(3, "Restarting.");
             SerialLogger::Log("KeBugCheckEx: rebooting now\r\n");
+            panic_wait_until(t0, 11);
+            Hyper::Died(g_dump.reason ? g_dump.reason : "kernel panic");   // comes back only without a hypervisor
             HAL::PanicReset();
         }
         for (uint32_t secs = 5; secs > 0; secs--) {
             render_panic_status(secs);
-            panic_wait_1s();   // real seconds, was busy_delay(32000000) (satoru)
+            panic_wait_1s();   // real seconds, was busy_delay(32000000)
         }
 
         render_panic_status(0);
@@ -951,22 +1256,55 @@ namespace {
         busy_delay(4000000);
 
         SerialLogger::Log("KeBugCheckEx: rebooting now\r\n");
-        HAL::PanicReset();   // was HAL::Reboot (efi call, no per-step log) (satoru)
+        Hyper::Died(g_dump.reason ? g_dump.reason : "kernel panic");
+        HAL::PanicReset();   // was HAL::Reboot (efi call, no per-step log)
     }
 }
 
 namespace KernelPanic {
-    // display driver restore hook, see panic.h. nullptr = none. (satoru)
+    // display driver restore hook, see panic.h. nullptr = none.
     static DisplayRestoreHook g_display_restore = nullptr;
     void SetDisplayRestoreHook(DisplayRestoreHook fn) { g_display_restore = fn; }
+    void RestoreDisplay() { DisplayRestoreHook fn = g_display_restore; g_display_restore = nullptr; if (fn) fn(); }
     void SetClassicScreen(bool on) { g_classic = on; }
-    bool Panicking() { return g_panicking; }   // (satoru)
-    uint32_t PanicCpu() { return g_panic_cpu; }   // (satoru)
+    bool Panicking() { return g_panicking; }
+    uint32_t PanicCpu() { return g_panic_cpu; }
     uint32_t LastRecoveredStopCode() { return g_recovered_stop; }
     bool GetFramebuffer(uint64_t* addr, uint32_t* pitch, uint32_t* width, uint32_t* height, uint8_t* bpp) {
         if (!g_fb.valid) return false;
         *addr = g_fb.addr; *pitch = g_fb.pitch; *width = g_fb.width; *height = g_fb.height; *bpp = g_fb.bpp;
         return true;
+    }
+
+    __attribute__((force_align_arg_pointer))
+    void DrawPreview(int pct) {
+        if (!g_fb.valid || g_panicking) return;
+        PanicDump d = {};
+        d.stop_code = StopCode::PAGE_FAULT;
+        d.vector = 14;
+        d.rip = (uint64_t)(uintptr_t)&KeBugCheckEx + 0x3a;
+        d.cs = 8;
+        __asm__ __volatile__("movq %%rsp, %0" : "=r"(d.rsp));
+        d.cr2 = 0x3;
+        d.error_code = 0;
+        d.param1 = d.rip; d.param2 = 0; d.param3 = 0x3; d.param4 = 14;
+        uint32_t keep_cpu = g_panic_cpu;
+        g_panic_cpu = SMP::CpuIndex();
+        g_tx_on = false;
+        tx_draw(d, false, d.rip, d.rsp);
+        tx_draw(d, true, d.rip, d.rsp);
+        tx_status(0, "Writing crash record to KPANIC.LOG ...");
+        TxBuf b;
+        if (pct < 0) pct = 0;
+        if (pct > 100) pct = 100;
+        b.s("Dumping physical memory to disk: ");
+        if (pct < 100) b.c(' ');
+        if (pct < 10) b.c(' ');
+        b.u((uint64_t)pct);
+        tx_status(1, b.b);
+        if (pct >= 100) { tx_status(2, "Physical memory dump complete."); tx_status(3, "Restarting."); }
+        g_tx_on = false;   // a real panic starts from a clear screen
+        g_panic_cpu = keep_cpu;
     }
 
     void Initialize(multiboot_info_t* mbi) {
@@ -1048,10 +1386,27 @@ namespace KernelPanic {
                                    const char* file,
                                    uint32_t line) {
         asm volatile("cli");
+        if (!own_panic()) for (;;) asm volatile("cli; hlt");      // another cpu is already at it
+        if (HotSwap::Watched()) {   // the kernel before this one comes back at once, with these words
+            static char m[224];
+            int n = 0;
+            auto put = [&](const char* s) { while (s && *s && n < (int)sizeof(m) - 1) m[n++] = *s++; m[n] = 0; };
+            auto hex = [&](uint64_t v) { put("0x"); bool on = false; for (int i = 60; i >= 0; i -= 4) { int d = (int)(v >> i) & 15; if (d || on || !i) { char c[2] = { (char)(d < 10 ? '0' + d : 'a' + d - 10), 0 }; put(c); on = true; } } };
+            put("kernel panic: "); put(reason ? reason : "no reason given"); put(", code "); hex(stop_code);
+            put(", at "); hex(g_dump.rip ? g_dump.rip : (uint64_t)(uintptr_t)__builtin_return_address(0));
+            HotSwap::Fail(HOT_C_PANIC, m);
+        }
+
+        // a fatal dump must reach the wire even when the panicking cpu is the
+        // one that was mid-line (SMAP stray access inside a print), or a parked
+        // sibling holds the uart lock: raw mode bypasses the lock, buffered
+        // line state and RuntimeLog mirror.
+        SerialLogger::SetPanicRaw(true);
+        Hyper::Busy(60);        // dump and disk take a while, that is no hang
 
         // put the original scanned-out surfaces back before any panic output
         // is drawn, so the screen shows the dump even when a driver redirected
-        // the display engine to a compositor buffer. mmio only. (satoru)
+        // the display engine to a compositor buffer. mmio only.
         if (g_display_restore) {
             DisplayRestoreHook fn = g_display_restore;
             g_display_restore = nullptr;   // one shot: never recurse on a fault
@@ -1068,7 +1423,7 @@ namespace KernelPanic {
         g_dump.line = line;
 
         if (g_panicking) {
-            // say where the nested fault was before the dump is overwritten. (satoru)
+            // say where the nested fault was before the dump is overwritten.
             SerialLogger::Log("KeBugCheckEx: reentry vector=");
             SerialLogger::LogDec((int)g_dump.vector);
             SerialLogger::Log(" rip=0x");
@@ -1076,11 +1431,31 @@ namespace KernelPanic {
             SerialLogger::Log("\r\n");
             g_dump.stop_code = StopCode::TRIPLE_FAULT_IMMINENT;
             g_dump.reason = "PANIC REENTRY - EMERGENCY EVACUATION";
+            // a fault inside the drawing itself must not loop: from the second
+            // reentry on, no drawing at all.
+            static volatile uint32_t s_reentry = 0;
+            if (__atomic_add_fetch(&s_reentry, 1u, __ATOMIC_ACQ_REL) > 1) reboot_or_halt();
+            if (!g_recorded) {   // the first crash is the one to know about
+                const PanicDump second = g_dump;
+                g_dump = g_first;
+                record_and_note(true);
+                DiskLog::PanicFlush();
+                g_dump = second;
+            }
             vga_panic_fallback();
-            render_evacuation_screen();
+            if (g_classic || !g_fb.valid) render_evacuation_screen();
+            else {
+                if (!g_tx_on) tx_draw(g_dump, false, g_dump.rip ? g_dump.rip : g_caller_rip, g_dump.rsp ? g_dump.rsp : g_caller_rsp);
+                tx_status(2, "A second fault happened while the crash was being recorded.");
+            }
+            WarmSwitch::PanicReturn(g_first.reason ? g_first.reason : "kernel panic");   // see below
             reboot_or_halt();
         }
-        g_panic_cpu = SMP::CpuIndex();   // before g_panicking: the nmi park reads both (satoru)
+        // a direct call has no fault frame: show where it was called from.
+        g_caller_rip = (uint64_t)(uintptr_t)__builtin_return_address(0);
+        __asm__ __volatile__("movq %%rsp, %0" : "=r"(g_caller_rsp));
+        g_panic_cpu = SMP::CpuIndex();   // before g_panicking: the nmi park reads both
+        g_first = g_dump;
         g_panicking = true;
 
         SerialLogger::Log("KeBugCheckEx: entered, stop=0x");
@@ -1088,52 +1463,57 @@ namespace KernelPanic {
         SerialLogger::Log("\r\n");
 
         // stop the other cpus, then put what is known on disk before any drawing:
-        // a draw that hangs (or a reset that never comes) must not cost the log. (satoru)
+        // a draw that hangs (or a reset that never comes) must not cost the log.
         try_halt_other_cpus();
+        DiskLog::PanicFlush();
+        // the record and the note first: they were written after the screens and the minidump, and a fault in one
+        // of those took them along
+        record_and_note(false);
         DiskLog::PanicFlush();
 
         // evacuation marker: get a bsod on screen immediately, before any
         // slower logging or secondary panic work begins.
         vga_panic_fallback();
+        uint64_t shown_rip = g_dump.rip ? g_dump.rip : g_caller_rip;
+        uint64_t shown_rsp = g_dump.rsp ? g_dump.rsp : g_caller_rsp;
         if (g_classic) render_evacuation_screen();
-        else kscreen_panic(false, -1);   // R9: red ":(" right away (satoru)
+        else tx_draw(g_dump, false, shown_rip, shown_rsp);   // the text screen right away, nothing read from memory yet
 
         SerialLogger::Log("KeBugCheckEx: serial_dump\r\n");
         serial_dump();
-        DiskLog::PanicFlush();   // the dump reaches KURONO.LOG before the detail screen (satoru)
+        DiskLog::PanicFlush();   // the dump reaches KURONO.LOG before the detail screen
 
-        // always write to vga text buffer as a fallback (visible in text mode)
+        // the vga text buffer is written too, so the message shows up in text mode.
         vga_panic_fallback();
 
         SerialLogger::Log("KeBugCheckEx: render_panic_screen (fb.valid=");
         SerialLogger::Log(g_fb.valid ? "YES" : "NO");
         SerialLogger::Log(")\r\n");
         if (g_classic) render_panic_screen();
-        else kscreen_panic(true, -1);   // (satoru)
-
-        // persist a full minidump to the reserved physical page so the next
-        // boot can recover it after kvfs (and this panic's reboot) wipe ram. (satoru)
-        write_minidump();
-
-        // Persist the dump to /var/crash/last.dmp via KVFS so the next
-        // boot can pick it up and present it to the user.  KVFS lives in
-        // RAM, but the installer wires it through to the real disk on
-        // shutdown - and the dump is also visible to the in-RAM
-        // /var/crash/ tree exposed via the /proc-style virtual fs.
-        //
-        // Use TryWriteCrashDump: this panic can fire from an exception that
-        // interrupted a process holding g_vfs_lock. The KVFS public API now
-        // takes that (non-recursive) lock, so a normal WriteFile here would
-        // spin forever on the dying CPU and silently lose the BSOD. The Try
-        // variant skips persistence if the lock is held (the physical-RAM
-        // minidump from write_minidump() above is the real recovery path) so
-        // we always reach reboot_or_halt() and show the bugcheck screen. (satoru)
-        if (KVFS::TryWriteCrashDump("/var/crash/last.dmp", &g_dump, sizeof(g_dump))) {
-            SerialLogger::Log("KeBugCheckEx: dump written to /var/crash/last.dmp\r\n");
-        } else {
-            SerialLogger::Log("KeBugCheckEx: KVFS dump skipped (lock held / no root)\r\n");
+        else {
+            tx_draw(g_dump, true, shown_rip, shown_rsp);   // process, locks, raw stack
+            tx_status(0, "Crash record written to KPANIC.LOG.");
+            tx_dump(0);
         }
 
+        // persist a full minidump to the reserved physical page so the next
+        // boot can recover it after kvfs (and this panic's reboot) wipe ram.
+        write_minidump();
+        if (!g_classic) tx_dump(20);
+        if (!g_classic) tx_dump(60);
+        DiskLog::PanicFlush();
+        if (!g_classic) tx_dump(80);
+
+        // if kurono was entered through the warm switch, return to linux instead of
+        // rebooting and write WSRESULT.TXT and the mailbox. it returns only without a jump-back entry.
+        WarmSwitch::PanicReturn(g_dump.reason ? g_dump.reason : "kernel panic");
+
+        // the dump also went to /var/crash/last.dmp, a file in ram that the restart below wipes, and writing it
+        // needs the heap and its lock, which a stopped cpu may hold for ever.
+        if (!g_classic) {
+            tx_dump(100);
+            tx_status(2, "Physical memory dump complete.");
+        }
         SerialLogger::Log("KeBugCheckEx: render done, halting\r\n");
         reboot_or_halt();
     }
@@ -1142,10 +1522,12 @@ namespace KernelPanic {
         uint32_t code = StopCode::KERNEL_FATAL;
         // an nmi while a panic is in progress is the panicking cpu's halt
         // request (try_halt_other_cpus): park here, and never overwrite the
-        // dump of the real failure with this cpu's frame. (satoru)
+        // dump of the real failure with this cpu's frame.
         if (frame && frame->vector == 2 && g_panicking) {
             for (;;) asm volatile("cli; hlt");
         }
+        // and a cpu that fails in the same moment leaves the dump alone
+        if (!own_panic()) for (;;) asm volatile("cli; hlt");
         if (!frame) {
             KeBugCheckEx(code, 0, 0, 0, 0, "UNKNOWN EXCEPTION", __FILE__, (uint32_t)__LINE__);
         }
@@ -1190,7 +1572,7 @@ namespace KernelPanic {
         g_dump.rsi = frame->rsi;
         g_dump.rdi = frame->rdi;
         g_dump.rbp = frame->rbp;
-        // extended regs from the fault frame for the minidump. (satoru)
+        // extended regs from the fault frame for the minidump.
         g_dump.r8  = frame->r8;
         g_dump.r9  = frame->r9;
         g_dump.r10 = frame->r10;
@@ -1213,25 +1595,25 @@ namespace KernelPanic {
 
     bool ScanCrashDumpAtBoot() {
         // the dump (if any) survives at this fixed identity-mapped physical
-        // address across the panic-triggered reboot. (satoru)
+        // address across the panic-triggered reboot.
         volatile KuronoMiniDump* d = (volatile KuronoMiniDump*)(uintptr_t)MiniDump::PhysAddr();
 
-        // make sure we observe whatever the crashing kernel flushed. (satoru)
+        // make sure we observe whatever the crashing kernel flushed.
         __asm__ __volatile__("mfence" ::: "memory");
         if (d->magic != MiniDump::MAGIC) {
-            return false;  // no prior crash to recover (satoru)
+            return false;  // no prior crash to recover
         }
         g_recovered_stop = d->stop_code;
 
         // sanity-clamp the recorded size so a corrupt header can't make us copy
-        // past the reserved region. (satoru)
+        // past the reserved region.
         uint32_t copy_len = d->size;
         if (copy_len == 0 || copy_len > MiniDump::MAX_BYTES) {
             copy_len = (uint32_t)sizeof(KuronoMiniDump);
         }
 
         // build /var/log/kurono_crash_<timestamp>.dmp. fall back to a fixed
-        // suffix when the rtc timestamp was not valid at panic time. (satoru)
+        // suffix when the rtc timestamp was not valid at panic time.
         char ts[12];
         if (d->time_valid && d->unix_time != 0) {
             to_dec(d->unix_time, ts);
@@ -1252,7 +1634,7 @@ namespace KernelPanic {
         if (KVFS::GetRoot()) {
             KVFS::Mkdirs("/var/log");
             // KuronoMiniDump is a flat pod - cast away volatile for the copy; the
-            // crashing kernel has long since finished writing it. (satoru)
+            // crashing kernel has long since finished writing it.
             int r = KVFS::WriteFile(path, (const void*)(uintptr_t)MiniDump::PhysAddr(), copy_len);
             written = (r >= 0);
             if (written) {
@@ -1272,7 +1654,7 @@ namespace KernelPanic {
         // whether the kvfs copy succeeded - leaving a stale magic would re-fire
         // the recovery notice on every subsequent boot. a store fence is enough
         // here: a full cache flush is only needed on the write side (which must
-        // reach ram before the panic reboot). (satoru)
+        // reach ram before the panic reboot).
         d->magic = 0;
         __asm__ __volatile__("sfence" ::: "memory");
 
@@ -1298,11 +1680,10 @@ extern "C" {
     void __stack_chk_fail_local(void) { __stack_chk_fail(); }
 }
 
-// KASLR offset bookkeeping
-// We don't yet relocate the kernel image at boot (linker script fixes us
-// at -2 GB), but we expose a synthetic random offset so /proc/kallsyms and
-// similar consumers see varying addresses across boots.  Real KASLR will
-// happen in kurono_boot.asm before jumping to kernel_main.
+// KASLR offset bookkeeping.
+// The kernel image is not relocated at boot, since the linker script fixes it at -2 GB. This
+// returns a synthetic random offset, so /proc/kallsyms and similar consumers see addresses that
+// change from boot to boot. Real KASLR is planned in kurono_boot.asm, before the jump to kernel_main.
 extern "C" uint64_t kernel_kaslr_offset(void) {
     static uint64_t off = 0;
     if (!off) {

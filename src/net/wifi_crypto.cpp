@@ -1,16 +1,12 @@
-//  kurono os - 802.11i security crypto primitives (satoru)
-//  see wifi_crypto.h. from-scratch sha1/hmac/pbkdf2/aes/cmac/prf/ccmp, no libc.
-//  validated against published 802.11i + rfc test vectors (ieee80211_test.cpp).
-//  ref: fips-197 (aes), rfc 3174 (sha1), rfc 2104 (hmac), rfc 2898 (pbkdf2),
-//  rfc 3394 (key wrap), rfc 4493 (cmac), ieee 802.11-2016 §12 (prf + ccmp).
-//  code is original; only the algorithms (open standards) follow those docs. (satoru)
+// from-scratch 802.11i crypto primitives with no libc, checked against the published
+// standards and test vectors. only the algorithms follow those documents.
 
 #include "wifi_crypto.h"
 
 namespace WifiCrypto {
 
 // small freestanding helpers so we don't drag in libc here (memcpy/memset exist
-// in the kernel but local primitives keep this file self-contained). (satoru)
+// in the kernel but local primitives keep this file self-contained).
 static inline void wc_memset(void* p, uint8_t v, uint32_t n) {
     uint8_t* b = (uint8_t*)p; for (uint32_t i = 0; i < n; i++) b[i] = v;
 }
@@ -23,9 +19,7 @@ static inline void wc_xor(uint8_t* dst, const uint8_t* a, const uint8_t* b, uint
 }
 static inline uint32_t wc_rotl32(uint32_t x, int n) { return (x << n) | (x >> (32 - n)); }
 
-// ────────────────────────────────────────────────────────────────────────
 //  sha1 (rfc 3174)
-// ────────────────────────────────────────────────────────────────────────
 static void sha1_compress(uint32_t h[5], const uint8_t block[64]) {
     uint32_t w[80];
     for (int i = 0; i < 16; i++) {
@@ -77,7 +71,7 @@ void Sha1Final(Sha1Ctx* c, uint8_t out[WC_SHA1_DIGEST]) {
     uint8_t lenbuf[8];
     for (int i = 0; i < 8; i++) lenbuf[i] = (uint8_t)(bits >> (56 - i * 8));
     Sha1Update(c, lenbuf, 8);
-    // block_len is now 0; emit big-endian state. (satoru)
+    // block_len is now 0; emit big-endian state.
     for (int i = 0; i < 5; i++) {
         out[i * 4]     = (uint8_t)(c->h[i] >> 24);
         out[i * 4 + 1] = (uint8_t)(c->h[i] >> 16);
@@ -90,9 +84,7 @@ void Sha1(const uint8_t* data, uint32_t len, uint8_t out[WC_SHA1_DIGEST]) {
     Sha1Ctx c; Sha1Init(&c); Sha1Update(&c, data, len); Sha1Final(&c, out);
 }
 
-// ────────────────────────────────────────────────────────────────────────
 //  hmac-sha1 (rfc 2104)
-// ────────────────────────────────────────────────────────────────────────
 void HmacSha1_2(const uint8_t* key, uint32_t key_len,
                 const uint8_t* d1, uint32_t l1,
                 const uint8_t* d2, uint32_t l2,
@@ -100,7 +92,7 @@ void HmacSha1_2(const uint8_t* key, uint32_t key_len,
     uint8_t k0[WC_SHA1_BLOCK];
     wc_memset(k0, 0, WC_SHA1_BLOCK);
     if (key_len > WC_SHA1_BLOCK) {
-        Sha1(key, key_len, k0);   // keys longer than the block are hashed first (satoru)
+        Sha1(key, key_len, k0);   // keys longer than the block are hashed first
     } else {
         wc_memcpy(k0, key, key_len);
     }
@@ -126,9 +118,7 @@ void HmacSha1(const uint8_t* key, uint32_t key_len,
     HmacSha1_2(key, key_len, data, data_len, nullptr, 0, out);
 }
 
-// ────────────────────────────────────────────────────────────────────────
 //  pbkdf2-hmac-sha1 (rfc 2898)
-// ────────────────────────────────────────────────────────────────────────
 void Pbkdf2HmacSha1(const uint8_t* pass, uint32_t pass_len,
                     const uint8_t* salt, uint32_t salt_len,
                     uint32_t iterations,
@@ -136,7 +126,7 @@ void Pbkdf2HmacSha1(const uint8_t* pass, uint32_t pass_len,
     uint32_t blocks = (dk_len + WC_SHA1_DIGEST - 1) / WC_SHA1_DIGEST;
     uint32_t out_pos = 0;
     for (uint32_t i = 1; i <= blocks; i++) {
-        // u1 = prf(pass, salt || int(i)) - big-endian block index. (satoru)
+        // u1 = prf(pass, salt || int(i)) - big-endian block index.
         uint8_t ibuf[4] = { (uint8_t)(i >> 24), (uint8_t)(i >> 16),
                             (uint8_t)(i >> 8), (uint8_t)(i) };
         uint8_t u[WC_SHA1_DIGEST], t[WC_SHA1_DIGEST];
@@ -155,9 +145,7 @@ void Pbkdf2HmacSha1(const uint8_t* pass, uint32_t pass_len,
     }
 }
 
-// ────────────────────────────────────────────────────────────────────────
 //  aes-128 (fips-197)
-// ────────────────────────────────────────────────────────────────────────
 static const uint8_t AES_SBOX[256] = {
     0x63,0x7c,0x77,0x7b,0xf2,0x6b,0x6f,0xc5,0x30,0x01,0x67,0x2b,0xfe,0xd7,0xab,0x76,
     0xca,0x82,0xc9,0x7d,0xfa,0x59,0x47,0xf0,0xad,0xd4,0xa2,0xaf,0x9c,0xa4,0x72,0xc0,
@@ -189,7 +177,7 @@ static const uint8_t AES_RCON[11] = {
     0x00,0x01,0x02,0x04,0x08,0x10,0x20,0x40,0x80,0x1b,0x36
 };
 
-// gf(2^8) multiply (russian-peasant), used by mixcolumns. (satoru)
+// gf(2^8) multiply (russian-peasant), used by mixcolumns.
 static inline uint8_t gmul(uint8_t a, uint8_t b) {
     uint8_t p = 0;
     for (int i = 0; i < 8; i++) {
@@ -211,7 +199,7 @@ void Aes128Init(Aes128Ctx* c, const uint8_t key[16]) {
     for (int i = 4; i < 44; i++) {
         uint32_t t = rk[i - 1];
         if (i % 4 == 0) {
-            // rotword + subword + rcon. (satoru)
+            // rotword + subword + rcon.
             t = (t << 8) | (t >> 24);
             t = ((uint32_t)AES_SBOX[(t >> 24) & 0xFF] << 24) |
                 ((uint32_t)AES_SBOX[(t >> 16) & 0xFF] << 16) |
@@ -238,15 +226,14 @@ void Aes128EncryptBlock(const Aes128Ctx* c, const uint8_t in[16], uint8_t out[16
     wc_memcpy(s, in, 16);
     aes_add_round_key(s, &c->rk[0]);
     for (int round = 1; round <= 10; round++) {
-        // subbytes (satoru)
         for (int i = 0; i < 16; i++) s[i] = AES_SBOX[s[i]];
-        // shiftrows: state is column-major (s[4*col+row]). (satoru)
+        // shiftrows: state is column-major (s[4*col+row]).
         uint8_t t[16];
         for (int col = 0; col < 4; col++)
             for (int row = 0; row < 4; row++)
                 t[4*col + row] = s[4*((col + row) & 3) + row];
         wc_memcpy(s, t, 16);
-        // mixcolumns (skipped on the final round) (satoru)
+        // mixcolumns (skipped on the final round)
         if (round != 10) {
             for (int col = 0; col < 4; col++) {
                 uint8_t a0 = s[4*col], a1 = s[4*col+1], a2 = s[4*col+2], a3 = s[4*col+3];
@@ -267,16 +254,15 @@ void Aes128DecryptBlock(const Aes128Ctx* c, const uint8_t in[16], uint8_t out[16
     wc_memcpy(s, in, 16);
     aes_add_round_key(s, &c->rk[40]);
     for (int round = 9; round >= 0; round--) {
-        // inv shiftrows (row r shifts right by r) (satoru)
+        // inv shiftrows (row r shifts right by r)
         uint8_t t[16];
         for (int col = 0; col < 4; col++)
             for (int row = 0; row < 4; row++)
                 t[4*col + row] = s[4*((col - row) & 3) + row];
         wc_memcpy(s, t, 16);
-        // inv subbytes (satoru)
         for (int i = 0; i < 16; i++) s[i] = AES_INV_SBOX[s[i]];
         aes_add_round_key(s, &c->rk[4*round]);
-        // inv mixcolumns (not on the round that follows the initial key add) (satoru)
+        // inv mixcolumns (not on the round that follows the initial key add)
         if (round != 0) {
             for (int col = 0; col < 4; col++) {
                 uint8_t a0 = s[4*col], a1 = s[4*col+1], a2 = s[4*col+2], a3 = s[4*col+3];
@@ -290,38 +276,36 @@ void Aes128DecryptBlock(const Aes128Ctx* c, const uint8_t in[16], uint8_t out[16
     wc_memcpy(out, s, 16);
 }
 
-// ────────────────────────────────────────────────────────────────────────
 //  aes key wrap / unwrap (rfc 3394)
-// ────────────────────────────────────────────────────────────────────────
 bool AesUnwrap(const uint8_t kek[16], const uint8_t* cipher, uint32_t cipher_len,
                uint8_t* out, uint32_t* out_len) {
     if (cipher_len < 24 || (cipher_len % 8) != 0) return false;
-    uint32_t n = cipher_len / 8 - 1;            // number of 64-bit data blocks (satoru)
+    uint32_t n = cipher_len / 8 - 1;            // number of 64-bit data blocks
     Aes128Ctx c; Aes128Init(&c, kek);
 
     uint8_t a[8];
-    wc_memcpy(a, cipher, 8);                     // a = c[0] (the integrity iv) (satoru)
-    // r[1..n] = c[1..n] (we store them in out, 0-indexed) (satoru)
+    wc_memcpy(a, cipher, 8);                     // a = c[0] (the integrity iv)
+    // r[1..n] = c[1..n] (we store them in out, 0-indexed)
     for (uint32_t i = 0; i < n; i++) wc_memcpy(out + i * 8, cipher + (i + 1) * 8, 8);
 
-    // 6 rounds, j = 5..0, i = n..1 (rfc 3394 §2.2.2) (satoru)
+    // 6 rounds, j = 5..0, i = n..1 (rfc 3394 §2.2.2)
     for (int j = 5; j >= 0; j--) {
         for (int i = (int)n; i >= 1; i--) {
             uint64_t t = (uint64_t)n * (uint32_t)j + (uint32_t)i;
             uint8_t blk[16], dec[16];
-            // a ^ t (t is a 64-bit big-endian counter xored into a) (satoru)
+            // a ^ t (t is a 64-bit big-endian counter xored into a)
             uint8_t at[8];
             wc_memcpy(at, a, 8);
             for (int b = 0; b < 8; b++) at[7 - b] ^= (uint8_t)(t >> (8 * b));
             wc_memcpy(blk, at, 8);
             wc_memcpy(blk + 8, out + (i - 1) * 8, 8);
             Aes128DecryptBlock(&c, blk, dec);
-            wc_memcpy(a, dec, 8);                 // a = msb64(dec) (satoru)
-            wc_memcpy(out + (i - 1) * 8, dec + 8, 8); // r[i] = lsb64(dec) (satoru)
+            wc_memcpy(a, dec, 8);                 // a = msb64(dec)
+            wc_memcpy(out + (i - 1) * 8, dec + 8, 8); // r[i] = lsb64(dec)
         }
     }
 
-    // integrity check: a must equal the default iv a6a6a6a6a6a6a6a6 (satoru)
+    // integrity check: a must equal the default iv a6a6a6a6a6a6a6a6
     for (int b = 0; b < 8; b++) if (a[b] != 0xA6) return false;
     if (out_len) *out_len = n * 8;
     return true;
@@ -335,7 +319,7 @@ bool AesWrap(const uint8_t kek[16], const uint8_t* plain, uint32_t plain_len,
 
     uint8_t a[8];
     for (int b = 0; b < 8; b++) a[b] = 0xA6;
-    uint8_t* r = out + 8;                         // r[1..n] start at out+8 (satoru)
+    uint8_t* r = out + 8;                         // r[1..n] start at out+8
     wc_memcpy(r, plain, plain_len);
 
     for (int j = 0; j <= 5; j++) {
@@ -355,10 +339,8 @@ bool AesWrap(const uint8_t kek[16], const uint8_t* plain, uint32_t plain_len,
     return true;
 }
 
-// ────────────────────────────────────────────────────────────────────────
-//  aes-cmac (rfc 4493)
-// ────────────────────────────────────────────────────────────────────────
-// left-shift a 16-byte block by one bit (used to derive subkeys k1/k2) (satoru)
+// aes-cmac (rfc 4493)
+// left shift a 16-byte block by one bit. The subkeys k1 and k2 are derived this way.
 static void cmac_lshift(const uint8_t in[16], uint8_t out[16]) {
     uint8_t carry = 0;
     for (int i = 15; i >= 0; i--) {
@@ -371,7 +353,7 @@ static void cmac_lshift(const uint8_t in[16], uint8_t out[16]) {
 void AesCmac(const uint8_t key[16], const uint8_t* msg, uint32_t msg_len,
              uint8_t mac[16]) {
     Aes128Ctx c; Aes128Init(&c, key);
-    // subkey generation (satoru)
+    // subkey generation
     uint8_t zero[16]; wc_memset(zero, 0, 16);
     uint8_t l[16]; Aes128EncryptBlock(&c, zero, l);
     uint8_t k1[16], k2[16];
@@ -407,9 +389,7 @@ void AesCmac(const uint8_t key[16], const uint8_t* msg, uint32_t msg_len,
     Aes128EncryptBlock(&c, y, mac);
 }
 
-// ────────────────────────────────────────────────────────────────────────
 //  ieee 802.11 prf (§12.7.1.2)
-// ────────────────────────────────────────────────────────────────────────
 void Prf(const uint8_t* key, uint32_t key_len,
          const char* label,
          const uint8_t* data, uint32_t data_len,
@@ -418,13 +398,11 @@ void Prf(const uint8_t* key, uint32_t key_len,
     uint32_t label_len = 0; while (label[label_len]) label_len++;
     uint32_t pos = 0;
     uint8_t i = 0;
-    // prf(k, a, b) = HMAC-SHA1(k, a || 0x00 || b || i) for i = 0,1,2,... (satoru)
+    // prf(k, a, b) = HMAC-SHA1(k, a || 0x00 || b || i) for i = 0,1,2,...
     while (pos < out_len) {
         uint8_t digest[WC_SHA1_DIGEST];
-        // build a || 0x00 || b || i in one buffer (label is short). (satoru)
-        // we feed it segment-wise via a small temp to avoid a big stack array. (satoru)
         Sha1Ctx ic, oc;
-        // manual hmac so we can stream the four pieces (label, sep, data, i) (satoru)
+        // manual hmac so we can stream the four pieces (label, sep, data, i)
         uint8_t k0[WC_SHA1_BLOCK]; wc_memset(k0, 0, WC_SHA1_BLOCK);
         if (key_len > WC_SHA1_BLOCK) Sha1(key, key_len, k0);
         else wc_memcpy(k0, key, key_len);
@@ -456,7 +434,7 @@ void DerivePtk(const uint8_t pmk[32],
                const uint8_t anonce[32], const uint8_t snonce[32],
                uint8_t* ptk, uint32_t ptk_len) {
     // data = min(aa,spa) || max(aa,spa) || min(anonce,snonce) || max(anonce,snonce)
-    // ieee 802.11-2016 §12.7.1.3. (satoru)
+    // ieee 802.11-2016 §12.7.1.3.
     uint8_t data[6 + 6 + 32 + 32];
     int cmp_mac = 0;
     for (int i = 0; i < 6; i++) { if (aa[i] != spa[i]) { cmp_mac = (aa[i] < spa[i]) ? -1 : 1; break; } }
@@ -475,10 +453,8 @@ void DerivePtk(const uint8_t pmk[32],
     Prf(pmk, 32, "Pairwise key expansion", data, sizeof(data), ptk, ptk_len * 8);
 }
 
-// ────────────────────────────────────────────────────────────────────────
 //  ccmp = aes-ccm with 802.11 framing (§12.5.3)
-//  L=2 (length field), M=8 (mic). nonce is 13 bytes -> flags use L'=L-1=1. (satoru)
-// ────────────────────────────────────────────────────────────────────────
+//  L=2 (length field), M=8 (mic). nonce is 13 bytes -> flags use L'=L-1=1.
 void CcmpEncrypt(const uint8_t tk[16],
                  const uint8_t nonce[13],
                  const uint8_t* aad, uint32_t aad_len,
@@ -486,8 +462,8 @@ void CcmpEncrypt(const uint8_t tk[16],
                  uint8_t* out) {
     Aes128Ctx c; Aes128Init(&c, tk);
 
-    // cbc-mac to compute the mic (satoru)
-    // b0: flags || nonce || l(data). flags = 64*Adata + 8*M' + L'. (satoru)
+    // cbc-mac to compute the mic
+    // b0: flags || nonce || l(data). flags = 64*Adata + 8*M' + L'.
     uint8_t mac_flags = (uint8_t)(0x40 /*adata*/ + (((8 - 2) / 2) << 3) /*M'=3*/ + 1 /*L'=1*/);
     uint8_t b[16];
     b[0] = mac_flags;
@@ -497,7 +473,7 @@ void CcmpEncrypt(const uint8_t tk[16],
     uint8_t x[16];
     Aes128EncryptBlock(&c, b, x);
 
-    // aad block: 2-byte length prefix (aad < 2^16-2^8) then aad, zero-padded. (satoru)
+    // aad block: 2-byte length prefix (aad < 2^16-2^8) then aad, zero-padded.
     uint8_t ab[16]; wc_memset(ab, 0, 16);
     ab[0] = (uint8_t)(aad_len >> 8);
     ab[1] = (uint8_t)(aad_len);
@@ -515,7 +491,7 @@ void CcmpEncrypt(const uint8_t tk[16],
         a_done += take;
     }
 
-    // payload blocks into the mac (satoru)
+    // payload blocks into the mac
     uint32_t p_done = 0;
     while (p_done < data_len) {
         uint8_t blk[16]; wc_memset(blk, 0, 16);
@@ -525,11 +501,11 @@ void CcmpEncrypt(const uint8_t tk[16],
         Aes128EncryptBlock(&c, blk, x);
         p_done += take;
     }
-    // x now holds T (the full 16-byte mac); we keep the first 8 bytes. (satoru)
+    // x now holds T (the full 16-byte mac); we keep the first 8 bytes.
 
-    // ctr mode to encrypt payload + mic (satoru)
-    // a_i: flags(L'=1) || nonce || counter(2). counter 0 encrypts the mic. (satoru)
-    uint8_t ctr_flags = 0x01;   // L'=1 (satoru)
+    // ctr mode to encrypt payload + mic
+    // a_i: flags(L'=1) || nonce || counter(2). counter 0 encrypts the mic.
+    uint8_t ctr_flags = 0x01;   // L'=1
     auto ctr_keystream = [&](uint16_t counter, uint8_t ks[16]) {
         uint8_t a[16];
         a[0] = ctr_flags;
@@ -539,12 +515,12 @@ void CcmpEncrypt(const uint8_t tk[16],
         Aes128EncryptBlock(&c, a, ks);
     };
 
-    // encrypt mic with s0 (satoru)
+    // encrypt mic with s0
     uint8_t s0[16]; ctr_keystream(0, s0);
     uint8_t mic[8];
     for (int i = 0; i < 8; i++) mic[i] = x[i] ^ s0[i];
 
-    // encrypt payload with s1, s2, ... (satoru)
+    // encrypt payload with s1, s2, ...
     uint16_t counter = 1;
     uint32_t off = 0;
     while (off < data_len) {
@@ -575,7 +551,7 @@ bool CcmpDecrypt(const uint8_t tk[16],
         Aes128EncryptBlock(&c, a, ks);
     };
 
-    // decrypt payload (satoru)
+    // decrypt payload
     uint16_t counter = 1;
     uint32_t off = 0;
     while (off < data_len) {
@@ -584,12 +560,12 @@ bool CcmpDecrypt(const uint8_t tk[16],
         for (uint32_t i = 0; i < take; i++) out[off + i] = cipher[off + i] ^ ks[i];
         off += take; counter++;
     }
-    // recover the transmitted mic (satoru)
+    // recover the transmitted mic
     uint8_t s0[16]; ctr_keystream(0, s0);
     uint8_t recv_mic[8];
     for (int i = 0; i < 8; i++) recv_mic[i] = cipher[data_len + i] ^ s0[i];
 
-    // recompute the cbc-mac over aad + decrypted payload and compare (satoru)
+    // recompute the cbc-mac over aad + decrypted payload and compare
     uint8_t mac_flags = (uint8_t)(0x40 + (((8 - 2) / 2) << 3) + 1);
     uint8_t b[16];
     b[0] = mac_flags;
@@ -624,11 +600,11 @@ bool CcmpDecrypt(const uint8_t tk[16],
         Aes128EncryptBlock(&c, blk, x);
         p_done += take;
     }
-    // constant-ish compare of the first 8 mac bytes (satoru)
+    // constant-time compare of the first 8 mac bytes.
     uint8_t diff = 0;
     for (int i = 0; i < 8; i++) diff |= (uint8_t)(x[i] ^ recv_mic[i]);
     return diff == 0;
 }
 
 } // namespace WifiCrypto
-// end (satoru)
+// end of file.

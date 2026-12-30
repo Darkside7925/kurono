@@ -5,7 +5,7 @@
 // every algorithm here is the unmodified upstream implementation from the
 // pinned tree (CRYPTOLIB in kld/Makefile); this file only drives it. the
 // random corpus in crypto_vectors.h comes from python-cryptography, an
-// independent implementation (gen_crypto_vectors.py). (satoru)
+// independent implementation (gen_crypto_vectors.py).
 
 #include <linux/kernel.h>
 #include <linux/slab.h>
@@ -64,7 +64,7 @@ static int unhex(const char *hex, u8 *out, unsigned int max)
 }
 
 // mirrors net/mac80211/aead_api.c exactly: three-entry sg, aad copied into the
-// request allocation, the tag as the last sg entry. (satoru)
+// request allocation, the tag as the last sg entry.
 static int aead_crypt(int enc, struct crypto_aead *tfm, u8 *iv,
                       const u8 *aad, unsigned int aad_len,
                       u8 *data, unsigned int data_len, u8 *mic)
@@ -117,7 +117,7 @@ static int aead_setup(struct crypto_aead **out, const char *alg,
     return 0;
 }
 
-// mirrors mac80211 aes_cmac.c: init, update in pieces, finup. (satoru)
+// mirrors mac80211 aes_cmac.c: init, update in pieces, finup.
 static int shash_hash(const char *alg, const u8 *key, unsigned int key_len,
                       const u8 *msg, unsigned int msg_len, u8 *out,
                       unsigned int split)
@@ -151,7 +151,7 @@ static int shash_hash(const char *alg, const u8 *key, unsigned int key_len,
 static void test_ccm(void)
 {
     // RFC 3610 packet vector #1 and #13: 8 byte header, 23 byte payload,
-    // 13 byte nonce and an 8 byte tag, exactly the CCMP geometry. (satoru)
+    // 13 byte nonce and an 8 byte tag, exactly the CCMP geometry.
     static const char *k1 = "c0c1c2c3c4c5c6c7c8c9cacbcccdcecf";
     static const char *n1 = "00000003020100a0a1a2a3a4a5";
     static const char *a1 = "0001020304050607";
@@ -187,18 +187,18 @@ static void test_ccm(void)
     memcpy(got, pt, 23);
     memcpy(tag, ct + 23, 8);
     memset(iv, 0, sizeof(iv));
-    iv[0] = 1;  // L' = 1, i.e. L = 2, as RFC 3610 requires. (satoru)
+    iv[0] = 1;  // L' = 1, i.e. L = 2, as RFC 3610 requires.
     memcpy(iv + 1, nonce, 13);
     err = aead_crypt(1, tfm, iv, aad, 8, got, 23, mac);
     ok = !err && !memcmp(got, ct, 23) && !memcmp(mac, tag, 8);
     if (ok) {
-        // decrypt the published ciphertext and get the payload back. (satoru)
+        // decrypt the published ciphertext and get the payload back.
         memcpy(got, ct, 23);
         memcpy(mac, tag, 8);
         err = aead_crypt(0, tfm, iv, aad, 8, got, 23, mac);
         ok = !err && !memcmp(got, pt, 23);
     }
-    // a corrupted tag must be rejected, not accepted with garbage. (satoru)
+    // a corrupted tag must be rejected, not accepted with garbage.
     if (ok) {
         memcpy(got, ct, 23);
         memcpy(mac, tag, 8);
@@ -215,7 +215,7 @@ static void test_ccm(void)
         cv_result("ccm_aes_rfc3610", 1, "vector #1 enc+dec+tag-reject");
     }
 
-    // fixed RFC 3610 #13, a different key and nonce. (satoru)
+    // fixed RFC 3610 #13, a different key and nonce.
     if (unhex(k2, key, sizeof(key)) != 16 || unhex(n2, nonce, sizeof(nonce)) != 13 ||
         unhex(a2, aad, sizeof(aad)) != 8 || unhex(p2, pt, sizeof(pt)) != 23 ||
         unhex(c2, ct, sizeof(ct)) != 31) {
@@ -229,7 +229,7 @@ static void test_ccm(void)
     memcpy(got, pt, 23);
     memcpy(tag, ct + 23, 8);
     memset(iv, 0, sizeof(iv));
-    iv[0] = 1;  // L' = 1, i.e. L = 2, as RFC 3610 requires. (satoru)
+    iv[0] = 1;  // L' = 1, i.e. L = 2, as RFC 3610 requires.
     memcpy(iv + 1, nonce, 13);
     err = aead_crypt(1, tfm, iv, aad, 8, got, 23, mac);
     ok = !err && !memcmp(got, ct, 23) && !memcmp(mac, tag, 8);
@@ -242,7 +242,7 @@ static void test_ccm(void)
     crypto_free_aead(tfm);
     cv_result("ccm_aes_rfc3610_2", ok, ok ? "vector #13 enc+dec" : "mismatch");
 
-    // random oracle corpus, CCMP shaped. (satoru)
+    // random oracle corpus, CCMP shaped.
     for (i = 0; i < CV_CCM_N; i++) {
         const struct cv_aead_vec *v = cv_ccm[i];
         if (aead_setup(&tfm, "ccm(aes)", v->key, 16, v->tag_len)) {
@@ -286,7 +286,7 @@ static void test_ccm(void)
 // gcm(aes): NIST vectors, GMAC (empty plaintext) and random
 static void test_gcm(void)
 {
-    // NIST GCM spec test case 4: AAD present, full 16 byte tag. (satoru)
+    // NIST GCM spec test case 4: AAD present, full 16 byte tag.
     static const char *nk = "feffe9928665731c6d6a8f9467308308";
     static const char *niv = "cafebabefacedbaddecaf888";
     static const char *na = "feedfacedeadbeeffeedfacedeadbeefabaddad2";
@@ -298,7 +298,7 @@ static void test_gcm(void)
         "21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e091";
     static const char *nt = "5bc94fbc3221a5db94fae95ae7121a47";
     // the same key and AAD with an empty plaintext is the GMAC use; the tag
-    // was produced by the independent oracle (python-cryptography). (satoru)
+    // was produced by the independent oracle (python-cryptography).
     static const char *gt = "346434fd51d5cd0c5887ec63e39b907a";
 
     struct crypto_aead *tfm;
@@ -334,7 +334,7 @@ static void test_gcm(void)
     cv_result("gcm_aes_nist", ok, ok ? "case 4 enc+dec" : "mismatch");
 
     // GMAC: empty plaintext, AAD only, which is what ieee80211_aes_gmac does.
-    // expected tag computed by the oracle for the same NIST inputs. (satoru)
+    // expected tag computed by the oracle for the same NIST inputs.
     if (unhex(gt, tag, 16) == 16 && aead_setup(&tfm, "gcm(aes)", key, 16, 16) == 0) {
         err = aead_crypt(1, tfm, iv, aad, 20, got, 0, mac);
         gmac_ok = !err && !memcmp(mac, tag, 16);
@@ -442,7 +442,7 @@ static void test_hmac_sha1(void)
         unhex("b617318655057264e28bc0b6fb378c8ef146be00", want, 20) != 20 ||
         memcmp(out, want, 20))
         ok = 0;
-    // Jefe / long key / 50 byte data cases. (satoru)
+    // Jefe / long key / 50 byte data cases.
     if (ok) {
         memset(key, 0xaa, 20);
         memset(msg, 0xdd, 50);
@@ -555,7 +555,7 @@ static void test_arc4(void)
             rand_ok = 0;
             break;
         }
-        // encrypt then decrypt is the same operation from the same state. (satoru)
+        // encrypt then decrypt is the same operation from the same state.
         arc4_setkey(&ctx, v->key, v->key_len);
         arc4_crypt(&ctx, out, zero, 16);
         arc4_setkey(&ctx, v->key, v->key_len);
@@ -616,4 +616,4 @@ void apitest_crypto_run(int *pass, int *total)
     *total += cv_total;
 }
 
-// end (satoru)
+// end of file.

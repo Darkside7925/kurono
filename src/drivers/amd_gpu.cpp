@@ -1,12 +1,13 @@
 #include "amd_gpu.h"
+#include "../kernel/pci.h"   // locked pci config access
 #include "../drivers/serial.h"
-#include "../kernel/vmm.h"   // map the (possibly high 64-bit) bar before deref (satoru)
+#include "../kernel/vmm.h"   // map the (possibly high 64-bit) bar before deref
 
 // identity-map a bar's register window as uncached mmio before any access.
 // a 64-bit gpu bar can be placed above the boot identity map (qemu puts them
 // high), so dereferencing it unmapped would #pf. mirrors nvme.cpp /
 // virtio_gpu.cpp. caps the window at 16mb (covers the register aperture; the
-// huge vram bar is never poked through this path) and is idempotent. (satoru)
+// huge vram bar is never poked through this path) and is idempotent.
 static void amdgpu_map_bar_window(uint64_t base, uint64_t size) {
     if (base == 0) return;
     uint64_t window = size ? size : 0x1000000ULL; // default 16mb if size unknown
@@ -24,31 +25,64 @@ static void amdgpu_map_bar_window(uint64_t base, uint64_t size) {
 AmdGPUInfo AmdGPU::info;
 volatile uint32_t* AmdGPU::mmio_base = nullptr;
 
-static inline void _outl(uint16_t port, uint32_t val) {
-    asm volatile("outl %0, %1" : : "a"(val), "Nd"(port));
-}
-static inline uint32_t _inl(uint16_t port) {
-    uint32_t val;
-    asm volatile("inl %1, %0" : "=a"(val) : "Nd"(port));
-    return val;
-}
-
 static uint32_t pci_read32(uint8_t bus, uint8_t dev, uint8_t func, uint8_t off) {
     uint32_t addr = (1u<<31) | ((uint32_t)bus<<16) | ((uint32_t)dev<<11) |
                     ((uint32_t)func<<8) | (off & 0xFC);
-    _outl(0xCF8, addr);
-    return _inl(0xCFC);
+    return PCI::Read32Raw(addr);
 }
 
 static void pci_write32(uint8_t bus, uint8_t dev, uint8_t func, uint8_t off, uint32_t val) {
     uint32_t addr = (1u<<31) | ((uint32_t)bus<<16) | ((uint32_t)dev<<11) |
                     ((uint32_t)func<<8) | (off & 0xFC);
-    _outl(0xCF8, addr);
-    _outl(0xCFC, val);
+    PCI::Write32Raw(addr, val);
+}
+
+// decode a 32/64-bit memory bar base; 0 for an i/o or absent bar.
+static uint64_t pci_bar_base(uint8_t bus, uint8_t dev, uint8_t func, int bar) {
+    uint32_t off = (uint32_t)(0x10 + bar * 4);
+    uint32_t lo = pci_read32(bus, dev, func, (uint8_t)off);
+    if (lo == 0xFFFFFFFFu || (lo & 1)) return 0;
+    uint64_t base = lo & 0xFFFFFFF0u;
+    if (((lo >> 1) & 3) == 2 && bar < 5)
+        base |= (uint64_t)pci_read32(bus, dev, func, (uint8_t)(off + 4)) << 32;
+    return base;
+}
+
+// size probe with memory decode already off so the all-ones write cannot
+// disturb live framebuffer writes
+static uint64_t pci_bar_size(uint8_t bus, uint8_t dev, uint8_t func, int bar) {
+    uint32_t off = (uint32_t)(0x10 + bar * 4);
+    uint32_t lo = pci_read32(bus, dev, func, (uint8_t)off);
+    if (lo == 0xFFFFFFFFu || (lo & 1)) return 0;
+    bool is64 = (((lo >> 1) & 3) == 2) && bar < 5;
+    uint32_t hi = is64 ? pci_read32(bus, dev, func, (uint8_t)(off + 4)) : 0;
+    pci_write32(bus, dev, func, (uint8_t)off, 0xFFFFFFFFu);
+    if (is64) pci_write32(bus, dev, func, (uint8_t)(off + 4), 0xFFFFFFFFu);
+    uint32_t mlo = pci_read32(bus, dev, func, (uint8_t)off);
+    uint32_t mhi = is64 ? pci_read32(bus, dev, func, (uint8_t)(off + 4)) : 0;
+    pci_write32(bus, dev, func, (uint8_t)off, lo);
+    if (is64) pci_write32(bus, dev, func, (uint8_t)(off + 4), hi);
+    uint64_t mask = ((uint64_t)mhi << 32) | (mlo & 0xFFFFFFF0u);
+    return mask ? ((~mask) + 1) : 0;
 }
 
 static void _scpy(char* d, const char* s, int m) {
     int i = 0; while (s[i] && i < m-1) { d[i] = s[i]; i++; } d[i] = 0;
+}
+
+// chips before Bonaire had their register aperture in BAR2; from Bonaire on the
+// registers are BAR5 and an unassigned BAR5 leaves BAR2 as the doorbells
+static bool amd_pre_bonaire(uint16_t did) {
+    if (did >= 0x6600 && did <= 0x6631) return true;   // Oland
+    if (did >= 0x6660 && did <= 0x666f) return true;   // Hainan
+    if (did >= 0x6780 && did <= 0x679f) return true;   // Tahiti
+    if (did >= 0x6800 && did <= 0x683f) return true;   // Pitcairn / Verde
+    return false;
+}
+
+static uint64_t amd_select_mmio_bar(uint16_t did, uint64_t bar5, uint64_t bar2) {
+    if (bar5) return bar5;
+    return amd_pre_bonaire(did) ? bar2 : 0;
 }
 
 //  pci scan - find amd gpu
@@ -81,38 +115,28 @@ bool AmdGPU::ScanPCI() {
                 info.function = (uint8_t)func;
                 info.revision = class_reg & 0xFF;
 
-                // BAR0 - only accept memory BARs. I/O BARs would dereference a port range as memory.
-                uint32_t bar0_lo = pci_read32(bus, dev, func, 0x10);
-                if (bar0_lo & 1) {
-                    info.bar0 = 0;
-                    info.bar0_size = 0;
-                } else {
-                    info.bar0 = bar0_lo & 0xFFFFFFF0;
-                    if ((bar0_lo & 0x06) == 0x04) {
-                        uint32_t bar0_hi = pci_read32(bus, dev, func, 0x14);
-                        info.bar0 = ((uint64_t)bar0_hi << 32) | (bar0_lo & 0xFFFFFFF0);
-                    }
-                    // size probe - restore original value before continuing
-                    pci_write32(bus, dev, func, 0x10, 0xFFFFFFFF);
-                    uint32_t bar0_mask = pci_read32(bus, dev, func, 0x10) & 0xFFFFFFF0;
-                    pci_write32(bus, dev, func, 0x10, bar0_lo);
-                    info.bar0_size = bar0_mask ? ((uint64_t)(~bar0_mask) + 1) : 0;
-                }
-
-                // BAR2 - VRAM aperture; same memory/IO check
-                uint32_t bar2_lo = pci_read32(bus, dev, func, 0x18);
-                if (bar2_lo & 1) {
-                    info.vram_bar = 0;
-                } else {
-                    info.vram_bar = bar2_lo & 0xFFFFFFF0;
-                    if ((bar2_lo & 0x06) == 0x04) {
-                        uint32_t bar2_hi = pci_read32(bus, dev, func, 0x1C);
-                        info.vram_bar = ((uint64_t)bar2_hi << 32) | (bar2_lo & 0xFFFFFFF0);
-                    }
-                }
+                // AMD Bonaire+ puts the VRAM aperture in BAR0 and the register
+                // MMIO in BAR5 (Linux amdgpu_device.c: >= CHIP_BONAIRE uses
+                // pci_resource_start(5); gmc_v*.c takes gmc.aper_base from
+                // pci_resource_start(0)). probe sizes with memory decode off.
+                uint32_t cmd = pci_read32(bus, dev, func, 0x04);
+                pci_write32(bus, dev, func, 0x04, cmd & ~0x2u);
+                info.bar0 = pci_bar_base(bus, dev, func, 0);
+                info.bar0_size = pci_bar_size(bus, dev, func, 0);
+                uint64_t b5 = pci_bar_base(bus, dev, func, 5);
+                uint64_t b2 = 0;
+                if (!b5 && amd_pre_bonaire(did))
+                    b2 = pci_bar_base(bus, dev, func, 2);
+                info.mmio_bar = amd_select_mmio_bar(did, b5, b2);
+                info.mmio_size = 0;
+                if (info.mmio_bar && info.mmio_bar == b5)
+                    info.mmio_size = pci_bar_size(bus, dev, func, 5);
+                else if (info.mmio_bar && info.mmio_bar == b2)
+                    info.mmio_size = pci_bar_size(bus, dev, func, 2);
+                pci_write32(bus, dev, func, 0x04, cmd);
+                info.vram_bar = info.bar0;
 
                 // bus mastering + memory space
-                uint32_t cmd = pci_read32(bus, dev, func, 0x04);
                 uint32_t want = cmd | 0x06;
                 if (want != cmd) pci_write32(bus, dev, func, 0x04, want);
 
@@ -290,14 +314,15 @@ int AmdGPU::IdentifyBusWidth(uint16_t did, AmdArch arch) {
 
 //  bar mapping
 bool AmdGPU::MapBAR() {
-    if (info.bar0 == 0) return false;
+    if (info.mmio_bar == 0) return false;
 
-    // map the bar window before the first register read - a high 64-bit bar is
-    // not covered by the boot identity map and would #pf otherwise. (satoru)
-    amdgpu_map_bar_window(info.bar0, info.bar0_size);
+    // map the register bar window before the first register read - a high
+    // 64-bit bar is not covered by the boot identity map. never map the VRAM
+    // BAR0 here: it holds the framebuffer made write-combining by Graphics
+    amdgpu_map_bar_window(info.mmio_bar, info.mmio_size);
 
-    // map bar0 as uncacheable mmio (identity-mapped in our kernel)
-    mmio_base = (volatile uint32_t*)(uintptr_t)info.bar0;
+    // map the register bar (BAR5 on Bonaire+) as uncacheable mmio
+    mmio_base = (volatile uint32_t*)(uintptr_t)info.mmio_bar;
 
     // verify access: read grbm_status (should not be all 0xf or 0x0)
     uint32_t grbm = ReadReg(AMDGPU_GRBM_STATUS);
@@ -312,7 +337,7 @@ bool AmdGPU::MapBAR() {
 //  register access
 uint32_t AmdGPU::ReadReg(uint32_t offset) {
     if (!mmio_base) return 0xFFFFFFFF;
-    if (info.bar0_size && offset + 4 > info.bar0_size) return 0xFFFFFFFF;
+    if (info.mmio_size && offset + 4 > info.mmio_size) return 0xFFFFFFFF;
     uint32_t v = mmio_base[offset / 4];
     __asm__ volatile("" ::: "memory");
     return v;
@@ -320,7 +345,7 @@ uint32_t AmdGPU::ReadReg(uint32_t offset) {
 
 void AmdGPU::WriteReg(uint32_t offset, uint32_t value) {
     if (!mmio_base) return;
-    if (info.bar0_size && offset + 4 > info.bar0_size) return;
+    if (info.mmio_size && offset + 4 > info.mmio_size) return;
     mmio_base[offset / 4] = value;
     __asm__ volatile("sfence" ::: "memory");
 }
@@ -339,61 +364,41 @@ void AmdGPU::WriteRegIdx(uint32_t offset, uint32_t value) {
 
 //  vram detection
 void AmdGPU::DetectVRAM() {
-    // read mc (memory controller) registers for vram size
-    // location varies by architecture
-    uint32_t mc_status = ReadRegIdx(0x2004);  // mc_vm_fb_size
-    if (mc_status != 0 && mc_status != 0xFFFFFFFF) {
-        info.vram_size = (uint64_t)mc_status * 1024 * 1024;
-    } else {
-        // fallback: estimate from device id
-        switch (info.device_id) {
-            case AMD_RX_7900XTX:  info.vram_size = 24ULL * 1024 * 1024 * 1024; break;
-            case AMD_RX_7900XT:   info.vram_size = 20ULL * 1024 * 1024 * 1024; break;
-            case AMD_RX_7800XT:
-            case AMD_RX_6950XT:
-            case AMD_RX_6900XT:
-            case AMD_RX_6800XT:
-            case AMD_RX_6800:     info.vram_size = 16ULL * 1024 * 1024 * 1024; break;
-            case AMD_RX_7700XT:
-            case AMD_RX_6700XT:
-            case AMD_RX_5700XT:
-            case AMD_RX_5700:     info.vram_size = 12ULL * 1024 * 1024 * 1024; break;
-            case AMD_RX_9070XT:
-            case AMD_RX_9070:     info.vram_size = 16ULL * 1024 * 1024 * 1024; break;
-            default:              info.vram_size = 8ULL * 1024 * 1024 * 1024; break;
-        }
+    // the smc register offsets are chip-specific, so use the device table.
+    switch (info.device_id) {
+        case AMD_RX_7900XTX:  info.vram_size = 24ULL * 1024 * 1024 * 1024; break;
+        case AMD_RX_7900XT:   info.vram_size = 20ULL * 1024 * 1024 * 1024; break;
+        case AMD_RX_7800XT:
+        case AMD_RX_6950XT:
+        case AMD_RX_6900XT:
+        case AMD_RX_6800XT:
+        case AMD_RX_6800:     info.vram_size = 16ULL * 1024 * 1024 * 1024; break;
+        case AMD_RX_7700XT:
+        case AMD_RX_6700XT:
+        case AMD_RX_5700XT:
+        case AMD_RX_5700:     info.vram_size = 12ULL * 1024 * 1024 * 1024; break;
+        case AMD_RX_9070XT:
+        case AMD_RX_9070:     info.vram_size = 16ULL * 1024 * 1024 * 1024; break;
+        default:              info.vram_size = 8ULL * 1024 * 1024 * 1024; break;
     }
 }
 
 void AmdGPU::DetectClocks() {
-    // read current engine/memory clocks from smu
-    // the exact register depends on architecture but we try common locations
-    uint32_t sclk = ReadRegIdx(0x0200);  // gfx_sclk
-    uint32_t mclk = ReadRegIdx(0x0204);  // gfx_mclk
-
-    if (sclk > 0 && sclk < 4000 && sclk != 0xFFFF) {
-        info.max_clock_mhz = sclk;
-    } else {
-        // fallback estimates
-        switch (info.arch) {
-            case AMD_ARCH_RDNA35: info.max_clock_mhz = 2700; break;
-            case AMD_ARCH_RDNA3:  info.max_clock_mhz = 2500; break;
-            case AMD_ARCH_RDNA2:  info.max_clock_mhz = 2310; break;
-            case AMD_ARCH_RDNA1:  info.max_clock_mhz = 2100; break;
-            case AMD_ARCH_GCN5:   info.max_clock_mhz = 1630; break;
-            default:              info.max_clock_mhz = 1500; break;
-        }
+    // clocks come from the smu/dpm firmware, not from fixed mmio offsets;
+    // report the table values instead of bogus register reads
+    switch (info.arch) {
+        case AMD_ARCH_RDNA35: info.max_clock_mhz = 2700; break;
+        case AMD_ARCH_RDNA3:  info.max_clock_mhz = 2500; break;
+        case AMD_ARCH_RDNA2:  info.max_clock_mhz = 2310; break;
+        case AMD_ARCH_RDNA1:  info.max_clock_mhz = 2100; break;
+        case AMD_ARCH_GCN5:   info.max_clock_mhz = 1630; break;
+        default:              info.max_clock_mhz = 1500; break;
     }
-
-    if (mclk > 0 && mclk < 3000 && mclk != 0xFFFF) {
-        info.memory_clock_mhz = mclk;
-    } else {
-        switch (info.mem_type) {
-            case AMD_MEM_GDDR6:  info.memory_clock_mhz = 2000; break;
-            case AMD_MEM_HBM2:   info.memory_clock_mhz = 945;  break;
-            case AMD_MEM_GDDR5:  info.memory_clock_mhz = 2000; break;
-            default:             info.memory_clock_mhz = 1750; break;
-        }
+    switch (info.mem_type) {
+        case AMD_MEM_GDDR6:  info.memory_clock_mhz = 2000; break;
+        case AMD_MEM_HBM2:   info.memory_clock_mhz = 945;  break;
+        case AMD_MEM_GDDR5:  info.memory_clock_mhz = 2000; break;
+        default:             info.memory_clock_mhz = 1750; break;
     }
 }
 
@@ -453,6 +458,8 @@ bool AmdGPU::Init() {
     SerialLogger::Log("\r\n");
     SerialLogger::Log("[AMD GPU] BAR0=");
     SerialLogger::LogHex((uint32_t)info.bar0);
+    SerialLogger::Log(" MMIO=");
+    SerialLogger::LogHex((uint32_t)info.mmio_bar);
     SerialLogger::Log(" CUs=");
     SerialLogger::LogDec(info.compute_units);
     SerialLogger::Log(" SPs=");
@@ -464,6 +471,36 @@ bool AmdGPU::Init() {
     SerialLogger::Log("\r\n");
 
     return true;
+}
+
+bool AmdGPU::DevSelfTest() {
+    bool ok = true;
+    static uint32_t fake[0x2010 / 4];
+    for (unsigned i = 0; i < sizeof(fake) / sizeof(fake[0]); i++) fake[i] = 0;
+    fake[1] = 1234;   // what the indirect reads return at every offset in this test.
+    AmdGPUInfo saved = info;
+    volatile uint32_t* saved_mmio = mmio_base;
+    info = saved;
+    info.device_id = AMD_RX_6700XT;
+    info.arch = AMD_ARCH_RDNA2;
+    info.mem_type = AMD_MEM_GDDR6;
+    info.vram_size = 0;
+    info.max_clock_mhz = 0;
+    info.memory_clock_mhz = 0;
+    mmio_base = fake;
+    DetectVRAM();
+    bool vram_ok = info.vram_size == 12ULL * 1024 * 1024 * 1024;
+    DetectClocks();
+    bool clk_ok = info.max_clock_mhz == 2310 && info.memory_clock_mhz == 2000;
+    mmio_base = saved_mmio;
+    info = saved;
+    ok = ok && vram_ok && clk_ok;
+    ok = ok && amd_select_mmio_bar(AMD_RX_6600, 0x50000000ull, 0x20000000ull) == 0x50000000ull &&
+         amd_select_mmio_bar(AMD_RX_6600, 0, 0x20000000ull) == 0 &&
+         amd_select_mmio_bar(0x6810, 0, 0x20000000ull) == 0x20000000ull;
+    SerialLogger::Log(ok ? "[devself] amd gpu bar and registers: ok\r\n"
+                         : "[devself] amd gpu bar and registers: FAIL\r\n");
+    return ok;
 }
 
 bool AmdGPU::IsAvailable() { return info.detected; }
@@ -577,7 +614,7 @@ int AmdGPU::GetPowerDraw() {
     if (!mmio_base) return 0;
     uint32_t power = ReadRegIdx(0x030C);
     if (power == 0xFFFFFFFF) return 0;
-    return power & 0xFFFF;  // mw → w
+    return power & 0xFFFF;  // mw is read as w.
 }
 
 bool AmdGPU::SetPowerProfile(int profile) {

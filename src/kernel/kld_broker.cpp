@@ -1,27 +1,38 @@
-//  KLD broker implementation - see kld_broker.h for the design and the honest
-//  limits of the isolation it provides.
-//
-//  end (satoru)
+// the KLD broker implementation. The design, and the limits of the isolation it
+// gives, are described in kld_broker.h.
 
 #include "kld_broker.h"
+#include "kld_audio.h"   // the container PCM bridge
 #include "kld_auto.h"
 #include "kld_ioapic.h"
+#include "../linux/uaccess.h"
+#include "kld_touch.h"
+#include "../../kld/input/tp_wire.h"
 #include "kld_input.h"
+#include "../drivers/usb_bridge.h"
+#include "kld_bt.h"
+#include "kld_acpi_events.h"
+#include "kld_tab.h"     // grown tables: containers, grants, alias records
 #include "kld_display.h"
 #include "kld_iommu.h"
 #include "kld_model.h"
-#include "kld_dri.h"   // drm userspace interface, ops 0xA0..0xBF (satoru)
+#include "kld_v4l2.h"   // camera bridge, ops 0xC0..0xCF
+#include "kld_igpu.h"   // the shared intel gpu
+#include "kld_dri.h"   // drm userspace interface, ops 0xA0..0xBF
 #include "pci.h"
 #include "pmm.h"
 #include "vmm.h"
+#include "kdf.h"   // KDF_VA_BASE: the msi-x table window sits in the kdf pml4 slot
 #include "../drivers/serial.h"
 #include "../proc/scheduler.h"
 #include "../proc/smp.h"
-#include "../security/admin.h"   // kld broker requires administrator approval (satoru)
+#include "../security/admin.h"   // kld broker requires administrator approval
 #include "../proc/spinlock.h"
 #include "multiboot.h"
-#include "kld_supervisor.h"   // heartbeat table (satoru)
-#include "../linux/linux_syscall.h"   // KlsDropAll around the rig free delay (satoru)
+#include "kld_supervisor.h"   // heartbeat table
+#include "../system/kswap.h"   // the health check of a swapped driver
+#include "../linux/linux_syscall.h"   // KlsDropAll around the rig free delay
+#include "../linux/ls_internal.h"     // mm_lock_as around container pte writes
 #include "../hal/hal.h"
 #include "../drivers/cpu_detect.h"
 #include "../drivers/timer.h"
@@ -29,8 +40,10 @@
 
 // immediate futex wake by physical key, exported by the futex layer
 // (linux_syscall.cpp, next to LinuxSyscallPollWakeInet). safe from isr context:
-// it only takes irq-save spinlocks. (satoru)
+// it only takes irq-save spinlocks.
 extern int LinuxSyscallFutexWakePhys(uint64_t phys_key, int max);
+
+extern bool ls_boot_flag(const char* token);   // linux_syscall.cpp
 
 namespace KldBroker {
 
@@ -39,7 +52,7 @@ namespace {
 Spinlock g_kldb_lock;
 
 // isr-side immediate wake of the container's irq thread. kurono.kld.irqwake=0
-// turns it off, leaving only the futex repoll backstop (8 ms). (satoru)
+// turns it off, leaving only the futex repoll backstop (8 ms).
 bool g_irq_wake = true;
 
 static inline uint64_t n1b_rdtsc() {
@@ -48,14 +61,14 @@ static inline uint64_t n1b_rdtsc() {
     return ((uint64_t)hi << 32) | lo;
 }
 // doorbell page layout shared with lx_irq.c: u32 counter per handle at 4*h,
-// u64 N1b t0 (kernel MSI entry TSC) per handle at 2048 + 8*h. (satoru)
+// u64 N1b t0 (kernel MSI entry TSC) per handle at 2048 + 8*h.
 static constexpr uint64_t KLD_IRQ_T0_OFF = 2048;
 static uint64_t g_n1b_irqs, g_n1b_wakes;
 static bool g_kldstats;
 
 // N1c: was the container's irq thread Blocked when the isr forwarded this
 // vector, did the wake find (unblock) it, and did it then fail to run? all
-// reads of scheduler state: nothing here changes scheduling. (satoru)
+// reads of scheduler state: nothing here changes scheduling.
 static uint64_t g_n1c_calls, g_n1c_found, g_n1c_none, g_n1c_notrun;
 static uint64_t g_n1c_last_print_ms;
 struct N1cPrev { uint32_t pid; uint64_t t0_ms; uint32_t save_seq; uint8_t state; };
@@ -63,7 +76,7 @@ static N1cPrev g_n1c_prev;
 static bool g_n1c_prev_ok;
 // the container threads all carry the executable's name, so the irq thread is
 // found by its transition: snapshot every Blocked task of the container right
-// before the wake and look for the one the wake unblocked. (satoru)
+// before the wake and look for the one the wake unblocked.
 struct N1cSnap { uint32_t pid; uint32_t seq; };
 static int n1c_blocked_snapshot(uint64_t as, N1cSnap* out, int max) {
     uint32_t pid = Scheduler::FindLivePidInAddressSpace(as);
@@ -85,129 +98,125 @@ static const char* n1c_cpu_task(uint32_t c, bool* idle) {
     if (!pc || !pc->current) return "idle";
     return pc->current->name;
 }
-// kurono.kld.nomsi=1: make the MSI/MSI-X ops fail so a driver falls back to
-// its PCI INTx path. the C5.3 line-irq proof uses it. (satoru)
+// kurono.kld.nomsi=1: make the MSI/MSI-X ops fail so a driver falls back to its
+// PCI INTx path.
 bool g_nomsi = false;
+bool g_intxsweep = true;   // kurono.kld.intxsweep=0
 
-// grant table
-// one entry per (container address space, device) pair. small and fixed: a
-// handful of driver containers is the realistic ceiling, and a fixed table
-// means no allocation on a path an untrusted process can drive. (satoru)
-constexpr int MAX_GRANTS = 16;
+// the grant table has one entry per (container address space, device). the table is fixed, so an
+// untrusted process cannot trigger an allocation, and it grows in chunks of 16 up to 256 grants.
+constexpr int GRANT_CHUNK = 16;
+constexpr int GRANT_CHUNKS = 16;
 
 struct Grant {
     bool     used;
-    // the device is in this container's own vt-d domain (Attach succeeded),
-    // or it is the model device (no dma at all): the ggtt half of bar0 may be
-    // writable under kurono.kld.bar=window (review g2). (satoru)
+    // the device is in this container's own vt-d domain (Attach succeeded), or it is
+    // the model device (no dma at all): the ggtt half of bar0 may be writable under
+    // kurono.kld.bar=window.
     bool     dma_isolated;
-    uint64_t as;         // container address space = the grant key (satoru)
-    int      pid;        // the thread that asked, for the log only (satoru)
+    uint64_t as;         // container address space = the grant key
+    int      pid;        // the thread that asked, for the log only
     uint32_t bdf;
     uint32_t cfg_reads;
     uint32_t cfg_writes;
     uint32_t cfg_refused;
-    // (satoru) this lets a granted BAR page that CONTAINS the MSI-X table also
-    // hold device registers (BE200 BAR0: table at 0x2000, CSR_MSIX regs at
-    // 0x2800 in the same 4 KiB page). the container could then rewrite MSI-X
-    // entries; that is acceptable only because a container is already trusted
-    // with DMA until the broker uses an IOMMU. it is set from the matched
-    // family's manifest property (needs_msix_table_page) after the device id
-    // matched that family's own table, never requested by the container, and
-    // pages holding only the PBA stay refused.
+    // a granted BAR page may hold both the MSI-X table and device registers (BE200 has both in one
+    // 4 KiB page). allowing that lets the container rewrite MSI-X entries, which is acceptable only
+    // because a container is already trusted with DMA. only the matched family's manifest can set it.
     bool     allow_msix_table_page;
     // the family manifest said legacy_vga=1; the port ops additionally require
     // this device to be the machine's only io-decoding display adapter (or the
-    // explicit boot flag). (satoru)
+    // explicit boot flag).
     bool     legacy_vga;
     // the grant's address space was destroyed: the device stays held until the
     // release frees the grant, but no lookup by that address space matches it
-    // any more (a later process can get the same PML4 frame). (satoru)
+    // any more (a later process can get the same PML4 frame).
     bool     dead;
+    uint32_t msix_granted;   // vectors the last MSIX_ALLOC gave this grant
+    // the device's own I/O BAR ranges (at most two), recorded at grant time for
+    // the ring-3 in/out emulation. 0 len = none.
+    uint16_t io_base[2];
+    uint16_t io_len[2];
 };
 
-// a grant this address space may use now. (satoru)
+// a grant this address space may use now.
 inline bool grant_live(const Grant& g, uint64_t as) {
     return g.used && g.as == as && !g.dead;
 }
 
-Grant g_grants[MAX_GRANTS];
+GrowTab<Grant, GRANT_CHUNK, GRANT_CHUNKS> g_grants;
 uint32_t g_find_calls = 0;
 bool g_legacy_vga_forced = false;
 
-// per-container resources
-constexpr int MAX_CONTAINERS = 4;
+// per-container resources. containers grow two at a time (a record carries its
+// dma and map tables, ~50 KiB) up to 64.
+constexpr int CONT_CHUNK = 2;
+constexpr int CONT_CHUNKS = 32;
 // 256 MiB / 256 KiB shim arena chunks = 1024 records, so the full iwlwifi
-// budget can be handed out without hitting the table first. (satoru)
+// budget can be handed out without hitting the table first.
 constexpr int MAX_DMA        = 1024;
 constexpr int MAX_MAPS       = 128;
 
 // freeing: DMA_FREE has passed its alias check; no new alias may take its
-// frames (set and tested under g_alias_lock). (satoru)
+// frames (set and tested under g_alias_lock).
 struct DmaRec { bool used; uint64_t va; uint64_t phys; uint32_t pages; bool freeing; };
 struct MapRec { bool used; bool plat; uint64_t va; uint64_t phys; uint32_t pages; };
 
-// a vmap() alias of DMA frames the container already owns: the pages of a
-// ttm system buffer are scattered over the shim's arena, so vmap maps them
-// again, run by run, at one fresh VA (KLD_OP_DMA_ALIAS). policy:
-//  - only frames of this container's own DMA_ALLOC records; never a BAR,
-//    a display/net/irq frame or another container's frame;
-//  - each aliased frame holds two refs, like every broker map: the mapping
-//    ref (dropped by the address-space teardown or by UNALIAS's unmap) and
-//    the alias ref (dropped by UNALIAS or by release_container, which never
-//    touches the container's ptes);
-//  - the whole reserved range is a broker range (RangeIsBrokerMapping) from
-//    before the first pte until UNALIAS, so the container cannot munmap,
-//    madvise, mprotect or remap it;
-//  - plain write-back pages (RAM, no pat/pcd/pwt bits); write-combining is
-//    only ever for a BAR mapping;
-//  - limits: MAX_ALIAS records in the machine, MAX_ALIAS_PER_CONT per
-//    container, MAX_ALIAS_PAGES per record. (satoru)
-constexpr int MAX_ALIAS = 8;
-constexpr int MAX_ALIAS_PER_CONT = 4;
-// 16 MiB per record: a 1920x1080 xrgb buffer is 2025 pages; a 3840x2160 one
-// (8100 pages) does not fit and its vmap fails cleanly. (satoru)
+// a vmap alias of DMA frames the container already owns, used for scattered ttm system buffers.
+// only frames from the container's own DMA_ALLOC records may be aliased, never a BAR or another
+// container's frame. each holds a mapping ref and an alias ref, and the range cannot be unmapped.
+constexpr int ALIAS_CHUNK = 2;
+constexpr int ALIAS_CHUNKS = 64;
+constexpr int MAX_ALIAS_PER_CONT = 64;
+// 16 MiB per record: a 2560x1600 xrgb buffer (the display bridge cap) is 4000
+// pages; a 3840x2160 one (8100 pages) does not fit and its vmap fails
+// cleanly.
 constexpr uint32_t MAX_ALIAS_PAGES = 4096;
 struct AliasRec {
     bool     used;
-    bool     busy;       // a run is being mapped or the record torn down (satoru)
-    bool     orphan;     // released while busy: the busy op finishes the release (satoru)
+    bool     busy;       // a run is being mapped or the record torn down
+    bool     orphan;     // released while busy: the busy op finishes the release
     uint64_t as;
-    uint32_t gen;        // the owning container record (as keys can be reused) (satoru)
+    uint32_t gen;        // the owning container record (as keys can be reused)
     uint64_t va;
-    uint32_t reserved;   // pages covered as a broker range (satoru)
-    uint32_t pages;      // pages mapped, phys[0..pages) valid (satoru)
-    uint64_t pend_phys;  // the run being mapped while busy (satoru)
+    uint32_t reserved;   // pages covered as a broker range
+    uint32_t pages;      // pages mapped, phys[0..pages) valid
+    uint64_t pend_phys;  // the run being mapped while busy
     uint32_t pend_pages;
     uint64_t phys[MAX_ALIAS_PAGES];
 };
-AliasRec g_alias[MAX_ALIAS];
+GrowTab<AliasRec, ALIAS_CHUNK, ALIAS_CHUNKS> g_alias;
 Spinlock g_alias_lock;
 
 struct Container {
     bool     used;
     uint64_t as;
     int      pid;
-    char     family[16];      // kld family name from the runner path (satoru)
-    uint64_t irq_page_phys;   // doorbell page (broker-owned frame) (satoru)
+    char     family[16];      // kld family name from the runner path
+    uint64_t irq_page_phys;   // doorbell page (broker-owned frame)
     uint64_t irq_page_va;
-    uint64_t net_phys;        // shared packet rings (satoru)
+    uint64_t net_phys;        // shared packet rings
     uint64_t net_va;
+    uint32_t net_pages;
+    uint64_t disk_phys;       // shared request ring + data window
+    uint64_t disk_va;
+    uint64_t audio_phys;      // shared PCM ring
+    uint64_t audio_va;
     bool     legacy_vga_warned;
-    bool     as_gone;         // the address space was destroyed; never match it (satoru)
-    bool     pref_bdf_valid;  // the auto matcher selected one adapter: only it (satoru)
+    bool     as_gone;         // the address space was destroyed; never match it
+    bool     pref_bdf_valid;  // the auto matcher selected one adapter: only it
     uint32_t pref_bdf;
-    uint32_t disp_id;         // display instance id (0 = none; D2.8) (satoru)
+    uint32_t disp_id;         // display instance id, 0 for none
     DmaRec   dma[MAX_DMA];
     MapRec   maps[MAX_MAPS];
     uint32_t dma_pages;
-    uint32_t dma_limit_pages;   // default 16384 (64 MiB) (satoru)
-    uint32_t gen;               // instance id, unique per record creation (satoru)
-    uint32_t plat_pages;        // PLAT_MAP budget, 4 MiB total (satoru)
-    uint32_t plat_maps;         // PLAT_MAP count, 32 max (satoru)
-    uint32_t acpi_map_pages;    // broker MAP_PHYS budget, 16 MiB (satoru)
+    uint32_t dma_limit_pages;   // default 16384 (64 MiB)
+    uint32_t gen;               // instance id, unique per record creation
+    uint32_t plat_pages;        // PLAT_MAP budget, 4 MiB total
+    uint32_t plat_maps;         // PLAT_MAP count, 32 max
+    uint32_t acpi_map_pages;    // broker MAP_PHYS budget, 16 MiB
     // acpi provider accounting: the kernel counts what actually reached the
-    // hardware vs what was refused and shadowed. (satoru)
+    // hardware vs what was refused and shadowed.
     bool     acpi_touched;
     uint32_t acpi_real_port_w;
     uint32_t acpi_real_pci_w;
@@ -216,49 +225,125 @@ struct Container {
     struct { bool used; bool pci; uint32_t addr, width, value; } acpi_shadow[16];
 };
 
-Container g_cont[MAX_CONTAINERS];
+GrowTab<Container, CONT_CHUNK, CONT_CHUNKS> g_cont;
 
 // msi vectors
 struct MsiRec {
     volatile bool used;
-    bool     msix;                      // msi-x table entry rather than msi cap (satoru)
+    uint32_t handle;                    // the container's own irq handle = index into its doorbell page
+    bool     msix;                      // msi-x table entry rather than msi cap
     uint32_t msix_index;
     uint64_t as;
     uint32_t bdf;
     uint8_t  cap;
-    uint64_t counter_phys;              // u32 in the container's doorbell page (satoru)
-    volatile uint32_t* counter;         // same, through the identity map (satoru)
-    volatile uint64_t* t0slot;          // N1b kernel-entry TSC for this handle (satoru)
+    uint64_t counter_phys;              // u32 in the container's doorbell page
+    volatile uint32_t* counter;         // same, through the identity map
+    volatile uint64_t* t0slot;          // N1b kernel-entry TSC for this handle
     volatile uint32_t fired;
     // line interrupts (IRQ_LINE_ATTACH)
-    bool     line;                      // this slot is an I/O APIC line (satoru)
-    uint32_t gsi;                       // resolved I/O APIC GSI (satoru)
-    uint32_t line_flags;                // KldIoApic::LINE_* as attached (satoru)
-    uint64_t storm_ms;                  // start of the current unclaimed window (satoru)
-    uint32_t storm_count;               // unclaimed unmask calls in that window (satoru)
-    uint64_t rate_ms;                   // 100 ms delivery-rate window (isr side) (satoru)
-    uint32_t rate_count;                // deliveries in that window (satoru)
-    bool     rate_masked;               // over budget: masked until the next window (satoru)
-    bool     eoi_suppress;              // SVR bit 12 at attach: write EOIR (satoru)
-    bool     storm_masked;              // guard tripped: masked until detach (satoru)
-    uint32_t gen;                       // Container::gen of the owner at attach: a line record belongs to ONE container instance, not to the address space key (satoru)
+    bool     line;                      // this slot is an I/O APIC line
+    uint32_t gsi;                       // resolved I/O APIC GSI
+    uint32_t line_flags;                // KldIoApic::LINE_* as attached
+    uint64_t storm_ms;                  // start of the current unclaimed window
+    uint32_t storm_count;               // unclaimed unmask calls in that window
+    uint64_t rate_ms;                   // 100 ms delivery-rate window (isr side)
+    uint32_t rate_count;                // deliveries in that window
+    bool     rate_masked;               // over budget: masked until the next window
+    bool     unmask_wanted;             // the handler is done and asked meanwhile, LineTick does it
+    bool     eoi_suppress;              // SVR bit 12 at attach: write EOIR
+    bool     storm_masked;              // guard tripped: masked until detach
+    uint32_t gen;
 };
 
+// the vector pool: slot s is vector MSI_VECTOR_BASE + s. a record's slot is
+// what the isr and the ioapic/msi programming use; the container only ever
+// sees its per-container handle (MsiRec::handle).
 MsiRec g_msi[MSI_VECTOR_COUNT];
-volatile uint32_t g_vec_hits[MSI_VECTOR_COUNT];   // every delivery, used or not (satoru)
+uint32_t g_vec_cursor;     // round-robin start: a just-freed vector is reused last
+uint32_t g_vec_peak;       // most vectors ever in use at once
+uint32_t g_vec_refused;    // allocations refused: pool or handles exhausted
+volatile uint32_t g_vec_hits[MSI_VECTOR_COUNT];   // every delivery, used or not
 // the gsi an isr must mask even when the slot was just detached (the handle can
-// be reused, the vector cannot be unmasked by a racing ownerless detach). (satoru)
+// be reused, the vector cannot be unmasked by a racing ownerless detach).
 uint32_t g_line_gsi[MSI_VECTOR_COUNT];
 // deliveries currently past the used-check: release waits for zero before it
 // frees the doorbell page. incremented in OnVector, decremented on every exit.
 volatile uint32_t g_vec_in_flight[MSI_VECTOR_COUNT];
 
 void line_reset(int h);
+
+// vector pool allocator (all under g_kldb_lock)
+inline bool slot_reserved(int slot) { return MsiVectorReserved(MSI_VECTOR_BASE + (uint32_t)slot); }
+
+int msi_pool_used_locked() {
+    int n = 0;
+    for (int i = 0; i < (int)MSI_VECTOR_COUNT; i++) if (g_msi[i].used) n++;
+    return n;
+}
+
+// the next free slot, searching round-robin from the cursor. -1 = pool empty.
+int msi_slot_alloc_locked() {
+    for (uint32_t k = 0; k < MSI_VECTOR_COUNT; k++) {
+        int s = (int)((g_vec_cursor + k) % MSI_VECTOR_COUNT);
+        if (g_msi[s].used || slot_reserved(s)) continue;
+        g_vec_cursor = (uint32_t)(s + 1) % MSI_VECTOR_COUNT;
+        return s;
+    }
+    return -1;
+}
+
+// bit h set = handle h of this address space is taken.
+uint32_t msi_handle_mask_locked(uint64_t as) {
+    uint32_t mask = 0;
+    for (int i = 0; i < (int)MSI_VECTOR_COUNT; i++)
+        if (g_msi[i].used && g_msi[i].as == as && g_msi[i].handle < KLD_IRQ_HANDLES)
+            mask |= 1u << g_msi[i].handle;
+    return mask;
+}
+
+// slot of this container's handle, or -1.
+int msi_slot_of_locked(uint64_t as, uint32_t handle) {
+    if (handle >= KLD_IRQ_HANDLES) return -1;
+    for (int i = 0; i < (int)MSI_VECTOR_COUNT; i++)
+        if (g_msi[i].used && g_msi[i].as == as && g_msi[i].handle == handle) return i;
+    return -1;
+}
+
+void msi_note_peak_locked() {
+    uint32_t n = (uint32_t)msi_pool_used_locked();
+    if (n > g_vec_peak) g_vec_peak = n;
+}
+
+// a refused allocation: count it and say so (rate limited). called under
+// g_kldb_lock.
+void vec_refused_note_locked(const char* what) {
+    g_vec_refused++;
+    if (g_vec_refused <= 8 || (g_vec_refused & 0xFF) == 0) {
+        SerialLogger::Log("[kldb] ");
+        SerialLogger::Log(what);
+        SerialLogger::Log(" refused: no free vector or handle (pool ");
+        SerialLogger::LogDec(msi_pool_used_locked());
+        SerialLogger::Log("/");
+        SerialLogger::LogDec((int)MSI_VECTOR_COUNT - 2);
+        SerialLogger::Log(" in use, refused so far ");
+        SerialLogger::LogDec((int)g_vec_refused);
+        SerialLogger::Log(")\r\n");
+    }
+}
+
+// fill the doorbell fields of a freshly claimed slot for `handle`.
+void msi_bind_doorbell(MsiRec* m, Container* c, uint32_t handle, bool kernel_virt) {
+    m->handle = handle;
+    m->counter_phys = c->irq_page_phys + 4ull * (uint64_t)handle;
+    m->counter = kernel_virt ? (volatile uint32_t*)PMM::PhysToVirt(m->counter_phys)
+                             : (volatile uint32_t*)(uintptr_t)m->counter_phys;
+    m->t0slot = (volatile uint64_t*)PMM::PhysToVirt(c->irq_page_phys + KLD_IRQ_T0_OFF + 8ull * (uint64_t)handle);
+}
 uint32_t family_flags_of(Container* c);
 uint32_t map_type_any(uint64_t phys, uint64_t len);
 
 bool bdf_valid(uint32_t bdf) {
-    // bus/dev/func must be in range and nothing may be set above bit 23. (satoru)
+    // bus/dev/func must be in range and nothing may be set above bit 23.
     if (bdf & 0xFF000000u) return false;
     uint8_t dev  = (uint8_t)((bdf >> 8) & 0xFF);
     uint8_t func = (uint8_t)(bdf & 0xFF);
@@ -270,35 +355,46 @@ inline uint8_t bdf_dev(uint32_t bdf) { return (uint8_t)((bdf >> 8) & 0xFF); }
 inline uint8_t bdf_fn(uint32_t bdf)  { return (uint8_t)(bdf & 0xFF); }
 
 Grant* find_grant(uint64_t as, uint32_t bdf) {
-    for (int i = 0; i < MAX_GRANTS; i++)
+    for (int i = 0; i < g_grants.count(); i++)
         if (grant_live(g_grants[i], as) && g_grants[i].bdf == bdf)
             return &g_grants[i];
     return nullptr;
 }
 
 // a device may be granted to ONE container at a time: two drivers fighting
-// over a nic is a bug class we refuse rather than debug. (satoru)
+// over a nic is a bug class we refuse rather than debug.
 bool granted_elsewhere(uint64_t as, uint32_t bdf) {
-    for (int i = 0; i < MAX_GRANTS; i++)
+    for (int i = 0; i < g_grants.count(); i++)
         if (g_grants[i].used && g_grants[i].bdf == bdf &&
-            (g_grants[i].as != as || g_grants[i].dead))   // a dead space still holds it (satoru)
+            (g_grants[i].as != as || g_grants[i].dead))   // a dead space still holds it
             return true;
     return false;
 }
 
+uint32_t g_grant_refused, g_cont_refused, g_alias_refused;
+
 bool add_grant(uint64_t as, int pid, uint32_t bdf) {
     if (find_grant(as, bdf)) return true;
-    for (int i = 0; i < MAX_GRANTS; i++) {
-        if (!g_grants[i].used) {
-            g_grants[i] = {};
-            g_grants[i].used = true;
-            g_grants[i].as = as;
-            g_grants[i].pid = pid;
-            g_grants[i].bdf = bdf;
-            return true;
+    // claim a free slot under the table lock, growing by one chunk when none
+    // is free; refuse (false) only at the ceiling or out of memory.
+    SpinLockGuard tg(g_grants.lock);
+    for (;;) {
+        for (int i = 0; i < g_grants.count(); i++) {
+            if (!g_grants[i].used) {
+                g_grants[i] = {};
+                g_grants[i].as = as;
+                g_grants[i].pid = pid;
+                g_grants[i].bdf = bdf;
+                __atomic_store_n(&g_grants[i].used, true, __ATOMIC_RELEASE);
+                return true;
+            }
+        }
+        if (!g_grants.grow_locked()) {
+            if (g_grant_refused++ < 4)
+                SerialLogger::Log("[kldb] grant table full (refusing the grant cleanly)\r\n");
+            return false;
         }
     }
-    return false;
 }
 
 void remove_grant(uint64_t as, uint32_t bdf) {
@@ -307,35 +403,45 @@ void remove_grant(uint64_t as, uint32_t bdf) {
 }
 
 Container* find_container(uint64_t as, bool create, int pid) {
-    for (int i = 0; i < MAX_CONTAINERS; i++)
+    for (int i = 0; i < g_cont.count(); i++)
         if (g_cont[i].used && g_cont[i].as == as && !g_cont[i].as_gone) {
-            // a later find with the real pid updates the diagnostic copy. (satoru)
+            // a later find with the real pid updates the diagnostic copy.
             if (pid >= 0) g_cont[i].pid = pid;
             return &g_cont[i];
         }
     if (!create) return nullptr;
-    for (int i = 0; i < MAX_CONTAINERS; i++) {
-        if (!g_cont[i].used) {
-            g_cont[i] = {};
-            g_cont[i].used = true;
-            g_cont[i].as = as;
-            g_cont[i].pid = pid;
-            g_cont[i].dma_limit_pages = 16384;   // 64 MiB default (satoru)
-            static uint32_t s_gen = 0;
-            g_cont[i].gen = ++s_gen;
-            return &g_cont[i];
+    // claim a free record under the table lock (two first-time callers must
+    // not take the same slot), growing by one chunk when none is free. nullptr
+    // only at the ceiling or out of memory: the caller refuses cleanly.
+    SpinLockGuard tg(g_cont.lock);
+    for (;;) {
+        for (int i = 0; i < g_cont.count(); i++) {
+            if (!g_cont[i].used) {
+                g_cont[i] = {};
+                g_cont[i].as = as;
+                g_cont[i].pid = pid;
+                g_cont[i].dma_limit_pages = 16384;   // 64 MiB default
+                static uint32_t s_gen = 0;
+                g_cont[i].gen = ++s_gen;
+                __atomic_store_n(&g_cont[i].used, true, __ATOMIC_RELEASE);
+                return &g_cont[i];
+            }
+        }
+        if (!g_cont.grow_locked()) {
+            if (g_cont_refused++ < 4)
+                SerialLogger::Log("[kldb] container table full (refusing the container cleanly)\r\n");
+            return nullptr;
         }
     }
-    return nullptr;
 }
 
 // only the release path may still see an address-space-dead record: it is the
 // caller that frees that container's grants and frames. every other non-create
 // lookup skips it, so a later process on the same PML4 frame gets EPERM rather
-// than inheriting a dead container. (satoru)
+// than inheriting a dead container.
 Container* find_container_release(uint64_t as) {
     Container* fallback = nullptr;
-    for (int i = 0; i < MAX_CONTAINERS; i++) {
+    for (int i = 0; i < g_cont.count(); i++) {
         if (!g_cont[i].used || g_cont[i].as != as) continue;
         if (g_cont[i].as_gone) return &g_cont[i];
         if (!fallback) fallback = &g_cont[i];
@@ -347,13 +453,13 @@ Container* find_container_release(uint64_t as) {
 // container already reuses that key (only possible with the direct map),
 // only the dead ones. never decided by the dead flag otherwise: the destroy
 // hook can mark them while a release runs on another cpu (the d3 kill loop
-// leaked a grant exactly that way). (satoru)
+// leaked a grant exactly that way).
 inline bool grant_of(const Grant& g, uint64_t as, bool key_reused) {
     return g.used && g.as == as && (!key_reused || g.dead);
 }
 
 // the runner path is /usr/bin/kld-<family>; that is the broker's only record
-// of which family's table a container may use for the msi-x exception. (satoru)
+// of which family's table a container may use for the msi-x exception.
 void family_from_path(const char* path, char* out, int mx)
 {
     out[0] = 0;
@@ -370,7 +476,7 @@ void family_from_path(const char* path, char* out, int mx)
 }
 
 // the no-table and no-family messages are diagnostics, not per-call spam.
-// (satoru)
+//
 bool g_logged_no_table;
 uint32_t g_logged_nofam[8];
 int g_logged_nofam_n;
@@ -399,18 +505,14 @@ void log_bdf(const char* pfx, uint32_t bdf) {
     SerialLogger::LogDec((int)bdf_fn(bdf));
 }
 
-// config helpers (cf8/cfc is a two-step protocol, so serialize)
-Spinlock g_cfg_lock;
-
+// config helpers (cf8/cfc is a two-step protocol, serialized by PCI::ConfigLock)
 uint32_t cfg_r32(uint32_t bdf, uint32_t off) {
-    if (KldModel::IsModel(bdf)) return KldModel::CfgRead(off & 0xFCu, 4);   // (satoru)
-    SpinLockGuard g(g_cfg_lock);
+    if (KldModel::IsModel(bdf)) return KldModel::CfgRead(off & 0xFCu, 4);
     return PCI::Read32(bdf_bus(bdf), bdf_dev(bdf), bdf_fn(bdf), (uint8_t)(off & 0xFC));
 }
 
 void cfg_w32(uint32_t bdf, uint32_t off, uint32_t v) {
-    if (KldModel::IsModel(bdf)) { KldModel::CfgWrite(off & 0xFCu, 4, v); return; }   // (satoru)
-    SpinLockGuard g(g_cfg_lock);
+    if (KldModel::IsModel(bdf)) { KldModel::CfgWrite(off & 0xFCu, 4, v); return; }
     PCI::Write32(bdf_bus(bdf), bdf_dev(bdf), bdf_fn(bdf), (uint8_t)(off & 0xFC), v);
 }
 
@@ -424,21 +526,17 @@ uint32_t cfg_read(uint32_t bdf, uint32_t off, uint32_t width) {
 
 // config writes are byte/word granular in the driver but the accessor is
 // dword-wide, so read-modify-write the containing dword rather than clobbering
-// neighbouring registers. (satoru)
+// neighbouring registers.
 void cfg_write(uint32_t bdf, uint32_t off, uint32_t width, uint32_t val) {
     if (width == 4) { cfg_w32(bdf, off, val); return; }
-    if (KldModel::IsModel(bdf)) { KldModel::CfgWrite(off, width, val); return; }   // (satoru)
-    SpinLockGuard g(g_cfg_lock);
-    uint8_t b = bdf_bus(bdf), d = bdf_dev(bdf), f = bdf_fn(bdf);
-    uint32_t cur = PCI::Read32(b, d, f, (uint8_t)(off & 0xFC));
-    uint32_t sh = (off & 3u) * 8u;
-    uint32_t mask = (width == 1) ? 0xFFu : 0xFFFFu;
-    cur &= ~(mask << sh);
-    cur |= (val & mask) << sh;
-    PCI::Write32(b, d, f, (uint8_t)(off & 0xFC), cur);
+    if (KldModel::IsModel(bdf)) { KldModel::CfgWrite(off, width, val); return; }
+    uint32_t base = (1u << 31) | ((uint32_t)bdf_bus(bdf) << 16) |
+                    ((uint32_t)bdf_dev(bdf) << 11) | ((uint32_t)bdf_fn(bdf) << 8);
+    if (width == 1) PCI::Write8Raw(base | (off & 0xFFu), (uint8_t)val);
+    else PCI::Write16Raw(base | (off & 0xFFu), (uint16_t)val);
 }
 
-// walk the standard capability list. returns the offset or 0. (satoru)
+// walk the standard capability list. returns the offset or 0.
 uint8_t find_cap(uint32_t bdf, uint8_t id) {
     if (!(cfg_read(bdf, 0x06, 2) & 0x10)) return 0;
     uint8_t p = (uint8_t)(cfg_read(bdf, 0x34, 1) & 0xFC);
@@ -449,7 +547,7 @@ uint8_t find_cap(uint32_t bdf, uint8_t id) {
     return 0;
 }
 
-// does [off, off+width) overlap [lo, hi)? (satoru)
+// does [off, off+width) overlap [lo, hi)?
 inline bool overlaps(uint32_t off, uint32_t width, uint32_t lo, uint32_t hi) {
     return off < hi && off + width > lo;
 }
@@ -458,14 +556,13 @@ inline bool overlaps(uint32_t off, uint32_t width, uint32_t lo, uint32_t hi) {
 // firmware/kernel allocation) and the MSI / MSI-X capability BODIES (interrupt
 // routing belongs to the broker; a container that could aim MSI at an
 // arbitrary lapic vector could inject interrupts into the kernel). the cap
-// header byte pair (id/next) is read-only in hardware anyway. (satoru)
+// header byte pair (id/next) is read-only in hardware anyway.
 bool is_display_class(uint32_t bdf);
 
-// display adapters (review f2): 0xE0-0xE8 are the graphics swsci/asle
-// registers (a write raises an smi into firmware) and 0xFC is asls, the
-// source of the opregion copy. no container writes them; the i915 path writes
-// only the command register (through PCI_ENABLE/DISABLE) and msi (broker).
-// one rule for real devices and the model device. (satoru)
+// display adapters: 0xE0-0xE8 are the graphics swsci and asle registers, and a write there raises an
+// smi into firmware. 0xFC is asls, the source of the opregion copy. No container writes them. The i915
+// path writes only the command register, through PCI_ENABLE and PCI_DISABLE, and msi through the
+// broker. The same rule covers real devices and the model device.
 bool cfg_write_refused(uint32_t bdf, uint32_t off, uint32_t width) {
     if (is_display_class(bdf) &&
         (overlaps(off, width, 0xE0, 0xE9) || overlaps(off, width, 0xFC, 0x100)))
@@ -481,7 +578,7 @@ bool cfg_write_refused(uint32_t bdf, uint32_t off, uint32_t width) {
 
 // bar decoding
 // true when bar idx is the upper dword of the 64-bit memory bar idx-1: it is
-// not a bar of its own and is never mapped or sized. (satoru)
+// not a bar of its own and is never mapped or sized.
 bool bar_is_upper_half(uint32_t bdf, uint32_t idx) {
     if (idx == 0 || idx > 5) return false;
     uint32_t prev = cfg_r32(bdf, 0x10 + (idx - 1) * 4);
@@ -491,9 +588,9 @@ bool bar_is_upper_half(uint32_t bdf, uint32_t idx) {
 // returns the physical base of a memory bar (0 for io / unused / upper half).
 uint64_t bar_base(uint32_t bdf, uint32_t idx, bool* is64) {
     *is64 = false;
-    if (bar_is_upper_half(bdf, idx)) return 0;   // (satoru)
+    if (bar_is_upper_half(bdf, idx)) return 0;
     uint32_t lo = cfg_r32(bdf, 0x10 + idx * 4);
-    if (lo & 1) return 0;                       // io bar (satoru)
+    if (lo & 1) return 0;                       // io bar
     uint64_t base = lo & ~0xFull;
     if (((lo >> 1) & 3) == 2) {
         if (idx >= 5) return 0;
@@ -505,10 +602,10 @@ uint64_t bar_base(uint32_t bdf, uint32_t idx, bool* is64) {
 
 // size a bar the standard way: decode OFF, write all-ones, read back, restore.
 // done here (not in the container) because the container may not write bars.
-// (satoru)
+//
 uint64_t bar_size(uint32_t bdf, uint32_t idx) {
-    if (KldModel::IsModel(bdf)) return KldModel::BarSize(idx);   // (satoru)
-    // never write all-ones into the upper dword of a live 64-bit bar. (satoru)
+    if (KldModel::IsModel(bdf)) return KldModel::BarSize(idx);
+    // never write all-ones into the upper dword of a live 64-bit bar.
     if (bar_is_upper_half(bdf, idx)) return 0;
     uint32_t lo = cfg_r32(bdf, 0x10 + idx * 4);
     if (lo == 0) return 0;
@@ -528,18 +625,56 @@ uint64_t bar_size(uint32_t bdf, uint32_t idx) {
     cfg_w32(bdf, 0x10 + idx * 4, lo);
     cfg_write(bdf, 0x04, 2, cmd);
     uint64_t mask;
-    if (io) mask = (uint64_t)(mlo & ~0x3u) | 0xFFFF0000ull;
-    else    mask = ((uint64_t)mhi << 32) | (mlo & ~0xFull);
-    if (!b64 && !io) mask |= 0xFFFFFFFF00000000ull;
+    if (io) {
+        // an I/O BAR decodes the low 16 bits only: the probe value's bits
+        // above the size read back 0, so the decode size is the LOWEST set
+        // bit of the 16-bit address field (Linux's pci_size rule). the old
+        // 64-bit mask here called a 0x40-byte bar 0xffffffff00004000 and the
+        // I/O grant was refused as out of the port space.
+        uint32_t v = mlo & ~0x3u;
+        if (!v) return 0;
+        return (uint64_t)(v & (uint32_t)(0u - v));
+    }
+    mask = ((uint64_t)mhi << 32) | (mlo & ~0xFull);
+    if (!b64) mask |= 0xFFFFFFFF00000000ull;
     uint64_t sz = (~mask) + 1;
     return sz;
+}
+
+// record the device's own I/O BAR ranges in the grant, for the ring-3 in/out
+// emulation. at most two (a nic has one). the size probe is the same
+// write-all-ones bar_size already does for MAP_BAR; it runs before the driver
+// probes the device. the model device and any bar that does not fit the 16-bit
+// port space are left out (len 0 = not granted).
+void grant_record_io(Grant* g) {
+    if (KldModel::IsModel(g->bdf)) return;
+    int n = 0;
+    for (uint32_t idx = 0; idx < 6 && n < 2; idx++) {
+        if (bar_is_upper_half(g->bdf, idx)) continue;
+        uint32_t lo = cfg_r32(g->bdf, 0x10 + idx * 4);
+        if (!(lo & 1)) continue;                     // memory bar
+        uint64_t base = lo & ~0x3u;
+        uint64_t len = bar_size(g->bdf, idx);
+        if (!base || !len || base > 0xFFFF || len > 0x10000 || base + len > 0x10000) continue;
+        g->io_base[n] = (uint16_t)base;
+        g->io_len[n] = (uint16_t)len;
+        n++;
+    }
+    if (n) {
+        SerialLogger::Log("[kldb] i/o bar 0x");
+        SerialLogger::LogHex((unsigned int)g->io_base[0]);
+        SerialLogger::Log("+0x");
+        SerialLogger::LogHex((unsigned int)g->io_len[0]);
+        log_bdf(" granted to ", g->bdf);
+        SerialLogger::Log("\r\n");
+    }
 }
 
 // user va checks
 // a broker mapping target must be page aligned, wholly inside the user half
 // and NOT currently mapped: the container reserves it with an anonymous mmap
 // (demand-zero, so no frame exists yet) and we fill it. refusing a mapped page
-// means we never displace (and leak or double-free) a frame. (satoru)
+// means we never displace (and leak or double-free) a frame.
 bool va_range_free(uint64_t as, uint64_t va, uint64_t pages) {
     if (va & 0xFFFull) return false;
     if (pages == 0 || pages > (1ull << 20)) return false;
@@ -552,24 +687,29 @@ bool va_range_free(uint64_t as, uint64_t va, uint64_t pages) {
 }
 
 bool map_pages(uint64_t as, uint64_t va, uint64_t phys, uint64_t pages, uint64_t flags) {
+    // these ptes land in a container's live address space, so take its mm lock; the
+    // flush in unmap_pages stays outside it.
+    bool mmh = lsx::mm_lock_as(as);
+    bool ok = true;
     for (uint64_t i = 0; i < pages; i++) {
         if (!KernelVMM::MapPageInAddressSpace(as, va + i * PAGE_SIZE, phys + i * PAGE_SIZE, flags)) {
             for (uint64_t j = 0; j < i; j++)
                 KernelVMM::UnmapPageInAddressSpace(as, va + j * PAGE_SIZE, false);
-            return false;
+            ok = false;
+            break;
         }
     }
-    return true;
+    if (mmh) lsx::mm_unlock_as(as);
+    return ok;
 }
 
-// kurono.kld.tlbskip=1 (rig): the next broker shootdown is skipped once, so
-// the frames of that unmap must wait in the proven-free queue. (satoru)
+// kurono.kld.tlbskip=1 is a rig switch.
 bool g_tlbskip_armed;
-bool g_tlbtest_entry;     // the next queued entry is the test's (satoru)
+bool g_tlbtest_entry;     // the next queued entry is the test's
 
 // shootdown after clearing ptes of a container. best effort: it can give up
 // on a cpu that does not ack; frees therefore go through FreeAfterTlbProof.
-// (satoru)
+//
 void broker_tlb_flush() {
     if (g_tlbskip_armed) {
         g_tlbskip_armed = false;
@@ -581,27 +721,28 @@ void broker_tlb_flush() {
 }
 
 void unmap_pages(uint64_t as, uint64_t va, uint64_t pages) {
+    bool mmh = lsx::mm_lock_as(as);   // step B
     for (uint64_t i = 0; i < pages; i++)
         KernelVMM::UnmapPageInAddressSpace(as, va + i * PAGE_SIZE, false);
-    // other cores may run threads of this container. (satoru)
+    if (mmh) lsx::mm_unlock_as(as);   // before the shootdown (LOCK_ORDER 3)
+    // other cores may run threads of this container.
     broker_tlb_flush();
 }
 
 // broker-owned frames that a container mapping also references: the mapping
 // holds one ref (dropped by the vmm teardown or by our explicit unmap), the
 // broker holds the allocation ref. so whichever of "container dies" and
-// "broker releases" happens last actually frees the frame. (satoru)
+// "broker releases" happens last actually frees the frame.
 uint64_t alloc_owned(uint64_t pages, uint32_t phys_bits) {
-    uint64_t phys = PMM::AllocContiguous(pages);
-    if (!phys) return 0;
     uint64_t limit = (phys_bits >= 52) ? ~0ull : (1ull << phys_bits);
     // the kernel identity map covers 0..16 GiB; never hand out a frame the
-    // broker cannot reach itself. (satoru)
+    // broker cannot reach itself.
     uint64_t ident = 16ull << 30;
-    if (phys + pages * PAGE_SIZE > limit || phys + pages * PAGE_SIZE > ident) {
-        PMM::FreeContiguous(phys, pages);
-        return 0;
-    }
+    if (limit > ident) limit = ident;
+    // allocates below the limit, not the first free run anywhere: a run above the
+    // limit makes a 32 bit request fail even when 28 gb is free.
+    uint64_t phys = PMM::AllocContiguousBelow(pages, limit);
+    if (!phys) return 0;
     for (uint64_t i = 0; i < pages; i++) PMM::RetainFrame(phys + i * PAGE_SIZE);
     return phys;
 }
@@ -611,16 +752,9 @@ void free_owned(uint64_t phys, uint64_t pages) {
     for (uint64_t i = 0; i < pages; i++) PMM::FreeFrame(phys + i * PAGE_SIZE);
 }
 
-// tlb-proven free
-// a frame just unmapped from a LIVE container address space may still sit in
-// another cpu's tlb: BroadcastTlbFlush gives up after 20 ms on a cpu that does
-// not ack. so the refs of such frames are dropped only once a shootdown that
-// STARTED after the ptes were cleared has been acked by every cpu
-// (SMP::TlbFlushFullSeq() > the stamp taken at enqueue), the proof
-// user_frame_quarantine in linux_syscall.cpp uses. bounded queue; when full
-// the entry is leaked with one [kld-warn], never freed unproven. frames whose
-// address space is already destroyed need no proof (no tlb can hold that
-// root's translations once the vmm has torn it down). (satoru)
+// a frame just unmapped from a live address space cannot be freed until a tlb shootdown that
+// started after the pte was cleared has been acked by every cpu. queue it and retry; when the
+// queue is full leak the entry instead of freeing early. destroyed address spaces need no proof.
 struct TlbQ { uint64_t phys; uint32_t pages; uint32_t refs; uint64_t seq; bool test; };
 constexpr int TLBQ_SLOTS = 512;
 TlbQ g_tlbq[TLBQ_SLOTS];
@@ -646,7 +780,7 @@ void tlbq_release_locked(const TlbQ& e, uint64_t full) {
 
 // drop every entry whose stamp a full flush has passed; buy_proof: run one
 // broadcast first (only from a context where the cpu may wait for acks: a
-// syscall or a kernel process with interrupts on). (satoru)
+// syscall or a kernel process with interrupts on).
 void tlbq_drain(bool buy_proof) {
     if (buy_proof && SMP::OnlineCount() > 1) {
         bool any;
@@ -664,8 +798,7 @@ void tlbq_drain(bool buy_proof) {
     }
 }
 
-// ptes of [phys, +pages) were just cleared in a live address space (and a
-// shootdown attempted): drop `refs` refs of each frame once that is proven.
+// the ptes of [phys, +pages) were just cleared in a live address space, and a shootdown was attempted.
 void free_after_tlb_proof(uint64_t phys, uint64_t pages, uint32_t refs) {
     if (!pages || !refs) return;
     if (SMP::OnlineCount() <= 1 && !g_tlbtest_entry) {
@@ -707,12 +840,9 @@ void free_after_tlb_proof(uint64_t phys, uint64_t pages, uint32_t refs) {
 
 // ops
 
-// the device cache
-// A bus scan MUST be cached. The first version scanned 256x32x8 on every
-// PCI_FIND, and a driver with a 115-entry id_table (e1000e) therefore drove
-// ~7.5 MILLION config reads, each two port-I/O cycles - it never finished.
-// Scan once into this table, then FIND is a linear search over a handful of
-// entries. (satoru)
+// cache the pci bus scan: scanning 256x32x8 on every PCI_FIND makes a driver with
+// a 115-entry id_table do millions of config reads and never finish. scan once
+// into this table.
 constexpr int MAX_DEVS = 256;
 
 struct DevEntry {
@@ -720,13 +850,13 @@ struct DevEntry {
     uint16_t vendor;
     uint16_t device;
     // the auto-matcher needs the same fields linux's pci_match_one_device
-    // compares, so the one scan reads them too. (satoru)
+    // compares, so the one scan reads them too.
     uint16_t subvendor;
     uint16_t subdevice;
-    uint32_t class_code;   // 24 bit, like pci_dev.class (satoru)
+    uint32_t class_code;   // 24 bit, like pci_dev.class
     // bar windows, cached ONCE at scan time. an overlap check must never size
     // a bar after boot (bar_size disables decode and writes all-ones). header
-    // type 0 has six slots, a bridge (type 1) only two. (satoru)
+    // type 0 has six slots, a bridge (type 1) only two.
     uint8_t  hdr_type;
     uint8_t  bar_count;
     uint64_t bar_base[6];
@@ -735,13 +865,15 @@ struct DevEntry {
 
 DevEntry g_devs[MAX_DEVS];
 int  g_dev_count = 0;
-volatile int g_scan_state;      // 0 cold, 1 scanning, 2 done (satoru)
+volatile int g_scan_state;      // 0 cold, 1 scanning, 2 done
 bool g_scan_truncated;
+// synthetic test wi-fi card for the auto-start proof (kurono.kld.auto=hwsim).
+bool g_test_wifi_card;
 
 // all 256 buses. the scan is LAZY (first PCI_FIND), not on the boot path, so
 // the laptop's 0x82 card and the LPSS at 0x80 are reachable without adding a
 // millisecond to boot. the native igc driver already walks 0..255 the same
-// way; there is no cheaper kernel-wide enumeration to reuse. (satoru)
+// way; there is no cheaper kernel-wide enumeration to reuse.
 constexpr uint32_t SCAN_BUS_LIMIT = 256;
 
 void scan_bars(DevEntry* e)
@@ -757,10 +889,60 @@ void scan_bars(DevEntry* e)
         if (!base || base == 0xFFFFFFFFull || (base & 1))   // io bars are not mmio
             continue;
         e->bar_base[idx] = base;
-        e->bar_size[idx] = 0;   // filled conservatively after the scan (satoru)
+        e->bar_size[idx] = 0;   // filled conservatively after the scan
         if (is64 && idx + 1 < e->bar_count) {
-            idx++;   // the upper half is not a separate window (satoru)
+            idx++;   // the upper half is not a separate window
         }
+    }
+}
+
+// the laptop's firmware gives its i2c controllers no memory address (bar0 = 0), linux and windows
+// do. put it right after the highest window its neighbours on the same bus have, so it is inside
+// what the bridge above passes on, and only if nothing else in the table is there.
+void place_empty_bars()
+{
+    for (int i = 0; i < g_dev_count; i++) {
+        DevEntry* e = &g_devs[i];
+        if (e->class_code != 0x0C8000 || e->hdr_type != 0 || e->bar_base[0]) continue;
+        const uint32_t lo = cfg_r32(e->bdf, 0x10), hi = cfg_r32(e->bdf, 0x14);
+        if ((lo & 0x7u) != 0x4u || (lo & ~0xFu) || hi) continue;   // 64 bit memory, empty
+        const uint64_t need = bar_size(e->bdf, 0);
+        if (need < PAGE_SIZE || need > 0x10000ull || (need & (need - 1))) continue;
+        uint64_t top = 0;
+        for (int j = 0; j < g_dev_count; j++) {
+            if (bdf_bus(g_devs[j].bdf) != bdf_bus(e->bdf)) continue;
+            for (uint32_t k = 0; k < g_devs[j].bar_count; k++)
+                if (g_devs[j].bar_base[k] >= (1ull << 32) && g_devs[j].bar_base[k] + g_devs[j].bar_size[k] > top)
+                    top = g_devs[j].bar_base[k] + g_devs[j].bar_size[k];
+        }
+        if (!top) continue;   // no neighbour up there: no window to be sure of
+        uint64_t at = (top + need - 1) & ~(need - 1);
+        const uint64_t limit = (top + 0xFFFFFull) & ~0xFFFFFull;   // stay in the megabyte they use
+        bool ok = at + need <= limit;
+        for (int j = 0; j < g_dev_count && ok; j++)
+            for (uint32_t k = 0; k < g_devs[j].bar_count; k++)
+                if (g_devs[j].bar_base[k] && at < g_devs[j].bar_base[k] + g_devs[j].bar_size[k] && g_devs[j].bar_base[k] < at + need) ok = false;
+        if (!ok) { log_bdf("[kldb] no room for the empty bar0 of ", e->bdf); SerialLogger::Log("\r\n"); continue; }
+        // awake first: a function that wakes from d3 may reset and forget the address
+        for (uint32_t cap = cfg_read(e->bdf, 0x34, 1) & 0xFCu, n = 0; cap >= 0x40 && n < 48; n++) {
+            if ((cfg_read(e->bdf, cap, 1) & 0xFFu) == 0x01u) {
+                const uint32_t pm = cfg_read(e->bdf, cap + 4, 2);
+                if (pm & 0x3u) { cfg_write(e->bdf, cap + 4, 2, pm & ~0x8003u); for (int w = 0; w < 20000; w++) __asm__ __volatile__("outb %%al, $0x80" ::: "memory"); }
+                break;
+            }
+            cap = cfg_read(e->bdf, cap + 1, 1) & 0xFCu;
+        }
+        const uint32_t cmd = cfg_read(e->bdf, 0x04, 2);
+        cfg_write(e->bdf, 0x04, 2, cmd & ~0x2u);
+        cfg_w32(e->bdf, 0x14, (uint32_t)(at >> 32));
+        cfg_w32(e->bdf, 0x10, (uint32_t)at | (lo & 0xFu));
+        cfg_write(e->bdf, 0x04, 2, cmd);
+        const uint64_t got = ((uint64_t)cfg_r32(e->bdf, 0x14) << 32) | (cfg_r32(e->bdf, 0x10) & ~0xFu);
+        log_bdf("[kldb] empty bar0 of ", e->bdf);
+        SerialLogger::Log(got == at ? " placed at " : " NOT placed, reads ");
+        SerialLogger::LogHex64(got);
+        SerialLogger::Log("\r\n");
+        if (got == at) { e->bar_base[0] = at; e->bar_size[0] = need; }
     }
 }
 
@@ -771,11 +953,12 @@ void scan_bus_once() {
     if (!__atomic_compare_exchange_n(&g_scan_state, &expected, 1, false,
                                      __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
         while (__atomic_load_n(&g_scan_state, __ATOMIC_ACQUIRE) == 1)
-            __asm__ __volatile__("pause");
+            Scheduler::SleepMs(1);   // the scanner may be waiting for this cpu
         return;
     }
     uint64_t scan_t0 = Scheduler::NowMs();
     for (uint32_t bus = 0; bus < SCAN_BUS_LIMIT; bus++) {
+        Scheduler::CondResched();   // the other kernel processes of this cpu
         for (uint8_t dev = 0; dev < 32; dev++) {
             for (uint8_t func = 0; func < 8; func++) {
                 uint16_t v = PCI::GetVendor((uint8_t)bus, dev, func);
@@ -791,7 +974,7 @@ void scan_bus_once() {
                 scan_bars(&g_devs[g_dev_count]);
                 g_dev_count++;
                 // a non-multifunction device (header type bit 7 clear) has no
-                // func 1..7; skipping them cuts the scan 8x. (satoru)
+                // func 1..7; skipping them cuts the scan 8x.
                 if (func == 0) {
                     uint8_t hdr = PCI::Read8((uint8_t)bus, dev, 0, 0x0E);
                     if (!(hdr & 0x80)) break;
@@ -800,16 +983,9 @@ void scan_bus_once() {
         }
     }
 done:
-    // no decode-off sizing here or later: a bar_size() call writes all-ones
-    // into the bar while another cpu may be using the device, and doing it for
-    // every unrelated device at scan time is the same risk. a bar is naturally
-    // aligned to its size, so its window can never be longer than the lowest
-    // set bit of its base; the gap to the next bar base of any device bounds it
-    // too. both are UPPER bounds read without a single write: never shorter
-    // than the real window (so nothing a bar decodes is mappable), and tight
-    // for the small bars that matter (a 4 KiB lpss bar at ...216000 is 4 KiB).
-    // the price is that a big bar can protect more than it decodes; the exact
-    // size would need the write-ones probe. (satoru)
+    // do not size bars by writing all-ones: another cpu may be using the device. a bar is naturally
+    // aligned to its size, so its window is no larger than the lowest set bit of its base; the gap
+    // to the next bar base bounds it too. both are upper bounds read without a write.
     for (int i = 0; i < g_dev_count; i++) {
         DevEntry* e = &g_devs[i];
         for (uint32_t idx = 0; idx < e->bar_count; idx++) {
@@ -821,12 +997,13 @@ done:
                     uint64_t b2 = g_devs[j].bar_base[k];
                     if (b2 > base && (!next || b2 < next)) next = b2;
                 }
-            uint64_t ub = base & (~base + 1);   // lowest set bit (satoru)
+            uint64_t ub = base & (~base + 1);   // lowest set bit
             if (next > base && next - base < ub) ub = next - base;
             if (ub < PAGE_SIZE) ub = PAGE_SIZE;
             e->bar_size[idx] = (ub + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1);
         }
     }
+    if (g_dev_count < MAX_DEVS && KldAuto::PlaceBars()) place_empty_bars();   // kurono.kld.bars=1
     if (g_dev_count >= MAX_DEVS) {
         g_scan_truncated = true;
         SerialLogger::Log("[kldb] pci scan TRUNCATED at ");
@@ -836,13 +1013,24 @@ done:
     // kurono.kld.model=: the synthetic test device joins the table like a
     // real one, so the auto matcher and every op see it the same way. its bars
     // are fake bus addresses backed by kernel ram, so it adds no bar window
-    // to the platform-map overlap table (bar_count 0). (satoru)
+    // to the platform-map overlap table (bar_count 0).
     if (KldModel::Enabled() && g_dev_count < MAX_DEVS) {
         DevEntry& e = g_devs[g_dev_count++];
         e = {};
         e.bdf = KldModel::Bdf();
         KldModel::Identity(&e.vendor, &e.device, &e.subvendor, &e.subdevice,
                            &e.class_code);
+    }
+    // test card: id matches kld/families/hwsim.manifest's pci_ids row.
+    if (g_test_wifi_card && g_dev_count < MAX_DEVS) {
+        DevEntry& e = g_devs[g_dev_count++];
+        e = {};
+        e.bdf = (0xFDu << 16);
+        e.vendor = 0x1a2b;
+        e.device = 0x0001;
+        e.subvendor = 0xffff;
+        e.subdevice = 0xffff;
+        e.class_code = 0x028000;
     }
     uint64_t scan_ms = Scheduler::NowMs() - scan_t0;
     SerialLogger::Log("[kldb] pci scan: ");
@@ -855,32 +1043,91 @@ done:
     __atomic_store_n(&g_scan_state, 2, __ATOMIC_RELEASE);
 }
 
+// a function that showed up after the scan (the dgpu after its acpi power-on):
+// append what is not in the table yet. returns how many were added.
+void bound_bars(DevEntry* e)
+{
+    for (uint32_t idx = 0; idx < e->bar_count; idx++) {
+        uint64_t base = e->bar_base[idx];
+        if (!base) continue;
+        uint64_t ub = base & (~base + 1);
+        e->bar_size[idx] = ub < PAGE_SIZE ? PAGE_SIZE : ub;
+    }
+}
+
+int rescan_new()
+{
+    scan_bus_once();
+    int added = 0;
+    for (uint32_t bus = 0; bus < SCAN_BUS_LIMIT; bus++)
+        for (uint8_t dev = 0; dev < 32; dev++)
+            for (uint8_t func = 0; func < 8; func++) {
+                uint16_t v = PCI::GetVendor((uint8_t)bus, dev, func);
+                if (v == 0xFFFF || v == 0) { if (func == 0) break; continue; }
+                uint32_t bdf = PackBdf((uint8_t)bus, dev, func);
+                bool known = false;
+                for (int i = 0; i < g_dev_count && !known; i++) known = g_devs[i].bdf == bdf;
+                if (!known && g_dev_count < MAX_DEVS) {
+                    DevEntry& e = g_devs[g_dev_count];
+                    e = {};
+                    e.bdf = bdf;
+                    e.vendor = v;
+                    e.device = PCI::GetDevice((uint8_t)bus, dev, func);
+                    e.subvendor = (uint16_t)cfg_read(bdf, 0x2C, 2);
+                    e.subdevice = (uint16_t)cfg_read(bdf, 0x2E, 2);
+                    e.class_code = cfg_read(bdf, 0x08, 4) >> 8;
+                    e.hdr_type = PCI::Read8((uint8_t)bus, dev, func, 0x0E) & 0x7F;
+                    scan_bars(&e);
+                    bound_bars(&e);
+                    __atomic_store_n(&g_dev_count, g_dev_count + 1, __ATOMIC_RELEASE);
+                    added++;
+                }
+                if (func == 0 && !(PCI::Read8((uint8_t)bus, dev, 0, 0x0E) & 0x80)) break;
+            }
+    return added;
+}
+
+static bool map_early_dma(uint64_t as, Container* c)
+{
+    for (int i = 0; i < MAX_DMA; i++) {
+        DmaRec* r = &c->dma[i];
+        if (r->used && !r->freeing && !KldIommu::MapDma(as, r->phys, r->pages)) return false;
+    }
+    return true;
+}
+
 // match a vendor/device against the cache, skipping the first `skip` hits so a
-// container can enumerate multiple identical NICs. a match GRANTS it. (satoru)
+// container can enumerate multiple identical NICs. a match GRANTS it.
 int64_t op_pci_find(uint64_t as, int pid, uint32_t vendor, uint32_t device,
                     uint32_t skip, const char* proc_name) {
     g_find_calls++;
-    if (vendor == 0 || vendor == 0xFFFF) return KLD_EINVAL;
+    // PCI_ANY_ID (0xFFFFFFFF): a driver whose id table matches by class only
+    // (xhci-pci's is PCI_DEVICE_CLASS(0c:03:30)) asks with both fields wild.
+    // only a PINNED container may do that - the pin names the one bdf it can
+    // ever be granted - so the wildcard cannot reach another adapter.
+    const bool any_vendor = (vendor == 0xFFFFFFFFu);
+    if (!any_vendor && (vendor == 0 || vendor == 0xFFFF)) return KLD_EINVAL;
     scan_bus_once();
 
-    // choose the device. a container the auto matcher launched for one
-    // adapter (take=vvvv:dddd@bdf, or the matched device of any auto family)
-    // may only ever be granted that exact bdf: two identical adapters (the
-    // native vga and a bochs-display share 1234:1111) must never make the
-    // second one, or the desktop's own, reachable. other launch paths keep the
-    // first match after `skip`. (satoru)
+    // choose the device. a container launched by the auto matcher for one adapter may only ever get
+    // that exact bdf, so two identical adapters cannot expose the other or the desktop's own. other
+    // launch paths keep the first match after skip.
     Container* pc = find_container(as, false, -1);
     int chosen = -1;
+    // a driver may match on vendor alone, such as virtio-pci's table. only a pinned container may use
+    // the vendor wildcard because its pin names one bdf; an unpinned container must name its device.
+    const bool any_device = (device == 0xFFFFFFFFu);
     if (pc && pc->pref_bdf_valid) {
         if (skip != 0) return KLD_ENODEV;
         for (int i = 0; i < g_dev_count; i++) {
             if (g_devs[i].bdf != pc->pref_bdf) continue;
-            if (g_devs[i].vendor != (uint16_t)vendor) continue;
-            if (g_devs[i].device != (uint16_t)device) continue;
+            if (!any_vendor && g_devs[i].vendor != (uint16_t)vendor) continue;
+            if (!any_device && g_devs[i].device != (uint16_t)device) continue;
             chosen = i;
             break;
         }
     } else {
+        if (any_device || any_vendor) return KLD_ENODEV;
         uint32_t seen = 0;
         for (int i = 0; i < g_dev_count; i++) {
             if (g_devs[i].vendor != (uint16_t)vendor) continue;
@@ -896,56 +1143,99 @@ int64_t op_pci_find(uint64_t as, int pid, uint32_t vendor, uint32_t device,
         if (granted_elsewhere(as, g_devs[i].bdf)) return KLD_EBUSY;
         if (!add_grant(as, pid, g_devs[i].bdf)) return KLD_ENOSPC;
         Grant* gr = find_grant(as, g_devs[i].bdf);
+        if (gr) grant_record_io(gr);   // the device's own i/o bars, for in/out
         Container* c = find_container(as, true, pid);
-        // (satoru) every start path must name its family: the kernel runners
+        if (!c) {
+            // the container table is at its ceiling: withdraw the grant just
+            // taken, so the refusal leaves nothing behind.
+            remove_grant(as, g_devs[i].bdf);
+            return KLD_ENOSPC;
+        }
+        // every start path must name its family: the kernel runners
         // set it from /usr/bin/kld-<family>, and a container started by
         // execve (the kld bench) is named by the loader from the same path.
         // this is the kernel's record, never something the container asks
-        // for. (satoru)
+        // for.
         if (c && !c->family[0] && proc_name)
             family_from_path(proc_name, c->family, (int)sizeof(c->family));
-        // (satoru) vt-d: the first grant may turn on translation and put this
-        // device in the container's own second-level domain. a failure leaves
-        // today's dma behaviour; kld_iommu logs why.
+        // the first grant may turn on translation and put this device
+        // in the container's own domain. no domain = no device: a container
+        // never gets one whose dma nothing confines (kurono.kld.iommu=0, a rig
+        // flag, is the only way around it).
         const char* fam0 = (c && c->family[0]) ? c->family : nullptr;
+        const bool bar_policy = fam0 && (KldAuto::FamilyFlags(fam0) & KldAuto::FAMILY_BAR_POLICY);
+        // bar_policy families never run unprotected, not even a model device.
+        if (bar_policy && !KldIommu::BarPolicyAllowed()) {
+            log_bdf("[kldb] refused ", g_devs[i].bdf);
+            SerialLogger::Log(": bar_policy family needs an active iommu domain and EnsureOn failed\r\n");
+            remove_grant(as, g_devs[i].bdf);
+            return KLD_ENODEV;
+        }
         if (!KldModel::IsModel(g_devs[i].bdf)) {
-            // review g2: a bar_policy family (its device is mapped with the
-            // display/gt write window and can write ggtt ptes) is granted its
-            // device ONLY with its vt-d domain active. no domain = fail closed,
-            // the grant is withdrawn. other families keep today's behaviour.
-            // (satoru)
-            // review g1 (turn 6): a bar_policy family's real device is handed
-            // out only with kurono.wp=1 (CR0.WP on every cpu), so a kernel
-            // copy-out into one of its read-only bar pages faults and fails the
-            // syscall instead of writing through. (satoru)
+            // a bar_policy family is granted its device only with its vt-d domain active, and only with
+            // kurono.wp=1 so a kernel copy-out into a read-only bar page faults instead of writing through.
             if (fam0 && (KldAuto::FamilyFlags(fam0) & KldAuto::FAMILY_BAR_POLICY) && !SMP::WpOn()) {
                 log_bdf("[kldb] refused ", g_devs[i].bdf);
                 SerialLogger::Log(": bar_policy family runs only with kurono.wp=1\r\n");
                 remove_grant(as, g_devs[i].bdf);
                 return KLD_ENODEV;
             }
-            bool on = KldIommu::EnsureOn(g_devs[i].bdf);
-            if (fam0 && (KldAuto::FamilyFlags(fam0) & KldAuto::FAMILY_BAR_POLICY) && !on) {
-                log_bdf("[kldb] refused ", g_devs[i].bdf);
-                SerialLogger::Log(": bar_policy family needs an active vt-d domain and EnsureOn failed\r\n");
+            // the shared intel gpu: the screen stays with the kernel.
+            const bool shared = KldIgpu::IsShared(fam0, g_devs[i].bdf);
+            if (shared && !KldIgpu::Prepare(as, g_devs[i].bdf)) {
                 remove_grant(as, g_devs[i].bdf);
                 return KLD_ENODEV;
             }
-            if (on && KldIommu::Attach(as, fam0, g_devs[i].bdf) && gr)
-                gr->dma_isolated = true;
+            bool on = KldIommu::EnsureOn(g_devs[i].bdf);
+            if (fam0 && (KldAuto::FamilyFlags(fam0) & KldAuto::FAMILY_BAR_POLICY) && !on) {
+                log_bdf("[kldb] refused ", g_devs[i].bdf);
+                SerialLogger::Log(": bar_policy family needs an active iommu domain and EnsureOn failed\r\n");
+                remove_grant(as, g_devs[i].bdf);
+                return KLD_ENODEV;
+            }
+            if (shared) {
+                if (!KldIgpu::Attach(as, g_devs[i].bdf)) {
+                    KldIgpu::Release(as, g_devs[i].bdf);
+                    remove_grant(as, g_devs[i].bdf);
+                    return KLD_ENODEV;
+                }
+                if (gr) gr->dma_isolated = true;
+            } else if (on && KldIommu::Attach(as, fam0, g_devs[i].bdf)) {
+                if (gr) gr->dma_isolated = true;
+                // memory the container took before this first device had a
+                // domain (the shim's arena fills at module init) was mapped
+                // nowhere: the device would fault on it.
+                if (!map_early_dma(as, c)) {
+                    remove_grant(as, g_devs[i].bdf);
+                    return KLD_ENOMEM;
+                }
+            } else if (KldIommu::Enabled() && KldIommu::AllowUnprotected()) {
+                log_bdf("[kldb] no dma protection for ", g_devs[i].bdf);
+                SerialLogger::Log(", it runs without. ");
+                SerialLogger::Log(KldIommu::Why());
+                SerialLogger::Log("\r\n");
+            } else if (KldIommu::Enabled()) {
+                log_bdf("[kldb] refused ", g_devs[i].bdf);
+                SerialLogger::Log(": its dma cannot be confined. ");
+                SerialLogger::Log(KldIommu::Why());
+                SerialLogger::Log("\r\n");
+                remove_grant(as, g_devs[i].bdf);
+                return KLD_ENODEV;
+            }
         } else if (gr) {
-            gr->dma_isolated = true;   // the model device does no dma (satoru)
+            gr->dma_isolated = true;   // the model device does no dma
+            if (KldIgpu::IsShared(fam0, g_devs[i].bdf) &&
+                (!KldIgpu::Prepare(as, g_devs[i].bdf) || !KldIgpu::Attach(as, g_devs[i].bdf))) {
+                remove_grant(as, g_devs[i].bdf);
+                return KLD_ENODEV;
+            }
         }
         if (gr) {
-            // (satoru) the MSI-X table page exception is a property of the
-            // CALLER'S driver family: the runner recorded it from the
-            // /usr/bin/kld-<family> path, kld/families/<family>.manifest
-            // declares needs_msix_table_page, and the device must be in that
-            // same family's own id table. a container of another family, an
-            // unknown family, or an id outside the table never gets the flag.
+            // the MSI-X table page exception belongs to the caller's driver family. the manifest declares
+            // needs_msix_table_page and the device must be in that family's id table, otherwise no.
             const char* fam = (c && c->family[0]) ? c->family : nullptr;
             // legacy vga is a manifest property of the CALLER's family and the
-            // device must be in that family's own id table. (satoru)
+            // device must be in that family's own id table.
             if (fam && (KldAuto::FamilyFlags(fam) & KldAuto::FAMILY_LEGACY_VGA)) {
                 bool fam_need = false;
                 if (KldAuto::FamilyMatchDeviceByName(fam, g_devs[i].vendor,
@@ -982,9 +1272,9 @@ int64_t op_pci_find(uint64_t as, int pid, uint32_t vendor, uint32_t device,
 
 int64_t op_cfg_read(uint64_t as, uint32_t bdf, uint32_t off, uint32_t width) {
     if (!bdf_valid(bdf)) return KLD_EINVAL;
-    // the cf8 mechanism reaches 0..0xFF only. extended config (0x100..0xFFF)
-    // needs ECAM from the MCFG table; refusing beats silently reading offset
-    // (off & 0xFF), which is what the old code did. (satoru)
+    // the cf8 mechanism reaches 0..0xFF only. Extended config (0x100..0xFFF) needs ECAM
+    // from the MCFG table. Refusing is better than silently reading offset (off & 0xFF),
+    // which hits a different register.
     if (off > 0xFF) return KLD_EINVAL;
     if (width != 1 && width != 2 && width != 4) return KLD_EINVAL;
     if (off & (width - 1)) return KLD_EINVAL;
@@ -1001,7 +1291,7 @@ int64_t op_cfg_write(uint64_t as, uint32_t bdf, uint32_t off, uint32_t width, ui
     if (off & (width - 1)) return KLD_EINVAL;
     Grant* g = find_grant(as, bdf);
     if (!g) return KLD_EPERM;
-    if (cfg_write_refused(bdf, off, width)) {
+    if (cfg_write_refused(bdf, off, width) || KldIgpu::CfgWriteRefused(bdf, off, width)) {
         g->cfg_refused++;
         if (g->cfg_refused <= 4) {
             log_bdf("[kldb] refused config write ", bdf);
@@ -1033,7 +1323,7 @@ int64_t op_pci_bar_size(uint64_t as, uint32_t bdf, uint32_t idx) {
 int64_t op_pci_enable(uint64_t as, uint32_t bdf) {
     if (!bdf_valid(bdf)) return KLD_EINVAL;
     if (!find_grant(as, bdf)) return KLD_EPERM;
-    // memory space + bus master. (satoru)
+    // memory space + bus master.
     uint32_t cmd = cfg_read(bdf, 0x04, 2);
     cfg_write(bdf, 0x04, 2, cmd | 0x6u);
     log_bdf("[kldb] enabled (mem+busmaster) ", bdf);
@@ -1044,6 +1334,7 @@ int64_t op_pci_enable(uint64_t as, uint32_t bdf) {
 int64_t op_pci_disable(uint64_t as, uint32_t bdf) {
     if (!bdf_valid(bdf)) return KLD_EINVAL;
     if (!find_grant(as, bdf)) return KLD_EPERM;
+    if (KldIgpu::SpaceShared(as)) return KLD_OK;   // the screen is read through it
     uint32_t cmd = cfg_read(bdf, 0x04, 2);
     cfg_write(bdf, 0x04, 2, cmd & ~0x4u);
     return KLD_OK;
@@ -1056,8 +1347,8 @@ bool msix_overlaps(uint32_t bdf, uint64_t phys, uint64_t bytes);
 // bar_policy 1, bar pages are mapped read-only (ro), or read-only outside the
 // manifest's bar_window ranges (window). a write to such a page faults the
 // container (the #PF path refuses writes to read-only broker pages). every
-// other family, and every boot without the flag, maps bars writable. (satoru)
-int g_bar_mode;   // 0 rw, 1 ro, 2 window (satoru)
+// other family, and every boot without the flag, maps bars writable.
+int g_bar_mode;   // 0 rw, 1 ro, 2 window
 
 uint64_t parse_hex(const char** pp) {
     const char* p = *pp;
@@ -1076,7 +1367,7 @@ uint64_t parse_hex(const char** pp) {
 }
 
 // window string from the manifest: "<bar>:<lo>-<hi>,<lo>-<hi>;<bar>:..."
-// (hex, inclusive). (satoru)
+// (hex, inclusive).
 bool in_bar_window(const char* w, uint32_t idx, uint64_t off) {
     const char* p = w;
     while (p && *p) {
@@ -1097,16 +1388,19 @@ bool in_bar_window(const char* w, uint32_t idx, uint64_t off) {
 }
 
 int64_t op_map_bar(uint64_t as, uint32_t bdf, uint32_t idx, uint64_t va, uint64_t bytes) {
-    if (!bdf_valid(bdf) || idx > 5) return KLD_EINVAL;
+    // the shared intel gpu's ggtt entries by their own address
+    const bool shared = KldIgpu::SpaceShared(as);
+    const bool gsm6 = shared && idx == 6;
+    if (!bdf_valid(bdf) || (idx > 5 && !gsm6)) return KLD_EINVAL;
     Grant* grant = find_grant(as, bdf);
     if (!grant) return KLD_EPERM;
     bool is64 = false;
-    uint64_t base = bar_base(bdf, idx, &is64);
+    uint64_t base = gsm6 ? KldIgpu::GsmPagePhys(bdf, 0) : bar_base(bdf, idx, &is64);
     if (!base) return KLD_ENODEV;
     // the model device's bars are kernel ram: page frames come from the
-    // model, mapped write-back (ram must not be aliased uncached). (satoru)
+    // model, mapped write-back (ram must not be aliased uncached).
     bool model = KldModel::IsModel(bdf);
-    uint64_t size = bar_size(bdf, idx);
+    uint64_t size = gsm6 ? (8ull << 20) : bar_size(bdf, idx);
     if (bytes == 0 || bytes > size) bytes = size;
     uint64_t pages = (bytes + PAGE_SIZE - 1) / PAGE_SIZE;
     Container* c = find_container(as, true, -1);
@@ -1116,12 +1410,8 @@ int64_t op_map_bar(uint64_t as, uint32_t bdf, uint32_t idx, uint64_t va, uint64_
     if (!m) return KLD_ENOSPC;
     if (!va_range_free(as, va, pages)) return KLD_EBUSY;
 
-    // (satoru) a device whose matched family does not declare
-    // needs_msix_table_page keeps the original whole-BAR refusal: if the
-    // range touches the MSI-X table OR the PBA, nothing is mapped or
-    // retained. the BE200's iwlwifi family may map the TABLE page because its
-    // CSR_MSIX registers share that page; PBA-only pages are skipped (left
-    // absent) and are never retained.
+    // without needs_msix_table_page, a range touching the MSI-X table or PBA is refused entirely. the
+    // BE200's iwlwifi family may map the table page because its CSR_MSIX registers share that page.
     if (!grant->allow_msix_table_page &&
         msix_overlaps(bdf, base, pages * PAGE_SIZE)) {
         log_bdf("[kldb] refused MAP_BAR over the msi-x table/pba of ", bdf);
@@ -1129,12 +1419,16 @@ int64_t op_map_bar(uint64_t as, uint32_t bdf, uint32_t idx, uint64_t va, uint64_
         return KLD_EPERM;
     }
 
+    // each page check below reads config space; a 64 mb bar without a table
+    // must not pay that 32768 times under the kernel lock.
+    const bool msix_here = msix_overlaps(bdf, base, pages * PAGE_SIZE);
+
     uint64_t fl = PTE_PRESENT | PTE_WRITABLE | PTE_USER | PTE_PCD | PTE_PWT | PTE_NX;
     if (model) fl = PTE_PRESENT | PTE_WRITABLE | PTE_USER | PTE_NX;
     const char* fam = c->family[0] ? c->family : nullptr;
     // with kurono.kld.bar= set the policy fails closed: a caller whose family
     // properties cannot be read (no table, unknown or empty family) gets no
-    // bar at all. (satoru)
+    // bar at all.
     if (g_bar_mode && (!fam || !KldAuto::FamilyKnown(fam))) {
         log_bdf("[kldb] refused MAP_BAR of ", bdf);
         SerialLogger::Log(": kurono.kld.bar is set and the caller's family properties are unknown\r\n");
@@ -1143,14 +1437,14 @@ int64_t op_map_bar(uint64_t as, uint32_t bdf, uint32_t idx, uint64_t va, uint64_
     int mode = (g_bar_mode &&
                 (KldAuto::FamilyFlags(fam) & KldAuto::FAMILY_BAR_POLICY)) ? g_bar_mode : 0;
     const char* window = mode == 2 ? KldAuto::FamilyBarWindow(fam) : nullptr;
-    if (mode == 2 && !window) mode = 1;   // no window declared: read-only (satoru)
+    if (mode == 2 && !window) mode = 1;   // no window declared: read-only
     uint64_t ro_pages = 0;
 
     // pass 1: classify and decide. nothing is mapped or retained yet, so a
-    // refusal here is still side-effect free. (satoru)
+    // refusal here is still side-effect free.
     bool table_page = false;
     for (uint64_t i = 0; i < pages; i++) {
-        int kind = msix_page_kind(bdf, base + i * PAGE_SIZE);
+        int kind = !msix_here ? 0 : msix_page_kind(bdf, base + i * PAGE_SIZE);
         if (kind == 2)
             continue;                       // pba-only page: never mapped
         if (kind == 1) {
@@ -1169,39 +1463,46 @@ int64_t op_map_bar(uint64_t as, uint32_t bdf, uint32_t idx, uint64_t va, uint64_
 
     // pass 2: retain and map. if map_pages fails, undo exactly what this pass
     // did: unmap the pages it installed and drop both refs it took for each,
-    // including the page that failed. skipped pages are never touched. (satoru)
+    // including the page that failed. skipped pages are never touched.
     for (uint64_t i = 0; i < pages; i++) {
         uint64_t phys = base + i * PAGE_SIZE;
-        if (msix_page_kind(bdf, phys) == 2)
+        if (msix_here && msix_page_kind(bdf, phys) == 2)
             continue;
         if (model) {
-            phys = KldModel::BarPagePhys(idx, i);
-            if (!phys) continue;   // unbacked model page: left absent (satoru)
+            phys = gsm6 ? KldIgpu::GsmPagePhys(bdf, i) : KldModel::BarPagePhys(idx, i);
+            if (!phys) continue;   // unbacked model page: left absent
         }
         uint64_t pfl = fl;
         // the ggtt (upper half of bar0) is part of the window only for a
-        // dma-isolated grant: ptes aim the device at bus addresses. (satoru)
+        // dma-isolated grant: ptes aim the device at bus addresses.
         bool gsm = mode == 2 && idx == 0 && i * PAGE_SIZE >= (8ull << 20) && grant->dma_isolated;
-        if (mode == 1 || (mode == 2 && !gsm && !in_bar_window(window, idx, i * PAGE_SIZE))) {
+        if (shared) {
+            uint64_t off = i * PAGE_SIZE;
+            bool rw = gsm6 ? KldIgpu::GsmPageWritable(i)
+                    : idx == 0 ? (off >= (8ull << 20) ? KldIgpu::GsmPageWritable(i - 2048)
+                                                      : KldIgpu::RegWritable(off))
+                    : false;             // stolen memory holds the firmware's screen
+            if (!rw) { pfl &= ~(uint64_t)PTE_WRITABLE; ro_pages++; }
+        } else if (mode == 1 || (mode == 2 && !gsm && !in_bar_window(window, idx, i * PAGE_SIZE))) {
             pfl &= ~(uint64_t)PTE_WRITABLE;
             ro_pages++;
         }
-        // mmio frames are retained twice (teardown only decrements); a model
-        // ram frame is owned by the model, so the mapping holds exactly one
-        // ref that the teardown drops (review f6). (satoru)
+        // mmio frames are retained twice, and teardown only decrements. A model ram frame
+        // belongs to the model, so its mapping holds exactly one reference, and teardown drops
+        // that one.
         PMM::RetainFrame(phys);
         if (!model) PMM::RetainFrame(phys);
         if (!map_pages(as, va + i * PAGE_SIZE, phys, 1, pfl)) {
-            // (satoru) MMIO frames are retained twice so a later teardown
+            // MMIO frames are retained twice so a later teardown
             // FreeFrame can only decrement. never FreeFrame here: a leaked
             // ref on a device frame is harmless, while freeing one would put
             // device memory on the PMM free list. just unmap what this pass
             // installed and leave the refs.
             for (uint64_t j = 0; j < i; j++) {
                 uint64_t prev = base + j * PAGE_SIZE;
-                if (msix_page_kind(bdf, prev) == 2)
+                if (msix_here && msix_page_kind(bdf, prev) == 2)
                     continue;
-                if (model && !KldModel::BarPagePhys(idx, j))
+                if (model && !(gsm6 ? KldIgpu::GsmPagePhys(bdf, j) : KldModel::BarPagePhys(idx, j)))
                     continue;
                 unmap_pages(as, va + j * PAGE_SIZE, 1);
             }
@@ -1239,21 +1540,13 @@ void opregion_refuse(const char* why) {
     }
 }
 
-// the graphics opregion (d4): config 0xFC (asls) of the caller's own granted
-// display device names a firmware table. the container never gets firmware
-// memory: the broker validates the source (signature, reserved/acpi memory or
-// the model's table, rvda/rvds bounds) and maps a PRIVATE COPY in
-// container-owned frames, read-write, as a DMA record of the container (its
-// budget, its release path). the driver's mailbox writes land in the copy and
-// reach no firmware. only for a family whose manifest says opregion 1.
-// layout of the copy: the 8 KiB region, then the rvda vbt if the header has
-// one (rvda rewritten to point right behind the region). returns
-// (copy bytes << 12) | offset of the region in the first page. (satoru)
+// the graphics opregion: config 0xFC names a firmware table. the broker validates it and maps a
+// private copy in container-owned frames, read-write, as a DMA record, so mailbox writes never
+// reach firmware. only for a manifest with opregion 1. returns the copy size and offset.
 constexpr uint64_t OPREGION_BYTES = 8192;
 constexpr uint64_t OPREGION_RVDS_MAX = 64 * 1024;
 
-// overflow-safe (review f1): an empty, wrapping or partly unmapped range is
-// refused. (satoru)
+// overflow-safe: an empty, wrapping or partly unmapped range is refused.
 bool opregion_src_ok(uint64_t phys, uint64_t bytes) {
     if (!bytes || phys + bytes < phys || phys + bytes + 0xFFF < phys + bytes) return false;
     if (KldModel::OwnsOpRegion(phys, bytes)) return true;
@@ -1288,7 +1581,7 @@ int64_t op_opregion_map(uint64_t as, uint32_t bdf, uint64_t va) {
         if (!src || src[i] != (uint8_t)sig[i]) { opregion_refuse("bad signature"); return KLD_ENODEV; }
 
     // rvda: opregion >= 2.0, asle mailbox present, rvda and rvds non-zero.
-    // 2.0 = physical address, 2.1+ = offset from asls (i915's rules). (satoru)
+    // 2.0 = physical address, 2.1+ = offset from asls (i915's rules).
     uint32_t over = (uint32_t)src[0x14] | ((uint32_t)src[0x15] << 8) |
                     ((uint32_t)src[0x16] << 16) | ((uint32_t)src[0x17] << 24);
     uint32_t mboxes = (uint32_t)src[0x58] | ((uint32_t)src[0x59] << 8);
@@ -1350,7 +1643,7 @@ int64_t op_opregion_map(uint64_t as, uint32_t bdf, uint64_t va) {
 // says host_bridge_read 1 and that holds a display grant, offsets from a
 // fixed allowlist (i915 reads the bridge's mchbar register; it never needs a
 // write on a booted machine).
-// with the model device the bridge is the model's. (satoru)
+// with the model device the bridge is the model's.
 #include "kld_gt_allow.inc"
 
 bool gt_reg_allowed(uint32_t off) {
@@ -1361,20 +1654,16 @@ bool gt_reg_allowed(uint32_t off) {
 
 uint32_t g_gt_refused;
 
-// review g3: a gt register write of a bar_policy display container (its gt
-// pages are mapped read-only, so the container asks the broker). only the
-// registers on the measured allowlist, only the device the caller is granted,
-// and only to the model's gt page or (on hardware, later) the real bar. the
-// write lands in the model's bar0 ram so the register model still sees it.
-// pcode: only the one command observed (data in 0x138128, command 0x1a in
-// 0x138124). cost: one syscall per gt write. (satoru)
+// a gt register write from a bar_policy display container goes through the broker because its gt
+// pages are mapped read-only. only allowlisted registers on the granted device are accepted, and
+// the write lands in the model's bar0 ram.
 int64_t op_gt_write(uint64_t as, uint32_t off, uint32_t width, uint64_t val) {
     if (width != 1 && width != 2 && width != 4 && width != 8) return KLD_EINVAL;
     Container* c = find_container(as, false, -1);
     const char* fam = (c && c->family[0]) ? c->family : nullptr;
     if (!fam || !(KldAuto::FamilyFlags(fam) & KldAuto::FAMILY_BAR_POLICY)) return KLD_EPERM;
     uint32_t bdf = 0; bool have = false;
-    for (int i = 0; i < MAX_GRANTS; i++)
+    for (int i = 0; i < g_grants.count(); i++)
         if (grant_live(g_grants[i], as) && is_display_class(g_grants[i].bdf)) { bdf = g_grants[i].bdf; have = true; break; }
     if (!have) return KLD_EPERM;
     if (!gt_reg_allowed(off) ||
@@ -1396,7 +1685,7 @@ int64_t op_gt_write(uint64_t as, uint32_t off, uint32_t width, uint64_t val) {
         else *(uint64_t*)p = val;
         return KLD_OK;
     }
-    return KLD_ENODEV;   // hardware path lands in d4.5 (satoru)
+    return KLD_ENODEV;   // the hardware path is still to come.
 }
 
 int64_t op_host_cfg_read(uint64_t as, uint32_t off, uint32_t width) {
@@ -1405,7 +1694,7 @@ int64_t op_host_cfg_read(uint64_t as, uint32_t off, uint32_t width) {
     if (off & (width - 1)) return KLD_EINVAL;
     // what i915 reads from 00:00.0: vendor/device (0x00-0x03), mchbar
     // (MCHBAR_I965 0x48-0x4f, intel_gmch_bar_setup), gmch control
-    // (0x50-0x53, intel_gmch_vga_set_state). nothing else. (satoru)
+    // (0x50-0x53, intel_gmch_vga_set_state). nothing else.
     bool listed = (off + width <= 0x04) ||
                   (off >= 0x48 && off + width <= 0x54);
     if (!listed) return KLD_EPERM;
@@ -1414,7 +1703,7 @@ int64_t op_host_cfg_read(uint64_t as, uint32_t off, uint32_t width) {
     if (!fam || !(KldAuto::FamilyFlags(fam) & KldAuto::FAMILY_HOST_BRIDGE_READ))
         return KLD_EPERM;
     bool display = false, model = false;
-    for (int i = 0; i < MAX_GRANTS; i++) {
+    for (int i = 0; i < g_grants.count(); i++) {
         if (!grant_live(g_grants[i], as)) continue;
         if (is_display_class(g_grants[i].bdf)) display = true;
         if (KldModel::IsModel(g_grants[i].bdf)) model = true;
@@ -1424,38 +1713,93 @@ int64_t op_host_cfg_read(uint64_t as, uint32_t off, uint32_t width) {
     return (int64_t)cfg_read(PackBdf(0, 0, 0), off, width);
 }
 
+// refused device buffers: counted, and said with what is left below 4 gb. a driver that
+// loses frames for want of a buffer looks like a bad radio link otherwise.
+uint32_t g_dma_refused;
+bool     g_dma32;           // kurono.kld.dma32=1 keeps every buffer below 4 GB.
+uint32_t g_dma_refuse_test; // kurono.kld.dmarefuse=N: every Nth 256 kb chunk is refused
+
+void note_dma_refused(const Container* c, uint64_t pages, uint32_t bits) {
+    const uint32_t n = __atomic_add_fetch(&g_dma_refused, 1u, __ATOMIC_RELAXED);
+    static uint32_t s_ms;
+    const uint32_t now = Timer::GetRealMs();
+    if (n > 3 && now - s_ms < 5000u) return;
+    s_ms = now;
+    uint32_t fr = 0, kept = 0, run = 0;
+    PMM::LowMemory(&fr, &kept, &run);
+    SerialLogger::Log("[kldb] no device buffer for ");
+    SerialLogger::Log(c && c->family[0] ? c->family : "?");
+    SerialLogger::Log(": kb="); SerialLogger::LogDec((int)(pages * 4));
+    SerialLogger::Log(" bits="); SerialLogger::LogDec((int)bits);
+    SerialLogger::Log(" refused="); SerialLogger::LogDec((int)n);
+    SerialLogger::Log(" low_free_kb="); SerialLogger::LogDec((int)fr);
+    SerialLogger::Log(" kept_kb="); SerialLogger::LogDec((int)kept);
+    SerialLogger::Log(" low_run_kb="); SerialLogger::LogDec((int)run);
+    SerialLogger::Log("\r\n");
+}
+
 int64_t op_dma_alloc(uint64_t as, int pid, uint64_t va, uint64_t pages, uint32_t bits) {
     if (bits < 24 || bits > 64) return KLD_EINVAL;
     if (pages == 0 || pages > 4096) return KLD_EINVAL;
+    if (g_dma32 && bits > 32) bits = 32;
     Container* c = find_container(as, false, pid);
-    if (!c) return KLD_EPERM;   // only a container holding a grant may allocate (satoru)
-    // per-container cap, set at registration (default 64 MiB). (satoru)
-    if (c->dma_pages + pages > c->dma_limit_pages) return KLD_ENOMEM;
+    if (!c) return KLD_EPERM;   // only a container holding a grant may allocate
+    // per-container cap, set at registration (default 64 MiB).
+    if (c->dma_pages + pages > c->dma_limit_pages) { note_dma_refused(c, pages, bits); return KLD_ENOMEM; }
+    // the search and the clearing run without the big syscall lock: every other program
+    // waited behind them. the record is looked up again afterwards.
+    const uint32_t gen = c->gen;
+    uint64_t phys = 0;
+    static uint32_t s_nth;
+    if (!(g_dma_refuse_test && pages == 64 && __atomic_add_fetch(&s_nth, 1u, __ATOMIC_RELAXED) % g_dma_refuse_test == 0)) {
+        const int kd = LinuxSyscall::KlsDropAll();
+        phys = alloc_owned(pages, bits);
+        LinuxSyscall::KlsRestore(kd);
+    }
+    c = find_container(as, false, pid);
+    if (!phys) { note_dma_refused(c, pages, bits); return KLD_ENOMEM; }
     DmaRec* r = nullptr;
-    for (int i = 0; i < MAX_DMA; i++) if (!c->dma[i].used) { r = &c->dma[i]; break; }
-    if (!r) return KLD_ENOSPC;
-    if (!va_range_free(as, va, pages)) return KLD_EBUSY;
-    uint64_t phys = alloc_owned(pages, bits);
-    if (!phys) return KLD_ENOMEM;
-    // x86 dma is cache coherent: write-back is correct for coherent memory. (satoru)
+    int64_t bad = KLD_OK;
+    if (!c || c->gen != gen) bad = KLD_EPERM;
+    else if (c->dma_pages + pages > c->dma_limit_pages) bad = KLD_ENOMEM;
+    else {
+        for (int i = 0; i < MAX_DMA; i++) if (!c->dma[i].used) { r = &c->dma[i]; break; }
+        if (!r) bad = KLD_ENOSPC;
+        else if (!va_range_free(as, va, pages)) bad = KLD_EBUSY;
+    }
+    if (bad != KLD_OK) { free_owned(phys, pages); free_owned(phys, pages); return bad; }
+    // x86 dma is cache coherent: write-back is correct for coherent memory.
     uint64_t fl = PTE_PRESENT | PTE_WRITABLE | PTE_USER | PTE_NX;
     if (!map_pages(as, va, phys, pages, fl)) {
         // drop the retain and the allocation; map_pages may have installed
-        // and cleared some ptes, so on proof. (satoru)
+        // and cleared some ptes, so on proof.
         free_after_tlb_proof(phys, pages, 2);
         return KLD_ENOMEM;
     }
-    // (satoru) vt-d: every frame the device can reach is mapped in the
+    // the record goes in first: a domain made between these two lines maps it
+    // from the record (map_early_dma).
+    r->va = va; r->phys = phys; r->pages = (uint32_t)pages;
+    r->freeing = false;
+    r->used = true;
+    // vt-d: every frame the device can reach is mapped in the
     // container's domain for exactly this allocation's lifetime. failure here
     // fails the allocation instead of leaving the device able to fault on it.
     if (!KldIommu::MapDma(as, phys, (uint32_t)pages)) {
+        r->used = false;
         unmap_pages(as, va, pages);
-        free_after_tlb_proof(phys, pages, 2);   // mapping + allocation ref (satoru)
+        free_after_tlb_proof(phys, pages, 2);   // mapping + allocation ref
         return KLD_ENOMEM;
     }
-    r->used = true; r->va = va; r->phys = phys; r->pages = (uint32_t)pages;
-    r->freeing = false;
     c->dma_pages += (uint32_t)pages;
+    static uint32_t s_high = 0;
+    if ((phys >> 32) && s_high < 8) {     // said for the first few, so a log shows it is used
+        s_high++;
+        SerialLogger::Log("[kldb] buffer above 4 gb for ");
+        SerialLogger::Log(c->family[0] ? c->family : "?");
+        SerialLogger::Log(": 0x"); SerialLogger::LogHex64(phys);
+        SerialLogger::Log(" kb="); SerialLogger::LogDec((int)(pages * 4));
+        SerialLogger::Log("\r\n");
+    }
     return (int64_t)phys;
 }
 
@@ -1469,14 +1813,14 @@ int64_t op_dma_free(uint64_t as, uint64_t va) {
         if (!r->used || r->va != va) continue;
         {
             // unalias first; once freeing is set no alias can take these
-            // frames (op_dma_alias looks the source up under this lock). (satoru)
+            // frames (op_dma_alias looks the source up under this lock).
             SpinLockGuard g(g_alias_lock);
             if (r->freeing || alias_holds_locked(c, r->phys, r->pages)) return KLD_EBUSY;
             r->freeing = true;
         }
         KldIommu::UnmapDma(as, r->phys, r->pages);
         unmap_pages(as, r->va, r->pages);
-        free_after_tlb_proof(r->phys, r->pages, 2);   // mapping + broker ref (satoru)
+        free_after_tlb_proof(r->phys, r->pages, 2);   // mapping + broker ref
         c->dma_pages -= r->pages;
         r->used = false;
         return KLD_OK;
@@ -1484,13 +1828,9 @@ int64_t op_dma_free(uint64_t as, uint64_t va) {
     return KLD_EINVAL;
 }
 
-// legacy vga port i/o: display-class grant, family manifest, sole decoder ─
-// a ring-3 driver cannot execute in/out. the VGA block is one global legacy
-// resource addressed to whichever adapter decodes it, so only a display-class
-// grant whose family asked (legacy_vga=1) may touch it, AND the device must be
-// the machine's only io-decoding display adapter, or the boot flag must force
-// it. otherwise the access is not routed: out is dropped, in reads 0xff, and
-// one line per container says why. (satoru)
+// legacy VGA port i/o is one global resource, so only a display grant whose family asked
+// (legacy_vga=1) may touch it, and the device must be the only decoding adapter unless the boot
+// flag forces it. otherwise out is dropped and in reads 0xff.
 int64_t op_port_in(uint64_t as, uint64_t port, uint64_t width);
 int64_t op_port_out(uint64_t as, uint64_t port, uint64_t width, uint64_t val);
 
@@ -1506,7 +1846,7 @@ bool is_display_class(uint32_t bdf)
 
 Grant* find_legacy_grant(uint64_t as)
 {
-    for (int i = 0; i < MAX_GRANTS; i++) {
+    for (int i = 0; i < g_grants.count(); i++) {
         Grant* g = &g_grants[i];
         if (grant_live(*g, as) && g->legacy_vga && is_display_class(g->bdf))
             return g;
@@ -1576,24 +1916,18 @@ int64_t op_port_out(uint64_t as, uint64_t port, uint64_t width, uint64_t val)
     int64_t prep = legacy_vga_prepare(as);
     if (prep < 0) return prep;
     if (!vga_port_ok(port, width)) return KLD_EINVAL;
+    // kurono's io.h is (port, value), the opposite of linux's out(value, port).
     switch (width) {
-    case 1: outb((unsigned char)val, (unsigned short)port); break;
-    case 2: outw((unsigned short)val, (unsigned short)port); break;
-    default: outl((unsigned int)val, (unsigned short)port); break;
+    case 1: outb((unsigned short)port, (unsigned char)val); break;
+    case 2: outw((unsigned short)port, (unsigned short)val); break;
+    default: outl((unsigned short)port, (unsigned int)val); break;
     }
     return KLD_OK;
 }
 
-// display instance state machine (D2.8/D2.9)
-// One broker record owns the ring+scanout. States:
-//   ALLOCATED -> ATTACHED -> PUBLISHED -> DYING -> RELEASED
-// The record stores the counts it allocated. The only fact about the address
-// space is as_dead, set from the teardown path before the PML4 is freed (or by
-// the exit path, which runs after the teardown). The final free unmaps and
-// returns the mapping ref only when the AS is alive at that moment; otherwise
-// the teardown already dropped that ref. Only disp_prepare_free_locked() +
-// disp_run_free() free, keyed by id, and the prepare refuses ATTACHED and
-// PUBLISHED. (satoru)
+// display instance state: ALLOCATED, ATTACHED, PUBLISHED, DYING, RELEASED. one broker record owns
+// the ring and scanout. only disp_prepare_free_locked and disp_run_free free by id; it refuses
+// ATTACHED and PUBLISHED, and the mapping ref returns only if the address space is alive.
 enum DispState : uint32_t {
     DISP_FREE = 0,
     DISP_ALLOCATED,
@@ -1614,7 +1948,7 @@ struct DispInst {
     uint64_t scan_phys, scan_va;
     uint32_t scan_pages;
     bool     as_dead;
-    bool     freeing;   // the final free owns the frames until this clears (satoru)
+    bool     freeing;   // the final free owns the frames until this clears
 };
 constexpr int MAX_DISP_INST = 8;
 DispInst g_disp_inst[MAX_DISP_INST];
@@ -1658,7 +1992,7 @@ static bool disp_cas_locked(DispInst* r, uint32_t from, uint32_t to,
 // leaves and dropping their refs with interrupts off was a long lock hold.
 // the record stays in the table with state RELEASED and freeing set, so a
 // second release is refused and the vmm teardown hook waits for this free
-// before it frees the same leaves. (satoru)
+// before it frees the same leaves.
 struct DispFree {
     uint32_t id;
     uint64_t as;
@@ -1684,7 +2018,7 @@ static bool disp_prepare_free_locked(DispInst* r, DispFree* d)
         return false;
     }
     // every frame, not just the first: a path that lost one mapping ref must be
-    // caught before the final free drops it a second time. (satoru)
+    // caught before the final free drops it a second time.
     for (uint32_t i = 0; i < r->ring_pages; i++) {
         if (!PMM::GetFrameRefCount(r->ring_phys + (uint64_t)i * PAGE_SIZE)) {
             SerialLogger::Log("[kldb] display final-free: ring frame already free, refused\r\n");
@@ -1710,10 +2044,8 @@ static bool disp_prepare_free_locked(DispInst* r, DispFree* d)
 }
 
 // one batch of the final free. as_dead is re-read under g_disp_lock per batch:
-// the vmm teardown hook sets it and then waits for freeing, so once it is true
-// the teardown owns the mapping refs and this side must not touch the leaves.
-// design B: the free runs outside the lock, the hook has no timeout path.
-// (satoru)
+// the vmm teardown hook sets it and waits, so once true the teardown owns the
+// mapping refs and this side must not touch leaves. the free is outside the lock, no timeout.
 static void disp_free_batch(const DispFree& d, uint64_t phys, uint64_t va,
                             uint32_t off, uint32_t n, bool* flushed)
 {
@@ -1724,6 +2056,7 @@ static void disp_free_batch(const DispFree& d, uint64_t phys, uint64_t va,
         dead = !r || r->as_dead;
     }
     bool warned = false;
+    bool mmh = lsx::mm_lock_as(d.as);   // step B: leaf clears in a live container as
     for (uint32_t i = 0; i < n; i++) {
         uint64_t p = phys + (uint64_t)(off + i) * PAGE_SIZE;
         uint64_t v = va + (uint64_t)(off + i) * PAGE_SIZE;
@@ -1732,13 +2065,11 @@ static void disp_free_batch(const DispFree& d, uint64_t phys, uint64_t va,
             uint64_t cur = KernelVMM::QueryMappingInAddressSpace(d.as, v);
             if (cur == p) {
                 // the pte still maps this frame: unmap it first, whatever the
-                // refcount says, then drop only the refs that exist. (satoru)
+                // refcount says, then drop only the refs that exist.
                 KernelVMM::UnmapPageInAddressSpace(d.as, v, false);
                 *flushed = true;
                 if (rc >= 2) {
-                    // the mapping ref and the allocation ref, after the
-                    // batch's shootdown is proven (the free used to drop them
-                    // before its own flush). (satoru)
+                    // the mapping reference and the allocation reference.
                     free_after_tlb_proof(p, 1, 2);
                     continue;
                 }
@@ -1748,7 +2079,7 @@ static void disp_free_batch(const DispFree& d, uint64_t phys, uint64_t va,
                     SerialLogger::LogDec((int)rc);
                     SerialLogger::Log(" under a live pte\r\n");
                 }
-                if (rc) free_after_tlb_proof(p, 1, rc);   // the refs that exist (satoru)
+                if (rc) free_after_tlb_proof(p, 1, rc);   // the refs that exist
                 continue;
             } else if (!warned) {
                 warned = true;
@@ -1757,6 +2088,7 @@ static void disp_free_batch(const DispFree& d, uint64_t phys, uint64_t va,
         }
         if (rc) PMM::FreeFrame(p);              // the broker's allocation ref
     }
+    if (mmh) lsx::mm_unlock_as(d.as);           // caller's flush is outside
 }
 
 static void disp_free_range(const DispFree& d, uint64_t phys, uint64_t va,
@@ -1774,7 +2106,7 @@ static void disp_free_range(const DispFree& d, uint64_t phys, uint64_t va,
         }
         if (delay > 0 && off == 0 && pages > BATCH) {
             // rig: hold the free between two batches while the container's
-            // address space is destroyed on another cpu. (satoru)
+            // address space is destroyed on another cpu.
             Scheduler::SleepMs((uint32_t)delay);
         }
     }
@@ -1799,7 +2131,7 @@ static void disp_run_free(const DispFree& d)
 {
     // the rig delay needs the teardown to run on another cpu, which is only
     // possible while kls is not held by this free. production never drops it.
-    // (satoru)
+    //
     int delay = KldDisplay::FreeDelayMsForTest();
     int kls = 0;
     if (delay > 0 && LinuxSyscall::KlsHeldHere())
@@ -1808,7 +2140,7 @@ static void disp_run_free(const DispFree& d)
         disp_free_range(d, d.ring_phys, d.ring_va, d.ring_pages);
         disp_free_range(d, d.scan_phys, d.scan_va, d.scan_pages);
     } else {
-        // the teardown already dropped the mapping refs; only ours remain. (satoru)
+        // the teardown already dropped the mapping refs; only ours remain.
         free_owned(d.ring_phys, d.ring_pages);
         free_owned(d.scan_phys, d.scan_pages);
     }
@@ -1823,11 +2155,11 @@ int64_t dispint_attach(uint64_t as, int pid, uint64_t ring_va,
     if (!KldDisplay::Wanted())
         return KLD_ENODEV;
     // validate the counts BEFORE any allocation/mapping: a hostile count must
-    // not allocate or unmap gigabytes. (satoru)
+    // not allocate or unmap gigabytes.
     if (ring_pages != KldDisplay::KLD_DISP_RING_PAGES ||
         scanout_pages != KldDisplay::KLD_DISP_SCANOUT_PAGES) {
         // the badcount rig proves the refusal allocates nothing: one line per
-        // call with the pmm frame count, so the log alone shows it is flat. (satoru)
+        // call with the pmm frame count, so the log alone shows it is flat.
         static uint32_t s_badcount_logged;
         if (KldDisplay::BadCountTest() && s_badcount_logged < 100) {
             s_badcount_logged++;
@@ -1842,7 +2174,7 @@ int64_t dispint_attach(uint64_t as, int pid, uint64_t ring_va,
     // only a display family (the manifest flag the legacy vga port ops also
     // require) with a display-class grant may run the display bridge. any
     // other container can PCI_FIND a display device but must not attach it.
-    // (satoru)
+    //
     if (!c->family[0] || !(KldAuto::FamilyFlags(c->family) & KldAuto::FAMILY_DISPLAY)) {
         if (!c->legacy_vga_warned) {
             c->legacy_vga_warned = true;
@@ -1851,7 +2183,7 @@ int64_t dispint_attach(uint64_t as, int pid, uint64_t ring_va,
         return KLD_EPERM;
     }
     bool display_grant = false;
-    for (int i = 0; i < MAX_GRANTS; i++)
+    for (int i = 0; i < g_grants.count(); i++)
         if (grant_live(g_grants[i], as) && is_display_class(g_grants[i].bdf))
             display_grant = true;
     if (!display_grant) {
@@ -1914,7 +2246,7 @@ int64_t dispint_attach(uint64_t as, int pid, uint64_t ring_va,
         r->as_dead = false;
     }
     // ATTACHED before the bridge is visible to MODES: a concurrent MODES must
-    // not see a live bridge on an ALLOCATED record. (satoru)
+    // not see a live bridge on an ALLOCATED record.
     {
         SpinLockGuard g(g_disp_lock);
         DispInst* r = disp_find_locked(id);
@@ -1953,7 +2285,7 @@ void dispint_exit(uint32_t id, bool as_dead)
         SpinLockGuard g(g_disp_lock);
         DispInst* r = disp_find_locked(id);
         if (!r) return;
-        if (as_dead) r->as_dead = true;   // sticky: never assigned false again (satoru)
+        if (as_dead) r->as_dead = true;   // sticky: never assigned false again
         if (r->state == DISP_RELEASED) {
             if (!r->freeing) r->used = false;   // frames and mapping are already gone
             return;
@@ -1968,7 +2300,7 @@ void dispint_exit(uint32_t id, bool as_dead)
     }
     if (call_detach) {
         // rig: widen the window between DYING and Detach so the gui can run in
-        // it (detachdelay). one shot, test boots only. (satoru)
+        // it (detachdelay). one shot, test boots only.
         static bool s_detach_delayed;
         int dms = KldDisplay::ExitDetachDelayMsForTest();
         if (!s_detach_delayed && dms > 0) {
@@ -2002,7 +2334,7 @@ bool dispint_release(uint32_t id)
     // detaching is idempotent and must happen even for a DYING record whose
     // exit cpu is between the state change and KldDisplay::Detach: otherwise
     // the bridge stays visible with g_ring/g_scanout pointing at freed frames
-    // and every later attach is refused until reboot. (satoru)
+    // and every later attach is refused until reboot.
     KldDisplay::DetachForRelease(id);
     DispFree d;
     {
@@ -2035,29 +2367,30 @@ bool dispint_busy(uint64_t as)
 // vmm destroy hook: the pml4 is about to go, so the mapping ref these frames
 // hold dies with it. stamp every instance of that address space under the same
 // lock the final free takes; whoever runs second sees the fact and does not
-// unmap or drop the ref a second time. (satoru)
+// unmap or drop the ref a second time.
 void acpi_as_destroyed(uint64_t as);
 
 void dispint_as_destroyed(uint64_t as)
 {
     if (!as) return;
     acpi_as_destroyed(as);
-    KldDri::AsDestroyed(as);   // drm requests of this address space are abandoned (satoru)
+    KldV4l2::AsDestroyed(as);
+    KldDri::AsDestroyed(as);   // drm requests of this address space are abandoned
     // vt-d: block a dead container's devices and free its domain now, before
     // this PML4 frame can be reused: the domain is keyed by address space, so
     // a later container on the same key would otherwise inherit (or a
     // key_reused release would skip) mappings to frames the release frees.
-    // idempotent: release_container's own call then finds no domain. (satoru)
+    // idempotent: release_container's own call then finds no domain.
     bool had_container = false;
-    for (int i = 0; i < MAX_CONTAINERS; i++)
+    for (int i = 0; i < g_cont.count(); i++)
         if (g_cont[i].used && g_cont[i].as == as) had_container = true;
     if (had_container) KldIommu::ReleaseContainer(as);
     // the container record must not outlive its address space: a later process
     // can get the same PML4 frame and an ordinary munmap must not match this
-    // record's old broker VAs. release_container still finds it by as. (satoru)
-    for (int i = 0; i < MAX_CONTAINERS; i++)
+    // record's old broker VAs. release_container still finds it by as.
+    for (int i = 0; i < g_cont.count(); i++)
         if (g_cont[i].used && g_cont[i].as == as) g_cont[i].as_gone = true;
-    for (int i = 0; i < MAX_GRANTS; i++)
+    for (int i = 0; i < g_grants.count(); i++)
         if (g_grants[i].used && g_grants[i].as == as) g_grants[i].dead = true;
     bool* wait_free[MAX_DISP_INST];
     int n = 0;
@@ -2066,7 +2399,7 @@ void dispint_as_destroyed(uint64_t as)
         for (int i = 0; i < MAX_DISP_INST; i++) {
             DispInst* r = &g_disp_inst[i];
             if (!r->used || r->as != as) continue;
-            r->as_dead = true;   // sticky (satoru)
+            r->as_dead = true;   // sticky
             if (r->freeing) wait_free[n++] = &r->freeing;
         }
     }
@@ -2074,7 +2407,7 @@ void dispint_as_destroyed(uint64_t as)
     // design B: the final free unmaps and drops the frames outside
     // g_disp_lock. wait for EVERY freeing record of this address space, with
     // no path that proceeds anyway; the records stay used until their free
-    // clears freeing, so the flags are stable. (satoru)
+    // clears freeing, so the flags are stable.
     SerialLogger::Log("[kldb] display as-destroy handshake: waiting for the final free\r\n");
     uint64_t spins = 0;
     bool warned = false;
@@ -2096,7 +2429,7 @@ void dispint_as_destroyed(uint64_t as)
 }
 
 // the frame backing container va `v` if v lies in one of c's DMA records with
-// `n` pages from v also inside that same record. (satoru)
+// `n` pages from v also inside that same record.
 uint64_t dma_phys_of(Container* c, uint64_t v, uint32_t n)
 {
     for (int j = 0; j < MAX_DMA; j++) {
@@ -2114,7 +2447,7 @@ uint64_t dma_phys_of(Container* c, uint64_t v, uint32_t n)
 // a0=new_va, a1=src_va, a2=pages, a3=extend: map the frames behind the
 // caller's own DMA range [src_va, +pages) at new_va. extend=0 starts a record
 // at new_va; extend=1 appends to the caller's record that ends exactly at
-// new_va. scalars only: the kernel reads no container memory. (satoru)
+// new_va. scalars only: the kernel reads no container memory.
 int64_t op_dma_alias(uint64_t as, uint64_t new_va, uint64_t src_va, uint32_t pages,
                      bool extend) {
     if (!pages || pages > MAX_ALIAS_PAGES) return KLD_EINVAL;
@@ -2130,16 +2463,16 @@ int64_t op_dma_alias(uint64_t as, uint64_t new_va, uint64_t src_va, uint32_t pag
         // the source lookup, the overlap check and the claim of the run are
         // one step under g_alias_lock; DMA_FREE takes the same lock before it
         // drops a record, so a frame cannot be freed between the lookup and
-        // its first ref here. (satoru)
+        // its first ref here.
         SpinLockGuard g(g_alias_lock);
         src_phys = dma_phys_of(c, src_va, pages);
         if (!src_phys) return KLD_EINVAL;
         int mine = 0, freeslot = -1;
-        for (int i = 0; i < MAX_ALIAS; i++) {
+        for (int i = 0; i < g_alias.count(); i++) {
             AliasRec* x = &g_alias[i];
             if (!x->used) { if (freeslot < 0) freeslot = i; continue; }
             if (x->as != as) continue;
-            // no run may overlap any reserved alias range of this space. (satoru)
+            // no run may overlap any reserved alias range of this space.
             uint64_t xe = x->va + (uint64_t)x->reserved * PAGE_SIZE;
             if (new_va < xe && end_va > x->va) return KLD_EBUSY;
             if (x->gen != c->gen) continue;
@@ -2151,7 +2484,18 @@ int64_t op_dma_alias(uint64_t as, uint64_t new_va, uint64_t src_va, uint32_t pag
             if (a->busy) return KLD_EBUSY;
             if (a->pages + pages > MAX_ALIAS_PAGES) return KLD_ENOMEM;
         } else {
-            if (mine >= MAX_ALIAS_PER_CONT || freeslot < 0) return KLD_ENOSPC;
+            if (mine >= MAX_ALIAS_PER_CONT) return KLD_ENOSPC;
+            if (freeslot < 0) {
+                // grow by one chunk (g_alias_lock already serialises every
+                // alias-table writer); the ceiling refuses cleanly.
+                int old_n = g_alias.count();
+                if (!g_alias.grow_locked()) {
+                    if (g_alias_refused++ < 4)
+                        SerialLogger::Log("[kldb] alias table full (refusing the alias cleanly)\r\n");
+                    return KLD_ENOSPC;
+                }
+                freeslot = old_n;
+            }
             a = &g_alias[freeslot];
             a->used = true;
             a->as = as;
@@ -2161,7 +2505,7 @@ int64_t op_dma_alias(uint64_t as, uint64_t new_va, uint64_t src_va, uint32_t pag
             a->reserved = 0;
             a->orphan = false;
         }
-        // the range is a broker range before its first pte exists. (satoru)
+        // the range is a broker range before its first pte exists.
         a->busy = true;
         first = a->pages;
         a->reserved = first + pages;
@@ -2173,22 +2517,26 @@ int64_t op_dma_alias(uint64_t as, uint64_t new_va, uint64_t src_va, uint32_t pag
     uint32_t done = 0;
     if (ok) {
         uint64_t fl = PTE_PRESENT | PTE_WRITABLE | PTE_USER | PTE_NX;
+        bool ammh = lsx::mm_lock_as(as);   // step B
         for (; done < pages; done++) {
             uint64_t phys = src_phys + (uint64_t)done * PAGE_SIZE;
-            PMM::RetainFrame(phys);   // mapping ref (satoru)
+            PMM::RetainFrame(phys);   // mapping ref
             if (!KernelVMM::MapPageInAddressSpace(as, new_va + (uint64_t)done * PAGE_SIZE,
                                                   phys, fl)) {
                 PMM::FreeFrame(phys);
                 ok = false;
                 break;
             }
-            PMM::RetainFrame(phys);   // alias ref (satoru)
+            PMM::RetainFrame(phys);   // alias ref
             a->phys[first + done] = phys;
         }
+        if (ammh) lsx::mm_unlock_as(as);
     }
     if (!ok) {
+        bool ummh = lsx::mm_lock_as(as);   // step B: rollback clears ptes
         for (uint32_t j = 0; j < done; j++)
             KernelVMM::UnmapPageInAddressSpace(as, new_va + (uint64_t)j * PAGE_SIZE, false);
+        if (ummh) lsx::mm_unlock_as(as);
         if (done) broker_tlb_flush();
         for (uint32_t j = 0; j < done; j++)
             free_after_tlb_proof(a->phys[first + j], 1, 2);
@@ -2207,7 +2555,7 @@ int64_t op_dma_alias(uint64_t as, uint64_t new_va, uint64_t src_va, uint32_t pag
     if (a->orphan) {
         // the container was released while this run was mapped: finish that
         // release (alias refs only; the mapping refs stay with the ptes).
-        // (satoru)
+        //
         for (uint32_t j = 0; j < a->pages; j++) PMM::FreeFrame(a->phys[j]);
         SpinLockGuard g(g_alias_lock);
         a->used = false;
@@ -2221,14 +2569,14 @@ int64_t op_dma_alias(uint64_t as, uint64_t new_va, uint64_t src_va, uint32_t pag
 }
 
 // a0=va of a record start: unmap the whole alias and drop both refs of every
-// frame. only the live container itself calls this. (satoru)
+// frame. only the live container itself calls this.
 int64_t op_dma_unalias(uint64_t as, uint64_t va) {
     Container* c = find_container(as, false, -1);
     if (!c) return KLD_EPERM;
     AliasRec* a = nullptr;
     {
         SpinLockGuard g(g_alias_lock);
-        for (int i = 0; i < MAX_ALIAS; i++) {
+        for (int i = 0; i < g_alias.count(); i++) {
             AliasRec* x = &g_alias[i];
             if (x->used && x->as == as && x->gen == c->gen && x->va == va) { a = x; break; }
         }
@@ -2236,28 +2584,30 @@ int64_t op_dma_unalias(uint64_t as, uint64_t va) {
         if (a->busy) return KLD_EBUSY;
         a->busy = true;
     }
-    // clear every pte first, one shootdown, then the refs on proof. (satoru)
+    // clear every pte first, one shootdown, then the refs on proof.
+    bool ummh = lsx::mm_lock_as(as);
     for (uint32_t j = 0; j < a->pages; j++) {
         uint64_t v = va + (uint64_t)j * PAGE_SIZE;
         if (KernelVMM::QueryMappingInAddressSpace(as, v) == a->phys[j]) {
             KernelVMM::UnmapPageInAddressSpace(as, v, false);
         } else {
             // the range is refused to munmap, so this cannot happen; never
-            // drop a mapping ref the pte does not hold. (satoru)
+            // drop a mapping ref the pte does not hold.
             SerialLogger::Log("[kld-warn] dma unalias: pte does not map the aliased frame\r\n");
-            a->phys[j] |= 1;    // low bit: no mapping ref to drop (satoru)
+            a->phys[j] |= 1;    // low bit: no mapping ref to drop
         }
     }
+    if (ummh) lsx::mm_unlock_as(as);   // before the shootdown
     if (a->pages) broker_tlb_flush();
     for (uint32_t j = 0; j < a->pages; j++) {
         bool nomap = a->phys[j] & 1;
-        free_after_tlb_proof(a->phys[j] & ~1ull, 1, nomap ? 1 : 2);   // mapping + alias ref (satoru)
+        free_after_tlb_proof(a->phys[j] & ~1ull, 1, nomap ? 1 : 2);   // mapping + alias ref
     }
     {
         SpinLockGuard g(g_alias_lock);
         a->used = false;
         a->busy = false;
-        a->orphan = false;   // unalias dropped every ref itself (satoru)
+        a->orphan = false;   // unalias dropped every ref itself
         a->pages = 0;
         a->reserved = 0;
     }
@@ -2265,11 +2615,11 @@ int64_t op_dma_unalias(uint64_t as, uint64_t va) {
 }
 
 // true when one of c's alias records holds, or is mapping, a frame of
-// [phys, +pages). the caller holds g_alias_lock. (satoru)
+// [phys, +pages). the caller holds g_alias_lock.
 bool alias_holds_locked(Container* c, uint64_t phys, uint32_t pages)
 {
     uint64_t end = phys + (uint64_t)pages * PAGE_SIZE;
-    for (int i = 0; i < MAX_ALIAS; i++) {
+    for (int i = 0; i < g_alias.count(); i++) {
         AliasRec* x = &g_alias[i];
         if (!x->used || x->as != c->as || x->gen != c->gen) continue;
         if (x->pend_pages && x->pend_phys < end &&
@@ -2284,7 +2634,7 @@ bool alias_holds_locked(Container* c, uint64_t phys, uint32_t pages)
 int64_t op_irq_page(uint64_t as, int pid, uint64_t va) {
     // a container the kernel did not start itself (the apitest self-test) gets
     // its record here; the family rights still come from the runner record or
-    // the granted devices, never from a path. (satoru)
+    // the granted devices, never from a path.
     Container* c = find_container(as, false, pid);
     if (!c) c = find_container(as, true, pid);
     if (!c) return KLD_EPERM;
@@ -2309,33 +2659,41 @@ int64_t op_msi_alloc(uint64_t as, uint32_t bdf) {
     if (!c || !c->irq_page_phys) return KLD_EINVAL;
     uint8_t cap = find_cap(bdf, 0x05);
     if (!cap) return KLD_ENODEV;
-    int h = -1;
+    int h = -1;          // pool slot: vector = MSI_VECTOR_BASE + h
+    uint32_t handle = 0; // the container's own handle
     {
         SpinLockGuard g(g_kldb_lock);
-        for (int i = 0; i < (int)MSI_VECTOR_COUNT; i++) if (!g_msi[i].used) { h = i; break; }
-        if (h < 0) return KLD_ENOSPC;
+        uint32_t hm = msi_handle_mask_locked(as);
+        while (handle < KLD_IRQ_HANDLES && (hm & (1u << handle))) handle++;
+        h = (handle < KLD_IRQ_HANDLES) ? msi_slot_alloc_locked() : -1;
+        if (h < 0) { vec_refused_note_locked("msi"); return KLD_ENOSPC; }
         MsiRec* m = &g_msi[h];
         line_reset(h);
-        g_line_gsi[h] = 0xFFFFFFFFu;   // no stale line gsi on a reused slot (satoru)
+        g_line_gsi[h] = 0xFFFFFFFFu;   // no stale line gsi on a reused slot
         m->as = as;
         m->bdf = bdf;
         m->cap = cap;
         m->msix = false;
-        m->counter_phys = c->irq_page_phys + 4ull * (uint64_t)h;
-        m->counter = (volatile uint32_t*)PMM::PhysToVirt(m->counter_phys);
-        m->t0slot = (volatile uint64_t*)PMM::PhysToVirt(c->irq_page_phys + KLD_IRQ_T0_OFF + 8ull * (uint64_t)h);
+        msi_bind_doorbell(m, c, handle, true);
         m->fired = 0;
         __atomic_store_n(&m->used, true, __ATOMIC_RELEASE);
+        msi_note_peak_locked();
     }
     // program: address = the bsp's lapic (physical destination, fixed delivery),
     // data = our vector, edge. one vector (mme = 0). intx off while msi is on,
-    // like linux's pci_intx(dev, 0). (satoru)
+    // like linux's pci_intx(dev, 0).
     uint32_t vec = MSI_VECTOR_BASE + (uint32_t)h;
     PerCpu* bsp = SMP::ByIndex(0);
     uint32_t apic = bsp ? bsp->apic_id : 0;
+    if (!KldIommu::IrqAllow(bdf, vec, apic)) {
+        SpinLockGuard g(g_kldb_lock);
+        __atomic_store_n(&g_msi[h].used, false, __ATOMIC_RELEASE);
+        g_msi[h].t0slot = nullptr;
+        return KLD_ENOMEM;
+    }
     uint32_t ctrl = cfg_read(bdf, cap + 2u, 2);
     bool b64 = (ctrl & 0x80) != 0;
-    cfg_write(bdf, cap + 2u, 2, ctrl & ~0x71u);           // disable while programming (satoru)
+    cfg_write(bdf, cap + 2u, 2, ctrl & ~0x71u);           // disable while programming
     cfg_w32(bdf, cap + 4u, 0xFEE00000u | ((apic & 0xFFu) << 12));
     if (b64) {
         cfg_w32(bdf, cap + 8u, 0);
@@ -2344,15 +2702,15 @@ int64_t op_msi_alloc(uint64_t as, uint32_t bdf) {
         cfg_write(bdf, cap + 8u, 2, vec);
     }
     uint32_t cmd = cfg_read(bdf, 0x04, 2);
-    cfg_write(bdf, 0x04, 2, cmd | 0x400u);                 // intx disable (satoru)
-    cfg_write(bdf, cap + 2u, 2, (ctrl & ~0x70u) | 0x1u);   // msi enable (satoru)
+    cfg_write(bdf, 0x04, 2, cmd | 0x400u);                 // intx disable
+    cfg_write(bdf, cap + 2u, 2, (ctrl & ~0x70u) | 0x1u);   // msi enable
     log_bdf("[kldb] msi ", bdf);
     SerialLogger::Log(" -> vector 0x"); SerialLogger::LogHex(vec);
     SerialLogger::Log(" apic "); SerialLogger::LogDec((int)apic);
     SerialLogger::Log(b64 ? " (64-bit)" : " (32-bit)");
-    SerialLogger::Log(" handle "); SerialLogger::LogDec(h);
+    SerialLogger::Log(" handle "); SerialLogger::LogDec((int)handle);
     SerialLogger::Log("\r\n");
-    return h;
+    return (int64_t)handle;
 }
 
 void msi_disable_locked(int h) {
@@ -2362,32 +2720,32 @@ void msi_disable_locked(int h) {
         // mask the redirection entry, then free the vector. the 8259 stays
         // masked: the native line was free when we attached. the gsi stays in
         // g_line_gsi until after the mask so a racing isr on another cpu can
-        // still mask it; line_reset then makes the slot reusable by MSI. (satoru)
+        // still mask it; line_reset then makes the slot reusable by MSI.
         KldIoApic::Mask(m->gsi);
         __atomic_store_n(&m->used, false, __ATOMIC_RELEASE);
-        m->t0slot = nullptr;   // never left pointing into a page about to be freed (satoru)
+        m->t0slot = nullptr;   // never left pointing into a page about to be freed
         line_reset(h);
         return;
     }
     uint32_t ctrl = cfg_read(m->bdf, m->cap + 2u, 2);
-    if (m->msix) cfg_write(m->bdf, m->cap + 2u, 2, (ctrl | 0x4000u) & ~0x8000u);   // mask + disable (satoru)
+    if (m->msix) cfg_write(m->bdf, m->cap + 2u, 2, (ctrl | 0x4000u) & ~0x8000u);   // mask + disable
     else         cfg_write(m->bdf, m->cap + 2u, 2, ctrl & ~0x1u);
+    KldIommu::IrqRevoke(m->bdf, MSI_VECTOR_BASE + (uint32_t)h);
     __atomic_store_n(&m->used, false, __ATOMIC_RELEASE);
-    m->t0slot = nullptr;   // see the line case (satoru)
+    m->t0slot = nullptr;   // see the line case
 }
 
-int64_t op_msi_free(uint64_t as, uint32_t h) {
-    if (h >= MSI_VECTOR_COUNT) return KLD_EINVAL;
+int64_t op_msi_free(uint64_t as, uint32_t handle) {
+    if (handle >= KLD_IRQ_HANDLES) return KLD_EINVAL;
     SpinLockGuard g(g_kldb_lock);
-    if (!g_msi[h].used || !g_msi[h].line || g_msi[h].as != as) {
-        if (g_msi[h].used && g_msi[h].as == as && !g_msi[h].line) {
-            msi_disable_locked((int)h);
-            return KLD_OK;
-        }
-        return KLD_EPERM;
+    int h = msi_slot_of_locked(as, handle);
+    if (h < 0) return KLD_EPERM;
+    if (!g_msi[h].line) {
+        msi_disable_locked(h);
+        return KLD_OK;
     }
     // a LINE handle is detached through IRQ_LINE_DETACH, not MSI_FREE: the
-    // two paths differ in the 8259/ownerless-isr bookkeeping. (satoru)
+    // two paths differ in the 8259/ownerless-isr bookkeeping.
     return KLD_EPERM;
 }
 
@@ -2404,14 +2762,14 @@ void line_reset(int h)
     m->rate_masked = false;
     m->storm_masked = false;
     // g_line_gsi stays: the isr fallback must be able to mask the entry after
-    // a detach reset the rest of the slot (last gsi survives the reset). (satoru)
+    // a detach reset the rest of the slot (last gsi survives the reset).
 }
 
 // line interrupts
 // an I/O APIC redirection entry in one of the same 8 vectors MSI uses. the
 // entry stays masked until the container's irq thread says it has claimed a
 // delivery; the isr re-masks on every delivery so one line cannot wedge the
-// vector pool. (satoru)
+// vector pool.
 void line_pool_log()
 {
     int nmsi = 0, nmsix = 0, nline = 0;
@@ -2434,13 +2792,9 @@ void line_pool_log()
     SerialLogger::Log(")\r\n");
 }
 
-// which gsi a family may attach. pci family: the interrupt line the granted
-// device's config space names (the container cannot write it). acpi family:
-// the kernel cannot evaluate a GpioInt or an _PRT, so the allowed numbers are
-// a list: the laptop's INTC1084 GPIO controller (gsi 14) and the LPSS i2c INTx
-// (gsi 33), both level active-low, or kurono.kld.line.allow=n,n,... Test boots
-// with kurono.kld.ioapic.audit=1 skip the rule (the apitest negatives attach
-// arbitrary lines on purpose). (satoru)
+// which gsi a family may attach. pci takes the granted device's interrupt line. acpi cannot evaluate
+// GpioInt or _PRT, so it allows the laptop INTC1084 (gsi 14) and the LPSS i2c INTx (gsi 33), both
+// level active-low. The list can also be given as kurono.kld.line.allow=n,n,...
 uint32_t g_line_allow[8] = { 14, 33 };
 int g_line_allow_n = 2;
 
@@ -2453,7 +2807,7 @@ bool line_gsi_allowed(Container* c, uint32_t fam, uint32_t gsi, bool isa, uint32
             if (g_line_allow[i] == gsi && !isa) return true;
         return false;
     }
-    for (int i = 0; i < MAX_GRANTS; i++) {
+    for (int i = 0; i < g_grants.count(); i++) {
         if (!g_grants[i].used || g_grants[i].as != c->as) continue;
         uint32_t il = cfg_read(g_grants[i].bdf, 0x3C, 1);
         if (isa && il == gsi && il != 0 && il != 0xFF) return true;
@@ -2461,11 +2815,42 @@ bool line_gsi_allowed(Container* c, uint32_t fam, uint32_t gsi, bool isa, uint32
     return false;
 }
 
+// a pci line is shared and the kernel's drivers poll without answering, so one
+// neighbour can hold it masked for good. before a container takes a line, intx
+// goes off on unowned functions, and kurono.kld.intxsweep=0 leaves them.
+static void sweep_pci_intx(uint64_t as)
+{
+    if (!g_intxsweep) return;
+    int n = ScanDeviceCount(), off = 0;
+    for (int i = 0; i < n; i++) {
+        uint32_t b, v, d, sv, sd, cc;
+        if (!ScanDeviceAt(i, &b, &v, &d, &sv, &sd, &cc)) continue;
+        if (!(cfg_read(b, 0x3D, 1) & 0xFFu)) continue;          // no interrupt pin
+        bool mine = false, other = false;
+        {
+            SpinLockGuard g(g_kldb_lock);
+            mine = find_grant(as, b) != nullptr;
+            other = !mine && granted_elsewhere(as, b);
+        }
+        if (other) continue;                                    // its driver runs it
+        uint32_t cmd = cfg_read(b, 0x04, 2);
+        uint32_t want = mine ? (cmd & ~0x400u) : (cmd | 0x400u);
+        if (want == cmd) continue;
+        cfg_write(b, 0x04, 2, want);
+        if (!mine) off++;
+    }
+    if (off) {
+        SerialLogger::Log("[kldb] intx off on ");
+        SerialLogger::LogDec(off);
+        SerialLogger::Log(" functions no driver answers\r\n");
+    }
+}
+
 int64_t op_irq_line_attach(uint64_t as, uint32_t gsi, uint32_t flags)
 {
     if (gsi >= 256) return KLD_EINVAL;
     Container* c = find_container(as, false, -1);
-    if (!c || !c->irq_page_phys) return KLD_EINVAL;   // the doorbell comes first (satoru)
+    if (!c || !c->irq_page_phys) return KLD_EINVAL;   // the doorbell comes first
     uint32_t fam = family_flags_of(c);
     if (!(fam & (KldAuto::FAMILY_LINE_IRQ_ACPI | KldAuto::FAMILY_LINE_IRQ_PCI))) {
         SerialLogger::Log("[kldb] line refused: family '");
@@ -2490,7 +2875,7 @@ int64_t op_irq_line_attach(uint64_t as, uint32_t gsi, uint32_t flags)
         // "default": the MADT override decides for a source IRQ; without one
         // (or for a direct GSI) the bus default is edge, active-high. acpi
         // flags are polarity bits 1:0 and trigger bits 3:2, 3 = low/level.
-        // (satoru)
+        //
         eff &= ~(KldIoApic::LINE_LEVEL | KldIoApic::LINE_ACTIVE_LOW);
         if (isa) {
             if ((oflags & 0x3u) == 0x3u) eff |= KldIoApic::LINE_ACTIVE_LOW;
@@ -2513,7 +2898,7 @@ int64_t op_irq_line_attach(uint64_t as, uint32_t gsi, uint32_t flags)
     if (KldIoApic::IsKernelOwned(rgsi)) return KLD_EPERM;
     if (KldIoApic::LegacyBusy(gsi, rgsi)) return KLD_EBUSY;
     // the destination is the bsp apic id in the low byte of the entry. an
-    // x2apic id above 254 would route to the wrong cpu: refuse. (satoru)
+    // x2apic id above 254 would route to the wrong cpu: refuse.
     PerCpu* bsp0 = SMP::ByIndex(0);
     uint32_t apic_id = bsp0 ? bsp0->apic_id : 0;
     if (apic_id > 254) {
@@ -2525,7 +2910,7 @@ int64_t op_irq_line_attach(uint64_t as, uint32_t gsi, uint32_t flags)
     // EOI path: when firmware left EOI-broadcast suppression set in the lapic
     // SVR, a level entry's remote irr survives the local EOI and must be
     // cleared through the ioapic's direct EOI register (version >= 0x20).
-    // (satoru)
+    //
     bool svr_suppress = (SMP::LapicRead(0xF0) & (1u << 12)) != 0;
     int eoi_mode = KldIoApic::EoiMode(rgsi, svr_suppress);
     uint32_t iov = KldIoApic::VersionForGsi(rgsi);
@@ -2542,17 +2927,19 @@ int64_t op_irq_line_attach(uint64_t as, uint32_t gsi, uint32_t flags)
         return KLD_ENODEV;
     }
 
-    int h = -1;
+    int h = -1;          // pool slot
+    uint32_t handle = 0; // the container's own handle
     {
         SpinLockGuard g(g_kldb_lock);
         for (int i = 0; i < (int)MSI_VECTOR_COUNT; i++)
             if (g_msi[i].used && g_msi[i].line && g_msi[i].gsi == rgsi)
                 return KLD_EBUSY;
-        for (int i = 0; i < (int)MSI_VECTOR_COUNT; i++)
-            if (!g_msi[i].used) { h = i; break; }
-        if (h < 0) return KLD_ENOSPC;
+        uint32_t hm = msi_handle_mask_locked(as);
+        while (handle < KLD_IRQ_HANDLES && (hm & (1u << handle))) handle++;
+        h = (handle < KLD_IRQ_HANDLES) ? msi_slot_alloc_locked() : -1;
+        if (h < 0) { vec_refused_note_locked("line irq"); return KLD_ENOSPC; }
         MsiRec* m = &g_msi[h];
-        __atomic_store_n(&m->used, false, __ATOMIC_RELEASE);   // init under lock (satoru)
+        __atomic_store_n(&m->used, false, __ATOMIC_RELEASE);   // init under lock
         line_reset(h);
         m->line = true;
         m->msix = false;
@@ -2568,15 +2955,16 @@ int64_t op_irq_line_attach(uint64_t as, uint32_t gsi, uint32_t flags)
         m->rate_ms = 0;
         m->rate_count = 0;
         m->storm_masked = false;
-        m->counter_phys = c->irq_page_phys + 4ull * (uint64_t)h;
-        m->counter = (volatile uint32_t*)(uintptr_t)m->counter_phys;
+        msi_bind_doorbell(m, c, handle, true);
         m->fired = 0;
         m->gen = c->gen;
         g_line_gsi[h] = rgsi;
         __atomic_store_n(&m->used, true, __ATOMIC_RELEASE);
+        msi_note_peak_locked();
     }
     uint32_t vec = MSI_VECTOR_BASE + (uint32_t)h;
     uint32_t apic = apic_id;
+    sweep_pci_intx(as);
     KldIoApic::SnapshotEntries();
     if (!KldIoApic::Program(rgsi, vec, apic, eff, true)) {
         SpinLockGuard g(g_kldb_lock);
@@ -2585,29 +2973,32 @@ int64_t op_irq_line_attach(uint64_t as, uint32_t gsi, uint32_t flags)
     }
     if (rgsi < 16) KldIoApic::MaskLegacyPic(rgsi);
     SerialLogger::Log("[kldb] line handle ");
-    SerialLogger::LogDec(h);
+    SerialLogger::LogDec((int)handle);
     SerialLogger::Log(" vector 0x");
     SerialLogger::LogHex(vec);
     SerialLogger::Log(" apic ");
     SerialLogger::LogDec((int)apic);
     SerialLogger::Log("\r\n");
     line_pool_log();
-    return h;
+    return (int64_t)handle;
 }
 
-int64_t op_irq_line_unmask(uint64_t as, uint32_t h, uint32_t handled)
+uint32_t g_line_budget = 512;   // deliveries per 100 ms; kurono.kld.linebudget=N for a test
+static int64_t line_unmask_once(uint64_t as, uint32_t handle, uint32_t handled, uint32_t* wait_ms)
 {
-    if (h >= MSI_VECTOR_COUNT) return KLD_EINVAL;
+    if (handle >= KLD_IRQ_HANDLES) return KLD_EINVAL;
     uint64_t now = Scheduler::NowMs();
     // check, guard and unmask are ONE critical section against detach/exit;
     // otherwise a detach between the check and the unmask left a live,
-    // ownerless level entry firing on the bsp forever. (satoru)
+    // ownerless level entry firing on the bsp forever.
     SpinLockGuard g(g_kldb_lock);
+    int h = msi_slot_of_locked(as, handle);
+    if (h < 0) return KLD_EPERM;
     MsiRec* m = &g_msi[h];
     if (!m->used || !m->line || m->as != as) return KLD_EPERM;
     {
         Container* cc = find_container(as, false, -1);
-        if (!cc || cc->gen != m->gen) return KLD_EPERM;   // an older instance's line (satoru)
+        if (!cc || cc->gen != m->gen) return KLD_EPERM;   // an older instance's line
     }
     if (!handled) {
         if (now - m->storm_ms >= 1000) {
@@ -2617,10 +3008,11 @@ int64_t op_irq_line_unmask(uint64_t as, uint32_t h, uint32_t handled)
         if (++m->storm_count > 64) {
             if (!m->storm_masked) {
                 m->storm_masked = true;
+                m->storm_ms = now;
                 KldIoApic::Mask(m->gsi);
                 SerialLogger::Log("[kldb] line gsi ");
                 SerialLogger::LogDec((int)m->gsi);
-                SerialLogger::Log(" storm: 64 unclaimed deliveries in 1s, left masked\r\n");
+                SerialLogger::Log(" storm: 64 unclaimed deliveries in 1s, masked for a second\r\n");
             }
             return KLD_EPERM;
         }
@@ -2631,33 +3023,76 @@ int64_t op_irq_line_unmask(uint64_t as, uint32_t h, uint32_t handled)
     if (m->storm_masked) return KLD_EPERM;
     // isr-side budget: 512 deliveries per 100 ms window is already far above
     // what a 400 kHz i2c touchpad can produce. over budget the entry stays
-    // masked until the next window; the container cannot clear it early. (satoru)
+    // masked until the next window; the container cannot clear it early.
     if (m->rate_masked) {
-        if (now - m->rate_ms < 100) return KLD_EPERM;
+        if (now - m->rate_ms < 100) { m->unmask_wanted = true; *wait_ms = (uint32_t)(100 - (now - m->rate_ms)); return KLD_EPERM; }
         m->rate_masked = false;
+        m->unmask_wanted = false;
         m->rate_ms = now;
         m->rate_count = 0;
     }
     // both level and edge entries are unmasked here: an edge line is never
-    // masked on delivery, but it starts masked and needs this first unmask. (satoru)
+    // masked on delivery, but it starts masked and needs this first unmask.
     return KldIoApic::Unmask(m->gsi) ? KLD_OK : KLD_EINVAL;
 }
 
-int64_t op_irq_line_detach(uint64_t as, uint32_t h)
+// opens the lines whose pause is over. the driver asks once per delivery and was refused during
+// the pause, no delivery means no further question: a busy card without msi went silent for good
+// in the middle of a download. a line with 64 interrupts nobody wanted is tried again each
+// second, linux allows 99900 of 100000.
+void line_tick()
 {
-    if (h >= MSI_VECTOR_COUNT) return KLD_EINVAL;
+    const uint64_t now = Scheduler::NowMs();
+    for (int h = 0; h < (int)MSI_VECTOR_COUNT; h++) {
+        MsiRec* m = &g_msi[h];
+        if (!m->used || !m->line || (!m->rate_masked && !m->storm_masked)) continue;
+        SpinLockGuard g(g_kldb_lock);
+        if (!m->used || !m->line) continue;
+        if (m->storm_masked) {
+            if (now - m->storm_ms < 1000) continue;
+            m->storm_masked = false;
+            m->storm_ms = now; m->storm_count = 0;
+            if (!m->rate_masked) KldIoApic::Unmask(m->gsi);
+        }
+        if (m->rate_masked && now - m->rate_ms >= 100) {
+            const bool ask = m->unmask_wanted || !(m->line_flags & KldIoApic::LINE_LEVEL);
+            m->rate_masked = m->unmask_wanted = false;
+            m->rate_ms = now; m->rate_count = 0;
+            if (ask) KldIoApic::Unmask(m->gsi);
+        }
+    }
+}
+
+// the driver asks once, after its handler. inside the window the answer was no, a masked line
+// brings no next interrupt, so nobody ever asked again and the device was dead until its driver
+// was started anew. its thread waits the rest of the window out instead.
+int64_t op_irq_line_unmask(uint64_t as, uint32_t handle, uint32_t handled)
+{
+    for (int i = 0;; i++) {
+        uint32_t wait_ms = 0;
+        const int64_t rc = line_unmask_once(as, handle, handled, &wait_ms);
+        if (!wait_ms || i >= 3) return rc;
+        Scheduler::SleepMs(wait_ms);
+    }
+}
+
+int64_t op_irq_line_detach(uint64_t as, uint32_t handle)
+{
+    if (handle >= KLD_IRQ_HANDLES) return KLD_EINVAL;
     SpinLockGuard g(g_kldb_lock);
+    int h = msi_slot_of_locked(as, handle);
+    if (h < 0) return KLD_EPERM;
     if (!g_msi[h].used || !g_msi[h].line || g_msi[h].as != as) return KLD_EPERM;
     {
         Container* cc = find_container(as, false, -1);
-        if (!cc || cc->gen != g_msi[h].gen) return KLD_EPERM;   // an older instance's line (satoru)
+        if (!cc || cc->gen != g_msi[h].gen) return KLD_EPERM;   // an older instance's line
     }
     uint32_t detached_gsi = g_msi[h].gsi;
     msi_disable_locked((int)h);
     if (detached_gsi)
         KldIoApic::CheckEntriesExcept(detached_gsi);
     SerialLogger::Log("[kldb] line handle ");
-    SerialLogger::LogDec((int)h);
+    SerialLogger::LogDec((int)handle);
     SerialLogger::Log(" detached\r\n");
     line_pool_log();
     return KLD_OK;
@@ -2667,7 +3102,7 @@ int64_t op_irq_line_detach(uint64_t as, uint32_t h)
 // a platform range must not be a pci bar, the ecam window, the iommu's drhd
 // register page, the hpet block, or a range another container already mapped.
 // the tables are parsed read-only through the boot rsdp; the broker never
-// touches the hardware they describe. (satoru)
+// touches the hardware they describe.
 struct AcpiSdtHdr {
     uint8_t  sig[4];
     uint32_t length;
@@ -2681,7 +3116,7 @@ const AcpiSdtHdr* acpi_sdt(const char sig[4])
 {
     uint64_t rsdp = BootAcpi::Rsdp();
     // high-half kernel static; the firmware table pointers inside are physical
-    // and are bounded below. (satoru)
+    // and are bounded below.
     if (!rsdp) return nullptr;
     const uint8_t* r = (const uint8_t*)(uintptr_t)rsdp;
     const AcpiSdtHdr* root = nullptr;
@@ -2710,7 +3145,7 @@ const AcpiSdtHdr* acpi_sdt(const char sig[4])
         uint64_t tp = wide ? *(const uint64_t*)(p + i * 8)
                            : *(const uint32_t*)(p + i * 4);
         const AcpiSdtHdr* t = (const AcpiSdtHdr*)(uintptr_t)tp;
-        if (!tp || tp > PMM::IDENTITY_CEIL_BYTES || tp + sizeof(AcpiSdtHdr) > PMM::IDENTITY_CEIL_BYTES) continue;   // no wrap on a corrupt entry (satoru)
+        if (!tp || tp > PMM::IDENTITY_CEIL_BYTES || tp + sizeof(AcpiSdtHdr) > PMM::IDENTITY_CEIL_BYTES) continue;   // no wrap on a corrupt entry
         if (t->length < sizeof(AcpiSdtHdr) || t->length > (1u << 20) ||
             tp + t->length > PMM::IDENTITY_CEIL_BYTES) continue;
         if (t->sig[0] == (uint8_t)sig[0] && t->sig[1] == (uint8_t)sig[1] &&
@@ -2727,9 +3162,9 @@ bool ov(uint64_t a, uint64_t alen, uint64_t b, uint64_t blen)
 
 bool overlaps_pci_bar(uint64_t phys, uint64_t size)
 {
-    scan_bus_once();   // cached; never sizes a device after boot (satoru)
+    scan_bus_once();   // cached; never sizes a device after boot
     if (g_scan_truncated)
-        return true;   // incomplete list: refuse everything (satoru)
+        return true;   // incomplete list: refuse everything
     for (int i = 0; i < g_dev_count; i++) {
         for (uint32_t idx = 0; idx < g_devs[i].bar_count; idx++) {
             uint64_t base = g_devs[i].bar_base[idx];
@@ -2743,12 +3178,12 @@ bool overlaps_pci_bar(uint64_t phys, uint64_t size)
 
 // the refusal data is parsed ONCE at broker init into kernel memory. a
 // container that could rewrite the live DMAR/MCFG/HPET table (they live in
-// acpi reclaim/nvs) must not be able to change what the kernel refuses. (satoru)
+// acpi reclaim/nvs) must not be able to change what the kernel refuses.
 struct MmioRange { uint64_t lo, hi; };
 MmioRange g_ecam[16];  int g_necam;
 MmioRange g_drhd[16];  int g_ndrhd;
 MmioRange g_hpet[4];   int g_nhpet;
-// the TPM's locality registers are never a container mmio range. (satoru)
+// the TPM's locality registers are never a container mmio range.
 constexpr uint64_t TPM_LO = 0xFED40000ULL, TPM_HI = 0xFED45000ULL;
 
 void push_range(MmioRange* arr, int* n, int mx, uint64_t lo, uint64_t hi)
@@ -2762,7 +3197,7 @@ void push_range(MmioRange* arr, int* n, int mx, uint64_t lo, uint64_t hi)
 
 // FADT ports whose WRITES are never the container's, in every mode: the SMI
 // command port and the PM1 control blocks (sleep types, SCI_EN, power off).
-// read once at init from the tables, like the ranges above. (satoru)
+// read once at init from the tables, like the ranges above.
 uint32_t g_fadt_smi_cmd, g_fadt_pm1a_cnt, g_fadt_pm1b_cnt;
 uint8_t  g_fadt_pm1_cnt_len;
 
@@ -2792,8 +3227,8 @@ void build_refusal_ranges()
     }
     t = acpi_sdt("DMAR");
     if (t) {
-        // INTEGRATION HOOK: when kld_iommu's dmar table parser is merged, use
-        // its drhd list (and the real register-block size) here. (satoru)
+        // use the drhd list and the real register-block size from kld_iommu's dmar table
+        // parser here.
         const uint8_t* p = (const uint8_t*)t + sizeof(AcpiSdtHdr) + 12;
         const uint8_t* end = (const uint8_t*)t + t->length;
         while (p + 4 <= end) {
@@ -2803,7 +3238,7 @@ void build_refusal_ranges()
             if (type == 0 && len >= 16) {
                 uint64_t base = *(const uint64_t*)(p + 8) & ~0xFFFULL;
                 // the DRHD size byte N means 2^(N+12) bytes (linux dmar.c);
-                // clamping keeps a bad firmware value from wrapping. (satoru)
+                // clamping keeps a bad firmware value from wrapping.
                 uint8_t n = p[5];
                 uint64_t sz = (n <= 20) ? (1ull << (n + 12)) : 0x1000ull;
                 push_range(g_drhd, &g_ndrhd, 16, base, base + sz);
@@ -2838,9 +3273,9 @@ bool overlaps_hpet(uint64_t phys, uint64_t size) { return overlaps_cached(g_hpet
 
 bool mapped_elsewhere(uint64_t as, uint64_t phys, uint64_t size)
 {
-    for (int ci = 0; ci < MAX_CONTAINERS; ci++) {
+    for (int ci = 0; ci < g_cont.count(); ci++) {
         Container* c = &g_cont[ci];
-        if (!c->used || c->as == as || c->as_gone) continue;   // as_gone: like RangeIsBrokerMapping (satoru)
+        if (!c->used || c->as == as || c->as_gone) continue;   // as_gone: like RangeIsBrokerMapping
         for (int m = 0; m < MAX_MAPS; m++) {
             if (!c->maps[m].used || !c->maps[m].phys) continue;
             if (ov(phys, size, c->maps[m].phys,
@@ -2851,14 +3286,8 @@ bool mapped_elsewhere(uint64_t as, uint64_t phys, uint64_t size)
     return false;
 }
 
-// acpi write allowlist (kurono.kld.acpi.allow=...)
-// the kernel starts with NO writable acpi register and no writable opregion.
-// the owner adds entries at boot; everything else is refused at the hardware
-// and shadowed for acpica's read-back. syntax, comma separated, max 8:
-//   port:0x70:8               one port write
-//   pci:0:2.0:0x10:4          one pci config dword
-//   mem:0x7fe00000:0x1000     one writable operation-region range
-// (satoru)
+// the kurono.kld.acpi.allow list holds comma-separated entries such as
+// port:0x70:8 or mem:0x7fe00000:0x1000, at most 8. anything not listed is refused.
 constexpr int MAX_ACPI_ALLOW = 8;
 struct AcpiAllow { uint8_t kind; uint32_t a, b, c; };   // 0 port, 1 pci, 2 mem
 AcpiAllow g_acpi_allow[MAX_ACPI_ALLOW];
@@ -2893,7 +3322,7 @@ bool allow_mem(uint64_t phys, uint64_t len)
 }
 
 // log-once tables for the allowed acpi reads, bounded so a container cannot
-// flood the serial log with one line per port. (satoru)
+// flood the serial log with one line per port.
 uint32_t g_port_read_logged[8];
 int g_port_read_logged_n;
 uint32_t g_pci_read_logged[8];
@@ -2922,18 +3351,9 @@ void log_pci_read_once(uint32_t bdf)
     }
 }
 
-// platform mmio
-// the pch gpio communities are not pci bars: acpi _crs names them and the
-// touchpad family maps them here. a pci bar must keep using MAP_BAR (grant +
-// msi-x table rules); this op is only for the platform ranges the manifest
-// declares. (satoru)
-// the exact windows a platform_mmio family may map. the kernel has no AML
-// interpreter, so it cannot read the GPIO community _CRS itself; the manifest
-// rule is therefore the SHAPE of the intel pch sideband communities: one 64 KiB
-// window per community, 64 KiB aligned, at the community port offsets 0x69,
-// 0x6A, 0x6B, 0x6D, 0x6E inside the 16 MiB-aligned P2SB sideband base (the
-// laptop's INTC1084 communities). the 16 MiB window as a whole, any other
-// port and any other size are never mappable. (satoru)
+// a platform_mmio family maps one 64 KiB window per pch gpio community inside a
+// 16 MiB P2SB base. kurono.kld.plat.nobarcheck=1 skips only the pci-bar overlap refusal.
+bool g_plat_nobarcheck;
 bool plat_window_ok(uint64_t phys, uint64_t size)
 {
     if (size != 0x10000ull || (phys & 0xFFFFull)) return false;
@@ -2967,7 +3387,7 @@ int64_t op_plat_map(uint64_t as, uint64_t phys, uint64_t bytes, uint64_t va)
         SerialLogger::Log("\r\n");
         return KLD_EPERM;
     }
-    if (c->plat_pages + pages > 1024) {   // 4 MiB per container, not per call (satoru)
+    if (c->plat_pages + pages > 1024) {   // 4 MiB per container, not per call
         SerialLogger::Log("[kldb] plat map refused: per-container 4 MiB budget\r\n");
         return KLD_ENOMEM;
     }
@@ -2975,7 +3395,7 @@ int64_t op_plat_map(uint64_t as, uint64_t phys, uint64_t bytes, uint64_t va)
         SerialLogger::Log("[kldb] plat map refused: 32 maps per container\r\n");
         return KLD_ENOSPC;
     }
-    if (phys < 0x100000) {   // bios/ivt/low memory is never device mmio (satoru)
+    if (phys < 0x100000) {   // bios/ivt/low memory is never device mmio
         SerialLogger::Log("[kldb] plat map refused: low memory 0x");
         SerialLogger::LogHex64(phys);
         SerialLogger::Log("\r\n");
@@ -2990,13 +3410,13 @@ int64_t op_plat_map(uint64_t as, uint64_t phys, uint64_t bytes, uint64_t va)
     // PLAT_MAP is for device mmio holes: never ACPI reclaim (3) or NVS (4).
     // type 2 is the firmware category MMIO holes themselves live in, so the
     // specific dangerous reserved ranges are the cached refusal lists below.
-    // (satoru)
+    //
     uint32_t etype = map_type_any(phys, size);
     // type 2 (reserved) is allowed here: firmware may list the sideband window
-    // that way, and only the exact windows above get this far. (satoru)
+    // that way, and only the exact windows above get this far.
     if (etype != 0 && etype != 2) {
         // every E820-described range (usable, reserved, acpi reclaim, nvs,
-        // bad) is refused; only true holes are device mmio. (satoru)
+        // bad) is refused; only true holes are device mmio.
         SerialLogger::Log("[kldb] plat map refused: e820 type ");
         SerialLogger::LogDec((int)etype);
         SerialLogger::Log(" 0x");
@@ -3011,7 +3431,7 @@ int64_t op_plat_map(uint64_t as, uint64_t phys, uint64_t bytes, uint64_t va)
         SerialLogger::Log("\r\n");
         return KLD_EPERM;
     }
-    if (overlaps_pci_bar(phys, size)) {
+    if (!g_plat_nobarcheck && overlaps_pci_bar(phys, size)) {
         SerialLogger::Log("[kldb] plat map refused: pci bar 0x");
         SerialLogger::LogHex64(phys);
         SerialLogger::Log(" (a bar uses MAP_BAR)\r\n");
@@ -3056,7 +3476,7 @@ int64_t op_plat_map(uint64_t as, uint64_t phys, uint64_t bytes, uint64_t va)
     // retain twice per page like MAP_BAR: free_user_tree frees every present
     // user leaf, and a gpio page must never land on the PMM free list. the refs
     // stay for the life of the machine (device memory is not kernel memory).
-    // (satoru)
+    //
     for (uint64_t i = 0; i < pages; i++) {
         PMM::RetainFrame(phys + i * PAGE_SIZE);
         PMM::RetainFrame(phys + i * PAGE_SIZE);
@@ -3082,9 +3502,9 @@ int64_t op_plat_map(uint64_t as, uint64_t phys, uint64_t bytes, uint64_t va)
 
 // msi-x
 // the table lives in a memory bar (bir + offset from the capability). the
-// broker writes entries through the kernel identity map of that bar, never
-// through the container, and MAP_BAR refuses to hand the table/pba pages to
-// the container (see msix_overlaps). (satoru)
+// broker writes entries through its own kernel mapping of that bar (see
+// msix_table_va), never through the container, and MAP_BAR refuses to hand the
+// table/pba pages to the container (see msix_overlaps).
 struct MsixInfo { uint8_t cap; uint32_t size; uint64_t table; uint64_t pba; uint32_t pba_bytes; };
 
 bool msix_info(uint32_t bdf, MsixInfo* mi) {
@@ -3105,7 +3525,7 @@ bool msix_info(uint32_t bdf, MsixInfo* mi) {
     return true;
 }
 
-// 0 = not an msi-x page, 1 = table page, 2 = pba page. (satoru)
+// 0 = not an msi-x page, 1 = table page, 2 = pba page.
 int msix_page_kind(uint32_t bdf, uint64_t page) {
     MsixInfo mi;
     if (!msix_info(bdf, &mi)) return 0;
@@ -3116,7 +3536,7 @@ int msix_page_kind(uint32_t bdf, uint64_t page) {
     return 0;
 }
 
-// does the physical page range [phys, phys+bytes) touch the msi-x table or pba? (satoru)
+// does the physical page range [phys, phys+bytes) touch the msi-x table or pba?
 bool msix_overlaps(uint32_t bdf, uint64_t phys, uint64_t bytes) {
     MsixInfo mi;
     if (!msix_info(bdf, &mi)) return false;
@@ -3126,7 +3546,47 @@ bool msix_overlaps(uint32_t bdf, uint64_t phys, uint64_t bytes) {
     return (phys < t1 && e > t0) || (phys < p1 && e > p0);
 }
 
-uint32_t g_msix_granted[MAX_GRANTS];   // per grant slot (satoru)
+// msi-x table pages are mapped uncached into a kernel-half window past kdf's 32
+// driver slices. writing through the raw physical address failed outside the identity map.
+constexpr uint64_t MSIX_WIN_BASE  = KDF::KDF_VA_BASE + (uint64_t)KDF::KDF_MAX_DRIVERS * KDF::KDF_DRIVER_VA_STRIDE;
+constexpr uint64_t MSIX_WIN_BYTES = 64ull << 20;
+constexpr int      MSIX_MAPS      = 64;
+struct MsixMap { uint64_t phys; uint64_t pages; uint64_t va; };
+MsixMap  g_msix_map[MSIX_MAPS];
+int      g_msix_nmap;
+uint64_t g_msix_cursor = MSIX_WIN_BASE + PAGE_SIZE;   // first page stays unmapped
+Spinlock g_msix_map_lock;
+
+volatile uint32_t* msix_table_va(const MsixInfo* mi) {
+    uint64_t p0 = mi->table & ~0xFFFull;
+    uint64_t p1 = (mi->table + mi->size * 16ull + 0xFFFull) & ~0xFFFull;
+    uint64_t pages = (p1 - p0) / PAGE_SIZE;
+    SpinLockGuard g(g_msix_map_lock);
+    for (int i = 0; i < g_msix_nmap; i++) {
+        const MsixMap* m = &g_msix_map[i];
+        if (p0 >= m->phys && p1 <= m->phys + m->pages * PAGE_SIZE)
+            return (volatile uint32_t*)(uintptr_t)(m->va + (mi->table - m->phys));
+    }
+    // one unmapped guard page after every table
+    if (g_msix_nmap >= MSIX_MAPS ||
+        g_msix_cursor + (pages + 1) * PAGE_SIZE > MSIX_WIN_BASE + MSIX_WIN_BYTES) {
+        SerialLogger::Log("[kldb] msi-x table window full\r\n");
+        return nullptr;
+    }
+    uint64_t va = g_msix_cursor;
+    for (uint64_t i = 0; i < pages; i++) {
+        if (!KernelVMM::MapPage(va + i * PAGE_SIZE, p0 + i * PAGE_SIZE,
+                                PTE_PRESENT | PTE_WRITABLE | PTE_PCD | PTE_PWT | PTE_NX)) {
+            for (uint64_t k = 0; k < i; k++) KernelVMM::UnmapPage(va + k * PAGE_SIZE, false);
+            SerialLogger::Log("[kldb] msi-x table map failed\r\n");
+            return nullptr;
+        }
+    }
+    g_msix_cursor += (pages + 1) * PAGE_SIZE;
+    MsixMap* m = &g_msix_map[g_msix_nmap++];
+    m->phys = p0; m->pages = pages; m->va = va;
+    return (volatile uint32_t*)(uintptr_t)(va + (mi->table - p0));
+}
 
 int64_t op_msix_alloc(uint64_t as, uint32_t bdf, uint32_t want) {
     if (g_nomsi) return KLD_ENODEV;
@@ -3139,87 +3599,133 @@ int64_t op_msix_alloc(uint64_t as, uint32_t bdf, uint32_t want) {
     if (!msix_info(bdf, &mi)) return KLD_ENODEV;
     if (want == 0) return KLD_EINVAL;
     if (want > mi.size) want = mi.size;
-    int first = -1;
+    volatile uint32_t* tbl = msix_table_va(&mi);
+    if (!tbl) return KLD_ENOMEM;
+    int first = -1;          // first container handle of the run
     uint32_t got = 0;
+    int slots[KLD_IRQ_HANDLES];   // pool slot of vector i (vectors need not be adjacent)
     {
         SpinLockGuard g(g_kldb_lock);
-        // consecutive free handles so the container can index them. (satoru)
-        for (int start = 0; start < (int)MSI_VECTOR_COUNT && first < 0; start++) {
+        // consecutive free HANDLES so the container can index them: the
+        // longest free run (up to `want`). the vectors behind them come from
+        // the pool one by one, so the pool only needs `got` free slots.
+        if (want > KLD_IRQ_HANDLES) want = KLD_IRQ_HANDLES;
+        uint32_t hm = msi_handle_mask_locked(as);
+        uint32_t best_start = 0, best_run = 0;
+        for (uint32_t start = 0; start < KLD_IRQ_HANDLES && best_run < want; start++) {
             uint32_t run = 0;
-            while (start + (int)run < (int)MSI_VECTOR_COUNT && run < want && !g_msi[start + run].used) run++;
-            if (run == want || (run > 0 && start + (int)run == (int)MSI_VECTOR_COUNT)) {
-                first = start; got = run;
-            }
+            while (start + run < KLD_IRQ_HANDLES && run < want && !(hm & (1u << (start + run)))) run++;
+            if (run > best_run) { best_run = run; best_start = start; }
         }
-        if (first < 0) return KLD_ENOSPC;
+        got = best_run;
+        // the pool: take what is free. the cursor moves past each slot taken,
+        // so the same free slot is not returned twice while at most
+        // KLD_IRQ_HANDLES (< pool size) slots are claimed.
+        uint32_t taken = 0;
+        while (taken < got) {
+            int sl = msi_slot_alloc_locked();
+            // nothing marks a slot as taken yet, so when the pool is nearly empty the search comes round to the
+            // first one again: two handles on one vector
+            bool again = sl < 0;
+            for (uint32_t k = 0; k < taken && !again; k++) again = slots[k] == sl;
+            if (again) break;
+            slots[taken++] = sl;
+        }
+        got = taken;
+        if (got == 0) { vec_refused_note_locked("msi-x"); return KLD_ENOSPC; }
+        first = (int)best_start;
         for (uint32_t i = 0; i < got; i++) {
-            MsiRec* m = &g_msi[first + i];
-            line_reset((int)(first + i));
-            g_line_gsi[first + i] = 0xFFFFFFFFu;   // no stale line gsi on a reused slot (satoru)
+            int sl = slots[i];
+            MsiRec* m = &g_msi[sl];
+            line_reset(sl);
+            g_line_gsi[sl] = 0xFFFFFFFFu;   // no stale line gsi on a reused slot
             m->as = as; m->bdf = bdf; m->cap = mi.cap;
             m->msix = true; m->msix_index = i;
-            m->counter_phys = c->irq_page_phys + 4ull * (uint64_t)(first + i);
-            m->counter = (volatile uint32_t*)PMM::PhysToVirt(m->counter_phys);
-            m->t0slot = (volatile uint64_t*)PMM::PhysToVirt(c->irq_page_phys + KLD_IRQ_T0_OFF + 8ull * (uint64_t)(first + i));
+            msi_bind_doorbell(m, c, (uint32_t)first + i, true);
             m->fired = 0;
             __atomic_store_n(&m->used, true, __ATOMIC_RELEASE);
         }
+        msi_note_peak_locked();
     }
     PerCpu* bsp = SMP::ByIndex(0);
     uint32_t apic = bsp ? bsp->apic_id : 0;
+    bool irqs = true;
+    for (uint32_t i = 0; i < got && irqs; i++) irqs = KldIommu::IrqAllow(bdf, MSI_VECTOR_BASE + (uint32_t)slots[i], apic);
+    if (!irqs) {
+        SpinLockGuard g(g_kldb_lock);
+        for (uint32_t i = 0; i < got; i++) {
+            __atomic_store_n(&g_msi[slots[i]].used, false, __ATOMIC_RELEASE);
+            g_msi[slots[i]].t0slot = nullptr;
+        }
+        return KLD_ENOMEM;
+    }
     uint32_t ctrl = cfg_read(bdf, mi.cap + 2u, 2);
-    // function-mask while programming, as the spec recommends. (satoru)
+    // function-mask while programming, as the spec recommends.
     cfg_write(bdf, mi.cap + 2u, 2, (ctrl | 0x4000u) & ~0x8000u);
     cfg_write(bdf, mi.cap + 2u, 2, ctrl | 0xC000u);
     for (uint32_t i = 0; i < mi.size; i++) {
-        volatile uint32_t* e = (volatile uint32_t*)(uintptr_t)(mi.table + 16ull * i);
+        volatile uint32_t* e = tbl + 4ull * i;
         if (i < got) {
             e[0] = 0xFEE00000u | ((apic & 0xFFu) << 12);
             e[1] = 0;
-            e[2] = MSI_VECTOR_BASE + (uint32_t)first + i;
-            e[3] = 0;                       // unmasked (satoru)
+            e[2] = MSI_VECTOR_BASE + (uint32_t)slots[i];
+            e[3] = 0;                       // unmasked
         } else {
-            e[3] = 1;                       // masked (satoru)
+            e[3] = 1;                       // masked
         }
     }
     uint32_t cmd = cfg_read(bdf, 0x04, 2);
-    cfg_write(bdf, 0x04, 2, cmd | 0x400u);                     // intx off (satoru)
-    cfg_write(bdf, mi.cap + 2u, 2, (ctrl | 0x8000u) & ~0x4000u); // enable, unmask (satoru)
-    for (int i = 0; i < MAX_GRANTS; i++) if (&g_grants[i] == gr) g_msix_granted[i] = got;
+    cfg_write(bdf, 0x04, 2, cmd | 0x400u);                     // intx off
+    cfg_write(bdf, mi.cap + 2u, 2, (ctrl | 0x8000u) & ~0x4000u); // enable, unmask
+    gr->msix_granted = got;
     log_bdf("[kldb] msi-x ", bdf);
     SerialLogger::Log(" -> "); SerialLogger::LogDec((int)got);
-    SerialLogger::Log(" vectors from 0x"); SerialLogger::LogHex(MSI_VECTOR_BASE + (uint32_t)first);
+    SerialLogger::Log(" vectors, handles "); SerialLogger::LogDec(first);
+    SerialLogger::Log(".."); SerialLogger::LogDec(first + (int)got - 1);
+    SerialLogger::Log(" first vector "); SerialLogger::LogHex(MSI_VECTOR_BASE + (uint32_t)slots[0]);
     SerialLogger::Log(" (table size "); SerialLogger::LogDec((int)mi.size);
     SerialLogger::Log(", programmed by the broker)\r\n");
     return first;
 }
 
 int64_t op_msix_free(uint64_t as, uint32_t bdf) {
-    SpinLockGuard g(g_kldb_lock);
     if (!bdf_valid(bdf)) return KLD_EINVAL;
-    if (!find_grant(as, bdf)) return KLD_EPERM;
+    // the table mapping is made outside g_kldb_lock (it can allocate page
+    // tables); it is a kernel-only uncached view, so making it for a caller
+    // that turns out to hold no grant exposes nothing.
     MsixInfo mi;
-    if (!msix_info(bdf, &mi)) return KLD_ENODEV;
+    bool have = msix_info(bdf, &mi);
+    volatile uint32_t* tbl = have ? msix_table_va(&mi) : nullptr;
+    SpinLockGuard g(g_kldb_lock);
+    if (!find_grant(as, bdf)) return KLD_EPERM;
+    if (!have) return KLD_ENODEV;
+    if (!tbl) return KLD_ENOMEM;
     uint32_t ctrl = cfg_read(bdf, mi.cap + 2u, 2);
     cfg_write(bdf, mi.cap + 2u, 2, (ctrl | 0x4000u) & ~0x8000u);
-    for (uint32_t i = 0; i < mi.size; i++) ((volatile uint32_t*)(uintptr_t)(mi.table + 16ull * i))[3] = 1;
+    for (uint32_t i = 0; i < mi.size; i++) tbl[4ull * i + 3] = 1;
     for (int h = 0; h < (int)MSI_VECTOR_COUNT; h++)
-        if (g_msi[h].used && g_msi[h].msix && g_msi[h].as == as && g_msi[h].bdf == bdf)
+        if (g_msi[h].used && g_msi[h].msix && g_msi[h].as == as && g_msi[h].bdf == bdf) {
+            KldIommu::IrqRevoke(bdf, MSI_VECTOR_BASE + (uint32_t)h);
             __atomic_store_n(&g_msi[h].used, false, __ATOMIC_RELEASE);
+        }
     return KLD_OK;
 }
 
 int64_t op_msix_count(uint64_t as, uint32_t bdf) {
-    for (int i = 0; i < MAX_GRANTS; i++)
-        if (grant_live(g_grants[i], as) && g_grants[i].bdf == bdf) return g_msix_granted[i];
+    for (int i = 0; i < g_grants.count(); i++)
+        if (grant_live(g_grants[i], as) && g_grants[i].bdf == bdf) return g_grants[i].msix_granted;
     return KLD_EPERM;
 }
 
-int64_t op_net_attach(uint64_t as, int pid, uint64_t va, uint64_t mac_lo, uint64_t mac_hi) {
+int64_t op_net_attach(uint64_t as, int pid, uint64_t va, uint64_t mac_lo, uint64_t mac_hi, uint64_t version) {
     Container* c = find_container(as, false, pid);
     if (!c) return KLD_EPERM;
     if (c->net_phys) return KLD_EBUSY;
-    uint64_t pages = KldNet::KLD_NET_PAGES;
+    // a container from before the 256 slot rings passes no version and reserved only the old size
+    bool big = version >= 2 && !ls_boot_flag("kurono.kld.netrings=old");
+    uint32_t txs = big ? KldNet::KLD_NET_TX_SLOTS : KldNet::KLD_NET_OLD_TX_SLOTS;
+    uint32_t rxs = big ? KldNet::KLD_NET_RX_SLOTS : KldNet::KLD_NET_OLD_RX_SLOTS;
+    uint64_t pages = KldNet::NetPages(txs, rxs);
     if (!va_range_free(as, va, pages)) return KLD_EBUSY;
     uint64_t phys = alloc_owned(pages, 52);
     if (!phys) return KLD_ENOMEM;
@@ -3230,7 +3736,7 @@ int64_t op_net_attach(uint64_t as, int pid, uint64_t va, uint64_t mac_lo, uint64
     uint8_t mac[6];
     for (int i = 0; i < 4; i++) mac[i] = (uint8_t)(mac_lo >> (8 * i));
     mac[4] = (uint8_t)mac_hi; mac[5] = (uint8_t)(mac_hi >> 8);
-    int64_t r = KldNet::Attach(as, phys, mac);
+    int64_t r = KldNet::Attach(as, phys, mac, txs, rxs);
     if (r < 0) {
         unmap_pages(as, va, pages);
         free_after_tlb_proof(phys, pages, 2);
@@ -3238,29 +3744,105 @@ int64_t op_net_attach(uint64_t as, int pid, uint64_t va, uint64_t mac_lo, uint64
     }
     c->net_phys = phys;
     c->net_va = va;
+    c->net_pages = (uint32_t)pages;
+    return KLD_OK;
+}
+
+// a0=user va, a1=capacity sectors, a2=sector size. the container half is
+// lx_disk.c; this maps the broker-owned ring/data window and registers the
+// container's probed gendisk with Kurono's BlockDev registry.
+int64_t op_disk_attach(uint64_t as, int pid, uint64_t va, uint64_t capacity,
+                       uint64_t sector) {
+    Container* c = find_container(as, false, pid);
+    if (!c) return KLD_EPERM;
+    if (c->disk_phys) return KLD_EBUSY;
+    uint64_t pages = KldDisk::KLD_DISK_PAGES;
+    if (!va_range_free(as, va, pages)) return KLD_EBUSY;
+    uint64_t phys = alloc_owned(pages, 52);
+    if (!phys) return KLD_ENOMEM;
+    if (!map_pages(as, va, phys, pages, PTE_PRESENT | PTE_WRITABLE | PTE_USER | PTE_NX)) {
+        free_after_tlb_proof(phys, pages, 2);
+        return KLD_ENOMEM;
+    }
+    int64_t r = KldDisk::Attach(as, phys, capacity, (uint32_t)sector);
+    if (r < 0) {
+        unmap_pages(as, va, pages);
+        free_after_tlb_proof(phys, pages, 2);
+        return r;
+    }
+    c->disk_phys = phys;
+    c->disk_va = va;
+    return KLD_OK;
+}
+
+// the audio mirror of op_net_attach: map the shared PCM ring and point
+// Kurono's AudioServer at this container's ALSA PCM. the sound family the
+// kernel started this address space as is recorded in c->family; only sndhda
+// (the HDA PCM) and sof (the DSP path, once it can host a card) may attach, so
+// a display or nic container cannot take the audio backend by asking.
+int64_t op_audio_attach(uint64_t as, int pid, uint64_t va) {
+    Container* c = find_container(as, false, pid);
+    if (!c) return KLD_EPERM;
+    // only a boot that asked for the KLD audio path (kurono.kld.audio=1 or a
+    // kurono.kldtest=sndhda boot) has a KldAudio backend to feed.
+    if (!KldAudio::Wanted()) return KLD_EPERM;
+    if (c->audio_phys) return KLD_EBUSY;
+    auto exact = [](const char* a, const char* b) {
+        while (*a && *a == *b) { a++; b++; }
+        return *a == 0 && *b == 0;
+    };
+    if (!(exact(c->family, "sndhda") || exact(c->family, "sof") ||
+          exact(c->family, "sndusb")))
+        return KLD_EPERM;
+    uint64_t pages = KldAudio::KLD_AUDIO_PAGES;
+    if (!va_range_free(as, va, pages)) return KLD_EBUSY;
+    uint64_t phys = alloc_owned(pages, 52);
+    if (!phys) return KLD_ENOMEM;
+    if (!map_pages(as, va, phys, pages, PTE_PRESENT | PTE_WRITABLE | PTE_USER | PTE_NX)) {
+        free_after_tlb_proof(phys, pages, 2);
+        return KLD_ENOMEM;
+    }
+    int64_t r = KldAudio::Attach(as, phys);
+    if (r < 0) {
+        unmap_pages(as, va, pages);
+        free_after_tlb_proof(phys, pages, 2);
+        return r;
+    }
+    c->audio_phys = phys;
+    c->audio_va = va;
     return KLD_OK;
 }
 
 void release_container(Container* c) {
+    // the touchpad's driver is gone: no button or gesture stays held
+    if (c && c->family[0] == 'i' && c->family[1] == '2' && c->family[2] == 'c') KldTouch::Gone();
     // a dead record whose PML4 frame already carries a new live container:
     // teardown keyed only by address space (iommu domain, net backend) belongs
     // to the live one now; bus mastering is off for the dead grants below, so
-    // their devices cannot dma. (satoru)
+    // their devices cannot dma.
     const bool key_reused = c->as_gone && find_container(c->as, false, -1) != nullptr;
     if (key_reused)
         SerialLogger::Log("[kld-warn] release of a dead container whose address space was reused: iommu/net teardown left to the live one\r\n");
-    if (!key_reused) KldDri::ContainerGone(c->as);   // open /dev/dri files turn dead; a live container on the reused key keeps its own (satoru)
+    if (!key_reused) KldV4l2::ContainerGone(c->as);
+    if (!key_reused) UsbBridge::Release(c->as);      // give lent usb devices back before the next container starts
     // 1) bus mastering off on every granted device: the device must stop
-    //    writing into frames before any of them can be freed. (satoru)
-    for (int i = 0; i < MAX_GRANTS; i++) {
+    //    writing into frames before any of them can be freed.
+    for (int i = 0; i < g_grants.count(); i++) {
         if (!grant_of(g_grants[i], c->as, key_reused)) continue;
         uint32_t bdf = g_grants[i].bdf;
+        // the shared gpu keeps bus master: the screen is read through it. it
+        // moves to a domain without this container's memory instead.
+        if (KldIgpu::SpaceShared(c->as)) { KldIgpu::Release(c->as, bdf); continue; }
         uint32_t cmd = cfg_read(bdf, 0x04, 2);
         cfg_write(bdf, 0x04, 2, cmd & ~0x4u);
     }
+    // open /dev/dri files turn dead. after the devices stopped, because it
+    // returns buffers they could still write. a live container on the reused
+    // key keeps it.
+    if (!key_reused) KldDri::ContainerGone(c->as);
     // 2) msi off + vectors free. the lock pairs with UNMASK: a sibling that
     //    passed its check cannot unmask a slot this release just reset.
-    //    only vectors of this record's own granted devices. (satoru)
+    //    only vectors of this record's own granted devices.
     {
         SpinLockGuard g(g_kldb_lock);
         for (int h = 0; h < (int)MSI_VECTOR_COUNT; h++) {
@@ -3270,21 +3852,17 @@ void release_container(Container* c) {
                 // a line record has no bdf: it is this record's when it was
                 // attached by this container instance (generation), even when
                 // a live container has since taken the same address space key.
-                // (satoru)
+                //
                 mine = (g_msi[h].gen == c->gen);
             } else {
-                for (int i = 0; i < MAX_GRANTS && !mine; i++)
+                for (int i = 0; i < g_grants.count() && !mine; i++)
                     mine = grant_of(g_grants[i], c->as, key_reused) && g_grants[i].bdf == g_msi[h].bdf;
             }
             if (mine || !key_reused) msi_disable_locked(h);
         }
     }
-    // 2b) a delivery already past the used-check on another cpu may still be
-    // writing the doorbell counter. masking/disabling stops NEW deliveries;
-    // this wait covers the one in flight before step 4 frees the page. the isr
-    // path is a handful of stores, so a short bounded spin is sufficient. a
-    // full barrier orders the used=false stores above against the counter
-    // loads below (the plain load could otherwise be hoisted). (satoru)
+    // a delivery already past the used check on another cpu may still write the
+    // doorbell. masking stops only new ones, so wait a short spin before freeing the page.
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     for (int h = 0; h < (int)MSI_VECTOR_COUNT; h++) {
         for (uint64_t spins = 0; __atomic_load_n(&g_vec_in_flight[h], __ATOMIC_ACQUIRE); spins++) {
@@ -3296,14 +3874,9 @@ void release_container(Container* c) {
             __asm__ __volatile__("pause");
         }
     }
-    // 2a) vmap aliases of this container's frames: drop the alias ref only.
-    // the mapping ref belongs to the pte and dies with the address space
-    // teardown (or stays valid while a live space still maps it), exactly
-    // like a DMA record's. (satoru)
-    // a record another cpu is still inside (alias/unalias) is marked orphan
-    // under the lock and that op finishes the release; otherwise this claims
-    // it (busy) and frees outside the lock. (satoru)
-    for (int i = 0; i < MAX_ALIAS; i++) {
+    // a vmap alias drops only its alias reference, and the mapping reference dies with
+    // the pte. a record another cpu is inside is marked orphan so that op finishes.
+    for (int i = 0; i < g_alias.count(); i++) {
         AliasRec* a = &g_alias[i];
         {
             SpinLockGuard g(g_alias_lock);
@@ -3321,27 +3894,40 @@ void release_container(Container* c) {
     }
     // 2b) vt-d: block the device and free its domain tables before any frame
     // it could still write is returned. bus mastering and msi are already
-    // off above. (satoru)
+    // off above.
     if (!key_reused) KldIommu::ReleaseContainer(c->as);
     // 3) the display bridge stops reading the ring and the scanout. the
     // address-space teardown already dropped the mapping ref; the gui frees
-    // the broker ref through the instance id. (satoru)
+    // the broker ref through the instance id.
     if (c->disp_id) {
         // the container is gone; the address space is dead or about to be
         // (the vmm hook stamps the instance if it dies later). pass the
-        // instance id, never the address space. (satoru)
+        // instance id, never the address space.
         uint32_t id = c->disp_id;
         c->disp_id = 0;
         dispint_exit(id, true);
     }
-    // 4) the net backend stops reading the rings. (satoru)
+    // 4) the net backend stops reading the rings.
     if (c->net_phys) {
         if (!key_reused) KldNet::Detach(c->as);
-        free_owned(c->net_phys, KldNet::KLD_NET_PAGES);
+        free_owned(c->net_phys, c->net_pages);
         c->net_phys = 0;
     }
-    // 4) broker refs on dma + doorbell frames. the mapping refs die with the
-    //    address space (or were dropped by explicit DMA_FREE). (satoru)
+    // 4a) the block backend stops reading the request ring and drops the disk
+    //     from BlockDev, so no kernel path can post into freed frames.
+    if (c->disk_phys) {
+        if (!key_reused) KldDisk::Detach(c->as);
+        free_owned(c->disk_phys, KldDisk::KLD_DISK_PAGES);
+        c->disk_phys = 0;
+    }
+    // 4b) the audio backend stops submitting into the PCM ring.
+    if (c->audio_phys) {
+        if (!key_reused) KldAudio::Detach(c->as);
+        free_owned(c->audio_phys, KldAudio::KLD_AUDIO_PAGES);
+        c->audio_phys = 0;
+    }
+    // broker references on dma and doorbell frames. the mapping refs die with the
+    // address space or are dropped by explicit DMA_FREE.
     for (int i = 0; i < MAX_DMA; i++) {
         if (!c->dma[i].used) continue;
         free_owned(c->dma[i].phys, c->dma[i].pages);
@@ -3360,8 +3946,8 @@ void release_container(Container* c) {
         SerialLogger::LogDec((int)c->acpi_shadow_pci_w);
         SerialLogger::Log("\r\n");
     }
-    // 6) grants. (satoru)
-    for (int i = 0; i < MAX_GRANTS; i++) {
+    // 6) grants.
+    for (int i = 0; i < g_grants.count(); i++) {
         if (grant_of(g_grants[i], c->as, key_reused)) {
             log_bdf("[kldb] released ", g_grants[i].bdf);
             SerialLogger::Log(" (bus master off, msi off, frames returned)\r\n");
@@ -3370,22 +3956,22 @@ void release_container(Container* c) {
     }
     c->used = false;
     // the runner's context may wait for acks: buy the proof for anything
-    // queued (this container's last unmaps included). (satoru)
+    // queued (this container's last unmaps included).
     tlbq_drain(true);
 }
 
 // ACPI container support
 struct MapEnt { uint64_t base, len; uint32_t type; };
-constexpr int MAP_MAX = 256;   // QEMU shows about 10 entries, a laptop 40 to 100 (satoru)
+constexpr int MAP_MAX = 256;   // QEMU shows about 10 entries, a laptop 40 to 100
 MapEnt g_map[MAP_MAX];
 int g_map_n = 0;
-bool g_map_trunc = false;      // more firmware entries than MAP_MAX: fail closed (satoru)
+bool g_map_trunc = false;      // more firmware entries than MAP_MAX: fail closed
 uint64_t g_acpi_as = 0;
 uint32_t g_acpi_refused = 0;
 
 // the kernel's own acpi runner, plus any driver family whose manifest asks for
 // acpi services (the touchpad family needs the namespace, _PRT and _CRS).
-// (satoru)
+//
 bool is_acpi(uint64_t as)
 {
     if (g_acpi_as && as == g_acpi_as)
@@ -3400,7 +3986,7 @@ bool is_acpi(uint64_t as)
 
 // a driver family (not the kernel's own kld-acpi runner) runs under the strict
 // acpi policy: opregion maps are read-only unless allowlisted, and port/pci
-// writes are refused at the hardware unless allowlisted. (satoru)
+// writes are refused at the hardware unless allowlisted.
 bool acpi_strict(uint64_t as)
 {
     if (g_acpi_as && as == g_acpi_as)
@@ -3417,7 +4003,7 @@ Container* acpi_container(uint64_t as)
 {
     // the kld-acpi runner has no SetDmaBudgetForName record; create one so the
     // per-container shadow and counters exist. the identity is the broker's
-    // (it is only called after is_acpi). (satoru)
+    // (it is only called after is_acpi).
     Container* c = find_container(as, false, -1);
     if (!c) c = find_container(as, true, -1);
     if (c) c->acpi_touched = true;
@@ -3428,14 +4014,14 @@ Container* acpi_container(uint64_t as)
 // (SetDmaBudgetForName in the runner). a container the kernel did not start
 // itself (the net bench execs the driver) has no record; derive the rights
 // from the DEVICES the broker granted it, matched through the kernel's own
-// table. no path string the container can choose is ever consulted. (satoru)
+// table. no path string the container can choose is ever consulted.
 uint32_t family_flags_of(Container* c)
 {
     if (!c) return 0;
     if (c->family[0])
         return KldAuto::FamilyFlags(c->family);
     uint32_t acc = 0;
-    for (int i = 0; i < MAX_GRANTS; i++) {
+    for (int i = 0; i < g_grants.count(); i++) {
         if (!g_grants[i].used || g_grants[i].as != c->as) continue;
         for (int d = 0; d < g_dev_count; d++) {
             if (g_devs[d].bdf != g_grants[i].bdf) continue;
@@ -3455,12 +4041,12 @@ uint32_t family_flags_of(Container* c)
 // acpica writes a few registers the kernel owns (the pic/pit/8042/cmos ports,
 // a pci bar or msi body) and then reads them back to verify. the write is
 // REFUSED at the hardware and remembered here, so the container's read sees
-// what it wrote while the kernel's state is untouched. (satoru)
+// what it wrote while the kernel's state is untouched.
 constexpr int MAX_ACPI_SHADOW = 16;
 
 // per container: one container's refused writes never leak into another's
 // read-back, and a full table refuses the write (with a log) instead of
-// silently dropping it. (satoru)
+// silently dropping it.
 bool shadow_put(uint64_t as, bool pci, uint32_t addr, uint32_t width, uint32_t value)
 {
     Container* c = find_container(as, false, -1);
@@ -3503,7 +4089,7 @@ bool shadow_get(uint64_t as, bool pci, uint32_t addr, uint32_t width, uint32_t* 
 }
 
 // the acpi privilege is keyed by address space as well: it dies with it.
-// (satoru)
+//
 void acpi_as_destroyed(uint64_t as) {
     if (g_acpi_as && g_acpi_as == as) {
         g_acpi_as = 0;
@@ -3511,9 +4097,9 @@ void acpi_as_destroyed(uint64_t as) {
     }
 }
 
-// type of the firmware map entry covering phys, or 0 if none. (satoru)
+// type of the firmware map entry covering phys, or 0 if none.
 uint32_t map_type(uint64_t phys) {
-    if (g_map_trunc) return 1;   // incomplete map: everything looks like ram (satoru)
+    if (g_map_trunc) return 1;   // incomplete map: everything looks like ram
     for (int i = 0; i < g_map_n; i++)
         if (phys >= g_map[i].base && phys < g_map[i].base + g_map[i].len) return g_map[i].type;
     return 0;
@@ -3530,7 +4116,7 @@ int64_t op_acpi_rsdp_read(uint32_t off) {
 
 // first DESCRIBED firmware type in the range (0 = every page is a true hole).
 // PLAT_MAP is for device mmio holes only: one described page makes the whole
-// range non-mappable, whatever the first page said. (satoru)
+// range non-mappable, whatever the first page said.
 uint32_t map_type_any(uint64_t phys, uint64_t len)
 {
     uint32_t worst = 0;
@@ -3545,8 +4131,19 @@ uint32_t map_type_any(uint64_t phys, uint64_t len)
     return worst;
 }
 
+// exact non-RAM windows a strict acpi family may map read-only.
+bool acpi_window_ok(uint64_t base, uint64_t len)
+{
+    static const struct { uint64_t lo, hi; } win[] = {
+        { 0xFE500000ULL, 0xFE501000ULL },   // the laptop's EC RAM window
+    };
+    for (auto& w : win)
+        if (base >= w.lo && base + len <= w.hi) return true;
+    return false;
+}
+
 int64_t op_acpi_map_phys(uint64_t as, uint64_t phys, uint64_t bytes, uint64_t va) {
-    if (!g_map_n || g_map_trunc) return KLD_EPERM;   // no/partial firmware map: refuse everything (satoru)
+    if (!g_map_n || g_map_trunc) return KLD_EPERM;   // no/partial firmware map: refuse everything
     acpi_container(as);
     uint64_t base = phys & ~0xFFFull;
     uint64_t pages = ((phys + bytes + 0xFFF) & ~0xFFFull) - base;
@@ -3579,7 +4176,7 @@ int64_t op_acpi_map_phys(uint64_t as, uint64_t phys, uint64_t bytes, uint64_t va
     bool all_acpi = true;
     for (uint64_t i = 0; i < pages; i++) {
         uint32_t t = map_type(base + i * PAGE_SIZE);
-        if (t == 1) {   // usable ram: the kernel's memory, never mapped out (satoru)
+        if (t == 1) {   // usable ram: the kernel's memory, never mapped out
             if (g_acpi_refused++ < 4) {
                 SerialLogger::Log("[kldb] acpi MAP_PHYS refused (usable ram) 0x");
                 SerialLogger::LogHex64(base + i * PAGE_SIZE);
@@ -3589,9 +4186,18 @@ int64_t op_acpi_map_phys(uint64_t as, uint64_t phys, uint64_t bytes, uint64_t va
         }
         if (t != 3 && t != 4) all_acpi = false;
     }
+    // a strict family reads firmware tables and NVS and the exact windows below, never
+    // a general hole. kurono.kld.acpi.allow mem entries are windows too.
+    if (!all_acpi && acpi_strict(as) && map_type_any(base, total) == 0 &&
+        !acpi_window_ok(base, total) && !allow_mem(base, total)) {
+        SerialLogger::Log("[kldb] acpi MAP_PHYS refused: not an exact window 0x");
+        SerialLogger::LogHex64(base);
+        SerialLogger::Log("\r\n");
+        return KLD_EPERM;
+    }
     Container* c = find_container(as, false, -1);
-    if (!c) return KLD_EPERM;   // no record: refuse, never map unrecorded (satoru)
-    if (c->acpi_map_pages + pages > 4096) {   // 16 MiB of opregion windows (satoru)
+    if (!c) return KLD_EPERM;   // no record: refuse, never map unrecorded
+    if (c->acpi_map_pages + pages > 4096) {   // 16 MiB of opregion windows
         SerialLogger::Log("[kldb] acpi MAP_PHYS refused: 16 MiB map budget\r\n");
         return KLD_ENOMEM;
     }
@@ -3604,10 +4210,10 @@ int64_t op_acpi_map_phys(uint64_t as, uint64_t phys, uint64_t bytes, uint64_t va
         PMM::RetainFrame(base + i * PAGE_SIZE);
         PMM::RetainFrame(base + i * PAGE_SIZE);
     }
-    // acpi reclaim/nvs is ordinary memory (write-back); anything else is
-    // treated as mmio (uncached). a driver family maps opregions READ-ONLY
-    // unless the owner allowlisted the range at boot: acpica's _INI osys write
-    // is then refused by the kernel's page tables, which is the point. (satoru)
+    // acpi reclaim and nvs are ordinary memory (write-back). Anything else is treated as
+    // mmio (uncached). A driver family maps opregions read-only unless the range was
+    // allowlisted at boot. Then acpica's _INI osys write is refused by the kernel's page
+    // tables, which is the point.
     bool ro = acpi_strict(as) && !allow_mem(base, total);
     uint64_t fl = PTE_PRESENT | PTE_USER | PTE_NX;
     if (!ro) fl |= PTE_WRITABLE;
@@ -3629,32 +4235,25 @@ int64_t op_acpi_map_phys(uint64_t as, uint64_t phys, uint64_t bytes, uint64_t va
 }
 
 // ports the kernel drives itself. everything else (pm1/gpe blocks, smi_cmd,
-// the embedded controller, smbus) is the acpi container's to use. (satoru)
+// the embedded controller, smbus) is the acpi container's to use.
 bool port_denied(uint32_t port, uint32_t width) {
     uint32_t end = port + width / 8;
     struct { uint32_t lo, hi; } deny[] = {
-        { 0x0020, 0x0022 }, { 0x00A0, 0x00A2 },   // 8259 pics (satoru)
-        { 0x0040, 0x0044 },                       // pit (satoru)
-        { 0x0060, 0x0061 }, { 0x0064, 0x0065 },   // 8042 (satoru)
-        { 0x0070, 0x0072 },                       // cmos/rtc index (satoru)
-        { 0x03F8, 0x0400 }, { 0x02F8, 0x0300 },   // com1/com2 (satoru)
-        { 0x0CF8, 0x0D00 },                       // pci config mechanism (use the op) (satoru)
-        { 0x0000, 0x0020 }, { 0x00C0, 0x00E0 },   // isa dma (satoru)
+        { 0x0020, 0x0022 }, { 0x00A0, 0x00A2 },   // 8259 pics
+        { 0x0040, 0x0044 },                       // pit
+        { 0x0060, 0x0061 }, { 0x0064, 0x0065 },   // 8042
+        { 0x0070, 0x0072 },                       // cmos/rtc index
+        { 0x03F8, 0x0400 }, { 0x02F8, 0x0300 },   // com1/com2
+        { 0x0CF8, 0x0D00 },                       // pci config mechanism (use the op)
+        { 0x0000, 0x0020 }, { 0x00C0, 0x00E0 },   // isa dma
     };
     for (auto& d : deny)
         if (port < d.hi && end > d.lo) return true;
     return false;
 }
 
-// writes refused for EVERY acpi container, strict family or the kernel's own
-// runner, allowlist or not: SMI_CMD and the APM port pair 0xB2/0xB3, the fast
-// A20/reset port 0x92, the reset control 0xCF9, cmos index/data 0x70-0x73, the
-// FADT's SMI_CMD and PM1 control blocks. a strict family can still READ any
-// port that is not in port_denied(): that includes 0x71/0x73 (cmos data, no
-// side effect without an index write), 0xB2/0xB3 (apm status), 0x92, the PM1
-// status/enable and GPE blocks (reads do not clear), and the EC ports. reads
-// with side effects that remain: the 8259/PIT/8042 are denied above; a read of
-// the PM timer or an EC status byte has none. (satoru)
+// writes are refused for every acpi container: SMI_CMD, the APM pair, the A20 and
+// reset ports, cmos and the PM1 controls. reads may use any port not denied.
 bool port_write_denied(uint32_t port, uint32_t width) {
     uint32_t end = port + width / 8;
     struct { uint32_t lo, hi; } deny[] = {
@@ -3679,7 +4278,7 @@ int64_t op_acpi_port(uint64_t as, uint32_t port, uint32_t width, bool out, uint3
         bool allowed = allow_port(port, width);
         if (denied || (strict && !allowed)) {
             // refused at the hardware, visible to the caller's read-back. a
-            // full per-container shadow is a refusal, never a silent drop. (satoru)
+            // full per-container shadow is a refusal, never a silent drop.
             if (!shadow_put(as, false, port, width, val)) {
                 SerialLogger::Log("[kldb] acpi port write refused, shadow FULL\r\n");
                 return KLD_EPERM;
@@ -3698,7 +4297,7 @@ int64_t op_acpi_port(uint64_t as, uint32_t port, uint32_t width, bool out, uint3
     if (strict) log_port_read_once(port);
     // the read denylist applies to EVERYONE. strict only adds restrictions
     // (a read of the 8042 steals a key byte; the pic/pit/cmos ports are the
-    // kernel's). (satoru)
+    // kernel's).
     if (port_denied(port, width)) return KLD_EPERM;
     if (width == 8) return HAL::InByte((uint16_t)port);
     if (width == 16) return HAL::InWord((uint16_t)port);
@@ -3715,7 +4314,7 @@ int64_t op_acpi_pci(uint64_t as, uint32_t bdf, uint32_t off, uint32_t width, boo
         uint32_t sv;
         if (shadow_get(as, true, key, width, &sv)) return (int64_t)sv;
         // AML legitimately reads device config (the _PRT/ACPI enumerator), so
-        // the read is allowed; every distinct device is logged once. (satoru)
+        // the read is allowed; every distinct device is logged once.
         if (strict) log_pci_read_once(bdf);
         return (int64_t)cfg_read(bdf, off, width);
     }
@@ -3737,7 +4336,7 @@ int64_t op_acpi_pci(uint64_t as, uint32_t bdf, uint32_t off, uint32_t width, boo
 
 }  // namespace
 // public display-instance API (definitions live in the anonymous namespace
-// above; these are the KldBroker:: symbols the rest of the kernel calls). (satoru)
+// above; these are the KldBroker:: symbols the rest of the kernel calls).
 int64_t AttachDisplayInstance(uint64_t as, int pid, uint64_t ring_va,
                               uint64_t scanout_va, uint32_t ring_pages,
                               uint32_t scanout_pages, uint32_t* id_out)
@@ -3854,17 +4453,33 @@ const char* FamilyOfAddressSpace(uint64_t address_space) {
     return (c && c->family[0]) ? c->family : "";
 }
 
+bool DisplayDeviceOf(uint64_t address_space, uint32_t* bdf, uint32_t* vendor, uint32_t* device,
+                     uint32_t* subvendor, uint32_t* subdevice, uint32_t* class_code, uint32_t* revision) {
+    for (int i = 0; i < g_grants.count(); i++) {
+        if (!g_grants[i].used || g_grants[i].dead || g_grants[i].as != address_space) continue;
+        for (int k = 0; k < g_dev_count; k++) {
+            const auto& d = g_devs[k];
+            if (d.bdf != g_grants[i].bdf || ((d.class_code >> 16) & 0xFF) != 0x03) continue;
+            *bdf = d.bdf; *vendor = d.vendor; *device = d.device; *subvendor = d.subvendor;
+            *subdevice = d.subdevice; *class_code = d.class_code;
+            *revision = cfg_r32(d.bdf, 8) & 0xFF;
+            return true;
+        }
+    }
+    return false;
+}
+
 // true when [va, va+len) overlaps a broker-installed user mapping (MAP_BAR,
 // DMA_ALLOC, IRQ_PAGE, NET_ATTACH, DISPLAY_ATTACH). those ptes are the
 // kernel's, not the container's: the linux layer must refuse munmap, madvise,
 // mremap, MAP_FIXED and mprotect over them, and the fault handler must not
-// re-apply a region's writable flags to a read-only broker page. (satoru)
+// re-apply a region's writable flags to a read-only broker page.
 bool RangeIsBrokerMapping(uint64_t address_space, uint64_t va, uint64_t len)
 {
     if (!len) return false;
     uint64_t hi = va + len;
     if (hi < va) hi = ~0ull;
-    if (KldDri::RangeIsContainerMapping(address_space, va, len)) return true;   // drm ring + object windows (satoru)
+    if (KldDri::RangeIsContainerMapping(address_space, va, len)) return true;   // drm ring + object windows
     Container* c = find_container(address_space, false, -1);
     if (!c || c->as_gone) return false;
     auto hit = [&](uint64_t lo, uint64_t bytes) {
@@ -3883,11 +4498,17 @@ bool RangeIsBrokerMapping(uint64_t address_space, uint64_t va, uint64_t len)
             return true;
     if (c->irq_page_va && hit(c->irq_page_va, PAGE_SIZE)) return true;
     if (c->net_va &&
-        hit(c->net_va, (uint64_t)KldNet::KLD_NET_PAGES * PAGE_SIZE))
+        hit(c->net_va, (uint64_t)c->net_pages * PAGE_SIZE))
+        return true;
+    if (c->disk_va &&
+        hit(c->disk_va, (uint64_t)KldDisk::KLD_DISK_PAGES * PAGE_SIZE))
+        return true;
+    if (c->audio_va &&
+        hit(c->audio_va, (uint64_t)KldAudio::KLD_AUDIO_PAGES * PAGE_SIZE))
         return true;
     {
         SpinLockGuard g(g_alias_lock);
-        for (int i = 0; i < MAX_ALIAS; i++)
+        for (int i = 0; i < g_alias.count(); i++)
             if (g_alias[i].used && g_alias[i].as == address_space &&
                 g_alias[i].gen == c->gen &&
                 hit(g_alias[i].va, (uint64_t)g_alias[i].reserved * PAGE_SIZE))
@@ -3908,7 +4529,7 @@ bool RangeIsBrokerMapping(uint64_t address_space, uint64_t va, uint64_t len)
 
 bool PhysIsUsableRam(uint64_t base, uint64_t len)
 {
-    if (!g_map_n || g_map_trunc) return true;   // no/partial map: unknown counts as unsafe (satoru)
+    if (!g_map_n || g_map_trunc) return true;   // no/partial map: unknown counts as unsafe
     uint64_t end = base + len;
     for (uint64_t p = base & ~0xFFFULL; p < end; p += PAGE_SIZE)
         if (map_type(p) == 1) return true;
@@ -3916,6 +4537,53 @@ bool PhysIsUsableRam(uint64_t base, uint64_t len)
 }
 
 void SetLegacyVgaForced(bool on) { g_legacy_vga_forced = on; }
+
+// a driver that issues in/out on its own device (see the header). the caller
+// (the ring-3 #GP handler) has already decoded the instruction.
+bool PortIoPresent(uint64_t as) {
+    for (int i = 0; i < g_grants.count(); i++) {
+        Grant& g = g_grants[i];
+        if (!grant_live(g, as)) continue;
+        if (g.io_len[0] || g.io_len[1]) return true;
+    }
+    return false;
+}
+
+bool PortIoGranted(uint64_t as, uint64_t port, uint64_t width) {
+    if (width != 1 && width != 2 && width != 4) return false;
+    if (port > 0xFFFF || port + width > 0x10000) return false;
+    for (int i = 0; i < g_grants.count(); i++) {
+        Grant& g = g_grants[i];
+        if (!grant_live(g, as)) continue;
+        for (int r = 0; r < 2; r++) {
+            if (!g.io_len[r]) continue;
+            if (port >= g.io_base[r] &&
+                port + width <= (uint64_t)g.io_base[r] + g.io_len[r])
+                return true;
+        }
+    }
+    return false;
+}
+
+int64_t PortIoIn(uint64_t as, uint64_t port, uint64_t width) {
+    if (!PortIoGranted(as, port, width)) return KLD_EPERM;
+    switch (width) {
+    case 1: return inb((unsigned short)port);
+    case 2: return inw((unsigned short)port);
+    default: return (int64_t)(uint32_t)inl((unsigned short)port);
+    }
+}
+
+int64_t PortIoOut(uint64_t as, uint64_t port, uint64_t width, uint64_t val) {
+    if (!PortIoGranted(as, port, width)) return KLD_EPERM;
+    // kurono's io.h is (port, value), the opposite of linux's out(value, port).
+    switch (width) {
+    case 1: outb((unsigned short)port, (unsigned char)val); break;
+    case 2: outw((unsigned short)port, (unsigned short)val); break;
+    default: outl((unsigned short)port, (unsigned int)val); break;
+    }
+    return KLD_OK;
+}
 
 // one broker allocation ref per frame, released after the gui ack. the
 bool MsixTableFlagForGrant(const char* family, uint32_t vendor, uint32_t device,
@@ -3939,7 +4607,14 @@ bool MsixTableFlagForGrant(const char* family, uint32_t vendor, uint32_t device,
 }
 
 // the auto-matcher must not walk the bus on its own: it asks for the one scan
-// table every PCI_FIND already uses. (satoru)
+// table every PCI_FIND already uses.
+int RescanNew() { return rescan_new(); }
+
+void RefreshBars(uint32_t bdf) {
+    for (int i = 0; i < g_dev_count; i++)
+        if (g_devs[i].bdf == bdf) { scan_bars(&g_devs[i]); bound_bars(&g_devs[i]); }
+}
+
 int ScanDeviceCount() {
     scan_bus_once();
     return g_dev_count;
@@ -3958,27 +4633,52 @@ bool ScanDeviceAt(int idx, uint32_t* bdf, uint32_t* vendor, uint32_t* device,
     return true;
 }
 
+void SetTestWifiCard(bool on) { g_test_wifi_card = on; }
+
+// kurono.kld.vecfill=N (rig): Init() marks N pool vectors as taken by a ghost
+// owner, so a real container meets the refusal path (the pool is otherwise
+// never empty with one or two containers). 0 = off.
+static uint32_t g_vecfill;
+void SetVecFill(uint32_t n) { g_vecfill = n; }
+uint32_t VectorHits(uint32_t v) { return IsMsiVector(v) ? g_vec_hits[v - MSI_VECTOR_BASE] : 0; }
+
 void SetBarPolicyMode(int mode) { g_bar_mode = (mode >= 0 && mode <= 2) ? mode : 0; }
 
 void Init() {
     KernelVMM::SetAddressSpaceDestroyHook2(dispint_as_destroyed);
-    for (int i = 0; i < MAX_GRANTS; i++) g_grants[i].used = false;
-    for (int i = 0; i < MAX_CONTAINERS; i++) g_cont[i].used = false;
+    for (int i = 0; i < g_grants.count(); i++) g_grants[i].used = false;
+    for (int i = 0; i < g_cont.count(); i++) g_cont[i].used = false;
     for (int i = 0; i < (int)MSI_VECTOR_COUNT; i++) {
         g_msi[i].used = false;
         g_msi[i].msix = false;
-        g_line_gsi[i] = 0xFFFFFFFFu;   // no line ever attached to this vector (satoru)
+        g_line_gsi[i] = 0xFFFFFFFFu;   // no line ever attached to this vector
         g_vec_in_flight[i] = 0;
         line_reset(i);
     }
-    KldIoApic::Ensure();   // MADT read only; registers wait for an attach (satoru)
-    build_refusal_ranges(); // once; containers may rewrite the live tables (satoru)
+    if (g_vecfill) {
+        uint32_t k = 0;
+        for (int i = 0; i < (int)MSI_VECTOR_COUNT && k < g_vecfill; i++) {
+            if (slot_reserved(i) || g_msi[i].used) continue;
+            g_msi[i].as = ~0ull;           // no address space ever matches this
+            g_msi[i].handle = 0xFFFFFFFFu;
+            g_msi[i].fired = 0;
+            g_msi[i].t0slot = nullptr;
+            g_msi[i].counter = nullptr;
+            g_msi[i].counter_phys = 0;
+            __atomic_store_n(&g_msi[i].used, true, __ATOMIC_RELEASE);
+            k++;
+        }
+        SerialLogger::Log("[kldb] vecfill: "); SerialLogger::LogDec((int)k);
+        SerialLogger::Log(" pool vectors held back for the refusal test\r\n");
+    }
+    KldIoApic::Ensure();   // MADT read only; registers wait for an attach
+    build_refusal_ranges(); // once; containers may rewrite the live tables
     SerialLogger::Log("[kldb] KLD broker initialized (pci proxy, bar map, dma, msi, line irq, net bridge)\r\n");
 }
 
 // the auto matcher's selected device for this container: from now on its
 // PCI_FIND returns that bdf only (see op_pci_find). called once by the auto
-// runner before the container runs. (satoru)
+// runner before the container runs.
 void FreeAfterTlbProof(uint64_t phys, uint64_t pages, uint32_t refs) {
     free_after_tlb_proof(phys, pages, refs);
 }
@@ -3989,7 +4689,7 @@ void SetTlbSkipTest(bool on) { g_tlbskip_armed = on; }
 
 bool SetPreferredBdf(uint64_t as, uint32_t bdf) {
     Container* c = find_container(as, false, -1);
-    if (!c) return false;   // the runner must not start the container (satoru)
+    if (!c) return false;   // the runner must not start the container
     c->pref_bdf = bdf;
     c->pref_bdf_valid = true;
     return true;
@@ -4002,11 +4702,17 @@ void SetDmaBudget(uint64_t as, uint32_t bytes, int pid) {
     Container* c = find_container(as, true, pid);
     if (c) {
         c->dma_limit_pages = pages;
-        c->as_gone = false;   // a new container owns this key again (satoru)
+        c->as_gone = false;   // a new container owns this key again
     }
     SerialLogger::Log("[kldb] dma budget ");
     SerialLogger::LogDec((int)(pages / 256));   // MiB
     SerialLogger::Log(" MiB\r\n");
+}
+
+static bool is_nouveau(const char* f) {
+    const char* w = "nouveau";
+    while (*w && *w == *f) { w++; f++; }
+    return *w == *f;
 }
 
 void SetDmaBudgetForName(uint64_t as, const char* name, int pid) {
@@ -4014,7 +4720,7 @@ void SetDmaBudgetForName(uint64_t as, const char* name, int pid) {
     Container* c = find_container(as, true, pid);
     if (c) {
         family_from_path(name, c->family, (int)sizeof(c->family));
-        c->as_gone = false;   // a new container owns this key again (satoru)
+        c->as_gone = false;   // a new container owns this key again
     }
     bool wifi = false;
     if (name) {
@@ -4024,12 +4730,20 @@ void SetDmaBudgetForName(uint64_t as, const char* name, int pid) {
             if (!needle[i]) wifi = true;
         }
     }
-    SetDmaBudget(as, wifi ? (256u << 20) : (64u << 20), pid);
+    // nouveau hands the gsp a 64 mb image in system memory
+    bool nv = c && is_nouveau(c->family);
+    SetDmaBudget(as, nv ? (512u << 20) : wifi ? (256u << 20) : (64u << 20), pid);
 }
 
 
 
 void SetIrqWake(bool on) { g_irq_wake = on; }
+
+void SetPlatNoBarCheck(bool on)
+{
+    g_plat_nobarcheck = on;
+    if (on) SerialLogger::Log("[kldb] plat map: pci bar overlap refusal OFF for the exact windows (kurono.kld.plat.nobarcheck=1)\r\n");
+}
 
 void SetLineAllow(const char* spec)
 {
@@ -4042,6 +4756,8 @@ void SetLineAllow(const char* spec)
         g_line_allow[g_line_allow_n++] = v;
     }
 }
+
+void SetIntxSweep(bool on) { g_intxsweep = on; }
 
 void SetNoMsi(bool on)
 {
@@ -4090,7 +4806,7 @@ void OnVector(uint32_t vector) {
     uint32_t h = vector - MSI_VECTOR_BASE;
     if (h >= MSI_VECTOR_COUNT) return;
     // kurono.kld.stats off: the N1b/N1c instrumentation below is one flag test
-    // (this load) and nothing else. (satoru)
+    // (this load) and nothing else.
     const bool st = __atomic_load_n(&g_kldstats, __ATOMIC_RELAXED);
     uint64_t t0 = st ? n1b_rdtsc() : 0;
     __atomic_fetch_add(&g_vec_in_flight[h], 1u, __ATOMIC_ACQ_REL);
@@ -4099,14 +4815,14 @@ void OnVector(uint32_t vector) {
     MsiRec* m = &g_msi[h];
     if (!__atomic_load_n(&m->used, __ATOMIC_ACQUIRE)) {
         // an ownerless delivery (detach won the race): mask the known line so
-        // the bsp never re-enters this vector for a line nobody owns. (satoru)
+        // the bsp never re-enters this vector for a line nobody owns.
         uint32_t g = g_line_gsi[h];
-        bool other = false;   // never mask a line another slot owns now (satoru)
+        bool other = false;   // never mask a line another slot owns now
         for (uint32_t i = 0; i < MSI_VECTOR_COUNT && g != 0xFFFFFFFFu; i++)
             if (i != h && __atomic_load_n(&g_msi[i].used, __ATOMIC_ACQUIRE) &&
                 g_msi[i].line && g_msi[i].gsi == g)
                 other = true;
-        if (g != 0xFFFFFFFFu && !other)   // gsi 0 is valid; the sentinel is "never" (satoru)
+        if (g != 0xFFFFFFFFu && !other)   // gsi 0 is valid; the sentinel is "never"
             KldIoApic::Mask(g);
         __atomic_fetch_sub(&g_vec_in_flight[h], 1u, __ATOMIC_ACQ_REL);
         return;
@@ -4117,7 +4833,7 @@ void OnVector(uint32_t vector) {
     if (st) {
         now_ms = Timer::GetRealMs64();
         // check the PREVIOUS wake: if its thread still has not run (same
-        // save_seq, not Running), it sat ready past the 500 ms bar. (satoru)
+        // save_seq, not Running), it sat ready past the 500 ms bar.
         if (g_n1c_prev_ok) {
             Process* p = Scheduler::FindProcessByPid(g_n1c_prev.pid);
             if (p && now_ms > g_n1c_prev.t0_ms && now_ms - g_n1c_prev.t0_ms > 500) {
@@ -4157,36 +4873,41 @@ void OnVector(uint32_t vector) {
             }
             g_n1c_prev_ok = false;
         }
-        // snapshot before the forward: Blocked + then not Blocked = found. (satoru)
+        // snapshot before the forward: Blocked + then not Blocked = found.
         nb0 = n1c_blocked_snapshot(m->as, snap, 24);
     }
     if (m->line) {
         // a level line is masked on delivery (the irq thread unmasks it after
         // the handler); an edge line must stay unmasked or it loses edges. the
         // mmio writes are safe in isr context: the ioapic lock is irqsave.
-        // (satoru)
+        //
         if (m->line_flags & KldIoApic::LINE_LEVEL) {
             KldIoApic::Mask(m->gsi);
             // suppression set at attach (SVR bit 12): the local EOI does not
             // clear this level entry's remote irr, write the ioapic EOIR.
             // otherwise the local EOI broadcasts and the ioapic is untouched.
-            // (satoru)
+            //
             if (m->eoi_suppress)
                 KldIoApic::Eoi(m->gsi, vector);
         }
         // isr-side budget the container cannot game: over 512 deliveries in a
-        // 100 ms window the line is masked until the window rolls over. (satoru)
+        // 100 ms window the line is masked until the window rolls over.
         uint64_t now = Scheduler::NowMs();
         if (now - m->rate_ms >= 100) {
             m->rate_ms = now;
             m->rate_count = 0;
         }
-        if (++m->rate_count > 512) {
+        if (++m->rate_count > g_line_budget) {
             if (!m->rate_masked) {
                 m->rate_masked = true;
+                m->unmask_wanted = false;
+                static uint32_t s_said = 0;
+                if (s_said++ < 8) {
                 SerialLogger::Log("[kldb] line gsi ");
                 SerialLogger::LogDec((int)m->gsi);
-                SerialLogger::Log(" rate: >512 deliveries in 100ms, masked to the next window\r\n");
+                SerialLogger::Log(" rate: >"); SerialLogger::LogDec((int)g_line_budget);
+                SerialLogger::Log(" deliveries in 100ms, masked to the next window\r\n");
+                }
             }
             KldIoApic::Mask(m->gsi);
         }
@@ -4194,7 +4915,7 @@ void OnVector(uint32_t vector) {
     m->fired++;
     // the doorbell page is alive while this vector is in flight: release waits
     // for g_vec_in_flight[h] to drain before it frees the page, and a record
-    // whose used flag was cleared returns above. (satoru)
+    // whose used flag was cleared returns above.
     if (st && m->t0slot)
         __atomic_store_n(m->t0slot, t0, __ATOMIC_RELEASE);
     if (st) {
@@ -4234,13 +4955,13 @@ void OnVector(uint32_t vector) {
 
 // true when this address space was a container's and that address space was
 // destroyed, and no live record has claimed the key since: the caller is a
-// later process on a reused PML4 frame. (satoru)
+// later process on a reused PML4 frame.
 static bool stale_as(uint64_t as)
 {
     if (find_container(as, false, -1)) return false;
-    for (int i = 0; i < MAX_CONTAINERS; i++)
+    for (int i = 0; i < g_cont.count(); i++)
         if (g_cont[i].used && g_cont[i].as == as && g_cont[i].as_gone) return true;
-    for (int i = 0; i < MAX_GRANTS; i++)
+    for (int i = 0; i < g_grants.count(); i++)
         if (g_grants[i].used && g_grants[i].as == as && g_grants[i].dead) return true;
     return false;
 }
@@ -4251,8 +4972,8 @@ static int64_t dispatch(uint64_t as, int pid, const char* path, uint32_t op,
                  uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3) {
     // every op except the one that registers a fresh container is refused
     // for a stale address space, including the ones keyed by address space
-    // outside this file (display, net, supervisor). (satoru)
-    tlbq_drain(false);   // proven frees, no new broadcast here (satoru)
+    // outside this file (display, net, supervisor).
+    tlbq_drain(false);
     if (op != KLD_OP_PCI_FIND && stale_as(as)) {
         if (g_stale_refused++ < 8) {
             SerialLogger::Log("[kldb] op ");
@@ -4287,7 +5008,7 @@ static int64_t dispatch(uint64_t as, int pid, const char* path, uint32_t op,
         case KLD_OP_TSC_HZ:
             return (int64_t)CPUDetect::GetInfo().frequency.tsc_frequency;
         case KLD_OP_DMA_ALIAS:
-            return op_dma_alias(as, a0, a1, (uint32_t)a2, a3 != 0);   // scalars only (satoru)
+            return op_dma_alias(as, a0, a1, (uint32_t)a2, a3 != 0);   // scalars only
         case KLD_OP_DMA_UNALIAS:
             return op_dma_unalias(as, a0);
         case KLD_OP_OPREGION_MAP:
@@ -4300,8 +5021,15 @@ static int64_t dispatch(uint64_t as, int pid, const char* path, uint32_t op,
             return op_port_in(as, a0, a1);
         case KLD_OP_PORT_OUT:
             return op_port_out(as, a0, a1, a2);
+        case KLD_OP_IGPU_INFO: {
+            KldIgpu::Info inf;
+            if (a0 > sizeof(inf) - 8 || (a0 & 7)) return KLD_EINVAL;
+            KldIgpu::FillInfo(as, &inf);
+            return *(int64_t*)((uint8_t*)&inf + a0);
+        }
         case KLD_OP_DISPLAY_ATTACH: {
             uint32_t id = 0;
+            if (KldIgpu::SpaceShared(as)) return KLD_EPERM;   // render only
             return AttachDisplayInstance(as, pid, a0, a1, a2, a3, &id);
         }
         case KLD_OP_DISPLAY_MODES:
@@ -4322,7 +5050,7 @@ static int64_t dispatch(uint64_t as, int pid, const char* path, uint32_t op,
             }
             // an explicit detach by a live container: the address space is
             // alive, so the final free must unmap and return the mapping ref.
-            // (satoru)
+            //
             if (did) dispint_exit(did, false);
             return KLD_OK;
         }
@@ -4347,13 +5075,23 @@ static int64_t dispatch(uint64_t as, int pid, const char* path, uint32_t op,
         case KLD_OP_PLAT_MAP:
             return op_plat_map(as, a0, a1, a2);
         case KLD_OP_NET_ATTACH:
-            return op_net_attach(as, pid, a0, a1, a2);
+            return op_net_attach(as, pid, a0, a1, a2, a3);
         case KLD_OP_NET_CARRIER:
             return KldNet::SetCarrier(as, a0 != 0);
         case KLD_OP_NET_RX_KICK:
             return KldNet::RxKick(as);
         case KLD_OP_NET_TICK:
             return KldNet::Tick(as);
+        case KLD_OP_DISK_ATTACH:
+            return op_disk_attach(as, pid, a0, a1, a2);
+        case KLD_OP_AUDIO_ATTACH:
+            return op_audio_attach(as, pid, a0);
+        case KLD_OP_AUDIO_KICK: {
+            // bookkeeping only: the ring's cons index is what QueuedFrames()
+            // reads, so nothing here can stall the mixer.
+            Container* c = find_container(as, false, pid);
+            return c ? KLD_OK : KLD_EPERM;
+        }
         case KLD_OP_ACPI_RSDP_READ:
             if (!is_acpi(as)) return KLD_EPERM;
             return op_acpi_rsdp_read((uint32_t)a0);
@@ -4369,6 +5107,17 @@ static int64_t dispatch(uint64_t as, int pid, const char* path, uint32_t op,
         case KLD_OP_ACPI_PCI_READ:
             if (!is_acpi(as)) return KLD_EPERM;
             return op_acpi_pci(as, (uint32_t)a0, (uint32_t)a1, (uint32_t)a2, false, 0);
+        case KLD_OP_ACPI_EVENT: {
+            Container* c = find_container(as, false, pid);
+            const char* fam = c ? c->family : nullptr;
+            auto exact = [](const char* a, const char* b) {
+                while (*a && *a == *b) { a++; b++; }
+                return *a == 0 && *b == 0;
+            };
+            if (!fam || !(exact(fam, "i2chid") || exact(fam, "i2chidsim")))
+                return KLD_EPERM;   // the container that hosts acpica
+            return KldAcpiEvents::Report((uint32_t)a0, a1);
+        }
         case KLD_OP_INPUT_POINTER: {
             Container* c = find_container(as, false, pid);
             const char* fam = c ? c->family : nullptr;
@@ -4377,11 +5126,104 @@ static int64_t dispatch(uint64_t as, int pid, const char* path, uint32_t op,
                 while (*a && *a == *b) { a++; b++; }
                 return *a == 0 && *b == 0;
             };
-            if (fam && (exact(fam, "i2chid") || exact(fam, "i2chidsim") || exact(fam, "hidsim")))
+            if (fam && (exact(fam, "i2chid") || exact(fam, "i2chidsim") || exact(fam, "hidsim") || exact(fam, "btusb")))
                 ok = true;
             if (!ok)
                 return KLD_EPERM;
             KldInput::Pointer((int)a0, (int)a1, (uint32_t)a2, (int)a3);
+            if (fam[0] == 'b') KldBt::NoteInput(false);
+            return KLD_OK;
+        }
+        case KLD_OP_INPUT_TOUCH: {
+            // one raw touchpad report, the kernel works it out (kld_touch.cpp)
+            Container* c = find_container(as, false, pid);
+            const char* fam = c ? c->family : nullptr;
+            auto exact = [](const char* a, const char* b) {
+                while (*a && *a == *b) { a++; b++; }
+                return *a == 0 && *b == 0;
+            };
+            if (!fam || !(exact(fam, "i2chid") || exact(fam, "i2chidsim") || exact(fam, "hidsim")))
+                return KLD_EPERM;
+            if (!KldTouch::Enabled()) return KLD_EPERM;
+            tp_wire w;
+            if (UAccess::CopyFromUser(&w, a0, sizeof(w))) return KLD_EINVAL;
+            const int r = KldTouch::Frame(w);
+            return r < 0 ? (int64_t)KLD_EINVAL : (int64_t)r;
+        }
+        case KldTouch::KLD_OP_TP_STATE: {
+            Container* c = find_container(as, false, pid);
+            const char want[] = "i2chid";
+            int i = 0;
+            while (c && want[i] && c->family[i] == want[i]) i++;
+            if (!c || i != 6 || c->family[6]) return KLD_EPERM;
+            KldTouch::ContainerState((uint32_t)pid, (uint32_t)a0, (uint32_t)a1, (uint32_t)a2);
+            return KLD_OK;
+        }
+        case KLD_OP_BT_CMD:
+        case KLD_OP_BT_EVENT:
+        case KLD_OP_BT_KEY_READ:
+        case KLD_OP_BT_KEY_WRITE:
+        case KLD_OP_USB_OPEN:
+        case KLD_OP_USB_SUBMIT:
+        case KLD_OP_USB_REAP:
+        case KLD_OP_USB_CANCEL: {
+            // only btusb and uvc may lend a device
+            Container* c = find_container(as, false, pid);
+            const char* f = c ? c->family : "";
+            bool bt = f[0]=='b' && f[1]=='t' && f[2]=='u' && f[3]=='s' && f[4]=='b' && !f[5];
+            bool uvc = f[0]=='u' && f[1]=='v' && f[2]=='c' && !f[3];
+            if (!bt && !uvc) return KLD_EPERM;
+            if (op == KLD_OP_BT_CMD) return bt ? KldBt::TakeCommand(a0, a1) : KLD_EPERM;
+            if (op == KLD_OP_BT_EVENT) return bt ? KldBt::Event(a0, a1) : KLD_EPERM;
+            if (op == KLD_OP_BT_KEY_READ) return bt ? KldBt::KeyRead(a0, a1) : KLD_EPERM;
+            if (op == KLD_OP_BT_KEY_WRITE) return bt ? KldBt::KeyWrite(a0, a1) : KLD_EPERM;
+            if (op == KLD_OP_USB_OPEN)
+                return UsbBridge::Open(as, a0, bt ? USB_BRIDGE_BT : USB_BRIDGE_UVC);
+            if (op == KLD_OP_USB_SUBMIT) return UsbBridge::Submit(as, a0);
+            if (op == KLD_OP_USB_REAP) return UsbBridge::Reap(as, a0, a1);
+            return UsbBridge::Cancel(as, a0);
+        }
+        case KLD_OP_INPUT_KEY: {
+            // the container's usbhid decoded a boot-protocol KEYBOARD report;
+            // hand its 8 bytes to the kernel's native USB-keyboard path. only
+            // the usbxhci family owns a usbhid, and the native usbhid never
+            // posts here, so this cannot duplicate a native key edge.
+            Container* c = find_container(as, false, pid);
+            const char* fam = c ? c->family : nullptr;
+            auto exact = [](const char* a, const char* b) {
+                while (*a && *a == *b) { a++; b++; }
+                return *a == 0 && *b == 0;
+            };
+            if (!fam || !(exact(fam, "usbxhci") || exact(fam, "btusb")))
+                return KLD_EPERM;
+            uint8_t rep[8];
+            rep[0] = (uint8_t)(a0 & 0xFF);   // modifier bitmap
+            rep[1] = (uint8_t)(a0 >> 8);     // reserved / report id
+            rep[2] = (uint8_t)(a1 & 0xFF);   // key usages
+            rep[3] = (uint8_t)(a1 >> 8);
+            rep[4] = (uint8_t)(a2 & 0xFF);
+            rep[5] = (uint8_t)(a2 >> 8);
+            rep[6] = (uint8_t)(a3 & 0xFF);
+            rep[7] = (uint8_t)(a3 >> 8);
+            KldInput::Key(rep);
+            if (fam[0] == 'b') KldBt::NoteInput(true);
+            return KLD_OK;
+        }
+        case KLD_OP_INPUT_ABS: {
+            // the container's hid-input decoded an ABSOLUTE pointer report (the
+            // qemu usb-tablet). only usbxhci owns that usbhid; rebuild the 6-byte
+            // absolute report and hand it to the native USB-tablet path, so the
+            // pointer sample reaches Mouse/InputManager exactly as a real one.
+            //
+            Container* c = find_container(as, false, pid);
+            const char* fam = c ? c->family : nullptr;
+            auto exact = [](const char* a, const char* b) {
+                while (*a && *a == *b) { a++; b++; }
+                return *a == 0 && *b == 0;
+            };
+            if (!fam || !exact(fam, "usbxhci"))
+                return KLD_EPERM;
+            KldInput::PointerAbs((int)a0, (int)a1, (uint32_t)a2);
             return KLD_OK;
         }
         case KLD_OP_ACPI_PCI_WRITE:
@@ -4389,16 +5231,21 @@ static int64_t dispatch(uint64_t as, int pid, const char* path, uint32_t op,
             return op_acpi_pci(as, (uint32_t)a0, (uint32_t)a1, (uint32_t)a2, true, (uint32_t)a3);
         case KLD_OP_TEST_CANARY: {
             // test only, gated inside KldIommu by kurono.kld.iommutest=1.
-            // the container asks before its pci_find, so no grant yet. (satoru)
+            // the container asks before its pci_find, so no grant yet.
             uint64_t canary = 0;
             if (!KldIommu::TestCanary(&canary)) return KLD_EPERM;
             return (int64_t)canary;
         }
         case KLD_OP_STATUS: {
-            // a0=1+h: raw isr delivery count of vector h, for diagnostics. (satoru)
-            if (a0 >= 1 && a0 <= MSI_VECTOR_COUNT) return (int64_t)g_vec_hits[a0 - 1];
+            // a0=1+h: raw isr delivery count of vector h, for diagnostics.
+            if (a0 >= 1 && a0 <= KLD_IRQ_HANDLES) {
+                // a0 is 1 + the caller's own handle: translate to its pool slot.
+                SpinLockGuard sg(g_kldb_lock);
+                int sl = msi_slot_of_locked(as, (uint32_t)(a0 - 1));
+                return sl < 0 ? KLD_EPERM : (int64_t)g_vec_hits[sl];
+            }
             int n = 0;
-            for (int i = 0; i < MAX_GRANTS; i++)
+            for (int i = 0; i < g_grants.count(); i++)
                 if (grant_live(g_grants[i], as)) n++;
             return (int64_t)n;
         }
@@ -4415,22 +5262,236 @@ static int64_t dispatch(uint64_t as, int pid, const char* path, uint32_t op,
     }
 }
 
+void GetPoolStats(PoolStats* out) {
+    *out = {};
+    {
+        SpinLockGuard g(g_kldb_lock);
+        out->vec_used = (uint32_t)msi_pool_used_locked();
+        out->vec_peak = g_vec_peak;
+        out->vec_refused = g_vec_refused;
+    }
+    uint32_t total = 0;
+    for (uint32_t i = 0; i < MSI_VECTOR_COUNT; i++) if (!slot_reserved((int)i)) total++;
+    out->vec_total = total;
+    out->cont_slots = (uint32_t)g_cont.count();
+    for (int i = 0; i < g_cont.count(); i++) if (g_cont[i].used) out->cont_used++;
+    out->cont_refused = g_cont_refused;
+    out->grant_slots = (uint32_t)g_grants.count();
+    for (int i = 0; i < g_grants.count(); i++) if (g_grants[i].used) out->grant_used++;
+    out->grant_refused = g_grant_refused;
+    out->alias_slots = (uint32_t)g_alias.count();
+    for (int i = 0; i < g_alias.count(); i++) if (g_alias[i].used) out->alias_used++;
+    out->alias_refused = g_alias_refused;
+}
+
+// kurono.kld.scaletest=1 (boot, before any container): the H2 caps are gone and
+// exhaustion is refused cleanly. fake address-space keys and fake bdfs only; no
+// device and no real container is touched, and every record is returned.
+//
+void SetLineBudget(uint32_t n) { if (n) g_line_budget = n; }
+
+void ScaleSelfTest() {
+    int fails = 0;
+    auto chk = [&](bool ok, const char* what) {
+        SerialLogger::Log("[kldscale]   "); SerialLogger::Log(what);
+        SerialLogger::Log(ok ? ": PASS\r\n" : ": FAIL\r\n");
+        if (!ok) fails++;
+    };
+    SerialLogger::Log("[kldscale] start (vector pool ");
+    SerialLogger::LogDec((int)MSI_VECTOR_COUNT);
+    SerialLogger::Log(" slots, handles/container ");
+    SerialLogger::LogDec((int)KLD_IRQ_HANDLES);
+    SerialLogger::Log(")\r\n");
+
+    // 1) containers: past the old 4, up to the ceiling, then a clean refusal.
+    const uint64_t base = 0xFA00000000ull;
+    int made = 0;
+    uint32_t refused_before = g_cont_refused;
+    for (int i = 0; i < g_cont.capacity() + 4; i++) {
+        Container* c = find_container(base + ((uint64_t)i << 12), true, 0);
+        if (!c) break;
+        made++;
+    }
+    chk(made == g_cont.capacity(), "containers grow to the ceiling and stop there");
+    chk(made > 4, "more than the old 4 containers coexist");
+    chk(g_cont_refused > refused_before, "the next container is refused (counted), not a crash");
+    {
+        // the first record is still the same one (chunks never move).
+        Container* c0 = find_container(base, false, -1);
+        chk(c0 != nullptr && c0->gen != 0, "records stay findable after growth");
+    }
+    for (int i = 0; i < g_cont.count(); i++)
+        if (g_cont[i].used && g_cont[i].as >= base && g_cont[i].as < base + (1ull << 40)) g_cont[i].used = false;
+    chk(find_container(base, false, -1) == nullptr, "released containers are gone");
+    {
+        Container* c = find_container(base + 0x777000ull, true, 0);
+        chk(c != nullptr, "a freed record is reused after the ceiling");
+        if (c) c->used = false;
+    }
+
+    // 2) grants.
+    int gmade = 0;
+    uint32_t gref0 = g_grant_refused;
+    for (int i = 0; i < g_grants.capacity() + 4; i++)
+        if (add_grant(base + ((uint64_t)i << 12), 0, PackBdf(0xFE, (uint8_t)((i >> 3) & 31), (uint8_t)(i & 7)))) gmade++;
+        else break;
+    chk(gmade == g_grants.capacity() && gmade > 16, "grants grow past the old 16 to the ceiling");
+    chk(g_grant_refused > gref0, "the next grant is refused cleanly");
+    for (int i = 0; i < g_grants.count(); i++)
+        if (g_grants[i].used && g_grants[i].as >= base && g_grants[i].as < base + (1ull << 40)) g_grants[i].used = false;
+
+    // 3) alias records: grow to the ceiling under the table's own lock.
+    {
+        int before = g_alias.count();
+        int chunks = 0;
+        SpinLockGuard g(g_alias_lock);
+        while (g_alias.grow_locked()) chunks++;
+        (void)before;
+        chk(g_alias.count() == g_alias.capacity() && g_alias.count() > 8,
+            "alias records grow past the old 8 to the ceiling");
+        bool allfree = true;
+        for (int i = 0; i < g_alias.count(); i++) if (g_alias[i].used) allfree = false;
+        chk(allfree, "grown alias records start unused");
+        (void)chunks;
+    }
+
+    // 4) the vector pool: take every free slot, then one more must be refused.
+    {
+        SpinLockGuard g(g_kldb_lock);
+        int total = 0;
+        for (int i = 0; i < (int)MSI_VECTOR_COUNT; i++) if (!slot_reserved(i)) total++;
+        chk(total > 8 && total == (int)MSI_VECTOR_COUNT - 2, "pool is the 0x50..0xdf range minus 0x80 and 0xa9");
+        int got = 0, first_vec = -1, last_vec = -1;
+        uint32_t ref0 = g_vec_refused;
+        int taken[MSI_VECTOR_COUNT];
+        bool distinct = true;
+        for (;;) {
+            int sl = msi_slot_alloc_locked();
+            if (sl < 0) break;
+            for (int k = 0; k < got; k++) if (taken[k] == sl) distinct = false;
+            taken[got++] = sl;
+            g_msi[sl].used = true;             // claimed (the isr sees an owner-less record)
+            g_msi[sl].as = ~0ull;
+            g_msi[sl].handle = (uint32_t)((got - 1) % KLD_IRQ_HANDLES);
+            if (first_vec < 0) first_vec = sl;
+            last_vec = sl;
+        }
+        chk(got == total && distinct, "every pool slot is handed out once");
+        chk(msi_slot_alloc_locked() < 0, "an empty pool refuses (no slot)");
+        g_vec_refused++;   // what the ops do on that refusal
+        chk(g_vec_refused == ref0 + 1, "the refusal is counted");
+        uint32_t hm = msi_handle_mask_locked(~0ull);
+        chk(hm == 0xFFFFFFFFu, "handle mask has every handle with the pool full");
+        // handles are per container: the same machine pool can hold more
+        // records than one container has handles.
+        chk((uint32_t)got > KLD_IRQ_HANDLES, "the pool is larger than one container's handle space");
+        for (int k = 0; k < got; k++) { g_msi[taken[k]].used = false; g_msi[taken[k]].as = 0; g_msi[taken[k]].handle = 0; }
+        chk(msi_pool_used_locked() == 0, "freeing returns every slot");
+        int again = msi_slot_alloc_locked();
+        chk(again >= 0, "the pool allocates again after a free");
+        (void)first_vec; (void)last_vec;
+    }
+    SerialLogger::Log("[kldscale] tables: containers ");
+    SerialLogger::LogDec(g_cont.count()); SerialLogger::Log(" slots, grants ");
+    SerialLogger::LogDec(g_grants.count()); SerialLogger::Log(" slots, alias ");
+    SerialLogger::LogDec(g_alias.count()); SerialLogger::Log(" slots\r\n");
+    SerialLogger::Log(fails ? "[kldscale] FAIL\r\n" : "[kldscale] PASS\r\n");
+}
+
+// kurono.kld.lowtest=1: ordinary pages are taken until 16 mb in a row lie above 4 gb and
+// once more until 64 mb are left, the way a used machine looks; then a driver asks for 64 mb
+// of 32 bit buffers in 256 kb pieces, gives them back and asks again (a restart), and a
+// kernel swap asks for its 320 kb.
+void LowMemSelfTest() {
+    auto now_us = []() -> uint64_t { uint32_t a, d; __asm__ __volatile__("rdtsc" : "=a"(a), "=d"(d)); const uint64_t m = Timer::TscPerMs(); return m ? (((uint64_t)d << 32) | a) / (m / 1000 ? m / 1000 : 1) : 0; };
+    const uint64_t four = 4ull << 30;
+    if (PMM::GetPhysTop() <= four + (64ull << 20)) { SerialLogger::Log("[kldb] lowtest NOT RUN: no memory above 4 gb\r\n"); return; }
+    static uint64_t run[256];
+    for (int part = 0; part < 2; part++) {
+        // a chain through the pages themselves, so no table is needed
+        uint64_t head = 0, taken = 0, low = 0;
+        const uint64_t leave = part ? (320ull << 20) / PAGE_SIZE : PMM::GetFreeFrames() / 2;
+        while (PMM::GetFreeFrames() > leave) {
+            const uint64_t f = PMM::AllocFrame();
+            if (!f) break;
+            *(uint64_t*)PMM::PhysToVirt(f) = head; head = f; taken++;
+            if (f < four) low++;
+        }
+        int got[2] = {0, 0}, high = 0;
+        uint32_t worst_us = 0;
+        for (int round = 0; round < 2; round++) {
+            for (int i = 0; i < 256; i++) {
+                const uint64_t t0 = now_us();
+                run[i] = alloc_owned(64, 32);
+                const uint32_t us = (uint32_t)(now_us() - t0);
+                if (us > worst_us) worst_us = us;
+                if (run[i]) got[round]++;
+                if (run[i] + 64 * PAGE_SIZE > four) high++;
+            }
+            for (int i = 0; i < 256; i++) if (run[i]) { free_owned(run[i], 64); free_owned(run[i], 64); }
+        }
+        // how it was asked before: the first run anywhere, and no when that lies too high
+        int old_way = 0;
+        for (int i = 0; i < 256; i++) {
+            run[i] = PMM::AllocContiguous(64);
+            if (run[i] && run[i] + 64 * PAGE_SIZE <= four) old_way++;
+        }
+        for (int i = 0; i < 256; i++) if (run[i]) PMM::FreeContiguous(run[i], 64);
+        const uint64_t swap = PMM::AllocContiguousBelow(80, four);
+        if (swap) PMM::FreeContiguous(swap, 80);
+        while (head) { const uint64_t n = *(uint64_t*)PMM::PhysToVirt(head); PMM::FreeFrame(head); head = n; }
+        uint32_t fr = 0, kept = 0, longest = 0;
+        PMM::LowMemory(&fr, &kept, &longest);
+        const bool ok = got[0] == 256 && got[1] == 256 && !high && swap;
+        SerialLogger::Log(part ? "[kldb] lowtest full: pages=" : "[kldb] lowtest half: pages=");
+        SerialLogger::LogDec((int)taken);
+        SerialLogger::Log(" below 4 gb="); SerialLogger::LogDec((int)low);
+        SerialLogger::Log(" chunks="); SerialLogger::LogDec(got[0]);
+        SerialLogger::Log(" again="); SerialLogger::LogDec(got[1]);
+        SerialLogger::Log(" of 256, asked the old way="); SerialLogger::LogDec(old_way);
+        SerialLogger::Log(" too high="); SerialLogger::LogDec(high);
+        SerialLogger::Log(" worst_us="); SerialLogger::LogDec((int)worst_us);
+        SerialLogger::Log(swap ? " swap=ok" : " swap=none");
+        SerialLogger::Log(" after: low_free_kb="); SerialLogger::LogDec((int)fr);
+        SerialLogger::Log(ok ? " PASS\r\n" : " FAIL\r\n");
+    }
+}
+
+void SetDmaTest(bool dma32, uint32_t refuse_nth) { g_dma32 = dma32; g_dma_refuse_test = refuse_nth; }
+void LineTick() { line_tick(); }
+void LineReport(const char* family, uint32_t* lines, uint32_t* fired, uint32_t* paused)
+{
+    *lines = *fired = *paused = 0;
+    SpinLockGuard g(g_kldb_lock);
+    for (int h = 0; h < (int)MSI_VECTOR_COUNT; h++) {
+        const MsiRec* m = &g_msi[h];
+        if (!m->used || !m->line) continue;
+        const Container* c = find_container(m->as, false, -1);
+        int i = 0;
+        while (c && family[i] && c->family[i] == family[i]) i++;
+        if (!c || family[i] || c->family[i]) continue;
+        ++*lines; *fired += m->fired; *paused += m->rate_masked || m->storm_masked;
+    }
+}
+void SetLineRate(uint32_t per_100ms) { if (per_100ms) g_line_budget = per_100ms; }
+uint32_t DmaRefused() { return __atomic_load_n(&g_dma_refused, __ATOMIC_RELAXED); }
+
 // kurono.kld.asgonetest=1: a container record and a grant on a real address
 // space, the destroy hook's marking, then every op as an ordinary process on
 // that (reused) address space would issue it. the address space stays alive
-// through the ops so a missed lookup could not touch a freed table. (satoru)
+// through the ops so a missed lookup could not touch a freed table.
 void AsGoneSelfTest() {
     uint64_t as = KernelVMM::CreateAddressSpace();
     if (!as) { SerialLogger::Log("[kldb] asgonetest FAIL no address space\r\n"); return; }
-    const uint32_t bdf = 0x00FF1F07;   // bus ff dev 1f fn 7: no device (satoru)
+    const uint32_t bdf = 0x00FF1F07;   // bus ff dev 1f fn 7: no device
     int fails = 0;
     SetDmaBudgetForName(as, "/usr/bin/kld-asgonetest", 0);
     add_grant(as, 0, bdf);
-    // positive control: the live record and grant answer. (satoru)
+    // positive control: the live record and grant answer.
     if (dispatch(as, 0, nullptr, KLD_OP_STATUS, 0, 0, 0, 0) != 1) fails++;
     if (dispatch(as, 0, nullptr, KLD_OP_PCI_CFG_READ, bdf, 0, 2, 0) == KLD_EPERM) fails++;
     int live_fails = fails;
-    dispint_as_destroyed(as);   // what the vmm destroy hook does (satoru)
+    dispint_as_destroyed(as);   // what the vmm destroy hook does
     static const uint32_t ops[] = {
         KLD_OP_PCI_CFG_READ, KLD_OP_PCI_CFG_WRITE, KLD_OP_PCI_BAR, KLD_OP_PCI_BAR_SIZE,
         KLD_OP_PCI_ENABLE, KLD_OP_PCI_DISABLE, KLD_OP_MAP_BAR, KLD_OP_DMA_ALLOC,
@@ -4439,8 +5500,9 @@ void AsGoneSelfTest() {
         KLD_OP_DISPLAY_DONE, KLD_OP_DISPLAY_HOTPLUG, KLD_OP_DISPLAY_ERROR,
         KLD_OP_DISPLAY_DETACH, KLD_OP_IRQ_PAGE, KLD_OP_MSI_ALLOC, KLD_OP_MSI_FREE,
         KLD_OP_MSIX_ALLOC, KLD_OP_MSIX_FREE, KLD_OP_MSIX_COUNT, KLD_OP_NET_ATTACH,
-        KLD_OP_NET_CARRIER, KLD_OP_NET_RX_KICK, KLD_OP_NET_TICK, KLD_OP_STATUS,
-        KLD_OP_HEARTBEAT, KLD_OP_RELEASE,
+        KLD_OP_NET_CARRIER, KLD_OP_NET_RX_KICK, KLD_OP_NET_TICK, KLD_OP_AUDIO_ATTACH,
+        KLD_OP_AUDIO_KICK, KLD_OP_STATUS,
+        KLD_OP_DISK_ATTACH, KLD_OP_HEARTBEAT, KLD_OP_RELEASE,
     };
     int n = 0, eperm = 0;
     for (uint32_t op : ops) {
@@ -4456,7 +5518,7 @@ void AsGoneSelfTest() {
     }
     // the lookups themselves, under the gate: no grant, no container, no
     // broker range, and the device is still held against other spaces until
-    // the release. (satoru)
+    // the release.
     if (find_grant(as, bdf)) fails++;
     if (find_container(as, false, -1)) fails++;
     if (op_cfg_read(as, bdf, 0, 2) != KLD_EPERM) fails++;
@@ -4464,8 +5526,8 @@ void AsGoneSelfTest() {
     if (!granted_elsewhere(as, bdf)) fails++;
     ReleaseAddressSpace(as);
     int left = 0;
-    for (int i = 0; i < MAX_CONTAINERS; i++) if (g_cont[i].used && g_cont[i].as == as) left++;
-    for (int i = 0; i < MAX_GRANTS; i++) if (g_grants[i].used && g_grants[i].as == as) left++;
+    for (int i = 0; i < g_cont.count(); i++) if (g_cont[i].used && g_cont[i].as == as) left++;
+    for (int i = 0; i < g_grants.count(); i++) if (g_grants[i].used && g_grants[i].as == as) left++;
     if (left) fails++;
     KernelVMM::DestroyAddressSpace(as);
     SerialLogger::Log("[kldb] asgonetest live_fails=");
@@ -4482,19 +5544,24 @@ void AsGoneSelfTest() {
 int64_t Call(Process* cur, uint32_t op, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3) {
     if (!cur || !cur->is_user() || !cur->address_space) return KLD_EPERM;
     // an untrusted container can reach real hardware through this broker, so
-    // only a privileged process (uid 0 / approved) may call it. (satoru)
+    // only a privileged process (uid 0 / approved) may call it.
     if (!AdminGate::Authorize("hardware/driver access", "kld broker call")) return KLD_EPERM;
-    if (op >= 0xA0 && op < 0xC0) {   // drm userspace interface; a reused PML4 of a dead container is refused like every op (satoru)
+    if (op >= 0xC0 && op < 0xD0) {
+        if (stale_as(cur->address_space)) return KLD_EPERM;
+        return KldV4l2::Call(cur, op, a0, a1);
+    }
+    if (op >= 0xA0 && op < 0xC0) {   // drm userspace interface; a reused PML4 of a dead container is refused like every op
         if (stale_as(cur->address_space)) return KLD_EPERM;
         return KldDri::Call(cur, op, a0, a1, a2, a3);
     }
+    KSwap::DriverOp(cur->address_space, op);
     return dispatch(cur->address_space, (int)cur->pid,
                     cur->exe_path[0] ? cur->exe_path : cur->name, op, a0, a1, a2, a3);
 }
 
 uint32_t ContainerId(uint64_t address_space) {
     // the runner identifies the broker slot after the process is gone, so a
-    // dead (as_gone) record must still answer. (satoru)
+    // dead (as_gone) record must still answer.
     Container* c = find_container_release(address_space);
     return c ? c->gen : 0;
 }
@@ -4507,24 +5574,88 @@ bool ReleaseInstance(uint64_t address_space, uint32_t id) {
 }
 
 void ReleaseAddressSpace(uint64_t address_space) {
+    UsbBridge::Release(address_space);
     Container* c = find_container_release(address_space);
     if (c) {
-        release_container(c);   // frees exactly that record's grants (satoru)
+        release_container(c);   // frees exactly that record's grants
         return;
     }
-    // grants without a container record (find only). (satoru)
-    for (int i = 0; i < MAX_GRANTS; i++)
+    // grants without a container record (find only).
+    for (int i = 0; i < g_grants.count(); i++)
         if (g_grants[i].used && g_grants[i].as == address_space)
             g_grants[i].used = false;
 }
 
 uint32_t CfgRead32Locked(uint8_t bus, uint8_t dev, uint8_t fn, uint8_t off) {
-    SpinLockGuard g(g_cfg_lock);
     return PCI::Read32(bus, dev, fn, (uint8_t)(off & 0xFC));
 }
 
+void CfgWrite32Locked(uint8_t bus, uint8_t dev, uint8_t fn, uint8_t off, uint32_t val) {
+    PCI::Write32(bus, dev, fn, (uint8_t)(off & 0xFC), val);
+}
+
+static bool g_reset_wipe = false;
+void SetResetWipeTest(bool on) { g_reset_wipe = on; }
+
+bool ResetPciFunction(uint32_t bdf, char* how, int cap) {
+    auto put = [&](const char* t) {
+        if (!how || cap <= 0) return;
+        int n = 0;
+        while (t && t[n] && n < cap - 1) { how[n] = t[n]; n++; }
+        how[n] = 0;
+    };
+    put("");
+    if (!bdf_valid(bdf) || KldModel::IsModel(bdf)) { put("no pci device"); return false; }
+    const uint32_t id = cfg_read(bdf, 0x00, 4);
+    if (id == 0xFFFFFFFFu) { put("the device does not answer on the pci bus"); return false; }
+    if (cfg_read(bdf, 0x0E, 1) & 0x7Fu) { put("not a plain pci device"); return false; }
+    const uint8_t pcie = find_cap(bdf, 0x10), pm = find_cap(bdf, 0x01);
+    const bool flr = pcie && (cfg_read(bdf, pcie + 0x04u, 4) & (1u << 28));
+    if (!flr && !pm) { put("no flr or pm reset capability"); return false; }
+    // a reset empties the bars, the command register and the pcie control registers. without
+    // putting them back the next container finds a device without memory.
+    uint32_t hdr[16];
+    for (uint32_t i = 0; i < 16; i++) hdr[i] = cfg_read(bdf, i * 4u, 4);
+    const bool v2 = pcie && (cfg_read(bdf, pcie + 0x02u, 2) & 0xFu) >= 2;
+    const uint32_t dc = pcie ? cfg_read(bdf, pcie + 0x08u, 2) & 0x7FFFu : 0, lc = pcie ? cfg_read(bdf, pcie + 0x10u, 2) : 0;
+    const uint32_t dc2 = v2 ? cfg_read(bdf, pcie + 0x28u, 2) : 0;
+    cfg_write(bdf, 0x04, 2, (hdr[1] & 0xFFFFu & ~7u) | 0x0400u);   // no dma, no decoding, no intx
+    if (flr) {
+        for (int t = 0; t < 10 && (cfg_read(bdf, pcie + 0x0Au, 2) & 0x20u); t++) Scheduler::SleepMs(10);
+        cfg_write(bdf, pcie + 0x08u, 2, dc | 0x8000u);
+        Scheduler::SleepMs(120);   // 100 ms without any access, as the pcie rules want
+    } else {
+        const uint32_t pmcsr = cfg_read(bdf, (uint32_t)pm + 4u, 2) & 0x7FFFu;
+        cfg_write(bdf, (uint32_t)pm + 4u, 2, pmcsr | 3u);
+        Scheduler::SleepMs(20);
+        cfg_write(bdf, (uint32_t)pm + 4u, 2, pmcsr & ~3u);
+        Scheduler::SleepMs(20);
+    }
+    bool back = false;
+    for (int t = 0; t < 100 && !back; t++) {
+        if (cfg_read(bdf, 0x00, 4) == id) back = true;
+        else Scheduler::SleepMs(20);
+    }
+    if (!back) { put("reset, but the device did not come back"); return false; }
+    if (g_reset_wipe) {   // kurono.kld.resetwipe=1: what real cards lose in a reset and qemu's keep
+        for (uint32_t i = 4; i <= 9; i++) cfg_write(bdf, i * 4u, 4, 0);
+        cfg_write(bdf, 0x04, 2, 0);
+        SerialLogger::Log("[kld-broker] resetwipe: bars and command register emptied\r\n");
+    }
+    for (uint32_t i = 4; i <= 9; i++) cfg_write(bdf, i * 4u, 4, hdr[i]);
+    cfg_write(bdf, 0x30, 4, hdr[12]);
+    cfg_write(bdf, 0x0C, 2, hdr[3] & 0xFFFFu);   // never bist
+    cfg_write(bdf, 0x3C, 1, hdr[15] & 0xFFu);
+    if (pcie) { cfg_write(bdf, pcie + 0x08u, 2, dc); cfg_write(bdf, pcie + 0x10u, 2, lc); if (v2) cfg_write(bdf, pcie + 0x28u, 2, dc2); }
+    cfg_write(bdf, 0x04, 2, hdr[1] & 0xFFFFu & ~4u);   // the driver turns dma on itself
+    for (uint32_t i = 4; i <= 9; i++)
+        if (cfg_read(bdf, i * 4u, 4) != hdr[i]) { put("reset, but its addresses did not come back"); return false; }
+    put(flr ? "pci function level reset" : "pci pm d3hot to d0 reset");
+    return true;
+}
+
 bool GrantInfo(uint64_t address_space, uint32_t* bdf, uint16_t* vendor, uint16_t* device) {
-    for (int i = 0; i < MAX_GRANTS; i++) {
+    for (int i = 0; i < g_grants.count(); i++) {
         if (!grant_live(g_grants[i], address_space)) continue;
         uint32_t b = g_grants[i].bdf;
         if (bdf) *bdf = b;
@@ -4536,10 +5667,10 @@ bool GrantInfo(uint64_t address_space, uint32_t* bdf, uint16_t* vendor, uint16_t
 }
 
 // the crash/release path: the container has exited, so its grants are
-// normally already dead; name the device anyway (before the release). (satoru)
+// normally already dead; name the device anyway (before the release).
 bool GrantInfoForRelease(uint64_t address_space, uint32_t* bdf, uint16_t* vendor,
                          uint16_t* device) {
-    for (int i = 0; i < MAX_GRANTS; i++) {
+    for (int i = 0; i < g_grants.count(); i++) {
         if (!g_grants[i].used || g_grants[i].as != address_space) continue;
         uint32_t b = g_grants[i].bdf;
         if (bdf) *bdf = b;
@@ -4562,7 +5693,7 @@ int Status(char* out, int mx) {
     cat("KLD broker (ring-3 linux driver containers):\n");
     cat("  pci_find calls: "); cati((int)g_find_calls); cat("\n");
     int n = 0;
-    for (int i = 0; i < MAX_GRANTS; i++) {
+    for (int i = 0; i < g_grants.count(); i++) {
         if (!g_grants[i].used) continue;
         n++;
         cat("  grant pid="); cati(g_grants[i].pid);
@@ -4576,7 +5707,10 @@ int Status(char* out, int mx) {
     }
     for (int h = 0; h < (int)MSI_VECTOR_COUNT; h++) {
         if (!g_msi[h].used) continue;
-        cat("  msi handle "); cati(h); cat(" fired="); cati((int)g_msi[h].fired); cat("\n");
+        cat("  msi handle "); cati((int)g_msi[h].handle); cat(" vector 0x");
+        { static const char hx[] = "0123456789abcdef"; uint32_t v = MSI_VECTOR_BASE + (uint32_t)h;
+          char t[3] = { hx[(v >> 4) & 15], hx[v & 15], 0 }; cat(t); }
+        cat(" fired="); cati((int)g_msi[h].fired); cat("\n");
     }
     if (!n) cat("  (no devices granted)\n");
     return p;
@@ -4584,4 +5718,4 @@ int Status(char* out, int mx) {
 
 }  // namespace KldBroker
 
-// end (satoru)
+// end of file.

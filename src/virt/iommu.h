@@ -1,7 +1,7 @@
 #pragma once
-//  kurono os - intel vt-d / iommu support
-//  dma remapping for pci device passthrough to virtual machines
-//  enables gpu passthrough (e.g., nvidia rtx 5090 → linux guest)
+// kurono os - intel vt-d / iommu support
+// dma remapping for pci device passthrough to virtual machines
+// enables gpu passthrough, for example an nvidia rtx 5090 into a linux guest.
 #include "../kernel/types.h"
 
 enum IOMMUType {
@@ -38,7 +38,7 @@ struct IOMMURootEntry {
 struct DeviceAssignment {
     uint8_t     bus, dev, func;     // pci bdf
     uint16_t    domain_id;          // iommu domain
-    uint64_t    page_table_root;    // guest physical → host physical mapping
+    uint64_t    page_table_root;    // guest physical to host physical mapping
     bool        active;
 };
 

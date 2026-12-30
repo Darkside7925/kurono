@@ -1,5 +1,5 @@
 // editor_common.inc: constants, string and path helpers, and the menu tables shared by the
-// rest of the text editor implementation. included by text_editor.cpp only. (satoru)
+// rest of the text editor implementation. included by text_editor.cpp only.
 
 #define ED_FILE_MAX (4 * 1024 * 1024)
 #define ED_TABSTOP  4
@@ -82,7 +82,7 @@ static void trim_tail(char* s) {
 
 // builds the tab-expanded display string for one line. bmap maps each source byte to its
 // display column (a tab maps to its first column), so selection and search ranges convert
-// without guessing. returns the display length. (satoru)
+// without guessing. returns the display length.
 static int BuildDisplay(const ed::Doc* d, int row, char* out, int cap, int* bmap) {
     int len = ed::edx_line_len(d, row);
     int start = ed::edx_line_start(d, row);
@@ -118,11 +118,12 @@ static int DispAtByte(const ed::Doc* d, int row, int byte_col, int cap) {
 }
 
 // next wrap boundary: prefers the last space inside the row (word wrap), otherwise breaks at
-// the column. start >= len means the line is done. (satoru)
+// the column. start >= len means the line is done.
 static int WrapNext(const char* disp, int len, int start, int max_cols) {
     if (start >= len) return len;
     int e = start + max_cols;
     if (e >= len) return len;
+    while (e > start + 1 && ((unsigned char)disp[e] & 0xC0) == 0x80) e--;   // never inside a character
     int br = e;
     while (br > start && disp[br - 1] != ' ') br--;
     if (br > start + max_cols / 2) return br;
@@ -143,13 +144,13 @@ static void sort_entries(kui::DirEntry* e, int n) {
     }
 }
 
-// menu tables (satoru)
+// menu tables
 
 enum {
     A_NONE = 0,
     A_NEW, A_OPEN, A_FOLDER, A_SAVE, A_SAVEAS, A_CLOSE, A_EXIT,
     A_UNDO, A_REDO, A_CUT, A_COPY, A_PASTE, A_SELECT, A_FIND, A_REPLACE, A_GOTO,
-    A_SIDE, A_WRAP, A_LINES, A_BIGGER, A_SMALLER, A_KEYS, A_ABOUT
+    A_SIDE, A_WRAP, A_LINES, A_BIGGER, A_SMALLER, A_ZOOM0, A_KEYS, A_ABOUT
 };
 
 struct EdMenuItem { const char* label; const char* key; int act; };
@@ -185,6 +186,7 @@ static const EdMenuItem kViewMenu[] = {
     { "-",              "",             A_NONE },
     { "Zoom In",        "Ctrl++",       A_BIGGER },
     { "Zoom Out",       "Ctrl+-",       A_SMALLER },
+    { "Reset Zoom",     "Ctrl+0",       A_ZOOM0 },
 };
 static const EdMenuItem kHelpMenu[] = {
     { "Keyboard Shortcuts", "",         A_KEYS },
@@ -213,9 +215,10 @@ static const char* const kShortcutHelp[] = {
     "Ctrl+Tab       next tab",
     "Ctrl+Shift+Tab previous tab",
     "Ctrl+B         toggle the file sidebar",
-    "Ctrl++ / -     zoom the editor",
+    "Ctrl++ / - / 0  zoom in, out, reset",
+    "Ctrl+wheel     zoom",
     "F3 / Shift+F3  next / previous match",
     nullptr
 };
 
-// end (satoru)
+// end of file.

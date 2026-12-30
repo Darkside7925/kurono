@@ -1,65 +1,6 @@
 #ifndef KURONO_LD_KURONO_H
 #define KURONO_LD_KURONO_H
 
-// ld-kurono - production-grade dynamic linker for Kurono OS
-// ============================================================
-//
-// Built directly into the kernel.  When `execve()` loads an ELF that
-// declares PT_INTERP (typically /lib64/ld-linux-x86-64.so.2 or
-// /lib/ld-linux.so.2), the loader hands control to ld-kurono instead of
-// looking for an interpreter file on disk.  The path translation layer
-// (linux_syscall.cpp::ResolvePath) silently rewrites those interpreter
-// requests to /system/lib/ld-kurono.so for any user-space code that
-// asks.  This module is the implementation behind that name.
-//
-// Capabilities
-// ------------
-//   * Full ELF64 PT_INTERP / PT_LOAD / PT_DYNAMIC / PT_TLS / PT_GNU_RELRO
-//     handling for ET_DYN and ET_EXEC binaries.
-//   * Per-segment ASLR with kernel-supplied entropy.
-//   * RELRO enforcement via mprotect after relocations.
-//   * Recursive DT_NEEDED resolution with circular-dep tracking and
-//     SONAME-based deduplication.
-//   * Search path: DT_RPATH/DT_RUNPATH > LD_LIBRARY_PATH > ld.so.cache >
-//     /system/lib > /system/lib/kurono > /system/lib/x86_64-linux-gnu >
-//     /apps/lib > /home/user/.local/lib.
-//   * GNU_HASH primary symbol lookup, SYSV hash fallback, full
-//     version (DT_VERSYM/VERDEF/VERNEED) resolution.
-//   * STB_GLOBAL / STB_WEAK / STB_LOCAL binding semantics.
-//   * STV_DEFAULT / STV_HIDDEN / STV_PROTECTED / STV_INTERNAL.
-//   * Every x86_64 relocation type (see Reloc.x86_64.* below).
-//   * PLT lazy binding via in-kernel resolver trampoline + GOT patching;
-//     eager binding under DT_BIND_NOW or LD_BIND_NOW=1.
-//   * IFUNC resolvers (R_X86_64_IRELATIVE).
-//   * Static TLS allocation + __tls_get_addr + arch_prctl ARCH_SET_FS.
-//   * dlopen/dlclose/dlsym/dlvsym/dladdr/dlerror with all RTLD_* flags
-//     (LAZY/NOW/GLOBAL/LOCAL/NOLOAD/DEEPBIND/DEFAULT/NEXT).
-//   * DT_INIT, DT_INIT_ARRAY, DT_FINI, DT_FINI_ARRAY in dependency
-//     order; FINI registered with kurono atexit.
-//   * Auxiliary vector population (AT_PHDR..AT_EXECFN..AT_SYSINFO_EHDR).
-//   * vDSO mapped into every process at a fixed high address with fast
-//     clock_gettime / gettimeofday / time / getcpu.
-//   * r_debug rendezvous structure + DT_DEBUG patching for GDB.
-//   * LD_DEBUG=all|libs|symbols|reloc|files|versions logging to
-//     /system/log/ldso.log.
-//   * LD_PRELOAD support; ignored for setuid/setgid binaries.
-//   * Per-process loaded-library list mirrored into
-//     /system/proc/<pid>/maps in real time.
-//
-// Public API
-// ----------
-//   * LdKurono::Init()              - boot-time global setup
-//   * LdKurono::ExecPIE(...)        - entry from execve when PT_INTERP
-//                                     is present in the main binary
-//   * LdKurono::Dlopen(...)         - runtime library load
-//   * LdKurono::Dlsym(...)          - symbol lookup
-//   * LdKurono::Dlclose(...)        - refcount / unload
-//   * LdKurono::Dladdr(...)         - reverse address lookup
-//   * LdKurono::Dlerror()           - last error string
-//
-// All operations are kernel-side and address user processes through
-// KernelVMM::MapPageInAddressSpace; user-mode trampolines for the lazy
-// resolver are emitted into a per-process scratch page.
 
 #include "../kernel/types.h"
 
@@ -67,8 +8,11 @@ struct Process;
 
 namespace LdKurono {
 
-    // free a dead process's linker state and libraries (call after its address space is gone) (satoru)
+    // free a dead process's linker state and libraries (call after its address space is gone)
     void ReleaseProcess(Process* p);
+    // where image i of a process lies (0 = its program, then the libraries). false: no
+    // such image. munmap needs it: these pages are in no region.
+    bool ImageSpan(Process* p, int i, uint64_t* lo, uint64_t* hi);
 
     // public flag bits used by Dlopen / search
 

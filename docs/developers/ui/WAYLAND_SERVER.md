@@ -36,8 +36,8 @@ Advertised through `wl_registry`:
 
 ## Surface bridging
 
-Each `xdg_toplevel` surface becomes a real `Window` in the window manager, and each committed
-`wl_shm` buffer gets blitted into that window. Implemented, not stubbed:
+Each `xdg_toplevel` surface becomes a `Window` in the window manager, and each committed `wl_shm`
+buffer is blitted into that window. The server implements the following:
 
 - `commit_surface()` then `bridge_surface_window()` calls `WindowManager::CreateWindow()` the
   first time a toplevel commits, then `blit_surface_region()` and `blit_argb()` copy the
@@ -54,15 +54,13 @@ Each `xdg_toplevel` surface becomes a real `Window` in the window manager, and e
   1025x795 CSD toplevel. A companion fix makes `UnixSocket::TakePendingControl` hand back one fd
   per call, so every `wl_shm` pool's memfd maps individually.
 
-Proven with a real musl-gcc-compiled client, `src/userprogs/wl_shm_test.c`, embedded in the
-kernel and launched by the `wltest` command, and at full scale by Firefox 140.11.0esr painting
-its chrome through the subsurface path.
+A musl-gcc compiled client, `src/userprogs/wl_shm_test.c`, is embedded in the kernel and started
+by the `wltest` command. Firefox 140.11.0esr also paints its chrome through the subsurface path.
 
 ## Limits
 
-- up to 256 clients. Client records live in chunks (`g_cl_chunks` in `wayland_server.cpp`),
-  not in one fixed array.
-- up to 512 objects per client
+- up to 16 clients
+- up to 256 objects per client
 - 8KB receive buffer per client
 
 ## What's still missing

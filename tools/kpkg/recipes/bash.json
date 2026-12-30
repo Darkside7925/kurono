@@ -1,0 +1,4 @@
+{"name":"bash","version":"5.2.37","description":"GNU Bash shell (static musl build)","category":"shell",
+ "license":"GPL-3.0-or-later","source":"https://ftp.gnu.org/gnu/bash/bash-5.2.37.tar.gz",
+ "files":[{"src":"${REPO}/src/userprogs/bash.elf","dest":"system/bin/bash","mode":"0755"}],
+ "installs":["/system/bin/bash"],"notice":true}

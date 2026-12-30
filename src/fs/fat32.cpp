@@ -239,6 +239,33 @@ uint32_t FAT32::ReadFAT(uint32_t cluster) {
     return value & 0x0FFFFFFF;
 }
 
+// total data-area bytes and free bytes for `df`: counts FREE (0x00000000) FAT
+// entries for clusters 2 .. total_clusters+1, read in FAT32_MAX_CLUSTER_BYTES
+// chunks so even a large volume is a handful of cached reads.
+void FAT32::StatFs(uint64_t* total_bytes, uint64_t* free_bytes) {
+    if (total_bytes) *total_bytes = 0;
+    if (free_bytes) *free_bytes = 0;
+    if (!mounted) return;
+    if (total_bytes) *total_bytes = (uint64_t)total_clusters * cluster_size;
+
+    uint32_t n_entries = total_clusters;               // clusters 2 .. total_clusters+1
+    uint32_t chunk_entries = FAT32_MAX_CLUSTER_BYTES / 4;
+    if (chunk_entries == 0) chunk_entries = 128;
+    uint64_t free_c = 0;
+    uint32_t done = 0;
+    while (done < n_entries) {
+        uint32_t e = n_entries - done;
+        if (e > chunk_entries) e = chunk_entries;
+        if (ReadBytes(fat_offset + (uint64_t)(done + 2) * 4, e * 4, scratch) != 0) break;
+        for (uint32_t i = 0; i < e; i++) {
+            uint8_t* b = scratch + (size_t)i * 4;
+            if ((b[0] | b[1] | b[2] | b[3]) == 0) free_c++;
+        }
+        done += e;
+    }
+    if (free_bytes) *free_bytes = free_c * cluster_size;
+}
+
 int FAT32::WriteFAT(uint32_t cluster, uint32_t value) {
     if (cluster >= total_clusters + 2) return -1;
     value &= 0x0FFFFFFF;
@@ -340,12 +367,18 @@ int FAT32::FindEntryInDir(uint32_t dir_cluster, const char short_name[11], uint3
             FAT32DirEntry* de = (FAT32DirEntry*)(scratch + off);
             if (is_end((uint8_t)de->name[0])) return 1;
             if (is_deleted((uint8_t)de->name[0]) || is_lfn(de->attr)) continue;
+            // the volume label lives in the root directory as a dirent with
+            // ATTR_VOLUME_ID; it is not a file. matching it made Exists() true
+            // for a name equal to the label and Mkdirs() fail with EEXIST (and
+            // an open of that name would read the label as a directory entry).
+            // ListDir already skipped it; lookup did not.
+            if (de->attr & FAT32_ATTR_VOLUME_ID) continue;
             if (f_eq11(de->name, short_name)) {
                 if (found_cluster) *found_cluster = ((uint32_t)de->first_cluster_hi << 16) | de->first_cluster_lo;
                 if (found_attr) *found_attr = de->attr;
                 if (found_entry_cluster) *found_entry_cluster = cluster;
                 if (found_entry_offset) *found_entry_offset = off;
-                if (found_size) *found_size = de->file_size;   // for the read path (satoru)
+                if (found_size) *found_size = de->file_size;   // for the read path
                 return 0;
             }
         }
@@ -572,8 +605,14 @@ int FAT32::Mount(Fat32BlockRead read_fn, Fat32BlockWrite write_fn, void* dev_ctx
     data_offset = (uint64_t)(reserved_sectors + (uint32_t)fat_count * sectors_per_fat) * bytes_per_sector;
     cluster_size = (uint32_t)sectors_per_cluster * bytes_per_sector;
     if (cluster_size == 0 || cluster_size > FAT32_MAX_CLUSTER_BYTES) return -4;
-    uint32_t data_sectors = total_sectors - reserved_sectors - (uint32_t)fat_count * sectors_per_fat;
+    // the bpb comes from disk: a fat area bigger than the volume, or a fat16 bpb whose
+    // fat_size32 is boot code, would wrap data_sectors to about 4 billion and make every
+    // cluster number look valid.
+    uint64_t meta = (uint64_t)reserved_sectors + (uint64_t)fat_count * sectors_per_fat;
+    if (fat_count == 0 || sectors_per_fat == 0 || meta >= total_sectors) return -5;
+    uint32_t data_sectors = (uint32_t)(total_sectors - meta);
     total_clusters = data_sectors / sectors_per_cluster;
+    if (root_cluster < 2 || root_cluster >= total_clusters + 2) return -6;
     next_free_hint = 2;
     mounted = true;
 
@@ -668,16 +707,38 @@ int FAT32::WriteFile(const char* path, const void* data, uint32_t len) {
     }
     if (prev) WriteFAT(prev, FAT32_EOC);
 
-    int r = AddEntryToDir(dir_cluster, short_name, FAT32_ATTR_ARCHIVE, first_cluster, file_size);
+    // a name that is there gets the new chain in its own entry. a second entry behind the
+    // first was never found again, so readers kept the old bytes
+    uint32_t old = 0, ec = 0, eo = 0;
+    uint8_t at = 0;
+    const int found = FindEntryInDir(dir_cluster, short_name, &old, &at, &ec, &eo);
+    int r = -1;
+    uint32_t drop = first_cluster;   // what is freed: the new chain on failure, else the old one
+    if (found == 1) {
+        r = AddEntryToDir(dir_cluster, short_name, FAT32_ATTR_ARCHIVE, first_cluster, file_size);
+        if (r == 0) drop = 0;
+    } else if (found == 0 && !(at & FAT32_ATTR_DIRECTORY) && ReadCluster(ec, scratch) == 0) {
+        FAT32DirEntry* de = (FAT32DirEntry*)(scratch + eo);
+        de->first_cluster_hi = (uint16_t)(first_cluster >> 16);
+        de->first_cluster_lo = (uint16_t)(first_cluster & 0xFFFF);
+        de->file_size = file_size;
+        r = WriteCluster(ec, scratch);
+        if (r == 0) drop = old;
+    }
+    for (uint32_t n = 0; drop >= 2 && drop < FAT32_BAD && n <= total_clusters; n++) {
+        const uint32_t nx = ReadFAT(drop);
+        WriteFAT(drop, FAT32_FREE);
+        drop = nx;
+    }
     FlushCache();
     return r;
 }
 
-// read side (the live mount consumer) (satoru)
+// read side (the live mount consumer)
 
 int FAT32::StatPath(const char* path, uint32_t* first_cluster, uint8_t* attr, uint32_t* size) {
     if (!mounted || !path || path[0] != '/') return -1;
-    // root is a synthetic directory entry (satoru)
+    // root is a synthetic directory entry
     if (path_len_norm(path) <= 1) {
         if (first_cluster) *first_cluster = root_cluster;
         if (attr) *attr = FAT32_ATTR_DIRECTORY;
@@ -715,9 +776,9 @@ int FAT32::ReadFile(const char* path, void* buf, uint32_t max_len) {
     uint32_t cluster = fc;
     uint32_t guard = 0;
     // walk the cluster chain, copying at most one cluster per hop; the byte
-    // cache underneath turns this into 4k device reads. (satoru)
+    // cache underneath turns this into 4k device reads.
     while (done < want && IsClusterValid(cluster)) {
-        if (guard++ > total_clusters + 2) return -1;   // cyclic fat chain (satoru)
+        if (guard++ > total_clusters + 2) return -1;   // cyclic fat chain
         uint32_t chunk = want - done;
         if (chunk > cluster_size) chunk = cluster_size;
         if (ReadBytes(ClusterOffset(cluster), chunk, dst + done) != 0) return -1;
@@ -730,14 +791,34 @@ int FAT32::ReadFile(const char* path, void* buf, uint32_t max_len) {
     return (int)done;
 }
 
+bool FAT32::OpenRead(const char* path, uint32_t* pos, uint32_t* size) {
+    uint32_t fc = 0, sz = 0; uint8_t at = 0;
+    if (!mounted || StatPath(path, &fc, &at, &sz) != 0 || (at & FAT32_ATTR_DIRECTORY)) return false;
+    *pos = fc; *size = sz;
+    return true;
+}
+
+bool FAT32::ReadNext(uint32_t* pos, void* buf, uint32_t len) {
+    uint8_t* dst = (uint8_t*)buf;
+    if (!mounted) return false;
+    while (len) {
+        if (!IsClusterValid(*pos)) return false;      // the chain ends before the file does
+        uint32_t chunk = len < cluster_size ? len : cluster_size;
+        if (ReadBytes(ClusterOffset(*pos), chunk, dst) != 0) return false;
+        dst += chunk; len -= chunk;
+        *pos = ReadFAT(*pos);
+    }
+    return true;
+}
+
 int FAT32::ListDir(const char* path, char* out, int max_out) {
     if (!mounted || !out || max_out < 2) return -1;
     uint32_t fc = 0; uint8_t at = 0;
     if (StatPath(path, &fc, &at, nullptr) != 0) return -1;
     if (!(at & FAT32_ATTR_DIRECTORY)) return -1;
-    uint32_t cluster = (fc >= 2) ? fc : root_cluster;   // ".." to root stores 0 (satoru)
+    uint32_t cluster = (fc >= 2) ? fc : root_cluster;   // ".." to root stores 0
     int p = 0;
-    // uses scratch2 so nothing that ran inside StatPath (scratch) is live. (satoru)
+    // uses scratch2 so nothing that ran inside StatPath (scratch) is live.
     uint32_t guard = 0;
     while (IsClusterValid(cluster)) {
         if (guard++ > total_clusters + 2) break;
@@ -748,7 +829,7 @@ int FAT32::ListDir(const char* path, char* out, int max_out) {
             if (is_end(marker)) { out[p] = 0; return p; }
             if (is_deleted(marker) || is_lfn(de->attr)) continue;
             if (de->attr & FAT32_ATTR_VOLUME_ID) continue;
-            // 8.3 -> "NAME.EXT" one line per entry (satoru)
+            // 8.3 -> "NAME.EXT" one line per entry
             for (int i = 0; i < 8 && de->name[i] != ' '; i++) {
                 if (p < max_out - 1) out[p++] = de->name[i];
             }
@@ -778,4 +859,4 @@ int FAT32::ListDir(const char* path, char* out, int max_out) {
     out[p] = 0;
     return p;
 }
-// end read side (satoru)
+// end read side

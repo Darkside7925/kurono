@@ -4,13 +4,48 @@
 #define STBI_NO_STDIO
 #define STBI_NO_HDR
 #define STBI_NO_LINEAR
+// the kernel image is built without sse; the ring-3 apps are not, and the sse2 idct and colour convert
+// decode a 1080x1920 jpeg about three times faster (host, -O2). (satoru)
+#ifndef KUI_BACKEND_WAYLAND
 #define STBI_NO_SIMD
+#endif
 #define STBI_NO_THREAD_LOCALS
 #define STBI_ONLY_PNG
 #define STBI_ONLY_JPEG
 #define STBI_ASSERT(x)
 
-#define STBI_MALLOC KernelHeap::Alloc
+// one-shot output buffer: the video player arms a buffer of exactly the frame's rgba size and the next
+// allocation of that exact size gets it, so a 1080x1920 frame is not a fresh 8 MB map (about 2000 demand
+// zero faults) plus an 8 MB copy every time. an armed buffer that is never taken stays the caller's. (satoru)
+// per thread in ring 3: the video player decodes on several worker threads at once. (the kernel image
+// has no tls and decodes on one thread.) (satoru)
+#ifdef KUI_BACKEND_WAYLAND
+#define STBI_GLUE_TLS __thread
+#else
+#define STBI_GLUE_TLS
+#endif
+static STBI_GLUE_TLS void* g_stbi_reuse = nullptr;
+static STBI_GLUE_TLS size_t g_stbi_reuse_n = 0;
+static STBI_GLUE_TLS bool g_stbi_reuse_taken = false;
+static void* stbi_glue_malloc(size_t n) {
+    if (g_stbi_reuse && n == g_stbi_reuse_n) {
+        void* p = g_stbi_reuse;
+        g_stbi_reuse = nullptr;
+        g_stbi_reuse_taken = true;
+        return p;
+    }
+    return KernelHeap::Alloc(n);
+}
+extern "C" void stbi_glue_arm(void* buf, size_t bytes) {
+    g_stbi_reuse = buf; g_stbi_reuse_n = bytes; g_stbi_reuse_taken = false;
+}
+// disarm; true if the decode took the buffer (so it is now the result, or stb freed it). (satoru)
+extern "C" bool stbi_glue_disarm(void) {
+    bool t = g_stbi_reuse_taken;
+    g_stbi_reuse = nullptr; g_stbi_reuse_n = 0; g_stbi_reuse_taken = false;
+    return t;
+}
+#define STBI_MALLOC stbi_glue_malloc
 #define STBI_REALLOC KernelHeap::Realloc
 #define STBI_FREE KernelHeap::Free
 

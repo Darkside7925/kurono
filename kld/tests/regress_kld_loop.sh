@@ -11,13 +11,13 @@
 #   REGRESS kld-loop <mode>: PASS|FAIL ...
 #
 # env: KLD_LOOPS (10), KLD_EXTRA (more boot flags), KLD_REG_TIMEOUT (600),
-#      KLD_SMP (4), KLD_RAM_MB (2048), KLD_SCRATCH, LINUX. (satoru)
+#      KLD_SMP (4), KLD_RAM_MB (2048), KLD_SCRATCH, LINUX.
 set -u
 MODE=${1:-sim}
 case "$MODE" in sim) FAM=i2chidsim ;; none) FAM=i2chid ;; *) echo "usage: $0 sim|none"; exit 2 ;; esac
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 KVER=$(cat "$ROOT/kld/KLD_KERNEL_VERSION")
-SCRATCH_ROOT=${KLD_SCRATCH:-/mnt/windows/Users/ibrah/kw/scratch/kld}
+SCRATCH_ROOT=${KLD_SCRATCH:-$HOME/kw/scratch/kld}
 STAMP=$(date -u +%Y%m%d_%H%M%S)_$$
 SCRATCH="$SCRATCH_ROOT/regress_kld_loop_${MODE}_$STAMP"
 LOG="$SCRATCH/serial.log"
@@ -37,7 +37,7 @@ fail() { echo "REGRESS kld-loop $MODE: FAIL $1"; exit 1; }
 trap cleanup EXIT
 if [ -z "${LINUX:-}" ]; then
     for c in "$ROOT/../third_party/linux-$KVER" "$SCRATCH_ROOT/linux-$KVER" \
-             "/mnt/windows/Users/ibrah/Downloads/OS/third_party/linux-$KVER"; do
+             "$HOME/kurono/third_party/linux-$KVER"; do
         [ -d "$c/include/linux" ] && LINUX=$c && break
     done
 fi
@@ -47,7 +47,7 @@ make -C "$ROOT/kld" driver=$FAM LINUX="$LINUX" -j"$(nproc)" >"$SCRATCH/build.log
     || fail "container build (see $SCRATCH/build.log)"
 cp "$ROOT/kld/build/$FAM/kld-$FAM.elf" "$ROOT/src/userprogs/kld_apitest.elf" || fail "copy container"
 make -C "$ROOT/src" iso -j"$(nproc)" KURONO_KERNEL_BASE=0x14000000 KURONO_KLD_EMBED=1 \
-    KURONO_EXTRA_CMDLINE="kurono.kld=apitest kurono.kld.family=$FAM kurono.sched=2 kurono.kld.loop=$LOOPS kurono.ptaudit=1 ${KLD_EXTRA:-}" \
+    KURONO_EXTRA_CMDLINE="kurono.kld.iommu=0 kurono.kld=apitest kurono.kld.family=$FAM kurono.sched=2 kurono.kld.loop=$LOOPS kurono.ptaudit=1 ${KLD_EXTRA:-}" \
     >"$SCRATCH/iso.log" 2>&1 || fail "iso build (see $SCRATCH/iso.log)"
 cp "$ROOT/build/kurono.iso" "$ISO" || fail "copy iso"
 while :; do
@@ -96,7 +96,7 @@ base = int(loops[0][3]) if loops else -1
 first = used[0] if used else -1
 last = used[-1] if used else -1
 # frames in use after iteration 1 vs after the last: the first run warms caches, so
-# the comparison is first-vs-last, with the pre-start count printed beside it. (satoru)
+# the comparison is first-vs-last, with the pre-start count printed beside it.
 delta = last - first
 ok = (exits >= want and bad_exits == 0 and len(loops) >= want and aud == 0 and armed and
       panic == 0 and stub == 0 and not warns and abs(delta) <= 64)
@@ -107,4 +107,4 @@ print('REGRESS kld-loop %s: %s exits=%d bad_exits=%d loops=%d ptaudit_hits=%d ar
 for l in warns[:5]: print('  warn: ' + l)
 sys.exit(0 if ok else 1)
 PY
-# end (satoru)
+# end

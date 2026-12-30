@@ -99,9 +99,6 @@ bool Init() {
     g_info.device_id = (uint16_t)(didvid >> 16);
     g_info.revision  = mmio_r8(TPM_TIS_BASE + TIS_RID);
 
-    // Issue TPM2_GetCapability(TPM_CAP_TPM_PROPERTIES, MANUFACTURER) to
-    // pick up the four-character manufacturer code.  Real implementation
-    // assembles the command packet and calls SubmitCommand.
     g_info.manufacturer = 0;        // filled in by SubmitCommand path
     g_info.firmware_v1  = 0;
     g_info.firmware_v2  = 0;
@@ -209,10 +206,10 @@ Result PcrRead(uint32_t pcr_index, Algorithm alg,
     // Response: header(10) | pcrUpdateCounter(4) | pcrSelectionOut(...)
     //         | digestList: count(4) | { size(2) | digest[size] } * count
     if (resp_len < 32) return TPM_RC_FAILURE;
-    // We assume one digest, locate via offsets.  First skip header(10) and
-    // pcrUpdateCounter(4) → 14.  Then skip selection: count(4) +
-    // (alg(2)+size(1)+select(3)) = 4 + 6 = 10  → 24.  Then digestList
-    // count(4) → 28.  Then size(2) at 28..29, digest at 30..
+    // this assumes one digest and finds it by offsets. skipping the header (10) and
+    // pcrUpdateCounter (4) leaves 14. skipping the selection, count (4) plus (alg (2) + size
+    // (1) + select (3)) = 4 + 6 = 10, leaves 24. the digestList count (4) takes it to 28.
+    // size (2) is at 28..29, and the digest starts at 30.
     uint16_t dsize = ((uint16_t)resp[28] << 8) | resp[29];
     if (dsize == 0 || dsize > 64 || resp_len < (uint32_t)(30 + dsize)) return TPM_RC_FAILURE;
     if (*digest_len < dsize) return TPM_RC_BAD_REQUEST;
@@ -231,7 +228,7 @@ Result PcrExtend(uint32_t pcr_index, Algorithm alg,
     unsigned char cmd[256];
     int p = 0;
     cmd[p++] = 0x80; cmd[p++] = 0x02;          // tag = TPM_ST_SESSIONS
-    // size placeholder
+    // remembers where the size field is, so it can be filled in later.
     int size_off = p; p += 4;
     cmd[p++] = 0; cmd[p++] = 0; cmd[p++] = 0x01; cmd[p++] = 0x82;   // CC_PCR_Extend
     // handle: pcr_index (4 bytes BE)

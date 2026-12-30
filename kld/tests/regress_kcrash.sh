@@ -4,17 +4,17 @@
 # on every start (give-up path) and must write the records + bump the fail
 # counter; the host reads them back. boot 2 (no injection) must print the
 # previous record; then the host marks e1000e disabled and boot 3 must not
-# start it. file sizes never change and fsck.fat stays clean. (satoru)
+# start it. file sizes never change and fsck.fat stays clean.
 #
 #   REGRESS kcrash: PASS / FAIL <reason>
 #
 # env: KLD_SCRATCH, KLD_REG_TIMEOUT (per boot, default 240), KLD_SMP (4),
 # the e1000e container must already be in src/userprogs (regress_supervisor.sh
-# builds it). (satoru)
+# builds it).
 set -u
 
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
-SCRATCH_ROOT=${KLD_SCRATCH:-/mnt/windows/Users/ibrah/kw/scratch/recov}
+SCRATCH_ROOT=${KLD_SCRATCH:-$HOME/kw/scratch/recov}
 STAMP=$(date -u +%Y%m%d_%H%M%S)_$$
 SCRATCH="$SCRATCH_ROOT/regress_kcrash_$STAMP"
 TIMEOUT=${KLD_REG_TIMEOUT:-240}
@@ -34,9 +34,9 @@ fail() { echo "REGRESS kcrash: FAIL $1"; exit 1; }
 trap cleanup EXIT
 mkdir -p "$SCRATCH"
 
-build_iso() {   # $1 out iso, $2 extra cmdline (satoru)
+build_iso() {   # $1 out iso, $2 extra cmdline
     make -C "$ROOT/src" iso -j"$(nproc)" KURONO_KERNEL_BASE=0x14000000 KURONO_KLD_EMBED=1 \
-        KURONO_EXTRA_CMDLINE="$BASE $2" >"$SCRATCH/iso.log" 2>&1 || fail "iso build"
+        KURONO_EXTRA_CMDLINE="kurono.kld.iommu=0 $BASE $2" >"$SCRATCH/iso.log" 2>&1 || fail "iso build"
     cp "$ROOT/build/kurono.iso" "$1" || fail "copy iso"
 }
 if [ -n "${KLD_ISO_CRASH:-}" ]; then cp "$KLD_ISO_CRASH" "$SCRATCH/crash.iso"; else build_iso "$SCRATCH/crash.iso" 'kurono.faultinject=kld:e1000e:segv-always'; fi
@@ -48,12 +48,12 @@ dd if=/dev/zero of="$SCRATCH/part.img" bs=1M count=100 status=none
 mkfs.vfat -F 32 -n KURONO "$SCRATCH/part.img" >/dev/null || fail mkfs.vfat
 dd if="$SCRATCH/part.img" of="$DISK" bs=1M seek=1 conv=notrunc status=none
 rm -f "$SCRATCH/part.img"
-# a preallocated boot log so disklog opens cleanly (no 20 s "no boot log" hold). (satoru)
+# a preallocated boot log so disklog opens cleanly (no 20 s "no boot log" hold).
 dd if=/dev/zero of="$SCRATCH/KURONO.LOG" bs=1M count=1 status=none
 mcopy -i "$DISK@@$PART_OFF" "$SCRATCH/KURONO.LOG" ::/ || fail "mcopy KURONO.LOG"
 rm -f "$SCRATCH/KURONO.LOG"
 
-boot() {   # $1 iso, $2 log, $3 end pattern, $4 extra seconds after it (satoru)
+boot() {   # $1 iso, $2 log, $3 end pattern, $4 extra seconds after it
     qemu-system-x86_64 -enable-kvm -cpu host -smp "$GUEST_SMP" -m 2048M -machine pc -nodefaults \
         -device VGA,addr=0x3 -boot d -cdrom "$1" \
         -netdev user,id=n0 -device e1000e,netdev=n0 \
@@ -120,4 +120,4 @@ echo "[regress] logs kept in $SCRATCH" >&2
 echo "REGRESS kcrash: PASS"
 exit 0
 
-# end (satoru)
+# end

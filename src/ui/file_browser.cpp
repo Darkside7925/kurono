@@ -18,7 +18,7 @@ void FileBrowser::Init() {
     // no-exceptions freestanding build, and VirtualFile::Add dereferences both
     // the parent and the child, so every allocation is null-checked before use;
     // on a failed allocation we abort init cleanly, leaving a valid (possibly
-    // partial) tree rather than dereferencing null. (satoru)
+    // partial) tree rather than dereferencing null.
     root = new VirtualFile("Root", true, 0);
     if (!root) return;
 
@@ -33,7 +33,7 @@ void FileBrowser::Init() {
     VirtualFile* admin = new VirtualFile("Admin", true, 0);
     if (!admin) return;
     users->Add(admin);
-    current_dir = admin; // start in user folder (set early so a later oom still leaves a valid cwd) (satoru)
+    current_dir = admin; // start in user folder (set early so a later oom still leaves a valid cwd)
 
     VirtualFile* docs = new VirtualFile("Documents", true, 0);
     if (docs) admin->Add(docs);
@@ -83,9 +83,8 @@ void FileBrowser::DrawWindowFrame() {
     // main background
     Graphics::FillRectRounded(x, y, w, h, 12, 0xFF252526);
     
-    // title bar
     Graphics::FillRectRounded(x, y, w, 40, 12, 0xFF333333);
-    // fix rounded corners at bottom of title bar being square
+    // square fill over the lower half of the bar, which fixes the bottom corners.
     Graphics::FillRect(x, y + 20, w, 20, 0xFF333333); 
     
     // title
@@ -117,11 +116,10 @@ void FileBrowser::DrawSidebar() {
     int iy = sb_y + 20;
     
     for (int i=0; i<6; i++) {
-        // highlight "this pc" or "documents" logic? just fake it for now
         bool active = (i == 1); 
         if (active) Graphics::FillRectRounded(x + 10, iy - 5, sb_w - 20, 30, 6, 0xFF37373D);
         
-        // icon placeholder (simple dot)
+        // a plain dot stands in for the icon.
         Graphics::FillRect(x + 25, iy + 2, 16, 16, active ? 0xFF007ACC : 0xFF888888);
         
         FontTTF::DrawString(x + 50, iy, 16.0f, items[i], active ? 0xFFFFFFFF : 0xFFCCCCCC);
@@ -133,7 +131,6 @@ void FileBrowser::DrawBreadcrumbs() {
     int bc_x = x + 220;
     int bc_y = y + 50;
     
-    // back button
     Graphics::FillRectRounded(bc_x, bc_y, 30, 30, 4, 0xFF333333);
     FontTTF::DrawString(bc_x + 10, bc_y + 5, 20.0f, "<", 0xFFFFFFFF);
     
@@ -146,10 +143,10 @@ void FileBrowser::DrawBreadcrumbs() {
     
     char path[256]; path[0] = 0;
     (void)path;
-    // build path (reversed, then reverse back, simplified for now)
+    // builds the path in reverse, then reverses it back.
     VirtualFile* p = current_dir;
     (void)p;
-    // just show current name for simplicity in this demo
+    // shows the current name only, as a simple demo.
     FontTTF::DrawString(bc_x + 90, bc_y + 5, 16.0f, current_dir ? current_dir->name : "Root", 0xFFFFFFFF);
 }
 

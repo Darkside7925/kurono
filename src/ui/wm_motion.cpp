@@ -1,12 +1,18 @@
 #include "wm_motion.h"
 #include "../drivers/graphics.h"
 #include "../kernel/heap.h"
+#include "gfx_trace.h"   // kurono.gfxtrace: soft-shadow fx time
+#include "frame_cost.h"  // kurono.wm.geniebounds
+#include "blit_simd.h"   // SSE2 capture/save-under rows
+#include "../drivers/timer.h"   // snapshot cache ages
+#include "../proc/smp.h"        // kurono.gfx.aphelp: idle ap count + kick
+#include "ap_help.h"
 
 namespace WMMotion {
 
-// damped-spring step responses, Q12, 65 samples each. same physics as the
-// motion drafts: x(t) = 1 - e^(-z*w*t) * (cos(wd*t) + z*w/wd * sin(wd*t)),
-// w = 2*pi / response. regenerate rather than hand-edit. (satoru)
+// these are damped-spring step responses, Q12, 65 samples each:
+// x(t) = 1 - e^(-z*w*t) * (cos(wd*t) + z*w/wd * sin(wd*t)), w = 2*pi / response.
+// regenerate rather than hand-edit.
 
 // response 0.34s, damping 0.86, sampled over 620ms
 static const short kOpenX[65] = {
@@ -119,7 +125,7 @@ static inline bool screen32(uint32_t*& buf, int& pitch_px, int& sw, int& sh) {
 
 // writers: the drawable box is [g_wx0, sw) x [g_wy0, sh), the screen or the
 // damage scissor while a compositor pass runs (kurono.gfx.scissor=1).
-// readers (captures) keep screen32 and see the whole screen. (satoru)
+// readers (captures) keep screen32 and see the whole screen.
 static int g_wx0 = 0, g_wy0 = 0;
 static inline bool screen32w(uint32_t*& buf, int& pitch_px, int& sw, int& sh) {
     if (!screen32(buf, pitch_px, sw, sh)) return false;
@@ -127,11 +133,69 @@ static inline bool screen32w(uint32_t*& buf, int& pitch_px, int& sw, int& sh) {
     return true;
 }
 
+// a morph allocates two window-sized pictures and a fresh pmm block is zeroed.
+// kurono.wm.snapcache keeps up to two released buffers of 1 MB or more, freed after 1.5 s.
+struct BigBuf { void* p; size_t cap; uint32_t t; };
+static BigBuf g_live[16];     // handed out: their capacity, for Release
+static BigBuf g_spare[2];     // released, kept for reuse
+static const size_t kBigMin = 1u << 20;
+
+static void* snap_alloc(size_t bytes) {
+    if (!FrameCost::g_snap_cache || bytes < kBigMin) return KernelHeap::Alloc(bytes);
+    int best = -1;
+    for (int i = 0; i < 2; i++) {
+        // fit, without parking a much larger block on a small picture
+        if (g_spare[i].p && g_spare[i].cap >= bytes && g_spare[i].cap <= bytes * 2 &&
+            (best < 0 || g_spare[i].cap < g_spare[best].cap)) best = i;
+    }
+    void* p = nullptr;
+    size_t cap = bytes;
+    if (best >= 0) {
+        p = g_spare[best].p; cap = g_spare[best].cap;
+        g_spare[best].p = nullptr; g_spare[best].cap = 0;
+    } else {
+        p = KernelHeap::Alloc(bytes);
+        if (!p) return nullptr;
+    }
+    for (int i = 0; i < 16; i++) if (!g_live[i].p) { g_live[i].p = p; g_live[i].cap = cap; return p; }
+    return p;   // table full: Release frees it like any other block
+}
+
+static void snap_free(void* p) {
+    if (!p) return;
+    for (int i = 0; i < 16; i++) {
+        if (g_live[i].p != p) continue;
+        size_t cap = g_live[i].cap;
+        g_live[i].p = nullptr; g_live[i].cap = 0;
+        int slot = -1;
+        for (int k = 0; k < 2 && slot < 0; k++) if (!g_spare[k].p) slot = k;
+        if (slot < 0) {   // both kept: drop the older one
+            slot = (int32_t)(g_spare[0].t - g_spare[1].t) <= 0 ? 0 : 1;
+            KernelHeap::Free(g_spare[slot].p);
+        }
+        g_spare[slot].p = p; g_spare[slot].cap = cap; g_spare[slot].t = Timer::GetRealMs();
+        return;
+    }
+    KernelHeap::Free(p);
+}
+
+void* BigAlloc(size_t bytes) { return snap_alloc(bytes); }
+void BigFree(void* p) { snap_free(p); }
+
+void SnapCacheTick(uint32_t now_ms) {
+    for (int k = 0; k < 2; k++) {
+        if (g_spare[k].p && (uint32_t)(now_ms - g_spare[k].t) > 1500u) {
+            KernelHeap::Free(g_spare[k].p);
+            g_spare[k].p = nullptr; g_spare[k].cap = 0;
+        }
+    }
+}
+
 bool Capture(Snapshot& s, int x, int y, int w, int h, int radius) {
     Release(s);
     uint32_t* buf; int pitch, sw, sh;
     if (w <= 0 || h <= 0 || !screen32(buf, pitch, sw, sh)) return false;
-    uint32_t* px = (uint32_t*)KernelHeap::Alloc((size_t)w * (size_t)h * 4);
+    uint32_t* px = (uint32_t*)snap_alloc((size_t)w * (size_t)h * 4);
     if (!px) return false;
     for (int j = 0; j < h; j++) {
         int yy = y + j;
@@ -161,7 +225,7 @@ bool Capture(Snapshot& s, int x, int y, int w, int h, int radius) {
 }
 
 void Release(Snapshot& s) {
-    if (s.px) KernelHeap::Free(s.px);
+    if (s.px) snap_free(s.px);
     s.px = nullptr; s.w = s.h = 0;
 }
 
@@ -233,9 +297,9 @@ void FillRoundAlpha(int x, int y, int w, int h, int r, uint32_t color, int alpha
     }
 }
 
-// physical springs + premultiplied snapshot toolkit (satoru)
+// physical springs + premultiplied snapshot toolkit
 
-// per-primitive cycle counters for the [wmfx] probe: 0 shadow, 1 blit, 2 genie. (satoru)
+// per-primitive cycle counters for the [wmfx] probe: 0 shadow, 1 blit, 2 genie.
 static unsigned long long g_prof[4];
 static inline unsigned long long prof_tsc() { unsigned int lo, hi; __asm__ __volatile__("rdtsc" : "=a"(lo), "=d"(hi)); return ((unsigned long long)hi << 32) | lo; }
 struct ProfScope { int i; unsigned long long c; ProfScope(int k) : i(k), c(prof_tsc()) {} ~ProfScope() { g_prof[i] += prof_tsc() - c; } };
@@ -306,7 +370,7 @@ bool SpringRest(const Spring1& s, float eps) {
 
 // 4x4 supersampled coverage (0..16) of corner cell (i, j) of radius r, the
 // same sampling MDraw uses for its corners, so captures match the edges the
-// window was drawn with. (satoru)
+// window was drawn with.
 static int corner_cov16(int i, int j, int r) {
     float r2 = (float)r * r;
     int n = 0;
@@ -321,25 +385,82 @@ static int corner_cov16(int i, int j, int r) {
 }
 
 bool CapturePremul(Snapshot& s, int x, int y, int w, int h, int radius) {
+    return CapturePremulRows(s, x, y, w, h, radius, 0, h);
+}
+
+// kurono.wm.copyap: a large capture/save/restore row copy is split with an
+// idle ap, the same job machinery a scaled blit uses (kurono.gfx.aphelp).
+// mode 0 takes one row of a picture out of the frame (dst pitch = w, source at
+// x, alpha forced opaque, off-screen rows zeroed); mode 1 is a plain word copy.
+// exact: the same words, and the halves own disjoint rows.
+struct CopyJobCtx {
+    uint32_t* dst; const uint32_t* src;
+    int dpitch, spitch, x, w, ybase, mode, sw, sh;
+    bool simd;
+};
+static void copy_job(void* p, int ya, int yb, bool) {
+    CopyJobCtx* c = (CopyJobCtx*)p;
+    for (int j = ya; j < yb; j++) {
+        uint32_t* dr = c->dst + (size_t)j * c->dpitch;
+        if (c->mode == 0) {
+            int yy = c->ybase + j;
+            if ((unsigned)yy >= (unsigned)c->sh) {
+                for (int i = 0; i < c->w; i++) dr[i] = 0;
+                continue;
+            }
+            const uint32_t* sr = c->src + (size_t)yy * c->spitch;
+            if (c->simd) { BlitSIMD::CopyOpaque(dr, sr + c->x, (size_t)c->w); continue; }
+            for (int i = 0; i < c->w; i++) {
+                int xx = c->x + i;
+                dr[i] = (unsigned)xx < (unsigned)c->sw ? (sr[xx] | 0xFF000000u) : 0u;
+            }
+        } else {
+            const uint32_t* sr = c->src + (size_t)j * c->spitch;
+            if (c->simd) BlitSIMD::Copy(dr, sr, (size_t)c->w);
+            else __builtin_memcpy(dr, sr, (size_t)c->w * 4u);
+        }
+    }
+}
+static bool copy_rows_split(const CopyJobCtx& c, int r0, int r1) {
+    if (!FrameCost::g_copy_ap || r1 - r0 < 64 || (long long)c.w * (r1 - r0) < 400000) return false;
+    return ParallelRows(copy_job, (void*)&c, r0, r1);
+}
+
+// rows [r0, r1) of the snapshot only; r0 == 0 (re)allocates it. a band
+// capture fills the snapshot over several frames.
+bool CapturePremulRows(Snapshot& s, int x, int y, int w, int h, int radius, int r0, int r1) {
     uint32_t* buf; int pitch, sw, sh;
     if (w <= 0 || h <= 0 || !screen32(buf, pitch, sw, sh)) return false;
+    if (r0 < 0) r0 = 0;
+    if (r1 > h) r1 = h;
+    if (r0 >= r1) return s.px != nullptr;
     if (!s.px || s.w != w || s.h != h) {
+        if (r0 > 0) return false;   // a later band of a picture that is gone
         Release(s);
-        s.px = (uint32_t*)KernelHeap::Alloc((size_t)w * (size_t)h * 4);
+        s.px = (uint32_t*)snap_alloc((size_t)w * (size_t)h * 4);
         if (!s.px) return false;
         s.w = w; s.h = h;
     }
-    for (int j = 0; j < h; j++) {
-        int yy = y + j;
-        uint32_t* row = s.px + (size_t)j * w;
-        if ((unsigned)yy >= (unsigned)sh) {
-            for (int i = 0; i < w; i++) row[i] = 0;
-            continue;
-        }
-        const uint32_t* src = buf + (size_t)yy * pitch;
-        for (int i = 0; i < w; i++) {
-            int xx = x + i;
-            row[i] = (unsigned)xx < (unsigned)sw ? (src[xx] | 0xFF000000u) : 0u;
+    // kurono.gfx.fastblit (default): a row wholly on screen goes through the
+    // SSE2 alpha-forcing copy, the same words as the loop.
+    const bool simd = Graphics::FastBlit() && x >= 0 && x + w <= sw;
+    // kurono.wm.copyap: a large copy is split with an idle ap like a scaled
+    // blit (kurono.gfx.aphelp).
+    CopyJobCtx cj = { s.px, buf, w, pitch, x, w, y, 0, sw, sh, simd };
+    if (!copy_rows_split(cj, r0, r1)) {
+        for (int j = r0; j < r1; j++) {
+            int yy = y + j;
+            uint32_t* row = s.px + (size_t)j * w;
+            if ((unsigned)yy >= (unsigned)sh) {
+                for (int i = 0; i < w; i++) row[i] = 0;
+                continue;
+            }
+            const uint32_t* src = buf + (size_t)yy * pitch;
+            if (simd) { BlitSIMD::CopyOpaque(row, src + x, (size_t)w); continue; }
+            for (int i = 0; i < w; i++) {
+                int xx = x + i;
+                row[i] = (unsigned)xx < (unsigned)sw ? (src[xx] | 0xFF000000u) : 0u;
+            }
         }
     }
     int r = radius;
@@ -352,9 +473,11 @@ bool CapturePremul(Snapshot& s, int x, int y, int w, int h, int radius) {
             uint32_t a = (uint32_t)(cv * 255 / 16);
             uint32_t* p[4] = { &s.px[(size_t)j * w + i], &s.px[(size_t)j * w + (w - 1 - i)],
                                &s.px[(size_t)(h - 1 - j) * w + i], &s.px[(size_t)(h - 1 - j) * w + (w - 1 - i)] };
+            const bool top_in = j >= r0 && j < r1, bot_in = (h - 1 - j) >= r0 && (h - 1 - j) < r1;
             for (int k = 0; k < 4; k++) {
+                if (!(k < 2 ? top_in : bot_in)) continue;   // that row is another band's
                 if (!cv) { *p[k] = 0u; continue; }
-                // keep colour <= coverage so premultiplied maths cannot carry (satoru)
+                // keep colour <= coverage so premultiplied maths cannot carry
                 uint32_t c = *p[k], rr = (c >> 16) & 255u, gg = (c >> 8) & 255u, bb = c & 255u;
                 if (rr > a) rr = a;
                 if (gg > a) gg = a;
@@ -368,11 +491,16 @@ bool CapturePremul(Snapshot& s, int x, int y, int w, int h, int radius) {
 
 static uint32_t* g_under = nullptr;
 static size_t    g_under_cap = 0;
-static int g_ux = 0, g_uy = 0, g_uw = 0, g_uh = 0;
+// up to four rects saved back to back in g_under: the rect, or the rect minus
+// a kept inside (SaveUnderExcept).
+struct URect { int x, y, w, h; size_t off; };
+static URect g_ur[4];
+static int g_un = 0;
 static bool g_under_ok = false;
 
-bool SaveUnder(int x, int y, int w, int h) {
+bool SaveUnderExcept(int x, int y, int w, int h, int kx, int ky, int kw, int kh) {
     g_under_ok = false;
+    g_un = 0;
     uint32_t* buf; int pitch, sw, sh;
     if (!screen32(buf, pitch, sw, sh)) return false;
     if (x < 0) { w += x; x = 0; }
@@ -380,34 +508,75 @@ bool SaveUnder(int x, int y, int w, int h) {
     if (x + w > sw) w = sw - x;
     if (y + h > sh) h = sh - y;
     if (w <= 0 || h <= 0) return false;
-    size_t need = (size_t)w * (size_t)h;
+    // the kept inside, clipped to the rect
+    int k0x = kx > x ? kx : x, k0y = ky > y ? ky : y;
+    int k1x = kx + kw < x + w ? kx + kw : x + w, k1y = ky + kh < y + h ? ky + kh : y + h;
+    URect r[4];
+    int n = 0;
+    if (kw <= 0 || kh <= 0 || k1x <= k0x || k1y <= k0y) {
+        r[n++] = URect{ x, y, w, h, 0 };
+    } else {
+        if (k0y > y)     r[n++] = URect{ x, y, w, k0y - y, 0 };                 // above
+        if (y + h > k1y) r[n++] = URect{ x, k1y, w, y + h - k1y, 0 };           // below
+        if (k0x > x)     r[n++] = URect{ x, k0y, k0x - x, k1y - k0y, 0 };       // left
+        if (x + w > k1x) r[n++] = URect{ k1x, k0y, x + w - k1x, k1y - k0y, 0 }; // right
+    }
+    size_t need = 0;
+    for (int i = 0; i < n; i++) { r[i].off = need; need += (size_t)r[i].w * (size_t)r[i].h; }
     if (need > g_under_cap) {
         if (g_under) KernelHeap::Free(g_under);
         g_under = (uint32_t*)KernelHeap::Alloc(need * 4);
         g_under_cap = g_under ? need : 0;
         if (!g_under) return false;
     }
-    for (int j = 0; j < h; j++)
-        __builtin_memcpy(g_under + (size_t)j * w, buf + (size_t)(y + j) * pitch + x, (size_t)w * 4);
-    g_ux = x; g_uy = y; g_uw = w; g_uh = h;
+    const bool simd = Graphics::FastBlit();   // kurono.gfx.fastblit: SSE2 rows
+    for (int i = 0; i < n; i++) {
+        const URect& u = r[i];
+        CopyJobCtx cj = { g_under + u.off, buf + (size_t)u.y * pitch + u.x, u.w, pitch, 0, u.w, 0, 1, 0, 0, simd };
+        if (!copy_rows_split(cj, 0, u.h)) {
+            for (int j = 0; j < u.h; j++) {
+                uint32_t* d = g_under + u.off + (size_t)j * u.w;
+                const uint32_t* src = buf + (size_t)(u.y + j) * pitch + u.x;
+                if (simd) BlitSIMD::Copy(d, src, (size_t)u.w);
+                else __builtin_memcpy(d, src, (size_t)u.w * 4);
+            }
+        }
+        g_ur[i] = u;
+    }
+    g_un = n;
     g_under_ok = true;
     return true;
+}
+
+bool SaveUnder(int x, int y, int w, int h) {
+    return SaveUnderExcept(x, y, w, h, 0, 0, 0, 0);
 }
 
 void RestoreUnder() {
     if (!g_under_ok) return;
     uint32_t* buf; int pitch, sw, sh;
     if (!screen32w(buf, pitch, sw, sh)) return;
-    // only the part inside the drawable box goes back (all of it without a scissor). (satoru)
-    int x0 = g_ux > g_wx0 ? g_ux : g_wx0, x1 = g_ux + g_uw < sw ? g_ux + g_uw : sw;
-    int y0 = g_uy > g_wy0 ? g_uy : g_wy0, y1 = g_uy + g_uh < sh ? g_uy + g_uh : sh;
-    for (int yy = y0; yy < y1 && x1 > x0; yy++)
-        __builtin_memcpy(buf + (size_t)yy * pitch + x0, g_under + (size_t)(yy - g_uy) * g_uw + (x0 - g_ux),
-                         (size_t)(x1 - x0) * 4);
+    const bool simd = Graphics::FastBlit();   // kurono.gfx.fastblit: SSE2 rows
+    for (int i = 0; i < g_un; i++) {
+        const URect& u = g_ur[i];
+        // only the part inside the drawable box goes back (all of it without a scissor).
+        int x0 = u.x > g_wx0 ? u.x : g_wx0, x1 = u.x + u.w < sw ? u.x + u.w : sw;
+        int y0 = u.y > g_wy0 ? u.y : g_wy0, y1 = u.y + u.h < sh ? u.y + u.h : sh;
+        if (x1 <= x0 || y1 <= y0) continue;
+        CopyJobCtx cj = { buf + (size_t)y0 * pitch + x0,
+                          g_under + u.off + (size_t)(y0 - u.y) * u.w + (x0 - u.x),
+                          pitch, u.w, 0, x1 - x0, 0, 1, 0, 0, simd };
+        if (copy_rows_split(cj, 0, y1 - y0)) continue;
+        for (int yy = y0; yy < y1; yy++) {
+            const uint32_t* src = g_under + u.off + (size_t)(yy - u.y) * u.w + (x0 - u.x);
+            if (simd) BlitSIMD::Copy(buf + (size_t)yy * pitch + x0, src, (size_t)(x1 - x0));
+            else __builtin_memcpy(buf + (size_t)yy * pitch + x0, src, (size_t)(x1 - x0) * 4);
+        }
+    }
     g_under_ok = false;
 }
 
-// two packed lanes (rb, ag) weighted: wa + wb <= 256. (satoru)
+// two packed lanes (rb, ag) weighted: wa + wb <= 256.
 static inline uint32_t mix2w(uint32_t a, uint32_t b, uint32_t wa, uint32_t wb) {
     uint32_t rb = (((a & 0xFF00FFu) * wa + (b & 0xFF00FFu) * wb) >> 8) & 0xFF00FFu;
     uint32_t ag = ((((a >> 8) & 0xFF00FFu) * wa + ((b >> 8) & 0xFF00FFu) * wb)) & 0xFF00FF00u;
@@ -418,7 +587,7 @@ static inline uint32_t scale2(uint32_t a, uint32_t w) {
     uint32_t ag = (((a >> 8) & 0xFF00FFu) * w) & 0xFF00FF00u;
     return rb | ag;
 }
-// premultiplied source over dst (satoru)
+// premultiplied source over dst
 static inline uint32_t over(uint32_t s, uint32_t d) {
     uint32_t a = s >> 24;
     if (a >= 255) return s;
@@ -428,13 +597,7 @@ static inline uint32_t over(uint32_t s, uint32_t d) {
 
 static inline int ifloor_(float v) { int i = (int)v; return (float)i > v ? i - 1 : i; }
 
-// sse2 resampling (satoru)
-// a scaled snapshot row is made in two steps: the two source rows are blended
-// vertically into a scratch row (4 pixels per op), then each output pixel
-// lerps two neighbours of that row and composites premultiplied over the
-// frame, 4 pixels per op with 7-bit weights. the scratch row carries one
-// transparent pixel on each side, so edges fade over one source pixel with no
-// branches. (satoru)
+// this sse2 code blends two source rows and composites four pixels at a time.
 typedef char  v16qi __attribute__((vector_size(16)));
 typedef short v8hi  __attribute__((vector_size(16)));
 static inline v16qi ld4(const uint32_t* p) { v16qi v; __builtin_memcpy(&v, p, 16); return v; }
@@ -444,10 +607,10 @@ static inline v8hi lo16(v16qi a) { return (v8hi)__builtin_ia32_punpcklbw128(a, k
 static inline v8hi hi16(v16qi a) { return (v8hi)__builtin_ia32_punpckhbw128(a, kZ); }
 
 static const int ROWMAX = 8192;
-static uint32_t g_trow[ROWMAX + 8];      // [0] and [sw + 1] stay 0 (satoru)
-static uint32_t g_zrow[ROWMAX + 8];      // all zero (satoru)
+static uint32_t g_trow[ROWMAX + 8];      // [0] and [sw + 1] stay 0
+static uint32_t g_zrow[ROWMAX + 8];      // all zero
 
-// t[1 + i] = mix(a[i], b[i]) for i in [c0, c1), weights 0..128 (sum 128). (satoru)
+// t[1 + i] = mix(a[i], b[i]) for i in [c0, c1), weights 0..128 (sum 128).
 static void vmix(uint32_t* t, const uint32_t* a, const uint32_t* b, int c0, int c1, int wb7) {
     v8hi w = {(short)wb7, (short)wb7, (short)wb7, (short)wb7, (short)wb7, (short)wb7, (short)wb7, (short)wb7};
     int i = c0;
@@ -460,7 +623,7 @@ static void vmix(uint32_t* t, const uint32_t* a, const uint32_t* b, int c0, int 
     for (; i < c1; i++) t[1 + i] = mix2w(a[i], b[i], (uint32_t)(256 - wb7 * 2), (uint32_t)(wb7 * 2));
 }
 
-// premultiplied over for 4 pixels, src already resampled; g7 = opacity 0..128. (satoru)
+// premultiplied over for 4 pixels, src already resampled; g7 = opacity 0..128.
 static inline v16qi over4(v16qi P, v16qi D, v8hi g7, bool fade) {
     v8hi pl = lo16(P), ph = hi16(P);
     if (fade) { pl = (pl * g7) >> 7; ph = (ph * g7) >> 7; }
@@ -475,7 +638,7 @@ static inline v16qi over4(v16qi P, v16qi D, v8hi g7, bool fade) {
 
 // per output column: scratch-row index (already offset past the left pad and
 // clamped) and the 7-bit weight of its right neighbour, pre-splatted for two
-// pixels per vector. built once per blit, or once per genie row. (satoru)
+// pixels per vector. built once per blit, or once per genie row.
 typedef int v4si __attribute__((vector_size(16)));
 static int  g_xi[ROWMAX + 8];
 static v8hi g_xw[ROWMAX / 2 + 8];
@@ -496,12 +659,11 @@ static void xtab(int n, int sw, int32_t u, int32_t du) {
 }
 
 // one output row of n pixels from the scratch row through the column table
-// (columns tab0 .. tab0 + n). g256 = opacity. (satoru)
-static void hrow(uint32_t* dst, int n, int tab0, int g256) {
+// (columns tab0 .. tab0 + n). g256 = opacity.
+static void hrow(uint32_t* dst, int n, int tab0, int g256, const uint32_t* T = g_trow) {
     const bool fade = g256 < 256;
     short g = (short)(g256 >> 1);
     v8hi g7 = {g, g, g, g, g, g, g, g};
-    const uint32_t* T = g_trow;
     const int* xi = g_xi + tab0;
     const v16qi amask = {0, 0, 0, -1, 0, 0, 0, -1, 0, 0, 0, -1, 0, 0, 0, -1};
     const v16qi ones = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
@@ -532,22 +694,182 @@ static void hrow(uint32_t* dst, int n, int tab0, int g256) {
     }
 }
 
+// hrow when the column table is the identity shifted by one (scale 1 on a
+// whole-pixel position, every right-neighbour weight 0): the same per-4 pixel
+// steps with contiguous loads instead of the gather. `src` points at the
+// scratch entry of the first output column. a zero weight samples exactly the
+// left column (mix2w(a, b, 256, 0) == a), so the pixels are hrow's.
+static void hrow_contig(uint32_t* dst, const uint32_t* src, int n, int g256) {
+    const bool fade = g256 < 256;
+    short g = (short)(g256 >> 1);
+    v8hi g7 = {g, g, g, g, g, g, g, g};
+    const v16qi amask = {0, 0, 0, -1, 0, 0, 0, -1, 0, 0, 0, -1, 0, 0, 0, -1};
+    const v16qi ones = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
+    int x = 0;
+    for (; x + 4 <= n; x += 4) {
+        v16qi P = ld4(src + x);
+        if (!fade && __builtin_ia32_pmovmskb128(__builtin_ia32_pcmpeqb128(P | ~amask, ones)) == 0xFFFF)
+            st4(dst + x, P);
+        else
+            st4(dst + x, over4(P, ld4(dst + x), g7, fade));
+    }
+    for (; x < n; x++) {
+        uint32_t p = src[x];
+        if (fade) p = scale2(p, (uint32_t)g256);
+        dst[x] = over(p, dst[x]);
+    }
+}
+
 // vertical blend of source rows for output position v (pixel centres) into
-// the scratch row, columns [c0, c1). (satoru)
-static void vrow_into(const Snapshot& s, float v, int c0, int c1) {
+// the scratch row, columns [c0, c1).
+static void vrow_into(const Snapshot& s, float v, int c0, int c1, uint32_t* trow = g_trow) {
     int j0 = ifloor_(v);
     int w7 = (int)((v - (float)j0) * 128.0f);
     if (w7 > 128) w7 = 128;
     if (w7 < 0) w7 = 0;
     const uint32_t* a = (j0 >= 0 && j0 < s.h) ? s.px + (size_t)j0 * s.w : g_zrow;
     const uint32_t* b = (j0 + 1 >= 0 && j0 + 1 < s.h) ? s.px + (size_t)(j0 + 1) * s.w : g_zrow;
-    vmix(g_trow, a, b, c0, c1, w7);
-    g_trow[0] = 0;
-    g_trow[s.w + 1] = 0;
+    vmix(trow, a, b, c0, c1, w7);
+    trow[0] = 0;
+    trow[s.w + 1] = 0;
+}
+
+// one band of a BlitSmooth: output rows [ya, yb). the column tables (g_xi,
+// g_xw) are shared read-only; each caller brings its own scratch row.
+static void blit_rows(const Snapshot& s, uint32_t* buf, int pitch, int x0, int n, int ya, int yb,
+                      float dy, float ky, int c0, int c1, int alpha256, bool ident, int ifirst, uint32_t* trow) {
+    for (int y = ya; y < yb; y++) {
+        float v = ((float)y + 0.5f - dy) * ky - 0.5f;
+        if (v <= -1.0f || v >= (float)s.h) continue;
+        vrow_into(s, v, c0, c1, trow);
+        if (ident) hrow_contig(buf + (size_t)y * pitch + x0, trow + 1 + ifirst, n, alpha256);
+        else hrow(buf + (size_t)y * pitch + x0, n, 0, alpha256, trow);
+    }
+}
+
+// kurono.gfx.aphelp has an idle ap draw the lower half of a large scaled blit while
+// the gui draws the upper half. if no ap claims it, the gui takes it back.
+struct RowJob {
+    volatile int state;   // 0 none, 1 posted, 2 claimed, 3 done
+    void (*fn)(void* ctx, int ya, int yb, bool ap);
+    void* ctx;
+    int ya, yb;
+};
+static RowJob g_rj;
+
+// bands: one word holds the job number, the band count and the next band, so
+// an ap that read an old job's word cannot claim from a new one by mistake.
+static volatile uint64_t g_bw;
+static volatile uint32_t g_bdone, g_bbusy;
+static void (*g_bfn)(void*, int, int);
+static void* g_bctx;
+static int g_by0, g_by1;
+
+static bool band_left() {
+    uint64_t w = __atomic_load_n(&g_bw, __ATOMIC_ACQUIRE);
+    return (w & 0xFFFFu) < ((w >> 16) & 0xFFFFu);
+}
+static volatile uint32_t g_bhelp;
+static void band_run(int i, int n) {
+    int h = g_by1 - g_by0;
+    g_bfn(g_bctx, g_by0 + (int)((long long)h * i / n), g_by0 + (int)((long long)h * (i + 1) / n));
+    __atomic_add_fetch(&g_bdone, 1u, __ATOMIC_RELEASE);
+}
+static void band_work(bool helper) {
+    uint64_t w = __atomic_load_n(&g_bw, __ATOMIC_ACQUIRE);
+    for (;;) {
+        uint32_t i = w & 0xFFFFu, n = (w >> 16) & 0xFFFFu;
+        if (i >= n) return;
+        if (!__atomic_compare_exchange_n(&g_bw, &w, w + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) continue;
+        if (helper) __atomic_add_fetch(&g_bhelp, 1u, __ATOMIC_RELAXED);
+        band_run((int)i, (int)n);
+        w = __atomic_load_n(&g_bw, __ATOMIC_ACQUIRE);
+    }
+}
+
+bool ParallelBands(void (*fn)(void* ctx, int ya, int yb), void* ctx, int y0, int y1, size_t row_bytes) {
+    int cpus = (int)SMP::OnlineCount();
+    if (!FrameCost::g_par_copy || cpus < 2 || y1 - y0 < 64) return false;
+    const bool nb = FrameCost::g_par_bands;
+    uint64_t bytes = (uint64_t)(y1 - y0) * (uint64_t)(row_bytes ? row_bytes : 4u);
+    if (nb && bytes < (1u << 20)) return false;            // share only above 1 MB
+    if (__sync_lock_test_and_set(&g_bbusy, 1u)) return false;
+    int helpers = cpus > 4 ? 3 : cpus - 1;
+    if (FrameCost::g_par_helpers > 0 && FrameCost::g_par_helpers < helpers) helpers = FrameCost::g_par_helpers;
+    if (helpers < 1) helpers = 1;
+    int h = y1 - y0;
+    uint32_t n;
+    if (nb) {
+        // 64 KB of target rows per band: a helper that claimed one and stalled holds the
+        // caller for one small band, and one that never starts claims nothing.
+        uint64_t rb = row_bytes ? row_bytes : 4u;
+        uint64_t bh = (65536u + rb - 1u) / rb;
+        if (bh < 1) bh = 1;
+        n = (uint32_t)(((uint64_t)h + bh - 1u) / bh);
+        if (n < 2) n = 2;
+        if (n > 4096) n = 4096;
+    } else {
+        n = (uint32_t)((helpers + 1) * 2);
+    }
+    g_bfn = fn; g_bctx = ctx; g_by0 = y0; g_by1 = y1;
+    g_bdone = 0; g_bhelp = 0;
+    uint64_t gen = (__atomic_load_n(&g_bw, __ATOMIC_RELAXED) >> 32) + 1u;
+    __atomic_store_n(&g_bw, (gen << 32) | ((uint64_t)n << 16), __ATOMIC_RELEASE);
+    for (int i = 0; i < helpers; i++) SMP::KickOneIdle();
+    band_work(false);
+    uint64_t t0 = FrameCost::Tsc();
+    while (__atomic_load_n(&g_bdone, __ATOMIC_ACQUIRE) != n) __builtin_ia32_pause();
+    uint64_t waited = FrameCost::Tsc() - t0;
+    FrameCost::NoteParBands(__atomic_load_n(&g_bhelp, __ATOMIC_RELAXED), waited);
+    __sync_lock_release(&g_bbusy);
+    return true;
+}
+
+bool ApJobPending() { return g_rj.state == 1 || band_left(); }
+void ApJobService() {
+    band_work(true);
+    if (__sync_val_compare_and_swap(&g_rj.state, 1, 2) != 1) return;
+    __sync_synchronize();
+    g_rj.fn(g_rj.ctx, g_rj.ya, g_rj.yb, true);
+    __sync_synchronize();
+    g_rj.state = 3;
+}
+
+bool ParallelRows(void (*fn)(void* ctx, int ya, int yb, bool ap), void* ctx, int y0, int y1) {
+    if (!FrameCost::g_ap_help || y1 - y0 < 64 || SMP::OnlineCount() < 2 || g_rj.state != 0) return false;
+    int mid = y0 + (y1 - y0) / 2;
+    g_rj.fn = fn; g_rj.ctx = ctx; g_rj.ya = mid; g_rj.yb = y1;
+    __sync_synchronize();
+    g_rj.state = 1;
+    SMP::KickOneIdle();
+    fn(ctx, y0, mid, false);
+    if (__sync_val_compare_and_swap(&g_rj.state, 1, 0) == 1) {
+        fn(ctx, mid, y1, false);   // no ap took it
+    } else {
+        while (g_rj.state != 3) __builtin_ia32_pause();
+        __sync_synchronize();
+        g_rj.state = 0;
+    }
+    return true;
+}
+
+struct BlitCtx {
+    const Snapshot* s;
+    uint32_t* buf;
+    int pitch, x0, n, c0, c1, alpha, ifirst;
+    float dy, ky;
+    bool ident;
+};
+static uint32_t g_trow_ap[ROWMAX + 8];
+static void blit_job(void* p, int ya, int yb, bool ap) {
+    BlitCtx* c = (BlitCtx*)p;
+    blit_rows(*c->s, c->buf, c->pitch, c->x0, c->n, ya, yb, c->dy, c->ky, c->c0, c->c1, c->alpha,
+              c->ident, c->ifirst, ap ? g_trow_ap : g_trow);
 }
 
 void BlitSmooth(const Snapshot& s, float dx, float dy, float dw, float dh, int alpha256) {
     ProfScope ps(1);
+    FrameCost::Prof _fp(FrameCost::S_BLIT);   // kurono.fcprof
     if (!s.px || s.w <= 0 || s.h <= 0 || s.w > ROWMAX || dw < 0.5f || dh < 0.5f || alpha256 <= 0) return;
     uint32_t* buf; int pitch, scr_w, scr_h;
     if (!screen32w(buf, pitch, scr_w, scr_h)) return;
@@ -560,7 +882,7 @@ void BlitSmooth(const Snapshot& s, float dx, float dy, float dw, float dh, int a
     if (y1 > scr_h) y1 = scr_h;
     if (x0 >= x1 || y0 >= y1) return;
     const float kx = (float)s.w / dw, ky = (float)s.h / dh;
-    // exact 1:1 placement on whole pixels: plain composite, no filtering (satoru)
+    // exact 1:1 placement on whole pixels: plain composite, no filtering
     bool unit = kx > 0.9999f && kx < 1.0001f && ky > 0.9999f && ky < 1.0001f &&
                 (float)ifloor_(dx) == dx && (float)ifloor_(dy) == dy;
     if (unit) {
@@ -582,12 +904,29 @@ void BlitSmooth(const Snapshot& s, float dx, float dy, float dw, float dh, int a
     }
     const float u0 = ((float)x0 + 0.5f - dx) * kx - 0.5f;
     xtab(x1 - x0, s.w, (int32_t)(u0 * 65536.0f), (int32_t)(kx * 65536.0f));
-    for (int y = y0; y < y1; y++) {
-        float v = ((float)y + 0.5f - dy) * ky - 0.5f;
-        if (v <= -1.0f || v >= (float)s.h) continue;
-        vrow_into(s, v, 0, s.w);
-        hrow(buf + (size_t)y * pitch + x0, x1 - x0, 0, alpha256);
+    // only the source columns this row span reads (each output column reads
+    // its column and the next), not the whole picture width: a pass over a
+    // 47 px strip mixed all 2560 columns of every row. g_xi is monotonic; the
+    // pads at 0 and s.w + 1 stay zero. same pixels.
+    int c0 = 0, c1 = s.w;
+    if (FrameCost::g_blit_cols) {
+        c0 = g_xi[0] - 1;
+        c1 = g_xi[x1 - x0 - 1] + 1;
+        if (c0 < 0) c0 = 0;
+        if (c1 > s.w) c1 = s.w;
     }
+    // kurono.wm.blitident (default): scale 1 across on a whole-pixel x (a
+    // maximise settling at full width) reads the scratch row straight.
+    const int32_t du = (int32_t)(kx * 65536.0f), uu = (int32_t)(u0 * 65536.0f);
+    const int ifirst = uu >> 16;
+    const bool ident = FrameCost::g_blit_ident && du == 65536 && (uu & 0xFFFF) == 0 &&
+                       ifirst >= -1 && ifirst + (x1 - x0) - 1 <= s.w - 1;
+    const int n = x1 - x0;
+    if ((long long)(y1 - y0) * n >= 400000) {
+        BlitCtx c = { &s, buf, pitch, x0, n, c0, c1, alpha256, ifirst, dy, ky, ident };
+        if (ParallelRows(blit_job, &c, y0, y1)) return;
+    }
+    blit_rows(s, buf, pitch, x0, n, y0, y1, dy, ky, c0, c1, alpha256, ident, ifirst, g_trow);
 }
 
 static int g_gx0, g_gy0, g_gx1, g_gy1;
@@ -604,10 +943,10 @@ void Genie(const Snapshot& s, int wx, int wy, int ww, int wh,
     uint32_t* buf; int pitch, scr_w, scr_h;
     if (!screen32w(buf, pitch, scr_w, scr_h)) return;
     p = sat_(p);
-    const float D = ty + th;                       // bottom of the tube (satoru)
+    const float D = ty + th;                       // bottom of the tube
     float span = D - (float)wy;
     if (span < 8.0f || ty + th * 0.5f < (float)(wy + wh) * 0.5f) {
-        // target is not below the window: a plain scale into it (satoru)
+        // target is not below the window: a plain scale into it
         float q = smooth_(p);
         float cx = (float)wx + ww * 0.5f + (tx + tw * 0.5f - (float)wx - ww * 0.5f) * q;
         float cy = (float)wy + wh * 0.5f + (ty + th * 0.5f - (float)wy - wh * 0.5f) * q;
@@ -618,13 +957,13 @@ void Genie(const Snapshot& s, int wx, int wy, int ww, int wh,
         return;
     }
     // the sides bend into a funnel first, the bottom is pulled down to the
-    // icon, then the body slides down the funnel; the top lands last. (satoru)
+    // icon, then the body slides down the funnel; the top lands last.
     const float bend = smooth_(p / 0.42f);
     const float bot = (float)(wy + wh) + (D - (float)(wy + wh)) * smooth_(p / 0.55f);
     const float slide = p < 0.18f ? 0.0f : (p - 0.18f) / 0.82f;
     const float sl = slide * slide * (3.0f - 2.0f * slide);
     const float top = (float)wy + (ty - (float)wy) * sl;
-    const float yk = (ty - (float)wy) / span;      // where the funnel neck reaches icon width (satoru)
+    const float yk = (ty - (float)wy) / span;      // where the funnel neck reaches icon width
     const float hgt = bot - top;
     if (hgt < 0.5f) return;
     int alpha = (int)(256.0f * (1.0f - 0.85f * smooth_((p - 0.72f) / 0.28f)));
@@ -634,7 +973,7 @@ void Genie(const Snapshot& s, int wx, int wy, int ww, int wh,
     if (y1 > scr_h) y1 = scr_h;
     const float ky = (float)s.h / hgt;
     const float L0 = (float)wx, R0 = (float)(wx + ww), L1 = tx, R1 = tx + tw;
-    int bx0 = scr_w, bx1 = 0;
+    int bx0 = scr_w, bx1 = 0, by0 = scr_h, by1 = 0;
     for (int y = y0; y < y1; y++) {
         float fy = (float)y + 0.5f;
         float yn = (fy - (float)wy) / span;
@@ -643,7 +982,7 @@ void Genie(const Snapshot& s, int wx, int wy, int ww, int wh,
         float L = L0 + (L1 - L0) * k, R = R0 + (R1 - R0) * k;
         float rw = R - L;
         if (rw < 0.5f) continue;
-        // vertical coverage at the top and bottom edge rows (satoru)
+        // vertical coverage at the top and bottom edge rows
         float vc = 1.0f;
         if ((float)y < top) vc = (float)(y + 1) - top;
         if ((float)(y + 1) > bot) vc = vc - ((float)(y + 1) - bot);
@@ -653,13 +992,15 @@ void Genie(const Snapshot& s, int wx, int wy, int ww, int wh,
         vrow_into(s, (fy - top) * ky - 0.5f, 0, s.w);
         const float kx = (float)s.w / rw;
         // interior pixels through the simd row, the two partial edge pixels
-        // with their coverage (the funnel walls stay smooth) (satoru)
+        // with their coverage (the funnel walls stay smooth)
         int ia = ifloor_(L) + 1, ib = ifloor_(R);
         int xa = ia - 1, xb = ib + 1;
         if (xa < g_wx0) xa = g_wx0;
         if (xb > scr_w) xb = scr_w;
         if (xa < bx0) bx0 = xa;
         if (xb > bx1) bx1 = xb;
+        if (y < by0) by0 = y;
+        if (y + 1 > by1) by1 = y + 1;
         uint32_t* dr = buf + (size_t)y * pitch;
         int ca = ia < g_wx0 ? g_wx0 : ia, cb = ib > scr_w ? scr_w : ib;
         if (cb > ca) {
@@ -687,25 +1028,121 @@ void Genie(const Snapshot& s, int wx, int wy, int ww, int wh,
             dr[x] = over(px, dr[x]);
         }
     }
-    g_gx0 = bx0 - 2; g_gy0 = y0 - 2; g_gx1 = bx1 + 2; g_gy1 = y1 + 2;
+    // the bounds must be what this pass really painted: bx0/by0 start at the
+    // clip's right/bottom edge, so a row that never drew left them inverted and
+    // the caller damaged (and carried) a garbage rect.
+    if (bx1 > bx0 && by1 > by0) {
+        g_gx0 = bx0 - 2; g_gy0 = by0 - 2; g_gx1 = bx1 + 2; g_gy1 = by1 + 2;
+    }
+    // kurono.wm.geniebounds reports what the whole genie paints this frame, not just
+    // the clipped pass, so rounds stop adding a sliver.
+    if (FrameCost::g_genie_bounds && (g_wx0 > 0 || g_wy0 > 0 || scr_w < Graphics::GetWidth() || scr_h < Graphics::GetHeight())) {
+        const int fw = Graphics::GetWidth(), fh = Graphics::GetHeight();
+        int fy0 = ifloor_(top), fy1 = ifloor_(bot) + 1;
+        if (fy0 < 0) fy0 = 0;
+        if (fy1 > fh) fy1 = fh;
+        int ux0 = fw, ux1 = 0, uy0 = fh, uy1 = 0;
+        for (int y = fy0; y < fy1; y++) {
+            float fy = (float)y + 0.5f;
+            float yn = (fy - (float)wy) / span;
+            float shape = yk > 0.01f ? smooth_(yn / yk) : 1.0f;
+            float k = bend * shape;
+            float L = L0 + (L1 - L0) * k, R = R0 + (R1 - R0) * k;
+            if (R - L < 0.5f) continue;
+            float vc = 1.0f;
+            if ((float)y < top) vc = (float)(y + 1) - top;
+            if ((float)(y + 1) > bot) vc = vc - ((float)(y + 1) - bot);
+            if (vc <= 0.0f) continue;
+            if ((int)((float)alpha * vc) <= 0) continue;
+            int xa = ifloor_(L), xb = ifloor_(R) + 2;
+            if (xa < 0) xa = 0;
+            if (xb > fw) xb = fw;
+            if (xa < ux0) ux0 = xa;
+            if (xb > ux1) ux1 = xb;
+            if (y < uy0) uy0 = y;
+            if (y + 1 > uy1) uy1 = y + 1;
+        }
+        if (ux1 > ux0 && uy1 > uy0) {
+            g_gx0 = ux0 - 2; g_gy0 = uy0 - 2; g_gx1 = ux1 + 2; g_gy1 = uy1 + 2;
+        } else {
+            g_gx0 = g_gy0 = g_gx1 = g_gy1 = 0;
+        }
+    }
 }
 
 // falloff of a blurred edge: 1 well inside, 0.5 on the edge, 0 at +blur. a
-// smootherstep stands in for the gaussian's erf. (satoru)
+// smootherstep stands in for the gaussian's erf.
 static uint8_t g_fall[257];
 static bool g_fall_ok = false;
 static void fall_init() {
     for (int i = 0; i <= 256; i++) {
-        float u = (float)i / 256.0f;               // 0 at -blur, 1 at +blur (satoru)
+        float u = (float)i / 256.0f;               // 0 at -blur, 1 at +blur
         float s = u * u * u * (u * (u * 6.0f - 15.0f) + 10.0f);
         g_fall[i] = (uint8_t)(255.0f * (1.0f - s) + 0.5f);
     }
     g_fall_ok = true;
 }
 
+// kurono.wm.shadowsimd: the shadow's straight runs (scale2 by one weight, or by
+// one weight per column) four pixels at a time. pmullw/psrlw on each channel is
+// scale2 exactly.
+typedef unsigned short sh_v8hu __attribute__((vector_size(16)));
+typedef char           sh_v16qi __attribute__((vector_size(16)));
+typedef short          sh_v8hi __attribute__((vector_size(16)));
+static inline void shade4(uint32_t* p, sh_v8hu wl, sh_v8hu wh) {
+    const sh_v16qi z = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    sh_v16qi v;
+    __builtin_memcpy(&v, p, 16);
+    sh_v8hi lo = (sh_v8hi)((sh_v8hu)((sh_v8hi)__builtin_ia32_punpcklbw128(v, z) * (sh_v8hi)wl) >> 8);
+    sh_v8hi hi = (sh_v8hi)((sh_v8hu)((sh_v8hi)__builtin_ia32_punpckhbw128(v, z) * (sh_v8hi)wh) >> 8);
+    const sh_v16qi a = {0, 0, 0, -1, 0, 0, 0, -1, 0, 0, 0, -1, 0, 0, 0, -1};
+    v = __builtin_ia32_packuswb128(lo, hi) | a;
+    __builtin_memcpy(p, &v, 16);
+}
+static inline void shade_run(uint32_t* row, int px, int e, uint32_t w) {
+    const unsigned short s = (unsigned short)w;
+    const sh_v8hu k = {s, s, s, s, s, s, s, s};
+    for (; px + 4 <= e; px += 4) shade4(row + px, k, k);
+    for (; px < e; px++) row[px] = scale2(row[px], w) | 0xFF000000u;
+}
+// per column weights ws[0..n) (256 = untouched)
+static inline void shade_cols(uint32_t* row, int px, const uint16_t* ws, int n) {
+    int i = 0;
+    for (; i + 4 <= n; i += 4) {
+        const unsigned short a = ws[i], b = ws[i + 1], c = ws[i + 2], d = ws[i + 3];
+        const sh_v8hu wl = {a, a, a, a, b, b, b, b}, wh = {c, c, c, c, d, d, d, d};
+        shade4(row + px + i, wl, wh);
+    }
+    for (; i < n; i++) if (ws[i] < 256) row[px + i] = scale2(row[px + i], ws[i]) | 0xFF000000u;
+}
+
 void SoftShadow(float x, float y, float w, float h, float r, float blur, float dy, int alpha, bool hole) {
+    GfxTrace::Scope _ft(GfxTrace::PH_FX);   // fractal soft shadow
+    FrameCost::Prof _fp(FrameCost::S_SHADOW);   // kurono.fcprof
     ProfScope ps(0);
     if (alpha <= 0 || w < 1.0f || h < 1.0f) return;
+    static bool s_ss_split = false;
+    if (Graphics::ClipRegionOn() && !s_ss_split) {
+        s_ss_split = true;
+        int sx = 0, sy = 0, sw = 0, sh = 0;
+        bool had = Graphics::GetScissor(sx, sy, sw, sh);
+        int rn = Graphics::ClipRegionCount();
+        for (int i = 0; i < rn; i++) {
+            Graphics::Rect b = Graphics::ClipRegionBox(i);
+            if (had) {
+                int ax0 = b.x > sx ? b.x : sx, ay0 = b.y > sy ? b.y : sy;
+                int ax1 = b.x + b.w < sx + sw ? b.x + b.w : sx + sw;
+                int ay1 = b.y + b.h < sy + sh ? b.y + b.h : sy + sh;
+                if (ax1 <= ax0 || ay1 <= ay0) continue;
+                b = Graphics::Rect{ ax0, ay0, ax1 - ax0, ay1 - ay0 };
+            }
+            Graphics::SetScissor(b.x, b.y, b.w, b.h);
+            SoftShadow(x, y, w, h, r, blur, dy, alpha, hole);
+        }
+        if (had) Graphics::SetScissor(sx, sy, sw, sh); else Graphics::ClearScissor();
+        s_ss_split = false;
+        return;
+    }
     uint32_t* buf; int pitch, scr_w, scr_h;
     if (!screen32w(buf, pitch, scr_w, scr_h)) return;
     if (!g_fall_ok) fall_init();
@@ -722,17 +1159,45 @@ void SoftShadow(float x, float y, float w, float h, float r, float blur, float d
     if (X1 > scr_w) X1 = scr_w;
     if (Y1 > scr_h) Y1 = scr_h;
     if (X0 >= X1 || Y0 >= Y1) return;
-    const float inv = 128.0f / blur;               // d -> lut index around 128 (satoru)
-    // pixels whose column lies over the straight top/bottom edge: |qx| <= 0 (satoru)
+    const float inv = 128.0f / blur;               // d -> lut index around 128
+    // pixels whose column lies over the straight top/bottom edge: |qx| <= 0
     int mx0 = (int)(cx - hx - 0.5f) + 1, mx1 = (int)(cx + hx - 0.5f) + 1;
     if (mx0 < X0) mx0 = X0;
     if (mx1 > X1) mx1 = X1;
     if (mx1 < mx0) mx1 = mx0;
     // hole: the caster's own inside (cross shape). it is skipped always: an
     // opaque caster hides it, and under a fading one the shadow stays outside
-    // like a real cast shadow would. (satoru)
+    // like a real cast shadow would.
     (void)hole;
     int hx0 = (int)x, hx1 = (int)(x + w), hy0 = (int)y, hy1 = (int)(y + h), hr = (int)r + 1;
+    // the side bands of the rows along the straight left and right edges have
+    // one weight per column: worked out once, drawn four at a time.
+    static uint16_t s_side[2][256];
+    int nl = 0, nr = 0, l0 = 0;   // l0: left columns too far out to darken
+    const int rx0 = hx1 > X0 ? hx1 : X0;
+    if (FrameCost::g_shadow_simd) {
+        nl = (hx0 < X1 ? hx0 : X1) - X0;
+        nr = X1 - rx0;
+        if (nl < 0 || nl > 256) nl = 0;
+        if (nr < 0 || nr > 256) nr = 0;
+        for (int side = 0; side < 2; side++) {
+            const int n = side ? nr : nl, first = side ? rx0 : X0;
+            for (int i = 0; i < n; i++) {
+                float qx = (float)(first + i) + 0.5f - cx;
+                if (qx < 0.0f) qx = -qx;
+                qx -= hx;
+                int li = (int)((qx - r) * inv) + 128;
+                if (li < 0) li = 0;
+                const uint32_t a = li >= 256 ? 0 : ((uint32_t)g_fall[li] * (uint32_t)alpha) >> 8;
+                s_side[side][i] = (uint16_t)(256 - a);
+            }
+        }
+        // outside the falloff nothing is written, as in the pixel loop
+        while (l0 < nl && s_side[0][l0] == 256) l0++;
+        while (nr > 0 && s_side[1][nr - 1] == 256) nr--;
+    }
+    // a band too wide for the table stays with the pixel loop
+    const bool side_ok = FrameCost::g_shadow_simd && (hx0 < X1 ? hx0 : X1) - X0 <= 256 && X1 - rx0 <= 256;
     for (int py = Y0; py < Y1; py++) {
         float qy = (float)py + 0.5f - cy;
         if (qy < 0.0f) qy = -qy;
@@ -747,7 +1212,7 @@ void SoftShadow(float x, float y, float w, float h, float r, float blur, float d
             if (sk1 > X1) sk1 = X1;
             if (sk1 < sk0) sk1 = sk0;
         }
-        // middle span over a straight edge: one alpha for the whole run (satoru)
+        // middle span over a straight edge: one alpha for the whole run
         uint32_t ma = 0;
         bool mconst = qy >= 0.0f;
         if (mconst) {
@@ -755,19 +1220,28 @@ void SoftShadow(float x, float y, float w, float h, float r, float blur, float d
             if (li < 0) li = 0;
             ma = li >= 256 ? 0 : ((uint32_t)g_fall[li] * (uint32_t)alpha) >> 8;
         }
+        // a straight side row (between the corners, the caster's whole width
+        // skipped, qy < 0): only the two side bands draw.
+        if (qy < 0.0f && py >= hy0 + hr && py < hy1 - hr &&
+            sk0 == (hx0 > X0 ? hx0 : X0) && sk1 == (hx1 < X1 ? hx1 : X1) && side_ok) {
+            if (nl > l0) shade_cols(row, X0 + l0, s_side[0] + l0, nl - l0);
+            if (nr) shade_cols(row, rx0, s_side[1], nr);
+            continue;
+        }
         for (int px = X0; px < X1; px++) {
             if (px >= sk0 && px < sk1) { px = sk1 - 1; continue; }
             if (mconst && px >= mx0 && px < mx1) {
                 int e = mx1;
                 if (sk0 > px && sk0 < e) e = sk0;
-                if (ma) for (; px < e; px++) row[px] = scale2(row[px], 256 - ma) | 0xFF000000u;
+                if (ma && FrameCost::g_shadow_simd && px < e) { shade_run(row, px, e, 256 - ma); px = e; }
+                else if (ma) for (; px < e; px++) row[px] = scale2(row[px], 256 - ma) | 0xFF000000u;
                 else px = e;
                 px--;
                 continue;
             }
             if (py >= hy0 && py < hy1 && px >= hx0 && px < hx1) {
                 // inside a corner square of the caster: skip what the caster
-                // itself covers, so a translucent card shows no dark corners (satoru)
+                // itself covers, so a translucent card shows no dark corners
                 float ccx = px < hx0 + hr ? x + r : x + w - r;
                 float ccy = py < hy0 + hr ? y + r : y + h - r;
                 float ex = (float)px + 0.5f - ccx, ey = (float)py + 0.5f - ccy;
@@ -793,4 +1267,4 @@ void SoftShadow(float x, float y, float w, float h, float r, float blur, float d
 
 }
 
-// end (satoru)
+// end of file.

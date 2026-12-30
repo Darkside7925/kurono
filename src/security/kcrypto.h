@@ -1,9 +1,6 @@
-// kcrypto: small freestanding crypto the platform pieces share (password
-// hashing, the saved wi-fi network store). sha-256 (fips 180-4), hmac-sha256
-// (rfc 2104), pbkdf2-hmac-sha256 (rfc 8018), aes-128-ctr (fips 197 through
-// WifiCrypto's block cipher), a constant time compare, a wipe that the
-// compiler keeps, and a random source (rdrand when the cpu has it, mixed with
-// the tsc). no libc, no heap. (satoru)
+// kcrypto: small freestanding crypto shared by platform pieces: sha-256, hmac-sha256, pbkdf2,
+// aes-128-ctr, constant-time compare, a compiler-kept wipe, and random from rdrand mixed with the
+// tsc. no libc or heap.
 #pragma once
 #include "../kernel/types.h"
 
@@ -22,26 +19,26 @@ void Sha256Once(const void* data, uint32_t len, uint8_t out[32]);
 
 void HmacSha256(const uint8_t* key, uint32_t key_len, const void* data, uint32_t len,
                 uint8_t out[32]);
-// derives dk_len bytes. (satoru)
+// derives dk_len bytes.
 void Pbkdf2Sha256(const uint8_t* pass, uint32_t pass_len, const uint8_t* salt, uint32_t salt_len,
                   uint32_t iterations, uint8_t* dk, uint32_t dk_len);
 
 // aes-128 in counter mode: the same call encrypts and decrypts. iv is the
-// 16 byte initial counter block (big endian increment of the last 4 bytes). (satoru)
+// 16 byte initial counter block (big endian increment of the last 4 bytes).
 void Aes128Ctr(const uint8_t key[16], const uint8_t iv[16], const uint8_t* in, uint8_t* out,
                uint32_t len);
 
-bool Equal(const void* a, const void* b, uint32_t n);   // constant time (satoru)
-void Wipe(void* p, uint32_t n);                           // never optimised away (satoru)
+bool Equal(const void* a, const void* b, uint32_t n);   // constant time
+void Wipe(void* p, uint32_t n);                           // never optimised away
 void Random(void* out, uint32_t n);
 
-void ToHex(const uint8_t* in, uint32_t n, char* out);    // out holds 2n+1 (satoru)
-bool FromHex(const char* in, uint8_t* out, uint32_t n);  // exactly 2n hex digits (satoru)
+void ToHex(const uint8_t* in, uint32_t n, char* out);    // out holds 2n+1
+bool FromHex(const char* in, uint8_t* out, uint32_t n);  // exactly 2n hex digits
 
 // known answer self-test (sha-256 "abc", hmac rfc 4231 case 2, pbkdf2 rfc 7914
-// vector). true when all pass. (satoru)
+// vector). true when all pass.
 bool SelfTest();
 
 }  // namespace KCrypto
 
-// end (satoru)
+// end of file.

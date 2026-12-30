@@ -1,30 +1,16 @@
-// lx_emul: net_device, sk_buff, NAPI, and the bridge into Kurono's eth0.
-//
-// What is faithful and what is not, stated plainly:
-//  - struct net_device / sk_buff / napi_struct are the REAL 6.12 layouts (this
-//    file is compiled against the configured headers), and every inline helper
-//    the driver uses (skb_reserve, skb_put_data, netif_tx_stop_queue, BQL's
-//    netdev_tx_sent_queue, napi_schedule) runs unmodified upstream code on them.
-//  - the out-of-line pieces are reimplemented here following the upstream bit
-//    protocols (NAPI SCHED/MISSED/DISABLE/NPSVC, queue XOFF bits, skb data
-//    layout with the shared info at end). BQL itself is the imported upstream
-//    lib/dynamic_queue_limits.c, not a rewrite.
-//  - there is no qdisc, no GRO merging (napi_gro_receive delivers each skb as
-//    GRO_NORMAL), no RPS/XPS, no netlink, no sysfs.
-//
-// Data path:
-//  TX  Kurono's TCP/IP stack -> kernel copies the frame into a TX slot ->
-//      futex-wakes kld-xmit here -> skb -> ndo_start_xmit under the tx lock.
-//  RX  driver's napi poll -> napi_gro_receive -> RX slot -> after the poll round
-//      one NET_RX_KICK makes the kernel drain the ring into TCPStack.
-//
-// end (satoru)
+// lx_emul: net_device, sk_buff, NAPI, and the bridge into Kurono's eth0. The struct net_device,
+// sk_buff and napi_struct layouts are the real 6.12 ones (this file is compiled against the configured
+// headers), and every inline helper the driver uses (skb_reserve, skb_put_data, netif_tx_stop_queue,
+// BQL's netdev_tx_sent_queue, napi_schedule) runs unmodified upstream code on them.
 
 #include <linux/kernel.h>
+#include <linux/gfp.h>
+#include <linux/mm.h>
 #include <linux/netdevice.h>
 #include <linux/etherdevice.h>
 #include <linux/skbuff.h>
 #include <linux/if_ether.h>
+#include <linux/if_arp.h>
 #include <linux/dynamic_queue_limits.h>
 #include <linux/rtnetlink.h>
 #include <linux/ethtool.h>
@@ -32,10 +18,17 @@
 #include <linux/slab.h>
 #include <net/gro.h>
 #include <net/cfg80211.h>
+#include <net/sch_generic.h>
+#include <net/netdev_rx_queue.h>
 
 #include "lx_kshim.h"
 #include "lx_broker.h"
 
+// The skb core below is the hand-written fallback. Families that compile
+// net/core/skbuff.c, gso.c and tso.c (-DKLD_SKB_UPSTREAM, see the Makefile)
+// get the upstream implementations instead; netdev, NAPI, BQL, ethtool and
+// the broker ring in this file stay hand-written either way.
+#ifndef KLD_SKB_UPSTREAM
 // skb core
 struct sk_buff *__alloc_skb(unsigned int size, gfp_t gfp_mask, int flags, int node)
 {
@@ -70,7 +63,13 @@ static void lx_skb_free(struct sk_buff *skb)
     struct skb_shared_info *sh = skb_shinfo(skb);
     for (int i = 0; i < sh->nr_frags; i++)
         put_page(skb_frag_page(&sh->frags[i]));
-    kfree(skb->head);
+    // a build_skb/napi_build_skb head is a page fragment, not a kmalloc block:
+    // free it back to the page allocator exactly as upstream skb_free_head does
+    // (e1000's rx path installs this ring buffer with napi_build_skb).
+    if (skb->head_frag)
+        page_frag_free(skb->head);
+    else
+        kfree(skb->head);
     kfree(skb);
 }
 
@@ -82,10 +81,13 @@ void sk_skb_reason_drop(struct sock *sk, struct sk_buff *skb, enum skb_drop_reas
     if (skb && skb_unref(skb))
         lx_skb_free(skb);
 }
+#endif /* !KLD_SKB_UPSTREAM */
 
+// net/core/dev.c provides these two, not net/core/skbuff.c, so the shim keeps
+// them for every family even when the skb core is upstream.
 // with CONFIG_TRACEPOINTS off, skbuff.h defines consume_skb as an inline that
 // calls kfree_skb(); only provide the out-of-line version when the tracepoint
-// header declares it. (satoru)
+// header declares it.
 #ifdef CONFIG_TRACEPOINTS
 void consume_skb(struct sk_buff *skb)
 {
@@ -106,6 +108,7 @@ void dev_kfree_skb_irq_reason(struct sk_buff *skb, enum skb_drop_reason reason)
     consume_skb(skb);
 }
 
+#ifndef KLD_SKB_UPSTREAM
 void *skb_put(struct sk_buff *skb, unsigned int len)
 {
     void *tmp = skb_tail_pointer(skb);
@@ -143,7 +146,7 @@ void skb_trim(struct sk_buff *skb, unsigned int len)
 int ___pskb_trim(struct sk_buff *skb, unsigned int len)
 {
     if (skb->data_len)
-        return -ENOMEM;   // nonlinear trim not needed by the supported drivers (satoru)
+        return -ENOMEM;   // the supported drivers do not need a nonlinear trim
     __skb_trim(skb, len);
     return 0;
 }
@@ -157,7 +160,7 @@ int pskb_expand_head(struct sk_buff *skb, int nhead, int ntail, gfp_t gfp_mask)
     u8 *data = kmalloc(size + SKB_DATA_ALIGN(sizeof(struct skb_shared_info)), gfp_mask);
     if (!data)
         return -ENOMEM;
-    // linear bytes from head to tail, plus the shared info (frag list). (satoru)
+    // linear bytes from head to tail, plus the shared info (frag list).
     memcpy(data + nhead, skb->head, skb_tail_pointer(skb) - skb->head);
     memcpy((struct skb_shared_info *)(data + size), skb_shinfo(skb),
            offsetof(struct skb_shared_info, frags[skb_shinfo(skb)->nr_frags]));
@@ -245,7 +248,7 @@ void *__pskb_pull_tail(struct sk_buff *skb, int delta)
         pskb_expand_head(skb, 0, delta - skb_tailroom(skb), GFP_ATOMIC))
         return NULL;
 
-    // copy the needed prefix out of the frag list into the linear tail. (satoru)
+    // copy the needed prefix out of the frag list into the linear tail.
     if (skb_copy_bits(skb, skb_headlen(skb), skb_tail_pointer(skb), delta))
         return NULL;
     skb->tail += delta;
@@ -275,7 +278,7 @@ void *__pskb_pull_tail(struct sk_buff *skb, int delta)
 
 void skb_tstamp_tx(struct sk_buff *orig_skb, struct skb_shared_hwtstamps *hwtstamps)
 {
-    // no socket error queue to deliver a tx timestamp to. (satoru)
+    // no socket error queue to deliver a tx timestamp to.
     (void)orig_skb; (void)hwtstamps;
 }
 
@@ -297,15 +300,255 @@ struct sk_buff *napi_alloc_skb(struct napi_struct *napi, unsigned int len)
     return skb;
 }
 
-// the bridge state
-#define LX_MAX_NETDEV 2
+// skb_to_sgvec from net/core/skbuff.c, kept whole. virtio_net maps a packet onto its tx
+// virtqueue with it. the bridge only builds linear skbs, but the frag and frag_list walks stay.
+static int lx_skb_to_sgvec(struct sk_buff *skb, struct scatterlist *sg, int offset,
+                           int len, unsigned int recursion_level)
+{
+    int start = skb_headlen(skb);
+    int i, copy = start - offset;
+    struct sk_buff *frag_iter;
+    int elt = 0;
+
+    if (unlikely(recursion_level >= 24))
+        return -EMSGSIZE;
+
+    if (copy > 0) {
+        if (copy > len)
+            copy = len;
+        sg_set_buf(sg, skb->data + offset, copy);
+        elt++;
+        if ((len -= copy) == 0)
+            return elt;
+        offset += copy;
+    }
+
+    for (i = 0; i < skb_shinfo(skb)->nr_frags; i++) {
+        int end;
+
+        WARN_ON(start > offset + len);
+
+        end = start + skb_frag_size(&skb_shinfo(skb)->frags[i]);
+        if ((copy = end - offset) > 0) {
+            skb_frag_t *frag = &skb_shinfo(skb)->frags[i];
+            if (unlikely(elt && sg_is_last(&sg[elt - 1])))
+                return -EMSGSIZE;
+
+            if (copy > len)
+                copy = len;
+            sg_set_page(&sg[elt], skb_frag_page(frag), copy,
+                        skb_frag_off(frag) + offset - start);
+            elt++;
+            if (!(len -= copy))
+                return elt;
+            offset += copy;
+        }
+        start = end;
+    }
+
+    skb_walk_frags(skb, frag_iter) {
+        int end, ret;
+
+        WARN_ON(start > offset + len);
+
+        end = start + frag_iter->len;
+        if ((copy = end - offset) > 0) {
+            if (unlikely(elt && sg_is_last(&sg[elt - 1])))
+                return -EMSGSIZE;
+
+            if (copy > len)
+                copy = len;
+            ret = lx_skb_to_sgvec(frag_iter, sg + elt, offset - start,
+                                  copy, recursion_level + 1);
+            if (unlikely(ret < 0))
+                return ret;
+            elt += ret;
+            if ((len -= copy) == 0)
+                return elt;
+            offset += copy;
+        }
+        start = end;
+    }
+    if (len)
+        lx_unimpl("skb_to_sgvec: packet runs past its frags");
+    return elt;
+}
+
+int skb_to_sgvec(struct sk_buff *skb, struct scatterlist *sg, int offset, int len)
+{
+    int nsg = lx_skb_to_sgvec(skb, sg, offset, len, 0);
+
+    if (nsg <= 0)
+        return nsg;
+
+    sg_mark_end(&sg[nsg - 1]);
+
+    return nsg;
+}
+
+// build_skb / napi_build_skb: wrap an rx page fragment the nic dma'd into as an
+// skb (virtio_net's mergeable rx path calls build_skb). napi_build_skb above is
+// the same construction; build_skb is the name virtio_net uses. The frag stays
+// owned by the skb: head_frag makes lx_skb_free() hand the page back.
+struct sk_buff *build_skb(void *data, unsigned int frag_size)
+{
+    if (!data || !frag_size || frag_size <= SKB_DATA_ALIGN(sizeof(struct skb_shared_info)))
+        return NULL;
+    struct sk_buff *skb = kmalloc(sizeof(*skb), GFP_ATOMIC);
+    if (!skb)
+        return NULL;
+    memset(skb, 0, offsetof(struct sk_buff, tail));
+    unsigned int size = frag_size - SKB_DATA_ALIGN(sizeof(struct skb_shared_info));
+    skb->head = data;
+    skb->data = data;
+    skb_reset_tail_pointer(skb);
+    skb_set_end_offset(skb, size);
+    skb->mac_header = (typeof(skb->mac_header))~0U;
+    skb->transport_header = (typeof(skb->transport_header))~0U;
+    skb->truesize = SKB_TRUESIZE(size);
+    refcount_set(&skb->users, 1);
+    skb->head_frag = 1;
+    struct skb_shared_info *sh = skb_shinfo(skb);
+    memset(sh, 0, offsetof(struct skb_shared_info, dataref));
+    atomic_set(&sh->dataref, 1);
+    return skb;
+}
+
+// net/core/skbuff.c: slab_build_skb() for a kmalloc-backed rx buffer (tg3's
+// large-buffer path). head_frag stays 0 so the free path kfree()s the head.
+struct sk_buff *slab_build_skb(void *data)
+{
+    if (!data)
+        return NULL;
+    size_t ksz = ksize(data);
+    if (ksz <= SKB_DATA_ALIGN(sizeof(struct skb_shared_info)))
+        return NULL;
+    struct sk_buff *skb = kmalloc(sizeof(*skb), GFP_ATOMIC);
+    if (!skb)
+        return NULL;
+    memset(skb, 0, offsetof(struct sk_buff, tail));
+    unsigned int size = (unsigned int)(ksz - SKB_DATA_ALIGN(sizeof(struct skb_shared_info)));
+    skb->head = data;
+    skb->data = data;
+    skb_reset_tail_pointer(skb);
+    skb_set_end_offset(skb, size);
+    skb->mac_header = (typeof(skb->mac_header))~0U;
+    skb->transport_header = (typeof(skb->transport_header))~0U;
+    skb->truesize = SKB_TRUESIZE(size);
+    refcount_set(&skb->users, 1);
+    skb->head_frag = 0;
+    struct skb_shared_info *sh = skb_shinfo(skb);
+    memset(sh, 0, offsetof(struct skb_shared_info, dataref));
+    atomic_set(&sh->dataref, 1);
+    return skb;
+}
+
+// skb_coalesce_rx_frag - net/core/skbuff.c: grow a frag already in the skb
+// (virtio_net merges the tail of a mergeable buffer into the last frag).
+void skb_coalesce_rx_frag(struct sk_buff *skb, int i, int size, unsigned int truesize)
+{
+    skb_frag_t *frag = &skb_shinfo(skb)->frags[i];
+
+    skb_frag_size_add(frag, size);
+    skb->len += size;
+    skb->data_len += size;
+    skb->truesize += truesize;
+}
+
+// skb_partial_csum_set - net/core/skbuff.c, verbatim: validates the partial
+// checksum fields on a received frame so a bad driver value cannot make the
+// stack read out of bounds.
+bool skb_partial_csum_set(struct sk_buff *skb, u16 start, u16 off)
+{
+    u32 csum_end = (u32)start + (u32)off + sizeof(__sum16);
+    u32 csum_start = skb_headroom(skb) + (u32)start;
+
+    if (unlikely(csum_start >= U16_MAX || csum_end > skb_headlen(skb)))
+        return false;
+    skb->ip_summed = CHECKSUM_PARTIAL;
+    skb->csum_start = csum_start;
+    skb->csum_offset = off;
+    skb->transport_header = csum_start;
+    return true;
+}
+#endif /* !KLD_SKB_UPSTREAM */
+
+// netdev page fragments for e1000's rx ring: one page per fragment, mapped with dma_map_single.
+// a request bigger than a page (mtu > 1500) is refused instead of freeing a middle page later.
+#ifndef KLD_SKB_UPSTREAM
+static void *lx_netdev_frag(unsigned int fragsz, unsigned int align)
+{
+    if (!fragsz || fragsz >= PAGE_SIZE)
+        return NULL;
+    struct page *pg = alloc_pages(GFP_ATOMIC, 0);
+    if (!pg)
+        return NULL;
+    unsigned long va = (unsigned long)page_address(pg);
+    if (align > 1) {
+        if (align & (align - 1)) {           // not a power of two: refuse
+            put_page(pg);
+            return NULL;
+        }
+        va = (va + align - 1) & ~(unsigned long)(align - 1);
+    }
+    if (va + fragsz > (unsigned long)page_address(pg) + PAGE_SIZE) {
+        put_page(pg);
+        return NULL;
+    }
+    return (void *)va;
+}
+
+void *__netdev_alloc_frag_align(unsigned int fragsz, unsigned int align_mask)
+{
+    return lx_netdev_frag(fragsz, (unsigned int)(0u - align_mask));   // ~0u -> 1
+}
+
+// net/core/skbuff.c: napi_alloc_frag()'s out-of-line half. the shim has no
+// per-cpu page cache, so it hands out one page per fragment like netdev.
+void *__napi_alloc_frag_align(unsigned int fragsz, unsigned int align_mask)
+{
+    return lx_netdev_frag(fragsz, (unsigned int)(0u - align_mask));
+}
+
+// build an skb over a page fragment (e1000's rx path: the frag the nic dma'd
+// into becomes the packet, no copy). the skb head points at the frag, the
+// shared info sits in its tail space, and head_frag makes the free path hand
+// the page back. mirrors __finalize_skb_around.
+struct sk_buff *napi_build_skb(void *data, unsigned int frag_size)
+{
+    if (!data || !frag_size || frag_size <= SKB_DATA_ALIGN(sizeof(struct skb_shared_info)))
+        return NULL;
+    struct sk_buff *skb = kmalloc(sizeof(*skb), GFP_ATOMIC);
+    if (!skb)
+        return NULL;
+    memset(skb, 0, offsetof(struct sk_buff, tail));
+    unsigned int size = frag_size - SKB_DATA_ALIGN(sizeof(struct skb_shared_info));
+    skb->head = data;
+    skb->data = data;
+    skb_reset_tail_pointer(skb);
+    skb_set_end_offset(skb, size);
+    skb->mac_header = (typeof(skb->mac_header))~0U;
+    skb->transport_header = (typeof(skb->transport_header))~0U;
+    skb->truesize = SKB_TRUESIZE(size);
+    refcount_set(&skb->users, 1);
+    skb->head_frag = 1;
+    struct skb_shared_info *sh = skb_shinfo(skb);
+    memset(sh, 0, offsetof(struct skb_shared_info, dataref));
+    atomic_set(&sh->dataref, 1);
+    return skb;
+}
+#endif /* !KLD_SKB_UPSTREAM */
+
+// the bridge holds up to 16 interfaces. two soft radios and a hwsim monitor already need
+// several, and scan, AP and roam tests create more.
+#define LX_MAX_NETDEV 16
 
 static struct net_device *lx_netdevs[LX_MAX_NETDEV];
 static int lx_netdev_count;
-static int lx_next_ifindex = 2;   // lo is 1 (satoru)
+static int lx_next_ifindex = 2;   // lo is 1
 
 // netdevice notifier chain. cfg80211 relies on NETDEV_REGISTER to attach a
-// wiphy to mac80211's wlan0, and on NETDEV_UNREGISTER for teardown. (satoru)
+// wiphy to mac80211's wlan0, and on NETDEV_UNREGISTER for teardown.
 #define LX_NETDEV_NOTIFIERS 16
 static struct notifier_block *g_netdev_notifiers[LX_NETDEV_NOTIFIERS];
 static int g_netdev_notifier_n;
@@ -333,7 +576,7 @@ int unregister_netdevice_notifier(struct notifier_block *nb)
 
 // Linux passes a struct netdev_notifier_info, not the net_device pointer:
 // cfg80211's notifier does netdev_notifier_info_to_dev(ptr). passing dev
-// directly made it read dev->ieee80211_ptr from the wrong offset. (satoru)
+// directly made it read dev->ieee80211_ptr from the wrong offset.
 int call_netdevice_notifiers_info(unsigned long val, struct netdev_notifier_info *info)
 {
     int ret = NOTIFY_DONE;
@@ -364,11 +607,11 @@ void __hw_addr_init(struct netdev_hw_addr_list *list)
 
 void synchronize_net(void)
 {
-    // the shim's RCU grace periods are already deferred synchronously. (satoru)
+    // the shim's RCU grace periods are already deferred synchronously.
     synchronize_rcu();
 }
 
-// the shim keeps no secondary address lists; an empty sync/unsync is exact. (satoru)
+// the shim keeps no secondary address lists; an empty sync/unsync is exact.
 int __hw_addr_sync(struct netdev_hw_addr_list *to_list,
                    struct netdev_hw_addr_list *from_list, int addr_len)
 {
@@ -397,7 +640,7 @@ void __hw_addr_unsync_dev(struct netdev_hw_addr_list *list,
     (void)list; (void)dev; (void)unsync;
 }
 
-// inet address notifiers: stored, never fired in M2 (no interface up). (satoru)
+// inet address notifiers are stored but never fired here because no interface comes up.
 #define LX_INET_NOTIFIERS 8
 static struct notifier_block *g_inet_notifiers[LX_INET_NOTIFIERS];
 static int g_inet_notifier_n;
@@ -464,12 +707,24 @@ int dev_alloc_name(struct net_device *dev, const char *name)
 }
 static struct lx_net_ring *lx_ring;
 static unsigned char *lx_ring_tx, *lx_ring_rx;
+static unsigned int lx_txs, lx_rxs, lx_early_kick;       // from the header the kernel wrote
+static volatile unsigned short *lx_tx_len, *lx_rx_len;
+static volatile unsigned long long *lx_rx_tsc;
+static void lx_rx_kick(void);
 static struct net_device *lx_bridged;
 static volatile int lx_rx_pending;
 static unsigned long lx_rx_frames, lx_rx_dropped, lx_tx_frames, lx_tx_busy;
-static volatile unsigned long lx_xmit_loops, lx_xmit_waits;   // heartbeat (satoru)
+int lx_net_test_blackhole;   // hwsim stall test (wifi_ctl.c)
+static volatile unsigned long lx_xmit_loops, lx_xmit_waits;   // heartbeat
 static unsigned long lx_rx_batch_cur, lx_rx_batch_n, lx_rx_batch_sum, lx_rx_batch_max;
 static unsigned long lx_tx_batch_cur, lx_tx_batch_n, lx_tx_batch_sum, lx_tx_batch_max;
+
+// receive taps: per-netdev observers set by lx_net_tap(). a wifi test needs to
+// watch both ends of a link at once (the AP's netdev and the station's), so
+// there are a few slots rather than one.
+#define LX_TAP_MAX 4
+static struct net_device *lx_tap_dev[LX_TAP_MAX];
+static void (*lx_tap_fn[LX_TAP_MAX])(const unsigned char *data, unsigned int len);
 
 static void lx_xmit_kick(void)
 {
@@ -492,43 +747,58 @@ static void lx_rx_kick(void)
         lx_broker_call(LX_KLD_OP_NET_RX_KICK, 0, 0, 0, 0);
 }
 
-// copy one received frame (mac header onward) into the next RX slot. (satoru)
+// copy one received frame (mac header onward) into the next RX slot.
 static void lx_rx_deliver(struct sk_buff *skb)
 {
-    if (!lx_ring || skb->dev != lx_bridged) {
-        consume_skb(skb);
-        return;
-    }
     unsigned char *start = skb_mac_header_was_set(skb) ? skb_mac_header(skb) : skb->data;
     unsigned int hdr = (unsigned int)(skb->data - start);
     unsigned int len = hdr + skb->len;
-    unsigned int prod = lx_ring->rx_prod;
-    unsigned int cons = __atomic_load_n(&lx_ring->rx_cons, __ATOMIC_ACQUIRE);
-    if (len > LX_NET_SLOT_BYTES || prod - cons >= LX_NET_RX_SLOTS) {
-        lx_ring->rx_drops++;
-        lx_rx_dropped++;
+    // an observing test (hwsim) reads the whole Ethernet frame a watched netdev
+    // hands up before the frame is consumed.
+    if (skb->dev)
+        for (int i = 0; i < LX_TAP_MAX; i++)
+            if (lx_tap_fn[i] && skb->dev == lx_tap_dev[i])
+                lx_tap_fn[i](start, len);
+    if (!lx_ring || skb->dev != lx_bridged || lx_net_test_blackhole) {
         consume_skb(skb);
         return;
     }
-    unsigned int slot = prod % LX_NET_RX_SLOTS;
+    // napi is not alone here: mt76 hands reordered frames up from a work item
+    static volatile unsigned int lx_rx_ring_lock;
+    lx_flock(&lx_rx_ring_lock);
+    unsigned int prod = lx_ring->rx_prod;
+    unsigned int cons = __atomic_load_n(&lx_ring->rx_cons, __ATOMIC_ACQUIRE);
+    if (len > LX_NET_SLOT_BYTES || prod - cons >= lx_rxs) {
+        lx_ring->rx_drops++;
+        lx_rx_dropped++;
+        lx_funlock(&lx_rx_ring_lock);
+        consume_skb(skb);
+        return;
+    }
+    unsigned int slot = prod % lx_rxs;
     unsigned char *dst = lx_ring_rx + slot * LX_NET_SLOT_BYTES;
     memcpy(dst, start, hdr);
     if (skb_copy_bits(skb, 0, dst + hdr, (int)skb->len)) {
+        lx_funlock(&lx_rx_ring_lock);
         consume_skb(skb);
         return;
     }
-    lx_ring->rx_len[slot] = (unsigned short)len;
+    lx_rx_len[slot] = (unsigned short)len;
     // N1b t4: the frame is in the rx ring; the kernel reads this stamp from
-    // the slot and measures its own consume against it. (satoru)
-    unsigned long long t4 = lx_stats_on() ? lx_n1b_tsc() : 0;   // stamps only under KLD_STATS (satoru)
-    lx_ring->rx_tsc[slot] = t4;
+    // the slot and measures its own consume against it.
+    unsigned long long t4 = lx_stats_on() ? lx_n1b_tsc() : 0;   // stamps only under KLD_STATS
+    lx_rx_tsc[slot] = t4;
     __atomic_store_n(&lx_ring->rx_prod, prod + 1, __ATOMIC_RELEASE);
+    lx_funlock(&lx_rx_ring_lock);
     lx_n1b_hop(3, lx_n1b_t3, t4);
     lx_rx_frames++;
     lx_rx_batch_cur++;
     lx_rx_pending = 1;
     skb->dev->stats.rx_packets++;
     consume_skb(skb);
+    // a long poll: let the kernel start draining before the ring fills
+    if (lx_early_kick && lx_rx_batch_cur >= lx_early_kick)
+        lx_rx_kick();
 }
 
 gro_result_t napi_gro_receive(struct napi_struct *napi, struct sk_buff *skb)
@@ -537,6 +807,27 @@ gro_result_t napi_gro_receive(struct napi_struct *napi, struct sk_buff *skb)
     lx_rx_deliver(skb);
     return GRO_NORMAL;
 }
+
+#ifndef KLD_SKB_UPSTREAM
+// net/core/gro.c: a frag-built rx skb is held on the napi until the driver
+// calls napi_gro_frags.
+struct sk_buff *napi_get_frags(struct napi_struct *napi)
+{
+    if (!napi->skb)
+        napi->skb = napi_alloc_skb(napi, 256);
+    return napi->skb;
+}
+
+gro_result_t napi_gro_frags(struct napi_struct *napi)
+{
+    struct sk_buff *skb = napi->skb;
+    napi->skb = NULL;
+    if (!skb)
+        return GRO_CONSUMED;
+    lx_rx_deliver(skb);
+    return GRO_NORMAL;
+}
+#endif
 
 int netif_receive_skb(struct sk_buff *skb)
 {
@@ -572,7 +863,7 @@ void netif_napi_add_weight(struct net_device *dev, struct napi_struct *napi,
     napi->dev = dev;
     napi->list_owner = -1;
     // upstream: a fresh napi is "scheduled + not servicing" so nothing polls it
-    // until napi_enable(). (satoru)
+    // until napi_enable().
     set_bit(NAPI_STATE_SCHED, &napi->state);
     set_bit(NAPI_STATE_NPSVC, &napi->state);
     list_add(&napi->dev_list, &dev->napi_list);
@@ -602,6 +893,21 @@ void napi_disable(struct napi_struct *n)
         new &= ~(NAPIF_STATE_THREADED | NAPIF_STATE_PREFER_BUSY_POLL);
     } while (!try_cmpxchg(&n->state, &val, new));
     clear_bit(NAPI_STATE_DISABLE, &n->state);
+}
+
+// netif_napi_del() -> __netif_napi_del(): drop the napi from the poll run list
+// and from the device's napi_list. the polling thread only ever takes the
+// former under lx_napi_lock.
+void __netif_napi_del(struct napi_struct *napi)
+{
+    if (!napi)
+        return;
+    lx_flock(&lx_napi_lock);
+    if (!list_empty(&napi->poll_list))
+        list_del_init(&napi->poll_list);
+    lx_funlock(&lx_napi_lock);
+    if (!list_empty(&napi->dev_list))
+        list_del_init(&napi->dev_list);
 }
 
 bool napi_schedule_prep(struct napi_struct *n)
@@ -670,7 +976,7 @@ static int lx_napi_thread(void *arg)
             continue;
         }
         // N1b t3: the napi thread starts this poll; t2 is the last driver
-        // handler completion. (satoru)
+        // handler completion.
         unsigned long long t3 = lx_n1b_tsc();
         lx_n1b_hop(2, lx_n1b_t2, t3);
         lx_n1b_t3 = t3;
@@ -681,7 +987,7 @@ static int lx_napi_thread(void *arg)
         if (work == 0)
             lx_n1b_empty++;
         // upstream __napi_poll: a poll that used its whole budget did NOT
-        // complete, so it stays scheduled and is polled again. (satoru)
+        // complete, so it stays scheduled and is polled again.
         if (work >= n->weight && test_bit(NAPI_STATE_SCHED, &n->state)) {
             lx_flock(&lx_napi_lock);
             if (list_empty(&n->poll_list))
@@ -704,6 +1010,85 @@ void netif_schedule_queue(struct netdev_queue *txq)
 {
     if (!(txq->state & QUEUE_STATE_ANY_XOFF))
         lx_xmit_kick();
+}
+
+// the real queues were fixed at alloc_netdev_mqs; these only narrow the active
+// count and refuse an impossible request, like upstream.
+int netif_set_real_num_tx_queues(struct net_device *dev, unsigned int txq)
+{
+    if (txq < 1 || txq > dev->num_tx_queues)
+        return -EINVAL;
+    dev->real_num_tx_queues = txq;
+    return 0;
+}
+
+int netif_set_real_num_rx_queues(struct net_device *dev, unsigned int rxq)
+{
+    if (rxq < 1)
+        return -EINVAL;
+    dev->real_num_rx_queues = rxq;
+    return 0;
+}
+
+// XPS queue steering is a no-op here: one cpu and one tx queue. the index is still
+// range-checked so a driver bug is not hidden.
+int __netif_set_xps_queue(struct net_device *dev, const unsigned long *mask,
+                          u16 index, enum xps_map_type type)
+{
+    (void)mask; (void)type;
+    if (!dev || index >= dev->num_tx_queues)
+        return -EINVAL;
+    return 0;
+}
+int netif_set_xps_queue(struct net_device *dev, const struct cpumask *mask,
+                        u16 index)
+{
+    return __netif_set_xps_queue(dev, (const unsigned long *)mask, index, XPS_CPUS);
+}
+
+// dev_queue_xmit's core, without the qdisc: hand the skb straight to
+// ndo_start_xmit under the tx queue lock, exactly what lx_xmit_thread does for
+// the kernel's frames. a BUSY result is returned, not consumed, so the caller
+// still owns the skb (upstream requeues it on a qdisc).
+int __dev_queue_xmit(struct sk_buff *skb, struct net_device *sb_dev)
+{
+    struct net_device *dev = skb ? skb->dev : NULL;
+    struct netdev_queue *txq;
+    netdev_tx_t rc;
+
+    (void)sb_dev;
+    if (!dev || !dev->netdev_ops || !dev->netdev_ops->ndo_start_xmit) {
+        kfree_skb(skb);
+        return -ENODEV;
+    }
+    if (!test_bit(__LINK_STATE_START, &dev->state)) {
+        kfree_skb(skb);
+        return -ENETDOWN;
+    }
+    // an ethernet frame is at least ETH_ZLEN (60) octets. a real NIC pads a
+    // short frame in hardware (pcnet/8139) or its descriptor does (e1000), but
+    // QEMU's pcnet model transmits exactly the bytes it is handed, so a 40-byte
+    // pure TCP ACK went out short and the peer dropped it: the pcnet32 test's
+    // handshake completed SYN/SYN-ACK and then the final ACK never landed, so
+    // the connection stalled retransmitting. pad here, once, for every ethernet
+    // family; hardware that pads too sends the same 60 bytes.
+    if (dev->type == ARPHRD_ETHER && skb->len < ETH_ZLEN && !skb->data_len) {
+        if (eth_skb_pad(skb))   // frees the skb on failure
+            return -ENOMEM;
+    }
+    txq = netdev_get_tx_queue(dev, skb_get_queue_mapping(skb));
+    if (netif_xmit_frozen_or_stopped(txq))
+        return NETDEV_TX_BUSY;
+
+    lx_softirq_enter();
+    __netif_tx_lock(txq, 0);
+    rc = dev->netdev_ops->ndo_start_xmit(skb, dev);
+    __netif_tx_unlock(txq);
+    lx_softirq_exit();
+
+    if (rc == NETDEV_TX_OK)
+        txq_trans_cond_update(txq);
+    return rc;
 }
 
 unsigned long dev_trans_start(struct net_device *dev)
@@ -746,8 +1131,8 @@ static int lx_xmit_thread(void *arg)
             lx_os_futex_wait(&lx_ring->tx_doorbell, bell, -1);
             continue;
         }
-        unsigned int slot = cons % LX_NET_TX_SLOTS;
-        unsigned int len = lx_ring->tx_len[slot];
+        unsigned int slot = cons % lx_txs;
+        unsigned int len = lx_tx_len[slot];
         if (len < ETH_HLEN || len > LX_NET_SLOT_BYTES) {
             __atomic_store_n(&lx_ring->tx_cons, cons + 1, __ATOMIC_RELEASE);
             continue;
@@ -762,7 +1147,7 @@ static int lx_xmit_thread(void *arg)
         skb_reset_mac_header(skb);
         skb_set_network_header(skb, ETH_HLEN);
         skb->protocol = ((struct ethhdr *)skb->data)->h_proto;
-        skb->ip_summed = CHECKSUM_NONE;   // kurono's stack computed every checksum (satoru)
+        skb->ip_summed = CHECKSUM_NONE;   // kurono's stack computed every checksum
         skb_set_queue_mapping(skb, 0);
 
         lx_softirq_enter();
@@ -780,7 +1165,7 @@ static int lx_xmit_thread(void *arg)
             lx_tx_batch_cur++;
         } else {
             // the driver did not take it: keep the slot and retry once the
-            // queue is woken. upstream requeues the skb on the qdisc. (satoru)
+            // queue is woken. upstream requeues the skb on the qdisc.
             consume_skb(skb);
             lx_tx_busy++;
         }
@@ -798,18 +1183,55 @@ static void lx_ether_setup(struct net_device *dev)
     dev->min_mtu = ETH_MIN_MTU;
     dev->max_mtu = ETH_DATA_LEN;
     dev->addr_len = ETH_ALEN;
-    dev->tx_queue_len = 1000;   // upstream DEFAULT_TX_QUEUE_LEN (satoru)
+    dev->tx_queue_len = 1000;   // upstream DEFAULT_TX_QUEUE_LEN
     dev->flags = IFF_BROADCAST | IFF_MULTICAST;
     dev->priv_flags |= IFF_TX_SKB_SHARING;
     eth_broadcast_addr(dev->broadcast);
 }
+
+// the builtin noop qdisc, since net/sched is not linked. only the fields the no-qdisc path
+// reads are filled, plus both skb list heads so a stray walk does not follow a null.
+static struct sk_buff *lx_noop_dequeue(struct Qdisc *qdisc) { return NULL; }
+static int lx_noop_enqueue(struct sk_buff *skb, struct Qdisc *qdisc,
+                           struct sk_buff **to_free)
+{
+    (void)qdisc;
+    *to_free = skb;
+    return NET_XMIT_DROP;
+}
+static struct Qdisc_ops lx_noop_qdisc_ops = {
+    .id = "noop",
+    .enqueue = lx_noop_enqueue,
+    .dequeue = lx_noop_dequeue,
+    .peek = lx_noop_dequeue,
+};
+static struct netdev_queue lx_noop_netdev_queue = {
+    RCU_POINTER_INITIALIZER(qdisc, &noop_qdisc),
+    RCU_POINTER_INITIALIZER(qdisc_sleeping, &noop_qdisc),
+};
+struct Qdisc noop_qdisc = {
+    .enqueue = lx_noop_enqueue,
+    .dequeue = lx_noop_dequeue,
+    .flags = TCQ_F_BUILTIN,
+    .ops = &lx_noop_qdisc_ops,
+    .dev_queue = &lx_noop_netdev_queue,
+    .gso_skb = {
+        .next = (struct sk_buff *)&noop_qdisc.gso_skb,
+        .prev = (struct sk_buff *)&noop_qdisc.gso_skb,
+    },
+    .skb_bad_txq = {
+        .next = (struct sk_buff *)&noop_qdisc.skb_bad_txq,
+        .prev = (struct sk_buff *)&noop_qdisc.skb_bad_txq,
+    },
+    .owner = -1,
+};
 
 struct net_device *alloc_netdev_mqs(int sizeof_priv, const char *name,
                                     unsigned char name_assign_type,
                                     void (*setup)(struct net_device *),
                                     unsigned int txqs, unsigned int rxqs)
 {
-    (void)name_assign_type; (void)rxqs;
+    (void)name_assign_type;
     size_t sz = sizeof(struct net_device) + (size_t)sizeof_priv;
     struct net_device *dev = lx_os_aligned_alloc(SMP_CACHE_BYTES, sz);
     if (!dev)
@@ -819,21 +1241,54 @@ struct net_device *alloc_netdev_mqs(int sizeof_priv, const char *name,
     dev->priv_len = (u32)sizeof_priv;
     if (!txqs)
         txqs = 1;
+    if (!rxqs)
+        rxqs = 1;
     dev->_tx = kzalloc(sizeof(struct netdev_queue) * txqs, GFP_KERNEL);
+    // upstream netif_alloc_rx_queues allocates the per-queue netdev_rx_queue
+    // array here and registers each queue's xdp_rxq_info. igb's open path
+    // calls netif_set_real_num_rx_queues() (which refuses a zero-count array)
+    // and later unregisters the xdp state that lives in this array.
+    dev->_rx = kzalloc(sizeof(struct netdev_rx_queue) * rxqs, GFP_KERNEL);
     dev->dev_addr = kzalloc(MAX_ADDR_LEN, GFP_KERNEL);
     dev->tstats = kzalloc(sizeof(struct pcpu_sw_netstats), GFP_KERNEL);
-    if (!dev->_tx || !dev->dev_addr || !dev->tstats)
+    if (!dev->_tx || !dev->_rx || !dev->dev_addr || !dev->tstats)
         return NULL;
     dev->num_tx_queues = txqs;
     dev->real_num_tx_queues = txqs;
+    dev->num_rx_queues = rxqs;
+    dev->real_num_rx_queues = rxqs;
+    for (unsigned int i = 0; i < rxqs; i++) {
+        dev->_rx[i].dev = dev;
+        xdp_rxq_info_reg(&dev->_rx[i].xdp_rxq, dev, i, 0);
+    }
     for (unsigned int i = 0; i < txqs; i++) {
         struct netdev_queue *q = &dev->_tx[i];
         q->dev = dev;
         spin_lock_init(&q->_xmit_lock);
         q->xmit_lock_owner = -1;
         dql_init(&q->dql, HZ);
+        // upstream dev_init_scheduler() points every queue at the builtin
+        // noop_qdisc. mac80211's scan decision (qdisc_all_tx_empty) reads
+        // txq->qdisc on every associated station vif, so a NULL here is a
+        // NULL deref during a second scan while an STA is still associated.
+        //
+        rcu_assign_pointer(q->qdisc, &noop_qdisc);
+        rcu_assign_pointer(q->qdisc_sleeping, &noop_qdisc);
     }
     INIT_LIST_HEAD(&dev->napi_list);
+    // upstream alloc_netdev_mqs calls dev_addr_init/dev_mc_init/dev_uc_init:
+    // the hardware-address lists start empty. 8139cp's set_rx_mode walks
+    // dev->mc, so a zero list head (not self-linked) sent it into a NULL
+    // netdev_hw_addr and faulted.
+    INIT_LIST_HEAD(&dev->dev_addrs.list);
+    dev->dev_addrs.count = 0;
+    dev->dev_addrs.tree = RB_ROOT;
+    INIT_LIST_HEAD(&dev->mc.list);
+    dev->mc.count = 0;
+    dev->mc.tree = RB_ROOT;
+    INIT_LIST_HEAD(&dev->uc.list);
+    dev->uc.count = 0;
+    dev->uc.tree = RB_ROOT;
     strscpy(dev->name, name ? name : "eth%d", sizeof(dev->name));
     dev->state = BIT(__LINK_STATE_PRESENT);
     dev->gso_max_size = GSO_LEGACY_MAX_SIZE;
@@ -852,6 +1307,13 @@ void free_netdev(struct net_device *dev)
 {
     if (!dev)
         return;
+    // upstream netif_free_rx_queues unregisters each queue's xdp state before
+    // freeing the array.
+    if (dev->_rx) {
+        for (unsigned int i = 0; i < dev->num_rx_queues; i++)
+            xdp_rxq_info_unreg(&dev->_rx[i].xdp_rxq);
+        kfree(dev->_rx);
+    }
     kfree(dev->_tx);
     kfree((void *)dev->dev_addr);
     kfree((void *)dev->tstats);
@@ -910,21 +1372,29 @@ int register_netdevice(struct net_device *dev)
     return 0;
 }
 
+static void lx_unregister(struct net_device *dev);
 void unregister_netdevice_queue(struct net_device *dev, struct list_head *head)
 {
     (void)head;
     if (!dev)
         return;
     call_netdevice_notifiers(NETDEV_UNREGISTER, dev);
-    unregister_netdev(dev);
+    lx_unregister(dev);
 }
 
 void unregister_netdev(struct net_device *dev)
 {
     rtnl_lock();
+    lx_unregister(dev);
+    rtnl_unlock();
+}
+
+// rtnl is the caller's, as on linux: unregister_netdevice_queue took it a second time and
+// waited for itself.
+static void lx_unregister(struct net_device *dev)
+{
     if (test_and_clear_bit(__LINK_STATE_START, &dev->state) && dev->netdev_ops->ndo_stop)
         dev->netdev_ops->ndo_stop(dev);
-    rtnl_unlock();
     if (dev == lx_bridged)
         lx_broker_call(LX_KLD_OP_NET_CARRIER, 0, 0, 0, 0);
     dev->reg_state = NETREG_UNREGISTERED;
@@ -958,6 +1428,7 @@ void netif_tx_stop_all_queues(struct net_device *dev)
         netif_tx_stop_queue(netdev_get_tx_queue(dev, i));
 }
 
+#ifndef KLD_SKB_UPSTREAM
 void skb_queue_tail(struct sk_buff_head *list, struct sk_buff *newsk)
 {
     unsigned long flags;
@@ -1008,8 +1479,13 @@ void skb_add_rx_frag_netmem(struct sk_buff *skb, int i, netmem_ref netmem,
     skb->data_len += size;
     skb->truesize += truesize;
 }
+#endif /* !KLD_SKB_UPSTREAM */
 
-void __skb_get_hash_net(const struct net *net, struct sk_buff *skb)
+// the real net/core/flow_dissector.c (CORELIB_COMMON) has the siphash flow
+// hash and wins where it is linked; this FNV fallback is only for a family
+// that does not link that core, and it is weak exactly for that.
+__attribute__((weak)) void __skb_get_hash_net(const struct net *net,
+                                              struct sk_buff *skb)
 {
     (void)net;
     if (!skb)
@@ -1041,6 +1517,37 @@ u32 csum_partial(const void *buff, int len, u32 sum)
     return s;
 }
 
+#ifndef KLD_SKB_UPSTREAM
+// net/core/skbuff.c's skb_copy_and_csum_dev. every rtl8139 TX frame goes
+// through this (8139too copies the skb into its tx ring and asks for a
+// checksum): copy the linear part, checksum the rest, then fold a partial
+// checksum into the header at csum_offset. built from the shim's own
+// skb_copy_bits/csum_partial, so no skbuff.c core comes along.
+void skb_copy_and_csum_dev(const struct sk_buff *skb, u8 *to)
+{
+    long csstart;
+    if (skb->ip_summed == CHECKSUM_PARTIAL)
+        csstart = skb_checksum_start_offset(skb);
+    else
+        csstart = (long)skb_headlen(skb);
+    if (csstart < 0) csstart = 0;
+    if (csstart > (long)skb_headlen(skb)) csstart = (long)skb_headlen(skb);
+
+    if (csstart)
+        skb_copy_bits(skb, 0, to, (int)csstart);
+
+    __wsum csum = 0;
+    if (csstart != (long)skb->len) {
+        int rem = (int)skb->len - (int)csstart;
+        skb_copy_bits(skb, (int)csstart, to + csstart, rem);
+        csum = csum_partial(to + csstart, rem, 0);
+    }
+    if (skb->ip_summed == CHECKSUM_PARTIAL) {
+        long csstuff = csstart + (long)skb->csum_offset;
+        if (csstuff >= 0 && csstuff + 2 <= (long)skb->len)
+            *((__sum16 *)(to + csstuff)) = csum_fold(csum);
+    }
+}
 struct sk_buff *skb_clone(struct sk_buff *skb, gfp_t gfp)
 {
     if (!skb)
@@ -1063,6 +1570,126 @@ struct sk_buff *skb_clone(struct sk_buff *skb, gfp_t gfp)
     memcpy(n->cb, skb->cb, sizeof(n->cb));
     return n;
 }
+#endif /* !KLD_SKB_UPSTREAM */
+
+// skb_copy on the shim's linear+frag model. it mirrors the headers skb_clone keeps plus the
+// three header offsets. families that link the upstream skb core use that instead.
+#ifndef KLD_SKB_UPSTREAM
+static void lx_skb_copy_header(struct sk_buff *n, const struct sk_buff *skb)
+{
+    n->dev = skb->dev;
+    n->sk = skb->sk;
+    n->protocol = skb->protocol;
+    n->priority = skb->priority;
+    n->mark = skb->mark;
+    n->pkt_type = skb->pkt_type;
+    n->ip_summed = skb->ip_summed;
+    n->csum = skb->csum;
+    n->encapsulation = skb->encapsulation;
+    memcpy(n->cb, skb->cb, sizeof(n->cb));
+    n->mac_header = skb->mac_header;
+    n->network_header = skb->network_header;
+    n->transport_header = skb->transport_header;
+}
+
+struct sk_buff *skb_copy(const struct sk_buff *skb, gfp_t gfp_mask)
+{
+    int headerlen = skb_headroom(skb);
+    unsigned int size = skb_end_offset(skb) + skb->data_len;
+    struct sk_buff *n = __alloc_skb(size, gfp_mask, 0, NUMA_NO_NODE);
+
+    if (!n)
+        return NULL;
+    skb_reserve(n, headerlen);
+    skb_put(n, skb->len);
+    if (skb_copy_bits(skb, -headerlen, n->head, headerlen + skb->len)) {
+        kfree_skb(n);
+        return NULL;
+    }
+    lx_skb_copy_header(n, skb);
+    return n;
+}
+
+struct sk_buff *skb_copy_expand(const struct sk_buff *skb, int newheadroom,
+                                int newtailroom, gfp_t gfp_mask)
+{
+    int oldheadroom = skb_headroom(skb);
+    int head_copy_len, head_copy_off, delta;
+    struct sk_buff *n = __alloc_skb(newheadroom + skb->len + newtailroom,
+                                    gfp_mask, 0, NUMA_NO_NODE);
+
+    if (!n)
+        return NULL;
+    skb_reserve(n, newheadroom);
+    skb_put(n, skb->len);
+
+    // copy at most the old headroom; a larger new headroom leaves a gap at the
+    // front and shifts the header offsets by the difference.
+    head_copy_len = oldheadroom;
+    head_copy_off = 0;
+    if (newheadroom <= head_copy_len)
+        head_copy_len = newheadroom;
+    else
+        head_copy_off = newheadroom - head_copy_len;
+
+    if (skb_copy_bits(skb, -head_copy_len, n->head + head_copy_off,
+                      skb->len + head_copy_len)) {
+        kfree_skb(n);
+        return NULL;
+    }
+    lx_skb_copy_header(n, skb);
+
+    delta = newheadroom - oldheadroom;
+    if (skb_mac_header_was_set(n))
+        n->mac_header += delta;
+    n->network_header += delta;
+    if (skb_transport_header_was_set(n))
+        n->transport_header += delta;
+    return n;
+}
+
+int skb_ensure_writable(struct sk_buff *skb, unsigned int write_len)
+{
+    if (!pskb_may_pull(skb, write_len))
+        return -ENOMEM;
+    if (!skb_cloned(skb) || skb_clone_writable(skb, write_len))
+        return 0;
+    return pskb_expand_head(skb, 0, 0, GFP_ATOMIC);
+}
+
+void skb_unlink(struct sk_buff *skb, struct sk_buff_head *list)
+{
+    unsigned long flags;
+
+    spin_lock_irqsave(&list->lock, flags);
+    __skb_unlink(skb, list);
+    spin_unlock_irqrestore(&list->lock, flags);
+}
+#endif /* !KLD_SKB_UPSTREAM */
+
+// a driver's NAPI poll hands a whole list; the shim's netif_receive_skb is the
+// single-skb deliverer, so walk the list and deliver each.
+void netif_receive_skb_list(struct list_head *head)
+{
+    struct sk_buff *skb, *next;
+
+    list_for_each_entry_safe(skb, next, head, list) {
+        list_del(&skb->list);
+        netif_receive_skb(skb);
+    }
+}
+
+// the budget only controls deferred freeing (it is 0 for a driver that does not use it).
+// With no NAPI deferral here, the drop path is the right one.
+// napi_consume_skb comes from net/core/skbuff.c when the skb core is linked.
+#ifndef KLD_SKB_UPSTREAM
+void napi_consume_skb(struct sk_buff *skb, int budget)
+{
+    (void)budget;
+    if (skb)
+        sk_skb_reason_drop(NULL, skb, SKB_DROP_REASON_NOT_SPECIFIED);
+}
+#endif /* !KLD_SKB_UPSTREAM */
 
 void netif_device_detach(struct net_device *dev)
 {
@@ -1104,6 +1731,18 @@ void netdev_stats_to_stats64(struct rtnl_link_stats64 *stats64, const struct net
         dst[i] = (u64)atomic_long_read(&src[i]);
 }
 
+// net/core/dev.c's standard ndo_get_stats64 for drivers that account into
+// dev->tstats (usbnet's rx/tx completion); alloc_netdev_mqs always allocates
+// the shim netdev's pcpu_sw_netstats, so the two halves are the upstream ones.
+// rndis_host stores this function's ADDRESS in its netdev_ops, which the census
+// refuses to fake as a function stub.
+void dev_get_tstats64(struct net_device *dev, struct rtnl_link_stats64 *s)
+{
+    netdev_stats_to_stats64(s, &dev->stats);
+    dev_fetch_sw_netstats(s, dev->tstats);
+}
+
+
 void netdev_rss_key_fill(void *buffer, size_t len)
 {
     static u8 key[NETDEV_RSS_KEY_LEN];
@@ -1118,7 +1757,7 @@ void netdev_rss_key_fill(void *buffer, size_t len)
 // drives Kurono's network loop body every 10 ms from a preemptive ring-3
 // thread (see KldNet::Tick in the kernel for the starvation it works around).
 // the wait is a timed futex on a word nobody wakes, re-armed against the clock
-// so an early return never turns into a spin. (satoru)
+// so an early return never turns into a spin.
 static int lx_net_tick_thread(void *arg)
 {
     static volatile unsigned int never;
@@ -1174,6 +1813,73 @@ int lx_net_ifindex_name(const char *name)
     return dev ? (int)dev->ifindex : -ENODEV;
 }
 
+int lx_net_count(void)
+{
+    return lx_netdev_count;
+}
+
+// Hand one Ethernet frame to a named netdev the way the kernel's IP stack does:
+// allocate an skb, copy the frame in at the Ethernet header, and run the real
+// dev_queue_xmit -> ndo_start_xmit path. The frame then crosses whatever medium
+// the driver implements (hwsim: in memory, to the peer radio).
+int lx_net_send_name(const char *name, const void *frame, unsigned int len)
+{
+    struct net_device *dev = lx_netdev_by_name(name);
+    if (!dev || !frame || len < ETH_HLEN)
+        return -EINVAL;
+    if (!test_bit(__LINK_STATE_START, &dev->state))
+        return -ENETDOWN;
+    struct sk_buff *skb = alloc_skb(len + dev->hard_header_len + 32, GFP_KERNEL);
+    if (!skb)
+        return -ENOMEM;
+    skb_reserve(skb, dev->hard_header_len + 16);
+    skb->dev = dev;
+    memcpy(skb_put(skb, len), frame, len);
+    skb_reset_mac_header(skb);
+    skb_set_network_header(skb, ETH_HLEN);
+    skb->protocol = ((const struct ethhdr *)frame)->h_proto;
+    skb->ip_summed = CHECKSUM_NONE;
+    skb_set_queue_mapping(skb, 0);
+    return __dev_queue_xmit(skb, NULL);
+}
+
+// Register a receive observer on a named netdev: fn() is called with the
+// Ethernet frame of every skb netif_receive_skb() hands up on that dev. Several
+// netdevs can be watched at once (a link has two ends); fn == NULL clears.
+//
+void lx_net_tap(const char *name,
+                void (*fn)(const unsigned char *data, unsigned int len))
+{
+    struct net_device *dev = name ? lx_netdev_by_name(name) : NULL;
+    // fn == NULL clears every watcher (of this netdev when one is named).
+    // Otherwise reuse a slot already watching it, else take the first free.
+    //
+    if (!fn) {
+        for (int i = 0; i < LX_TAP_MAX; i++) {
+            if (!name || lx_tap_dev[i] == dev) {
+                lx_tap_fn[i] = NULL;
+                lx_tap_dev[i] = NULL;
+            }
+        }
+        return;
+    }
+    if (!dev)
+        return;
+    for (int i = 0; i < LX_TAP_MAX; i++) {
+        if (lx_tap_dev[i] == dev) {
+            lx_tap_fn[i] = fn;
+            return;
+        }
+    }
+    for (int i = 0; i < LX_TAP_MAX; i++) {
+        if (!lx_tap_fn[i]) {
+            lx_tap_fn[i] = fn;
+            lx_tap_dev[i] = dev;
+            return;
+        }
+    }
+}
+
 int lx_net_open_name(const char *name)
 {
     struct net_device *dev = lx_netdev_by_name(name);
@@ -1186,52 +1892,138 @@ int lx_net_close_name(const char *name)
     if (!dev)
         return -ENODEV;
     rtnl_lock();
+    dev_close(dev);
+    rtnl_unlock();
+    return 0;
+}
+
+// dev_close does the same work as lx_net_close_name, with the notifier and rtnl handling a
+// driver expects. the caller already holds rtnl; taking it again hung forever and broke the
+// wi-fi kill switch and firmware restarts.
+void dev_close(struct net_device *dev)
+{
+    if (!dev || !(dev->flags & IFF_UP))
+        return;
+    call_netdevice_notifiers(NETDEV_GOING_DOWN, dev);   // cfg80211 leaves its network here
     if (test_and_clear_bit(__LINK_STATE_START, &dev->state) &&
         dev->netdev_ops && dev->netdev_ops->ndo_stop)
         dev->netdev_ops->ndo_stop(dev);
     dev->flags &= ~IFF_UP;
-    rtnl_unlock();
+    netif_carrier_off(dev);
+    call_netdevice_notifiers(NETDEV_DOWN, dev);
+}
+
+// linux's dev_watchdog: a queue that stays stopped for watchdog_timeo with the link up is a
+// card that lost an interrupt or hangs, and ndo_tx_timeout is where its driver resets it.
+// nobody called it: the network was dead until the machine was started again.
+static int lx_watchdog_thread(void *arg)
+{
+    struct net_device *dev = arg;
+    unsigned long seen = 0;      // trans_start 0: the queue was never used, count from here
+    for (;;) {
+        lx_os_sleep_ns(1000000000ull);
+        int there = 0;
+        for (int i = 0; i < lx_netdev_count; i++) there |= lx_netdevs[i] == dev;
+        if (!there)
+            return 0;            // unplugged, its memory is about to go
+        if (!test_bit(__LINK_STATE_START, &dev->state) || !netif_device_present(dev) || !netif_carrier_ok(dev)) {
+            seen = 0;
+            continue;
+        }
+        long timeo = dev->watchdog_timeo > 0 ? dev->watchdog_timeo : 5 * HZ;
+        for (unsigned int i = 0; i < dev->real_num_tx_queues; i++) {
+            struct netdev_queue *q = netdev_get_tx_queue(dev, i);
+            if (!netif_xmit_stopped(q)) { if (!i) seen = 0; continue; }
+            if (!i && !seen) seen = jiffies;
+            unsigned long from = READ_ONCE(q->trans_start);
+            if (!from || time_before(from, seen)) from = seen ? seen : jiffies;
+            if (!time_after(jiffies, from + (unsigned long)timeo))
+                continue;
+            lx_log("[lx_net] "); lx_log(dev->name);
+            lx_log(": transmit queue "); lx_log_u(i);
+            lx_log(" stopped for "); lx_log_u((jiffies - from) / HZ);
+            lx_log(" s, the driver resets the card\n");
+            lx_softirq_enter();
+            dev->netdev_ops->ndo_tx_timeout(dev, i);
+            lx_softirq_exit();
+            WRITE_ONCE(q->trans_start, jiffies);
+            seen = jiffies;      // again after another full wait
+            break;
+        }
+    }
+    return 0;
+}
+
+int lx_net_watchdog_start(struct net_device *dev)
+{
+    if (!dev->netdev_ops || !dev->netdev_ops->ndo_tx_timeout)
+        return 0;
+    lx_task_spawn("kld-txwatch", lx_watchdog_thread, dev);
+    return 1;
+}
+
+// open one netdev and, when no device is bridged yet, attach it to Kurono's
+// eth0 through the broker. returns 0 once dev is open (bridged or not). the body
+// of the old bringup_all loop, unchanged; lx_net_bridge_name uses it for the one
+// interface the wi-fi service owns.
+static int lx_net_bridge_dev(struct net_device *dev)
+{
+    lx_log("[lx_net] opening ");
+    lx_log(dev->name);
+    lx_log(" (ndo_open)\n");
+    int rc = (dev->flags & IFF_UP) ? 0 : lx_net_open(dev);
+    lx_log("[lx_net] ndo_open returned ");
+    if (rc < 0) { lx_log("-"); lx_log_u((unsigned long)-rc); } else lx_log_u((unsigned long)rc);
+    lx_log("\n");
+    if (rc || lx_bridged)
+        return rc;
+    void *va = lx_os_reserve((unsigned long)LX_NET_PAGES * 4096ul);
+    if (!va)
+        return 0;
+    unsigned long mlo = 0, mhi = 0;
+    for (int b = 0; b < 4; b++) mlo |= (unsigned long)dev->dev_addr[b] << (8 * b);
+    mhi = (unsigned long)dev->dev_addr[4] | ((unsigned long)dev->dev_addr[5] << 8);
+    long r = lx_broker_call(LX_KLD_OP_NET_ATTACH, (unsigned long)va, mlo, mhi, 2);   // 2: 256 slot rings
+    if (r < 0) {
+        lx_log("[lx_net] broker NET_ATTACH failed\n");
+        return 0;
+    }
+    lx_ring = va;
+    lx_txs = lx_ring->tx_slots;
+    lx_rxs = lx_ring->rx_slots;
+    if (!lx_txs || lx_txs > LX_NET_TX_SLOTS || !lx_rxs || lx_rxs > LX_NET_RX_SLOTS) {
+        lx_log("[lx_net] bad ring geometry\n");
+        lx_txs = 64; lx_rxs = 128;
+    }
+    lx_early_kick = lx_ring->early_kick;
+    lx_tx_len = (volatile unsigned short *)((char *)va + sizeof(struct lx_net_ring));
+    lx_rx_len = lx_tx_len + lx_txs;
+    lx_rx_tsc = (volatile unsigned long long *)(((unsigned long)(lx_rx_len + lx_rxs) + 7) & ~7ul);
+    lx_ring_tx = (unsigned char *)va + 4096;
+    lx_ring_rx = lx_ring_tx + lx_txs * LX_NET_SLOT_BYTES;
+    lx_log("[lx_net] rings tx ");
+    lx_log_u(lx_txs);
+    lx_log(" rx ");
+    lx_log_u(lx_rxs);
+    lx_log("\n");
+    if (lx_ring->magic != LX_NET_MAGIC)
+        lx_log("[lx_net] WARNING: ring magic mismatch\n");
+    lx_bridged = dev;
+    lx_task_spawn("kld-xmit", lx_xmit_thread, dev);
+    lx_task_spawn("kld-nettick", lx_net_tick_thread, NULL);
+    lx_net_watchdog_start(dev);
+    lx_log("[lx_net] ");
+    lx_log(dev->name);
+    lx_log(" attached to Kurono eth0\n");
+    if (netif_carrier_ok(dev))
+        lx_broker_call(LX_KLD_OP_NET_CARRIER, 1, 0, 0, 0);
     return 0;
 }
 
 void lx_net_bringup_all(void)
 {
-    for (int i = 0; i < lx_netdev_count; i++) {
-        struct net_device *dev = lx_netdevs[i];
-        lx_log("[lx_net] opening ");
-        lx_log(dev->name);
-        lx_log(" (ndo_open)\n");
-        int rc = (dev->flags & IFF_UP) ? 0 : lx_net_open(dev);
-        lx_log("[lx_net] ndo_open returned ");
-        if (rc < 0) { lx_log("-"); lx_log_u((unsigned long)-rc); } else lx_log_u((unsigned long)rc);
-        lx_log("\n");
-        if (rc || lx_bridged)
-            continue;
-        void *va = lx_os_reserve((unsigned long)LX_NET_PAGES * 4096ul);
-        if (!va)
-            continue;
-        unsigned long mlo = 0, mhi = 0;
-        for (int b = 0; b < 4; b++) mlo |= (unsigned long)dev->dev_addr[b] << (8 * b);
-        mhi = (unsigned long)dev->dev_addr[4] | ((unsigned long)dev->dev_addr[5] << 8);
-        long r = lx_broker_call(LX_KLD_OP_NET_ATTACH, (unsigned long)va, mlo, mhi, 0);
-        if (r < 0) {
-            lx_log("[lx_net] broker NET_ATTACH failed\n");
-            continue;
-        }
-        lx_ring = va;
-        lx_ring_tx = (unsigned char *)va + 4096;
-        lx_ring_rx = lx_ring_tx + LX_NET_TX_SLOTS * LX_NET_SLOT_BYTES;
-        if (lx_ring->magic != LX_NET_MAGIC)
-            lx_log("[lx_net] WARNING: ring magic mismatch\n");
-        lx_bridged = dev;
-        lx_task_spawn("kld-xmit", lx_xmit_thread, dev);
-        lx_task_spawn("kld-nettick", lx_net_tick_thread, NULL);
-        lx_log("[lx_net] ");
-        lx_log(dev->name);
-        lx_log(" attached to Kurono eth0\n");
-        if (netif_carrier_ok(dev))
-            lx_broker_call(LX_KLD_OP_NET_CARRIER, 1, 0, 0, 0);
-    }
+    for (int i = 0; i < lx_netdev_count; i++)
+        lx_net_bridge_dev(lx_netdevs[i]);
 }
 
 static struct net_device *lx_netdev_by_name(const char *name)
@@ -1240,6 +2032,16 @@ static struct net_device *lx_netdev_by_name(const char *name)
         if (lx_netdevs[i] && strcmp(lx_netdevs[i]->name, name) == 0)
             return lx_netdevs[i];
     return NULL;
+}
+
+// bridge exactly one named interface (the wi-fi service's station vif) instead
+// of every netdev: on a radio that also carries AP or monitor vifs, bringup_all
+// would open and attach whichever came first. -ENODEV when there is no such
+// netdev.
+int lx_net_bridge_name(const char *name)
+{
+    struct net_device *dev = lx_netdev_by_name(name);
+    return dev ? lx_net_bridge_dev(dev) : -ENODEV;
 }
 
 static int lx_wiphy_report_thread(void *arg)
@@ -1324,4 +2126,126 @@ void lx_net_stats_log(void)
     lx_log("\n");
 }
 
-// end (satoru)
+
+// net/core/dev.c: set the active tx and rx queue counts, increasing first so a
+// refusal leaves only decreases behind.
+int netif_set_real_num_queues(struct net_device *dev,
+                              unsigned int txq, unsigned int rxq)
+{
+    unsigned int old_rxq = dev->real_num_rx_queues;
+    int err;
+
+    if (txq < 1 || txq > dev->num_tx_queues ||
+        rxq < 1 || rxq > dev->num_rx_queues)
+        return -EINVAL;
+    if (rxq > dev->real_num_rx_queues) {
+        err = netif_set_real_num_rx_queues(dev, rxq);
+        if (err)
+            return err;
+    }
+    if (txq > dev->real_num_tx_queues) {
+        err = netif_set_real_num_tx_queues(dev, txq);
+        if (err)
+            goto undo_rx;
+    }
+    if (rxq < dev->real_num_rx_queues)
+        (void)netif_set_real_num_rx_queues(dev, rxq);
+    if (txq < dev->real_num_tx_queues)
+        (void)netif_set_real_num_tx_queues(dev, txq);
+    return 0;
+undo_rx:
+    (void)netif_set_real_num_rx_queues(dev, old_rxq);
+    return err;
+}
+
+// net/core/dev.c traffic-class queue map. no XPS maps in the container.
+void netdev_reset_tc(struct net_device *dev)
+{
+    dev->num_tc = 0;
+    memset(dev->tc_to_txq, 0, sizeof(dev->tc_to_txq));
+    memset(dev->prio_tc_map, 0, sizeof(dev->prio_tc_map));
+}
+
+int netdev_set_tc_queue(struct net_device *dev, u8 tc, u16 count, u16 offset)
+{
+    if (tc >= dev->num_tc)
+        return -EINVAL;
+    dev->tc_to_txq[tc].count = count;
+    dev->tc_to_txq[tc].offset = offset;
+    return 0;
+}
+
+int netdev_set_num_tc(struct net_device *dev, u8 num_tc)
+{
+    if (num_tc > TC_MAX_QUEUE)
+        return -EINVAL;
+    dev->num_tc = num_tc;
+    return 0;
+}
+
+// net/core/dev.c: finish an L4 checksum in software for a frame a device cannot
+// offload. the linear head carries the checksum field; this copies the frame
+// through skb_copy_bits so frag lists are covered too.
+int skb_checksum_help(struct sk_buff *skb)
+{
+    int offset, ret = 0;
+    u32 sum = 0;
+
+    if (!skb)
+        return -EINVAL;
+    if (skb->ip_summed == CHECKSUM_COMPLETE)
+        goto out_set;
+    if (unlikely(skb_is_gso(skb)))
+        return -EINVAL;
+    offset = skb_checksum_start_offset(skb);
+    if (offset < 0 || offset > (int)skb->len)
+        return -EINVAL;
+    {
+        u8 b[128];
+        int left = (int)skb->len - offset;
+        int pos = offset;
+        while (left > 0) {
+            int n = left < (int)sizeof(b) ? left : (int)sizeof(b);
+            if (skb_copy_bits(skb, pos, b, n))
+                return -EFAULT;
+            sum = csum_partial(b, n, sum);
+            pos += n;
+            left -= n;
+        }
+    }
+    offset += skb->csum_offset;
+    if (offset < 0 || offset + 2 > (int)skb_headlen(skb))
+        return -EINVAL;
+    ret = skb_ensure_writable(skb, (unsigned int)offset + 2);
+    if (ret)
+        return ret;
+    *(__sum16 *)(skb->data + offset) = csum_fold(sum) ?: (__sum16)0xffff;
+out_set:
+    skb->ip_summed = CHECKSUM_NONE;
+    return ret;
+}
+
+
+// sch_generic.c: stop every tx queue while a driver walks its queue list.
+void netif_tx_lock(struct net_device *dev)
+{
+    spin_lock(&dev->tx_global_lock);
+    for (unsigned i = 0; i < dev->num_tx_queues; i++) {
+        struct netdev_queue *txq = netdev_get_tx_queue(dev, i);
+        __netif_tx_lock(txq, 0);
+        set_bit(__QUEUE_STATE_FROZEN, &txq->state);
+        __netif_tx_unlock(txq);
+    }
+}
+
+void netif_tx_unlock(struct net_device *dev)
+{
+    for (unsigned i = 0; i < dev->num_tx_queues; i++) {
+        struct netdev_queue *txq = netdev_get_tx_queue(dev, i);
+        clear_bit(__QUEUE_STATE_FROZEN, &txq->state);
+        netif_schedule_queue(txq);
+    }
+    spin_unlock(&dev->tx_global_lock);
+}
+
+// end of file.

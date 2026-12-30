@@ -17,4 +17,4 @@ int Height(int px) { return kui::FontsReady() ? px + 4 : 16; }
 
 } // namespace MediaText
 
-// end (satoru)
+// end of file.

@@ -1,10 +1,6 @@
-//  kurono os - low-memory ISA DMA allocator (implementation)
-//
-//  See audio_dma.h for the layout description.  This file is intentionally
-//  small: the allocation policy is "fixed regions, take-or-fail".  No
-//  fragmentation, no metadata persistence, no locking - audio drivers
-//  acquire their region at boot and never release it during normal
-//  operation.
+// kurono os - low-memory ISA DMA allocator, implementation. The layout is described in audio_dma.h.
+// The policy is fixed regions, take or fail: there is no fragmentation, no metadata to keep and no
+// locking. Audio drivers get their region at boot and never give it back during normal operation.
 #include "audio_dma.h"
 #include "serial.h"
 #include "../kernel/types.h"
@@ -32,12 +28,11 @@ static const char* RegionName(Region r) {
 void Init() {
     if (g_initialised) return;
     for (int i = 0; i < REGION_COUNT; i++) {
-        // zero-fill the region so any subsequent DMA reads garbage-free.
-        // 8-bit unsigned PCM "silence" is 0x80; 16-bit signed silence is 0.
-        // We pick 0x00 here and let the owning driver re-paint with its
-        // own silence pattern at acquire time.
-        memset(reinterpret_cast<void*>(static_cast<uintptr_t>(g_regions[i].phys_base)),
-               0, g_regions[i].size);
+        // zero-fill the region so later dma reads no garbage. 8-bit unsigned PCM silence is
+        // 0x80 and 16-bit signed is 0, so use 0x00 and let the driver repaint at acquire.
+        uint32_t n = g_regions[i].size;
+        if (g_regions[i].phys_base + n > 0x9F000u) n = 0x9F000u - (uint32_t)g_regions[i].phys_base;
+        memset(reinterpret_cast<void*>(static_cast<uintptr_t>(g_regions[i].phys_base)), 0, n);
         g_regions[i].in_use = false;
         g_regions[i].owner  = nullptr;
     }

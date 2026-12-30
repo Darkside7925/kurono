@@ -1,6 +1,6 @@
-# Kuruno Runtime Object (.kro) Packager
+# Kurono Runtime Object (.kro) packager.
 # Packs a Kurono app directory into a .kro file for deployment.
-# Usage: .\kropack.ps1 <app_directory> <output_file.kro>
+# Usage: .\\kropack.ps1 <app_directory> <output_file.kro>
 
 param(
     [Parameter(Mandatory=$true)]

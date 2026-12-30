@@ -12,11 +12,10 @@ int         Audio::master_volume   = 80;
 int         Audio::dsp_version     = 0;
 AudioState  Audio::state           = AUDIO_STOPPED;
 
-// dma buffer lives at a fixed low physical address so isa dma can reach it.
-// 0x68000 keeps the 32kb buffer fully inside one 64kb dma page
-// (0x68000-0x6FFFF), below 1mb, and out of the way of the new
-// AudioDMA-managed regions for AC97 (0x70000+) and the new SB16
-// backend (0x60000).  See drivers/audio_dma.h for the full map.
+// the dma buffer sits at a fixed low physical address, so isa dma can reach it.
+// 0x68000 keeps the 32 KB buffer inside one 64 KB dma page (0x68000-0x6FFFF),
+// below 1 MB and clear of the AudioDMA regions for AC97 (0x70000 and up) and the
+// SB16 backend (0x60000). see drivers/audio_dma.h for the full map.
 uint8_t* Audio::dma_buffer = reinterpret_cast<uint8_t*>(0x68000);
 
 const uint8_t* Audio::pcm_source       = nullptr;
@@ -108,12 +107,9 @@ void Audio::ProgramDMA8(uint32_t phys_addr, uint16_t length) {
     HAL::OutByte(0x0C, 0x00);    // any write resets the flip-flop
     io_wait();
     
-    // 3) set mode: single mode, read (from memory to device), channel 1
-    //    bits: [7:6]=00 demand, [5:4]=01 single, [3:2]=10 read (mem→device), [1:0]=01 channel
-    //    actually for playback: transfer from memory to device = "read" mode
-    //    mode byte = 0x48 | channel = 0x48 | 0x01 = 0x49
-    //    0x48 = single mode (01) + read (10) in bits [5:2] → 01 10 = 0x48
-    HAL::OutByte(0x0B, 0x48 | DMA_CHANNEL_1);  // single-cycle, read (mem→io), channel 1
+    // single-cycle mode, read (memory to device), on channel 1. the mode byte is
+    // 0x48 | the channel number.
+    HAL::OutByte(0x0B, 0x48 | DMA_CHANNEL_1);  // single-cycle, read (memory to device), channel 1
     io_wait();
     
     // 4) set address (offset within 64k page)
@@ -153,7 +149,7 @@ void Audio::ProgramDMA16(uint32_t phys_addr, uint16_t length) {
     uint16_t count    = (uint16_t)((length / 2) - 1);           // word count - 1
     
     // 1) mask channel 5 (channel 5 = channel 1 in the second dma controller)
-    HAL::OutByte(0xD4, 0x04 | (DMA_CHANNEL_5 & 0x03));  // channel 5 → index 1 in second controller
+    HAL::OutByte(0xD4, 0x04 | (DMA_CHANNEL_5 & 0x03));  // channel 5 is index 1 on the second controller
     io_wait();
     
     // 2) clear flip-flop

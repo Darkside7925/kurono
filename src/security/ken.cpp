@@ -1,12 +1,15 @@
 #include "ken.h"
-#include "ksa.h"                  // hypervisor-backed auth factor (satoru)
+#include "../proc/scheduler.h"    // whose amdo it is
+#include "ksa.h"                  // hypervisor-backed auth factor
 #include "../kernel/time.h"
-#include "../drivers/timer.h"      // lockout clock for the ksa switch (satoru)
+#include "../hyper/ask_text.h"
+#include "../drivers/timer.h"      // lockout clock for the ksa switch
 #include "../drivers/serial.h"
 #include "../fs/kvfs.h"
-#include "../system/logging.h"   // mirror the audit trail to /kurono/var/log/security.log (satoru)
-#include "../system/user_mgmt.h"   // desktop accounts carry the escalation password (satoru)
-#include "../system/ui_config.h"    // the persisted ksa switch (security.ksa) (satoru)
+#include "../system/logging.h"
+#include "../system/user_mgmt.h"   // desktop accounts carry the escalation password
+#include "../system/ui_config.h"    // the persisted ksa switch (security.ksa)
+#include "admin.h"
 
 //  ken security engine implementation
 
@@ -17,8 +20,8 @@ int KEN::current_session = -1;
 KENAuditEntry KEN::audit_log[KEN_MAX_LOG];
 int KEN::audit_count = 0;
 unsigned int KEN::rng_state = 0x12345678;
-// default policy: password prompt only (--auth=passwd), per spec. the ksa
-// factor is opt-in via `ken policy --auth=kvault|both`. (satoru)
+// default policy: password prompt only (--auth=passwd). the ksa factor is opt-in
+// via `ken policy --auth=kvault|both`.
 KENAuthPolicy KEN::policy = { /*passwd*/ true, /*kvault*/ false, /*ksa switch*/ true };
 
 static int slen(const char* s) { int n=0; while (s[n]) n++; return n; }
@@ -44,7 +47,7 @@ static bool smemeq(const void* a, const void* b, int n) {
     return true;
 }
 
-// this is a simplified hash - not cryptographic grade, but functional.
+// the password factor uses a simple hash. it is not cryptographic grade, but it works.
 
 static void simple_hash(const unsigned char* data, int len, const unsigned char* salt, int slen_v, unsigned char* out) {
     // mix data and salt through xorshift rounds
@@ -88,7 +91,7 @@ static void simple_hash(const unsigned char* data, int len, const unsigned char*
 
 // which account's password unlocks an escalation: a desktop administrator
 // (pbkdf2, set by the person at registration) whenever desktop accounts exist,
-// else ken's own built-in root (cli-only boots with no account yet). (satoru)
+// else ken's own built-in root (cli-only boots with no account yet).
 static const char* esc_account() {
     const char* a = UserManager::FirstAdminName();
     return (UserManager::GetUserCount() > 0 && a) ? a : "root";
@@ -110,7 +113,6 @@ void KEN::Init() {
         sessions[i].active = false;
     }
 
-    // create default users
     CreateUser("root", "root", KEN_ROOT);
     CreateUser("user", "user", KEN_USER);
     CreateUser("guest", "", KEN_GUEST);
@@ -138,9 +140,9 @@ void KEN::Init() {
     // bring up the ksa (kurono secure authorization) factor. this probes the
     // hypervisor; if unavailable, ksa reports so and policy degrades to the
     // password factor. default policy stays passwd-only until the user opts
-    // into kvault via `ken policy`. (satoru)
+    // into kvault via `ken policy`.
     KSA::Init();
-    ApplyPersistedKsa();   // the "KSA off for now" switch survives a reboot (satoru)
+    ApplyPersistedKsa();   // the ksa on/off switch is kept across a reboot.
 
     Log(ACT_LOGIN, "system", "KEN security engine initialized");
     SerialLogger::Log("KEN: Security engine initialized\r\n");
@@ -182,7 +184,6 @@ bool KEN::CreateUser(const char* username, const char* password, KENLevel level)
 
     user_count++;
 
-    // create home directory
     KVFS::Mkdirs(u.home);
 
     Log(ACT_CREATE_USER, username, "User created");
@@ -341,13 +342,15 @@ bool KEN::CheckPermission(int session_id, KENLevel required) {
     return false;
 }
 
+extern bool ksa_prompt_restarted();
 bool KEN::Escalate(int session_id, const char* password) {
     if (!ValidateSession(session_id)) return false;
 
     // run the full auth gate (password and/or ksa per the active policy). this
     // is THE single escalation chokepoint - su/sudo and the gui all funnel here
-    // so the policy is enforced uniformly. (satoru)
+    // so the policy is enforced uniformly.
     if (!RunEscalationGate(session_id, password, "su/sudo escalation")) {
+        if (ksa_prompt_restarted()) return false;
         Log(ACT_PERMISSION_DENIED, users[sessions[session_id].user_index].username, "Escalation failed");
         return false;
     }
@@ -360,18 +363,40 @@ bool KEN::Escalate(int session_id, const char* password) {
     return true;
 }
 
+// amdo raises the session, which everything on the machine shares. the raise belongs to the
+// command that asked: its own task and what it starts afterwards.
+namespace {
+struct SudoHold { Process* task; uint32_t pid, first_new_pid; int sid, saved_user, depth; };
+SudoHold g_sudo;
+}
+
+bool KEN::SudoCoversCaller() {
+    if (!g_sudo.depth) return true;
+    Process* t = Scheduler::GetCurrentProcess();
+    if (!t) return true;
+    if (t == g_sudo.task && t->pid == g_sudo.pid) return true;
+    if (t->pid < g_sudo.first_new_pid) return false;
+    for (int i = 0; t && i < 32; i++, t = t->parent)
+        if (t == g_sudo.task && t->pid == g_sudo.pid) return true;
+    return false;
+}
+
 bool KEN::SudoBegin(int session_id, const char* reason, int* out_saved_user) {
     if (out_saved_user) *out_saved_user = -1;
     if (!ValidateSession(session_id)) return false;
+    // one at a time: a second one would save "root" as the user to go back to
+    if (g_sudo.depth && !SudoCoversCaller()) return false;
     const char* actor = users[sessions[session_id].user_index].username;
 
     bool authed = false;
     if (BothAuthDisabled()) {
-        // no factor required - proceed, but warn + audit loudly. (satoru)
+        // no factor is required.
         Log(ACT_RISK_WARNING, actor, "amdo escalation with both auth factors disabled");
         RuntimeLog::LogSecurity("RISK: amdo escalation, no auth factor", reason);
         SerialLogger::Log("KEN: WARNING - amdo escalation with BOTH auth factors disabled\r\n");
         authed = true;
+    } else if (AdminGate::NotAsking("amdo", reason)) {
+        authed = true;   // asking is off (admin.cpp)
     } else {
         bool need_pw  = policy.passwd_enabled;
         bool need_ksa = policy.kvault_enabled && KSA::IsAvailable();
@@ -380,40 +405,53 @@ bool KEN::SudoBegin(int session_id, const char* reason, int* out_saved_user) {
                 Log(ACT_PERMISSION_DENIED, actor, "kvault-only policy but ksa unavailable");
                 return false;
             }
-            need_pw = true;   // ksa gone, password carries it (satoru)
+            need_pw = true;   // ksa gone, password carries it
         }
         // the shell can't read a password inline, so collect the credential +
         // approval through the interactive ksa modal - available whenever the
         // hypervisor is, even if kvault is policy-off. want_cred when a password
-        // factor is required. (satoru)
+        // factor is required.
         if (!KSA::PromptUsable()) {
             Log(ACT_PERMISSION_DENIED, actor, "no interactive auth path for amdo");
             return false;
         }
         KSARequest req;
+        char prog[96];
+        AdminGate::CallerProgram(prog, sizeof(prog));
+        req.program  = prog;
         req.title    = "Privilege Escalation (amdo)";
         req.detail   = reason ? reason : "An action requires elevated rights.";
+        req.command  = req.detail;
+        req.category = KSA_CAT_ADMIN;
         req.username = esc_account();
         req.want_cred = need_pw;
+        req.what     = HV_ASK_RIGHTS;
         KSAVerdict v;
-        if (!KSA::Prompt(req, v) || !v.approved) {
+        bool ran = KSA::Prompt(req, v);
+        if (!ran && !v.completed && !v.timed_out) return false;   // parked; the syscall re-runs
+        if (!ran || !v.approved) {
             Log(ACT_KSA_DENY, actor, "amdo escalation denied at prompt");
             return false;
         }
         bool ok = true;
         if (need_pw) {
-            ok = v.have_cred_hash && esc_digest_ok(req.username, v.cred_hash);
+            ok = v.below || (v.have_cred_hash && esc_digest_ok(req.username, v.cred_hash));
             if (!ok) Log(ACT_PERMISSION_DENIED, actor, "amdo password factor failed");
         }
-        (void)need_ksa;   // the ksa factor IS the approval, already required above (satoru)
+        (void)need_ksa;   // the ksa factor IS the approval, already required above
         authed = ok;
     }
     if (!authed) return false;
 
-    // elevate the session to root for the duration of the command. (satoru)
+    // elevate the session to root for the duration of the command.
     KENUser* root = FindUser("root");
     if (!root) return false;
     if (out_saved_user) *out_saved_user = sessions[session_id].user_index;
+    if (!g_sudo.depth) {
+        Process* t = Scheduler::GetCurrentProcess();
+        g_sudo = { t, t ? t->pid : 0, Scheduler::next_pid, session_id, sessions[session_id].user_index, 0 };
+    }
+    g_sudo.depth++;
     sessions[session_id].user_index = (int)(root - users);
     Log(ACT_ESCALATE, actor, reason ? reason : "amdo escalation");
     return true;
@@ -421,12 +459,16 @@ bool KEN::SudoBegin(int session_id, const char* reason, int* out_saved_user) {
 
 void KEN::SudoEnd(int session_id, int saved_user) {
     if (!ValidateSession(session_id)) return;
-    if (saved_user >= 0 && saved_user < KEN_MAX_USERS)
+    if (saved_user >= 0 && saved_user < KEN_MAX_USERS) {
         sessions[session_id].user_index = saved_user;
+        if (g_sudo.depth) g_sudo.depth--;
+    }
 }
 
 KENLevel KEN::GetLevel(int session_id) {
     if (!ValidateSession(session_id)) return KEN_GUEST;
+    if (g_sudo.depth && session_id == g_sudo.sid && !SudoCoversCaller())
+        return users[g_sudo.saved_user].level;   // everybody else is who they were
     return users[sessions[session_id].user_index].level;
 }
 
@@ -440,13 +482,13 @@ bool KEN::BothAuthDisabled() { return !policy.passwd_enabled && !policy.kvault_e
 KENAuthMode KEN::GetAuthMode() {
     if (policy.passwd_enabled && policy.kvault_enabled) return AUTH_BOTH;
     if (policy.kvault_enabled) return AUTH_KVAULT;
-    return AUTH_PASSWD;   // passwd-only, or (degenerate) both-off treated as passwd surface (satoru)
+    return AUTH_PASSWD;   // passwd-only, or (degenerate) both-off treated as passwd surface
 }
 
 bool KEN::VerifyEscalationPassword(const char* password) {
     if (UserManager::GetUserCount() > 0)
         return UserManager::VerifyAdminPassword(password ? password : "");
-    // accept the credential of any root/sovereign account. (satoru)
+    // accept the credential of any root/sovereign account.
     for (int i = 0; i < user_count; i++) {
         if (users[i].level < KEN_ROOT) continue;
         unsigned char hash[KEN_HASH_LEN];
@@ -456,11 +498,13 @@ bool KEN::VerifyEscalationPassword(const char* password) {
     return false;
 }
 
+static bool g_ksa_no_persist = false;   // the policy self-test must not write ui.conf
+
 bool KEN::RunEscalationGate(int session_id, const char* password, const char* reason) {
     if (!ValidateSession(session_id)) return false;
     const char* actor = users[sessions[session_id].user_index].username;
 
-    // both factors disabled => proceed but loudly warn + audit (no real check).
+    // with both factors disabled there is no real check. it proceeds, and the warning is logged.
     if (BothAuthDisabled()) {
         Log(ACT_RISK_WARNING, actor, "both auth factors disabled - proceeding");
         RuntimeLog::LogSecurity("RISK: escalation with no auth factor", reason);
@@ -468,10 +512,14 @@ bool KEN::RunEscalationGate(int session_id, const char* password, const char* re
         return true;
     }
 
+    // the policy self test uses this gate to check the refusals, so it is never skipped there
+    if (!(reason && seq(reason, "policy-selftest")) && AdminGate::NotAsking("escalation", reason)) return true;
+
     bool need_pw  = policy.passwd_enabled;
-    // an unavailable ksa factor cannot be *required* - if policy wants kvault but
-    // the hypervisor isn't there, the password factor must carry it. we never
-    // silently pass an unsatisfiable factor; instead we downgrade and audit. (satoru)
+    // a ksa factor that is not available cannot be required. when the policy wants kvault
+    // but the hypervisor is not there, the password factor has to carry the check. an
+    // unsatisfiable factor is never passed silently. it is downgraded, and the downgrade
+    // is logged.
     bool need_ksa = policy.kvault_enabled && KSA::IsAvailable();
     if (policy.kvault_enabled && !KSA::IsAvailable()) {
         RuntimeLog::LogSecurity("ksa required by policy but unavailable", reason);
@@ -494,21 +542,29 @@ bool KEN::RunEscalationGate(int session_id, const char* password, const char* re
 
     if (need_ksa) {
         KSARequest req;
+        char prog[96];
+        AdminGate::CallerProgram(prog, sizeof(prog));
+        req.program  = prog;
         req.title    = "Privilege Escalation";
         req.detail   = reason ? reason : "An action requires elevated rights.";
+        req.command  = req.detail;
+        req.category = KSA_CAT_ADMIN;
         req.username = esc_account();
         // if password is NOT a separate factor, ksa collects the credential too.
         req.want_cred = !need_pw;
+        req.what      = HV_ASK_RIGHTS;
         KSAVerdict v;
-        if (!KSA::Prompt(req, v)) {
-            // ksa could not run at all - treat as denial of the ksa factor. (satoru)
+        bool ran = KSA::Prompt(req, v);
+        if (!ran && !v.completed && !v.timed_out) return false;   // parked; the syscall re-runs
+        if (!ran) {
+            // ksa could not run at all - treat as denial of the ksa factor.
             Log(ACT_KSA_DENY, actor, "ksa prompt could not run");
             ksa_ok = false;
         } else {
             ksa_ok = v.approved;
             // when ksa is the sole credential collector, verify its hash too.
             if (ksa_ok && req.want_cred) {
-                ksa_ok = v.have_cred_hash && esc_digest_ok(req.username, v.cred_hash);
+                ksa_ok = v.below || (v.have_cred_hash && esc_digest_ok(req.username, v.cred_hash));
                 if (!ksa_ok) Log(ACT_PERMISSION_DENIED, actor, "ksa credential mismatch");
             }
         }
@@ -517,7 +573,7 @@ bool KEN::RunEscalationGate(int session_id, const char* password, const char* re
     return pw_ok && ksa_ok;
 }
 
-// copy a reason string into err if provided. (satoru)
+// copy a reason string into err if provided.
 static void set_err(char* err, int err_max, const char* msg) {
     if (!err || err_max <= 0) return;
     int i = 0; while (msg[i] && i < err_max - 1) { err[i] = msg[i]; i++; } err[i] = 0;
@@ -538,7 +594,7 @@ bool KEN::SetAuthMode(int session_id, KENAuthMode mode, bool sovereign_override,
 
     // loophole guard: you cannot land in the "both disabled" state through
     // SetAuthMode (none of the modes do that), but if a future mode could, the
-    // sovereign-override gate would apply here too. (satoru)
+    // sovereign-override gate would apply here too.
     if (!want_pw && !want_kv) {
         if (!sovereign_override) {
             set_err(err, err_max, "refusing to disable both factors without --sovereign-override");
@@ -551,7 +607,7 @@ bool KEN::SetAuthMode(int session_id, KENAuthMode mode, bool sovereign_override,
         Log(ACT_SOVEREIGN_OVERRIDE, actor, "disable both via SetAuthMode");
     }
 
-    // selecting kvault requires ksa to actually be available. (satoru)
+    // selecting kvault requires ksa to actually be available.
     if (want_kv && !KSA::IsAvailable()) {
         set_err(err, err_max, "ksa (kvault) unavailable on this host");
         return false;
@@ -566,9 +622,8 @@ bool KEN::SetAuthMode(int session_id, KENAuthMode mode, bool sovereign_override,
     return true;
 }
 
-// the "KSA off for now" switch
-static bool g_ksa_no_persist = false;   // the policy self-test must not write ui.conf (satoru)
-static int  g_ksa_fail = 0;             // consecutive wrong passwords on the off path (satoru)
+// counts wrong passwords in a row on the path taken while ksa is off.
+static int  g_ksa_fail = 0;             // consecutive wrong passwords on the off path
 static uint64_t g_ksa_lock_until = 0;
 
 const char* KEN::EscalationAccount() { return esc_account(); }
@@ -576,17 +631,18 @@ bool KEN::EscalationDigestOk(const unsigned char* digest) { return esc_digest_ok
 
 bool KEN::IsKsaEnabled() { return policy.ksa_enabled; }
 
-// off switch for ksa. turn it back on later fr
+// the switch that turns ksa on or off. it can be turned back on later.
 bool KEN::SetKsaEnabled(int session_id, bool enable, const char* password,
                          char* err, int err_max) {
     if (!ValidateSession(session_id)) { set_err(err, err_max, "invalid session"); return false; }
     const char* actor = users[sessions[session_id].user_index].username;
-    if (enable == policy.ksa_enabled) return true;   // already there (satoru)
+    if (enable == policy.ksa_enabled) return true;   // already there
 
     if (!enable) {
         // turning it off weakens the arbiter, so it needs proof: an amdo
-        // approval (this session is already root) or the account password. (satoru)
-        bool proof = GetLevel(session_id) >= KEN_ROOT;
+        // approval (this session is already root) or the account password.
+        bool proof = GetLevel(session_id) >= KEN_ROOT ||
+                     (!g_ksa_no_persist && AdminGate::NotAsking("system settings", "switch ksa off"));
         if (!proof) {
             uint64_t now = Timer::GetRealMs64();
             if (g_ksa_lock_until && now < g_ksa_lock_until) {
@@ -602,7 +658,7 @@ bool KEN::SetKsaEnabled(int session_id, bool enable, const char* password,
             }
         }
         g_ksa_fail = 0;
-        // password must stay a factor: with it off there would be nothing left. (satoru)
+        // password must stay a factor: with it off there would be nothing left.
         if (!policy.passwd_enabled) {
             set_err(err, err_max, "turn the password factor on before switching ksa off");
             return false;
@@ -611,9 +667,13 @@ bool KEN::SetKsaEnabled(int session_id, bool enable, const char* password,
 
     policy.ksa_enabled = enable;
     KSA::SetSuspended(!enable);
-    Log(ACT_POLICY_CHANGE, actor, enable ? "ksa switched on" : "ksa switched off (password-only)");
-    RuntimeLog::LogSecurity(enable ? "ksa switched on" : "ksa switched off", "settings");
-    SerialLogger::Log(enable ? "KEN: ksa switched ON\r\n" : "KEN: ksa switched OFF - amdo is password-only\r\n");
+    // the policy self-test flips the switch both ways on purpose. otherwise a "switched on" line at
+    // the end of the test would look like the setting was turned back on.
+    if (!g_ksa_no_persist) {
+        Log(ACT_POLICY_CHANGE, actor, enable ? "ksa switched on" : "ksa switched off (password-only)");
+        RuntimeLog::LogSecurity(enable ? "ksa switched on" : "ksa switched off", "settings");
+        SerialLogger::Log(enable ? "KEN: ksa switched ON\r\n" : "KEN: ksa switched OFF - amdo is password-only\r\n");
+    }
     if (!g_ksa_no_persist) {
         UIConfig::SetInt("security.ksa", enable ? 1 : 0, true);
         UIConfig::Save();
@@ -659,7 +719,7 @@ bool KEN::DisableKvault(int session_id, bool force, bool ack_risk,
     }
 
     // cannot disable if password auth is also disabled - that would leave both
-    // off - unless the sovereign explicitly overrides. (satoru)
+    // off - unless the sovereign explicitly overrides.
     if (!policy.passwd_enabled && !sovereign_override) {
         set_err(err, err_max, "cannot disable ksa while password auth is off (use --sovereign-override)");
         return false;
@@ -723,51 +783,66 @@ static void pst_check(const char* name, bool cond, bool& all) {
     if (!cond) all = false;
 }
 
+bool KEN::PolicyMatchesSaved() {
+    const bool saved = UIConfig::Int("security.ksa", 1) != 0;
+    return policy.ksa_enabled == saved && KSA::IsSuspended() == !saved;
+}
+
+// changes the LIVE policy while it runs (both factors off, the session at
+// sovereign) and puts it back: for test boots and `ken selftest`, never for a
+// timer on a machine someone is using.
 bool KEN::PolicySelfTest() {
     SerialLogger::Log("POLICY-SELFTEST: begin\r\n");
     bool all = true;
     char err[160];
 
     // use the current session; remember + restore policy and the user's level
-    // so the self-test is non-destructive. (satoru)
+    // so the self-test is non-destructive.
     int sid = current_session;
     if (sid < 0 || !sessions[sid].active) {
         SerialLogger::Log("POLICY-SELFTEST: no active session - skipping\r\n");
         return true;
     }
     KENAuthPolicy saved = policy;
+    // the ksa switch has two homes: the live state (policy.ksa_enabled +
+    // KSA::IsSuspended) and the saved setting (security.ksa in ui.conf). the
+    // test flips the live state on purpose; it must hand back exactly what it
+    // found, and the saved setting is the authority if the two ever disagree.
+    const bool ksa_live_before = policy.ksa_enabled;
+    const bool ksa_susp_before = KSA::IsSuspended();
+    const bool ksa_saved_cfg   = UIConfig::Int("security.ksa", 1) != 0;
     int ui = sessions[sid].user_index;
     KENLevel saved_level = users[ui].level;
 
-    // start from a known state: passwd on, kvault off (the default). (satoru)
+    // start from a known state: passwd on, kvault off (the default).
     policy.passwd_enabled = true; policy.kvault_enabled = false;
 
     // 1. a non-sovereign cannot use --sovereign-override. promote to root only
-    //    (not sovereign) and try to disable passwd with ksa off + override. (satoru)
+    //    (not sovereign) and try to disable passwd with ksa off + override.
     users[ui].level = KEN_ROOT;
     err[0]=0;
     bool r1 = DisablePasswd(sid, /*ack*/true, /*sov*/true, err, sizeof(err));
     pst_check("non-sovereign override refused", !r1, all);
 
-    // 2. cannot disable passwd while ksa is off without override (root). (satoru)
+    // 2. cannot disable passwd while ksa is off without override (root).
     err[0]=0;
     bool r2 = DisablePasswd(sid, /*ack*/true, /*sov*/false, err, sizeof(err));
     pst_check("disable-passwd refused while ksa off (no override)", !r2, all);
 
-    // 3. cannot disable ksa without --force --acknowledge-risk. (satoru)
+    // 3. cannot disable ksa without --force --acknowledge-risk.
     err[0]=0;
     bool r3 = DisableKvault(sid, /*force*/false, /*ack*/false, /*sov*/false, err, sizeof(err));
     pst_check("disable-kvault refused without force/ack", !r3, all);
 
     // 4. cannot disable ksa while passwd is also off (no override). simulate by
-    //    turning passwd off in policy directly, then attempt. (satoru)
+    //    turning passwd off in policy directly, then attempt.
     policy.passwd_enabled = false; policy.kvault_enabled = true;
     err[0]=0;
     bool r4 = DisableKvault(sid, /*force*/true, /*ack*/true, /*sov*/false, err, sizeof(err));
     pst_check("disable-kvault refused while passwd off (no override)", !r4, all);
 
     // 5. sovereign CAN override the both-off path. promote to sovereign and
-    //    repeat scenario 4 - should now succeed and land in both-off. (satoru)
+    //    repeat scenario 4 - should now succeed and land in both-off.
     users[ui].level = KEN_SOVEREIGN;
     policy.passwd_enabled = false; policy.kvault_enabled = true;
     err[0]=0;
@@ -776,16 +851,16 @@ bool KEN::PolicySelfTest() {
     pst_check("both factors now disabled", BothAuthDisabled(), all);
 
     // 6. with both off, the escalation gate proceeds but flags the risk. it
-    //    returns true (no factor to fail) - the warning is audited. (satoru)
+    //    returns true (no factor to fail) - the warning is audited.
     bool r6 = RunEscalationGate(sid, "anything", "policy-selftest");
     pst_check("both-off gate proceeds with risk warning", r6, all);
 
-    // restore a sane state for subsequent assertions. (satoru)
+    // restore a sane state for subsequent assertions.
     policy.passwd_enabled = true; policy.kvault_enabled = false;
 
     // 7. SetAuthMode(both) requires ksa available; on a host without ksa it is
     //    refused (and on one with ksa it succeeds). either outcome is correct - 
-    //    assert it AGREES with KSA availability. (satoru)
+    //    assert it AGREES with KSA availability.
     err[0]=0;
     bool r7 = SetAuthMode(sid, AUTH_BOTH, /*sov*/false, err, sizeof(err));
     pst_check("auth=both gated on ksa availability", r7 == KSA::IsAvailable(), all);
@@ -793,7 +868,7 @@ bool KEN::PolicySelfTest() {
     // 8. password factor actually verifies. with desktop accounts the
     //    administrator's own password is the factor, so the built-in "root"
     //    must not unlock (unless an admin really chose it); without accounts
-    //    the built-in root password still does. a wrong one always fails. (satoru)
+    //    the built-in root password still does. a wrong one always fails.
     if (UserManager::GetUserCount() > 0)
         pst_check("built-in root password does not unlock",
                   !VerifyEscalationPassword("root") || UserManager::VerifyAdminPassword("root"), all);
@@ -803,7 +878,7 @@ bool KEN::PolicySelfTest() {
 
     // 9. the ksa switch: off needs proof (wrong password refused, right one or
     //    an amdo-level session accepted), refused while the password factor is
-    //    off, and on again needs nothing. (satoru)
+    //    off, and on again needs nothing.
     {
         g_ksa_no_persist = true;
         bool saved_suspended = KSA::IsSuspended();
@@ -815,7 +890,7 @@ bool KEN::PolicySelfTest() {
         err[0]=0;
         pst_check("ksa off refused with no proof", !SetKsaEnabled(sid, false, nullptr, err, sizeof(err)) && policy.ksa_enabled, all);
         g_ksa_fail = 0; g_ksa_lock_until = 0;
-        users[ui].level = KEN_ROOT;   // an amdo approval (satoru)
+        users[ui].level = KEN_ROOT;   // an amdo approval
         policy.passwd_enabled = false;
         err[0]=0;
         pst_check("ksa off refused while password factor off", !SetKsaEnabled(sid, false, nullptr, err, sizeof(err)) && policy.ksa_enabled, all);
@@ -830,9 +905,24 @@ bool KEN::PolicySelfTest() {
         g_ksa_no_persist = false;
     }
 
-    // restore everything. (satoru)
+    // restore the saved policy.
     policy = saved;
     users[ui].level = saved_level;
+    KSA::SetSuspended(ksa_susp_before);
+    // saved setting wins: if the live state drifted from ui.conf (the test's
+    // own flips, or a race with a settings change), snap back to the setting.
+    const bool ksa_cfg_now = UIConfig::Int("security.ksa", 1) != 0;
+    policy.ksa_enabled = ksa_cfg_now;
+    KSA::SetSuspended(!ksa_cfg_now);
+    SerialLogger::Log("POLICY-SELFTEST: ksa live before=");
+    SerialLogger::Log(ksa_live_before ? "ON" : "OFF");
+    SerialLogger::Log(" saved(ui.conf)=");
+    SerialLogger::Log(ksa_saved_cfg ? "ON" : "OFF");
+    SerialLogger::Log(" -> live after=");
+    SerialLogger::Log(policy.ksa_enabled ? "ON" : "OFF");
+    SerialLogger::Log(" suspended=");
+    SerialLogger::LogDec(KSA::IsSuspended() ? 1 : 0);
+    SerialLogger::Log("\r\n");
 
     SerialLogger::Log(all ? "POLICY-SELFTEST: OVERALL PASS\r\n"
                           : "POLICY-SELFTEST: OVERALL FAIL\r\n");
@@ -847,8 +937,7 @@ void KEN::Log(KENAction action, const char* username, const char* detail) {
     scpy(audit_log[idx].detail, detail, 64);
     audit_log[idx].timestamp = Time::GetTicks();
     audit_count++;
-    // persist the audit event to the security log (detail already carries the
-    // human description, e.g. "Escalation granted"); username is the actor. (satoru)
+    // "Escalation granted"); username is the actor.
     RuntimeLog::LogSecurity(detail && *detail ? detail : "event", username);
 }
 

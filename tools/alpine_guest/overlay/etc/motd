@@ -1,0 +1,4 @@
+
+Alpine Linux 3.23, running on Kurono, a product of Amanaric.
+  apk add <package> to install software, poweroff to stop this VM
+

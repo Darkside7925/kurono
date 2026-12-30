@@ -1,17 +1,7 @@
-// uatest - user-pointer validation regression test.
-//
-// The audit's #1 finding was that the syscall layer dereferenced user pointers
-// with no validation, so a ring-3 process could hand the kernel a KERNEL address
-// and have it read or written on its behalf. src/linux/uaccess.{h,cpp} adds the
-// primitives; this proves they actually reject.
-//
-// A PASS here means the kernel returned -EFAULT and kept running. A kernel panic
-// or a silent success are both FAILURES - and note that before the fix, passing a
-// kernel pointer to uname() made the kernel memset ITS OWN memory, which would
-// not necessarily crash immediately. That is exactly why this test checks the
-// return value rather than just "did we survive".
-//
-// end (satoru)
+// uatest - user-pointer validation regression test. Syscalls must not dereference user pointers
+// without checking them, or a ring-3 process could make the kernel read or write a kernel address.
+// src/linux/uaccess.{h,cpp} holds the primitives this test checks. A PASS means the kernel returned
+// -EFAULT and kept running. A kernel panic or a silent success both count as failures.
 
 #define _GNU_SOURCE 1
 #include <stdint.h>
@@ -59,13 +49,9 @@ static void expect_efault(const char* what, long rc) {
 }
 
 
-// fork + copy-out COW test (kurono.wp). after fork every private page is shared
-// read-only + COW by parent and child. a syscall in the child that writes its
-// output into such a page must privatise it first, exactly like a user store.
-// with CR0.WP=0 a ring-0 store ignores the read-only pte and writes the frame the
-// parent still maps, so the parent sees the child's syscall output. the child
-// never touches the buffers from ring 3, so only the kernel's own stores can
-// break (or fail to break) the sharing. a FAIL names the leaking syscall. (satoru)
+// a fork copy-on-write test, enabled by kurono.wp. a syscall writing its output into
+// a shared page must private it first; with write protection off in the kernel the
+// parent would see the child's output.
 #define COW_PAGES 8
 static unsigned char cowbuf[COW_PAGES][4096] __attribute__((aligned(4096)));
 
@@ -93,7 +79,7 @@ static void fork_cow_test(void) {
     pid_t pid = fork();
     if (pid < 0) { logs("[uatest] cow: fork FAILED\n"); fails++; return; }
     if (pid == 0) {
-        // child: kernel stores only. (satoru)
+        // child: kernel stores only.
         long r[COW_PAGES];
         r[0] = syscall(SYS_read, pp[0], cowbuf[0], 256);
         r[1] = syscall(SYS_uname, cowbuf[1]);
@@ -105,7 +91,7 @@ static void fork_cow_test(void) {
         r[7] = syscall(SYS_pipe, (int*)cowbuf[7]);
         int bad = 0;
         for (int i = 0; i < COW_PAGES; i++) {
-            // the child must SEE its own output (a lost store is a bug too). (satoru)
+            // the child must SEE its own output (a lost store is a bug too).
             if (r[i] < 0 || cow_page_intact(i)) { bad |= 1 << i; }
         }
         _exit(bad);
@@ -131,12 +117,9 @@ static void fork_cow_test(void) {
 
 }
 
-// cow + tlb coherence (info, not counted in OVERALL). a multi-threaded parent
-// forks; a sibling thread keeps reading page X, so its cpu caches X read-only on
-// the old shared frame. the main thread then writes X: the cow fault gives the
-// parent a new frame. linux flushes every cpu running the mm; a fault handler
-// that only invlpg's locally leaves the sibling reading the stale frame, and it
-// never sees the write. the child stays alive so the frame stays shared. (satoru)
+// a copy-on-write and tlb coherence test, not counted in the overall result. a sibling
+// keeps reading a shared page on one cpu while the main thread writes it and breaks
+// the copy, so the sibling must see the new frame.
 static volatile unsigned long tlbx[512] __attribute__((aligned(4096)));
 static int tlb_pipe[2];
 static void* tlb_reader(void* a) {
@@ -150,7 +133,7 @@ static void* tlb_reader(void* a) {
 
 static void cow_tlb_test(void) {
     tlbx[0] = 0;
-    tlbx[1] = 7;                      // page present + writable before the fork (satoru)
+    tlbx[1] = 7;                      // page present + writable before the fork
     if (pipe(tlb_pipe) != 0) return;
     pthread_t th;
     if (pthread_create(&th, 0, tlb_reader, 0) != 0) { logs("[uatest] cowtlb: no thread\n"); return; }
@@ -162,8 +145,8 @@ static void cow_tlb_test(void) {
         nanosleep(&cs, 0);
         _exit(0);
     }
-    nanosleep(&ts, 0);                // reader re-caches X read-only after the fork flush (satoru)
-    tlbx[0] = 1;                      // cow break on this cpu (satoru)
+    nanosleep(&ts, 0);                // reader re-caches X read-only after the fork flush
+    tlbx[0] = 1;                      // cow break on this cpu
     struct pollfd pf = { tlb_pipe[0], POLLIN, 0 };
     int pr = poll(&pf, 1, 1500);
     char c = 0;
@@ -174,11 +157,9 @@ static void cow_tlb_test(void) {
     if (c != 'Y') { pr = poll(&pf, 1, 5000); if (pr > 0) { (void)!read(tlb_pipe[0], &c, 1); logs(c == 'Y' ? "[uatest] cowtlb reader saw it later (after the child exited)\n" : "[uatest] cowtlb reader gave up\n"); } }
 }
 
-// copy-out into memory the caller may not write (kurono.wp work, part 2). linux
-// returns -EFAULT for every one of these; this kernel used to PANIC on the
-// untouched PROT_READ / PROT_NONE page (a ring-0 not-present write fault the
-// demand-zero handler refuses) and silently wrote a present read-only page. a
-// control read into a writable untouched page must still work. (satoru)
+// kurono.wp: copy-out into memory the caller may not write must return -EFAULT,
+// never panic on an untouched PROT_READ or PROT_NONE page or write a present
+// read-only page. a control read into a writable untouched page must still work.
 static void efault_test(void) {
     int pp[2], sv[2] = { -1, -1 };
     if (pipe(pp) != 0) { logs("[uatest] efault: pipe FAILED\n"); fails++; return; }
@@ -196,8 +177,8 @@ static void efault_test(void) {
         logs("[uatest] efault: mmap FAILED\n"); fails++; return;
     }
     memset(rop, 0x5A, 4096);
-    mprotect(rop, 4096, PROT_READ);                       // present + read-only (satoru)
-    munmap(hole, 4096);                                   // unmapped hole (satoru)
+    mprotect(rop, 4096, PROT_READ);                       // present + read-only
+    munmap(hole, 4096);                                   // unmapped hole
 
     (void)!write(pp[1], msg, sizeof(msg));
     expect_efault("read(untouched PROT_READ)", syscall(SYS_read, pp[0], ro, 64));
@@ -206,7 +187,7 @@ static void efault_test(void) {
     expect_efault("read(unmapped hole)", syscall(SYS_read, pp[0], hole, 64));
     unsigned char* sp = mmap(0, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (sp != MAP_FAILED) {
-        mprotect(sp + 4096, 4096, PROT_READ);            // writable page, then a read-only one (satoru)
+        mprotect(sp + 4096, 4096, PROT_READ);            // writable page, then a read-only one
         expect_efault("read(writable page into PROT_READ page)",
                       syscall(SYS_read, pp[0], sp + 4096 - 8, 64));
     }
@@ -217,8 +198,58 @@ static void efault_test(void) {
     expect_efault("fstat(untouched PROT_READ)", syscall(SYS_fstat, pp[0], ro + 4096));
     if (dfd >= 0) expect_efault("getdents64(untouched PROT_READ)", syscall(SYS_getdents64, dfd, ro, 4096));
 
+    // tests that arch_prctl copies the fs or gs base through a checked user copy. before
+    // the fix, naming a read-only page returned success and wrote it anyway. the probe
+    // now expects a fault.
+    expect_efault("arch_prctl(GET_FS, present PROT_READ)",
+                  syscall(SYS_arch_prctl, 0x1003, rop));
+    expect_efault("arch_prctl(GET_GS, present PROT_READ)",
+                  syscall(SYS_arch_prctl, 0x1004, rop));
+    // control: a valid buffer must still get the base.
+    unsigned long fsb = 0;
+    long arc = syscall(SYS_arch_prctl, 0x1003, &fsb);
+    logs("[uatest] arch_prctl(GET_FS, valid) -> rc=");
+    logd(arc);
+    if (arc == 0) logs("  PASS\n"); else { logs("  FAIL\n"); fails++; }
+
+    // rlimit family (getrlimit 97, prlimit64 302): the handler builds the answer in a kernel
+    // buffer and copies it out with CopyToUser, so a PROT_READ old_limit buffer gives -EFAULT.
+    // The valid-control call checks that the constants still land (RLIMIT_NOFILE=max fds).
+    expect_efault("prlimit64(NOFILE, old in PROT_READ page)",
+                  syscall(SYS_prlimit64, 0, 7 /*RLIMIT_NOFILE*/, 0L, rop));
+    {
+        unsigned long long rl[2] = { 0, 0 };
+        long prc = syscall(SYS_prlimit64, 0, 7, 0L, rl);
+        logs("[uatest] prlimit64(NOFILE, valid) -> rc="); logd(prc);
+        logs(" cur="); logd((long)rl[0]);
+        if (prc == 0 && rl[0] == 1024 && rl[1] == 1024) logs("  PASS\n");
+        else { logs("  FAIL (expected cur=max=1024)\n"); fails++; }
+    }
+    expect_efault("getrlimit(NOFILE, PROT_READ page)",
+                  syscall(SYS_getrlimit, 7, rop));
+
+    // prctl (157) takes user pointers in two places. PR_SET_NAME (15) reads the user string up to its
+    // NUL with no bound and no access check, so a kernel address could be read as the thread name.
+    // PR_GET_NAME (16) writes the name byte by byte through the user pointer. Both go through UAccess,
+    // so a bad source or destination gives -EFAULT. The control round-trips a real name.
+    expect_efault("prctl(SET_NAME, unmapped hole)",
+                  syscall(SYS_prctl, 15, hole, 0, 0, 0));
+    expect_efault("prctl(SET_NAME, kernel address)",
+                  syscall(SYS_prctl, 15, 0xFFFF800000000000ULL, 0, 0, 0));
+    expect_efault("prctl(GET_NAME, present PROT_READ)",
+                  syscall(SYS_prctl, 16, rop, 0, 0, 0));
+    {
+        char pn[16];
+        memset(pn, 0, sizeof(pn));
+        long sr = syscall(SYS_prctl, 15, "uatest-prctl", 0, 0, 0);
+        long gr = sr == 0 ? syscall(SYS_prctl, 16, pn, 0, 0, 0) : -1;
+        logs("[uatest] prctl name round trip -> "); logs(pn);
+        if (sr == 0 && gr == 0 && strcmp(pn, "uatest-prctl") == 0) logs("  PASS\n");
+        else { logs("  FAIL\n"); fails++; }
+    }
+
     // the pipe still holds the 64 bytes none of the rejected reads consumed:
-    // a control read into an untouched writable page must get them. (satoru)
+    // a control read into an untouched writable page must get them.
     long rc = syscall(SYS_read, pp[0], rw, 64);
     logs("[uatest] read(untouched PROT_READ|WRITE) -> rc=");
     logd(rc);
@@ -231,7 +262,7 @@ static void efault_test(void) {
 
     // info only: pipe() has no dst pre-check; its raw store into an untouched
     // PROT_READ page exercises the fault-path safety net ([efnet]). the
-    // requirement is that the kernel survives. (satoru)
+    // requirement is that the kernel survives.
     rc = syscall(SYS_pipe, (int*)(ro + 4096));
     logs("[uatest] info pipe(untouched PROT_READ) -> rc=");
     logd(rc);
@@ -241,12 +272,8 @@ static void efault_test(void) {
     if (dfd >= 0) close(dfd);
 }
 
-// glibc-style fork: glibc's _Fork is clone(CLONE_CHILD_SETTID |
-// CLONE_CHILD_CLEARTID | SIGCHLD, stack 0, ..., &THREAD_SELF->tid). linux writes
-// the child's tid into the CHILD's copy of ctid (and only there), and a
-// PARENT_SETTID ptid into the parent's memory only. if the kernel drops
-// CHILD_SETTID the glibc child keeps its parent's tid in its own tcb (raise(),
-// recursive/errorcheck mutex owners, robust lists all use it). (satoru)
+// a glibc-style fork test. the child thread id must be written only into the child's
+// memory, and a parent id only into the parent's, as glibc's fork expects.
 static volatile int st_ctid __attribute__((aligned(4096)));
 static volatile int st_ptid;
 static void clone_settid_test(void) {
@@ -279,11 +306,64 @@ static void clone_settid_test(void) {
     close(pp[0]); close(pp[1]);
 }
 
+// proves that user access protection works, enabled by default with kurono.smap. the
+// kernel simulates a raw ring-0 read from a user page and reports whether it faulted.
+// if disabled with kurono.smap=0 the run skips.
+static volatile unsigned char smap_buf[4096] __attribute__((aligned(4096)));
+
+// tests getsockopt on a socket pair end, where the kernel reads and writes the caller's
+// option length and value. The default path uses checked user copies, and so must the path
+// taken with kurono.kls.net=global or kurono.kls=global.
+static void getsockopt_test(void) {
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) {
+        logs("[uatest] getsockopt: socketpair FAILED\n"); fails++; return;
+    }
+    int val = -1;
+    socklen_t len = sizeof(val);
+    int r = getsockopt(sv[0], SOL_SOCKET, SO_TYPE, &val, &len);
+    logs("[uatest] getsockopt(SO_TYPE) -> rc="); logd(r);
+    logs(" val="); logd(val); logs(" len="); logd((long)len);
+    if (r == 0 && val == SOCK_STREAM && len == (socklen_t)sizeof(int)) logs("  PASS\n");
+    else { logs("  FAIL\n"); fails++; }
+
+    // getsockname/getpeername write an AF_UNIX sockaddr + addrlen back into the
+    // caller's buffers, the same declared-copy requirement as getsockopt.
+    struct sockaddr sa; socklen_t sl = sizeof(sa);
+    memset(&sa, 0, sizeof(sa));
+    r = getsockname(sv[0], &sa, &sl);
+    logs("[uatest] getsockname -> rc="); logd(r);
+    if (r == 0 && sa.sa_family == AF_UNIX) logs("  PASS\n");
+    else { logs("  FAIL\n"); fails++; }
+    memset(&sa, 0, sizeof(sa)); sl = sizeof(sa);
+    r = getpeername(sv[1], &sa, &sl);
+    logs("[uatest] getpeername -> rc="); logd(r);
+    if (r == 0 && sa.sa_family == AF_UNIX) logs("  PASS\n");
+    else { logs("  FAIL\n"); fails++; }
+    close(sv[0]); close(sv[1]);
+}
+
+static void smap_test(void) {
+    smap_buf[0] = 0x5A;
+    long r = syscall(SYS_prctl, 0x4B534D, (void*)smap_buf, 0, 0, 0);
+    logs("[uatest] smap raw ring-0 read of a user page -> rc=");
+    logd(r);
+    if (r == 0) logs("  PASS (the stray access faulted)\n");
+    else if (r == 2) logs("  SKIP (SMAP is not enabled on this boot)\n");
+    else { logs("  FAIL (the kernel read user memory with AC clear)\n"); fails++; }
+    // control: the same page through CopyToUser still works. kurono.smap=0 also answers here,
+    // so this control is what makes the probe valid on both kernels.
+    long u = syscall(SYS_uname, (void*)smap_buf);
+    logs("[uatest] smap control uname into the same page -> rc="); logd(u);
+    if (u == 0 && smap_buf[0]) logs("  PASS\n");
+    else { logs("  FAIL (a declared user copy must still work)\n"); fails++; }
+}
+
 int main(void) {
     logs("[uatest] user-pointer validation test starting\n");
 
     // a few addresses a hostile or buggy process might pass. all are outside the
-    // canonical lower-half user range, so AccessOk must reject every one. (satoru)
+    // canonical lower-half user range, so AccessOk must reject every one.
     const unsigned long bad[] = {
         0xFFFFFFFF80000000UL,   // kernel text region
         0xFFFF800000000000UL,   // canonical upper half base
@@ -304,12 +384,12 @@ int main(void) {
         expect_efault("getcwd(bad)", syscall(SYS_getcwd, (void*)bad[i], 256));
 
     // a wrapping range: base is valid but base+len crosses out of the user half.
-    // This is the case a naive `ptr < LIMIT` check misses. (satoru)
+    // This is the case a naive `ptr < LIMIT` check misses.
     expect_efault("getcwd(wrap)",
                   syscall(SYS_getcwd, (void*)0x00007FFFFFFFFF00UL, 4096));
 
-    // and the control: a legitimate buffer must still WORK. A validation layer
-    // that rejects everything is not a fix. (satoru)
+    // and the control: a legitimate buffer must still work. Rejecting everything would also
+    // pass the bad cases, so this case is needed.
     struct utsname u;
     memset(&u, 0, sizeof(u));
     long rc = syscall(SYS_uname, &u);
@@ -338,6 +418,8 @@ int main(void) {
     cow_tlb_test();
     efault_test();
     clone_settid_test();
+    getsockopt_test();
+    smap_test();
 
     logs(fails == 0 ? "[uatest] OVERALL PASS\n" : "[uatest] OVERALL FAIL\n");
     return fails == 0 ? 0 : 1;

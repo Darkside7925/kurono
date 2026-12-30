@@ -1,5 +1,6 @@
 //  kurono os - virtual device emulation implementation
 //  full emulation of pic, apic, pit, hpet for vm guests
+#include "vm_trace.h"
 #include "vdevices.h"
 #include "vlapic.h"
 #include "hypervisor.h"
@@ -58,12 +59,9 @@ void VirtualPIC::WritePort(uint16_t port, uint8_t value) {
             switch (eoi_type) {
                 case 1: // non-specific eoi
                 {
-                    // ends the highest-priority irq IN SERVICE. it used
-                    // GetHighestPriorityIRQ(), the highest PENDING one, which
-                    // skips an in-service line: with the next pit tick already
-                    // in irr nothing was cleared, isr stayed set and irq0 never
-                    // came again (a kurono guest eois 0x20; linux uses specific
-                    // eois and never hit it) (satoru)
+                    // end the highest-priority irq in service, not the highest pending one. skipping an
+                    // in-service line while another pit tick is pending would clear nothing, leave isr set
+                    // and stop irq0.
                     int highest = HighestInService();
                     if (highest >= 0) {
                         isr &= ~(1 << highest);
@@ -78,7 +76,7 @@ void VirtualPIC::WritePort(uint16_t port, uint8_t value) {
                 }
                 case 5: // rotate on non-specific eoi
                 {
-                    int highest = HighestInService();   // (satoru)
+                    int highest = HighestInService();
                     if (highest >= 0) {
                         isr &= ~(1 << highest);
                         priority = (highest + 1) & 7;
@@ -99,9 +97,8 @@ void VirtualPIC::WritePort(uint16_t port, uint8_t value) {
                     rotate_on_eoi = true;
                     break;
                 case 6: // set priority command
-                    // precedence: + binds before &, so the old expr was
-                    // value & (0x07+1) & 7 == value & 8 & 7 == 0 always.
-                    // intended: take the low 3 bits, then +1 mod 8. (satoru)
+                    // precedence: + binds before &, so the mask needs parentheses: take the low 3 bits
+                    // value & 0x07, then add 1 mod 8. the unparenthesized form is always 0.
                     priority = ((value & 0x07) + 1) & 7;
                     break;
                 default:
@@ -158,7 +155,7 @@ uint8_t VirtualPIC::ReadPort(uint16_t port) {
     }
 }
 
-// the in-service line a non-specific eoi ends: highest priority first (satoru)
+// the in-service line a non-specific eoi ends: highest priority first
 int VirtualPIC::HighestInService() {
     for (int i = 0; i < 8; i++) {
         int irq = (priority + i) & 7;
@@ -187,12 +184,15 @@ void VirtualPIC::SetIRQ(int irq, bool level) {
     if (irq < 0 || irq > 7) return;
     uint8_t mask = (uint8_t)(1 << irq);
     if (level) {
+        // The single-CPU guest wakes on the PIC, without a scheduler kick.
+        if (Hypervisor::GuestCpus() == 1 && !(imr & mask) && VmTrace::cpu[0].parked && !VmTrace::cpu[0].ready_ns)
+            VmTrace::cpu[0].ready_ns = VMExitHandler::GuestClockNs();
         // edge-triggered (elcr bit = 0): set on rising edge only
         // level-triggered (elcr bit = 1): set while high
         if (elcr & mask) {
             irr |= mask; // level: set while asserted
         } else {
-            if (!(irr & mask)) irr |= mask; // edge: only on 0→1
+            if (!(irr & mask)) irr |= mask; // edge: only on a 0 to 1 transition
         }
     } else {
         if (elcr & mask) {
@@ -473,12 +473,8 @@ void VirtualPIT::WritePort(uint16_t port, uint8_t value) {
 
         PITChannel& c = channels[sel];
         if (((value >> 4) & 0x03) == 0) {
-            // counter latch command: it latches the count and changes nothing
-            // else. it used to overwrite mode and access with 0, so a guest
-            // that reads the counter (kurono's Timer::ReadCounter latches ch0
-            // every poll) turned the mode-2 rate generator into a one-shot:
-            // irq0 stopped, the guest's clock froze and it slept forever at its
-            // first idle hlt, ~10 s into boot (satoru)
+            // the counter latch command only latches the count; zeroing mode and access here would
+            // turn the rate generator into a one-shot when a guest reads the counter.
             c.latch_value = c.counter;
             c.latched = true;
             c.flip_flop = false;
@@ -553,8 +549,8 @@ uint8_t VirtualPIT::ReadPort(uint16_t port) {
 }
 
 void VirtualPIT::Tick(uint32_t elapsed_us) {
-    // convert elapsed microseconds to pit ticks
-    // pit frequency = 1,193,182 hz ≈ 1.193 ticks per microsecond
+    // convert elapsed microseconds to pit ticks.
+    // pit frequency = 1,193,182 hz, about 1.193 ticks per microsecond.
     for (int ch = 0; ch < 3; ch++) {
         PITChannel& c = channels[ch];
         if (c.null_count || !c.gate) continue;
@@ -615,7 +611,7 @@ void VirtualPIT::Tick(uint32_t elapsed_us) {
             }
 
             default:
-                // modes 1, 4, 5 - simplified
+                // modes 1, 4 and 5 are simplified.
                 if (c.counter > pit_ticks) {
                     c.counter -= pit_ticks;
                 } else {
@@ -759,8 +755,8 @@ uint32_t VirtualHPET::ReadReg(uint32_t offset) {
 void VirtualHPET::Tick(uint32_t elapsed_us) {
     if (!enabled) return;
 
-    // advance main counter: period_fs femtoseconds per tick
-    // 100ns period = 10mhz → 10 ticks per microsecond
+    // advance the main counter: period_fs femtoseconds per tick.
+    // 100 ns period, 10 mhz, so 10 ticks per microsecond.
     uint64_t ticks = (uint64_t)elapsed_us * 10; // 10 ticks per us at 10mhz
     counter += ticks;
 
@@ -821,7 +817,6 @@ bool VirtualDevices::HandlePortIO(uint16_t port, bool is_out, uint8_t size,
                                    uint32_t& value) {
     (void)size;
 
-    // pic master (0x20-0x21)
     if (port >= 0x20 && port <= 0x21) {
         if (is_out) master_pic.WritePort(port, (uint8_t)value);
         else value = master_pic.ReadPort(port);
@@ -879,7 +874,7 @@ bool VirtualDevices::HandleMMIO(uint64_t phys_addr, bool is_write,
         uint32_t offset = (uint32_t)(phys_addr - VAPIC_BASE_ADDR);
         offset &= ~0x0F; // align to 16 bytes
         // smp guests and kurono guests (one vcpu, but they tick from the
-        // lapic timer) get the full VLapic model (satoru)
+        // lapic timer) get the full VLapic model
         if (Hypervisor::GuestCpus() > 1 || Hypervisor::Mb2Guest()) {
             if (is_write) VLapic::Write(Hypervisor::CurrentVcpu(), offset, value);
             else value = VLapic::Read(Hypervisor::CurrentVcpu(), offset);
@@ -902,15 +897,20 @@ bool VirtualDevices::HandleMMIO(uint64_t phys_addr, bool is_write,
 }
 
 void VirtualDevices::Tick(uint32_t elapsed_us) {
+    const uint32_t pit_left = pit.channels[0].counter;
     pit.Tick(elapsed_us);
     apic.Tick(elapsed_us);
     hpet.Tick(elapsed_us);
 
-    // route pit channel 0 → pic irq0 (or apic via legacy routing)
+    // route pit channel 0 to pic irq0 (or to the apic via legacy routing).
     if (pit.Channel0Fired()) {
         if (hpet.legacy_route) {
-            // hpet legacy mode: pit is replaced, use hpet timer 0 → irq 0
+            // hpet legacy mode: the pit is replaced, so hpet timer 0 is used for irq 0.
         } else {
+            if (Hypervisor::GuestCpus() == 1 && !VLapic::X2()) {
+                const uint32_t until = pit_left * 1000u / 1193u;
+                VmTrace::cpu[0].fire(elapsed_us > until ? (elapsed_us - until) * 1000ull : 0);
+            }
             master_pic.SetIRQ(0, true);
             master_pic.SetIRQ(0, false); // edge trigger
         }
@@ -927,7 +927,7 @@ int VirtualDevices::GetPendingIRQ() {
             if (slave_irq >= 0) {
                 slave_pic.AcknowledgeIRQ(slave_irq);
                 master_pic.AcknowledgeIRQ(2);
-                return slave_pic.vector_base + slave_irq; // icw2 base of the slave, not 8 (satoru)
+                return slave_pic.vector_base + slave_irq; // icw2 base of the slave, not 8
             }
         }
         master_pic.AcknowledgeIRQ(pic_irq);
@@ -948,7 +948,7 @@ VirtualPIT&  VirtualDevices::GetPIT()       { return pit; }
 VirtualHPET& VirtualDevices::GetHPET()      { return hpet; }
 
 void VirtualDevices::DumpState() {
-    SerialLogger::Log("=== Virtual Device State ===\r\n");
+    SerialLogger::Log("Virtual Device State\r\n");
 
     SerialLogger::Log("PIC Master: IRR=");
     SerialLogger::LogHex(master_pic.irr);

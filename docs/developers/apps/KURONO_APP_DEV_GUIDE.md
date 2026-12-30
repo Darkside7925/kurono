@@ -69,8 +69,7 @@ The real stdlib (`call_builtin` in `kcl.cpp`):
 `append` / `remove`).
 
 > Note: `pow`, `clamp`, `time`, and constants like `PI` / `VERSION` / `OS` /
-> `TRUE` / `FALSE` are **not** part of KCL, earlier versions of this guide listed
-> them but they do not exist in the interpreter.
+> `TRUE` / `FALSE` are **not** part of KCL. The interpreter does not define them.
 
 ### Shell Execution
 

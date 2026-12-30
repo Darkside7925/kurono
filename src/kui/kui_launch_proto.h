@@ -1,21 +1,22 @@
-// kui_launch_proto.h: the tiny request protocol ring-3 kui apps use to ask the desktop (satoru)
-// to launch a registered app, open a file or run a .kcl script. fixed-size messages on a unix (satoru)
-// socket at /system/run/user/1000/kui-launch, validated by both ends. (satoru)
+// kui_launch_proto.h: the tiny request protocol ring-3 kui apps use to ask the desktop
+// to launch a registered app, open a file or run a .kcl script. fixed-size messages on a unix
+// socket at /system/run/user/1000/kui-launch, validated by both ends.
 #pragma once
 #include <stdint.h>
 #include <stddef.h>
 
-#define KUI_LAUNCH_MAGIC   0x4B4C4E43u   // "KLNC" (satoru)
-#define KUI_LAUNCH_REPLY   0x4B4C5250u   // "KLRP" (satoru)
+#define KUI_LAUNCH_MAGIC   0x4B4C4E43u   // "KLNC"
+#define KUI_LAUNCH_REPLY   0x4B4C5250u   // "KLRP"
 #define KUI_LAUNCH_PATH    "/system/run/user/1000/kui-launch"
 #define KUI_LAUNCH_NAME_MAX 32
 #define KUI_LAUNCH_ARG_MAX  256
 
 enum KuiLaunchKind : uint32_t {
-    KUI_LAUNCH_APP     = 1,   // name = registered app, arg = optional path (satoru)
-    KUI_LAUNCH_OPEN    = 2,   // arg = file path, opens the default app for its type (satoru)
-    KUI_LAUNCH_KCL     = 3,   // arg = .kcl script path, runs it in a terminal (satoru)
-    KUI_LAUNCH_REFRESH = 4,   // no arguments, refreshes the desktop icons (satoru)
+    KUI_LAUNCH_APP     = 1,   // name = registered app, arg = optional path
+    KUI_LAUNCH_OPEN    = 2,   // arg = file path, opens the default app for its type
+    KUI_LAUNCH_KCL     = 3,   // arg = .kcl script path, runs it in a terminal
+    KUI_LAUNCH_REFRESH = 4,   // no arguments, refreshes the desktop icons
+    KUI_LAUNCH_APP_NEW = 5,   // name = registered app, no arg: always a new instance, never a raise
 };
 
 struct KuiLaunchMsg {
@@ -33,7 +34,7 @@ struct KuiLaunchReply {
     char     why[64];
 };
 
-// a registered app name: lowercase letters, digits, underscore and dash, starts with a letter (satoru)
+// a registered app name: lowercase letters, digits, underscore and dash, starts with a letter
 static inline bool kui_launch_app_ok(const char* s) {
     if (!s || !s[0]) return false;
     if (!((s[0] >= 'a' && s[0] <= 'z'))) return false;
@@ -45,7 +46,7 @@ static inline bool kui_launch_app_ok(const char* s) {
     return true;
 }
 
-// an absolute path with no control bytes and no ".." component; spaces are allowed (satoru)
+// an absolute path with no control bytes and no ".." component; spaces are allowed
 static inline bool kui_launch_path_ok(const char* s) {
     if (!s || s[0] != '/') return false;
     int n = 0;
@@ -65,8 +66,8 @@ static inline bool kui_launch_path_ok(const char* s) {
     return true;
 }
 
-// a script path is stricter: it is handed to the shell as `kcl <path>`, so only (satoru)
-// letters, digits, slash, dot, underscore and dash are accepted. (satoru)
+// a script path is stricter: it is handed to the shell as `kcl <path>`, so only
+// letters, digits, slash, dot, underscore and dash are accepted.
 static inline bool kui_launch_script_ok(const char* s) {
     if (!kui_launch_path_ok(s)) return false;
     for (int i = 0; s[i]; i++) {
@@ -81,4 +82,4 @@ static inline bool kui_launch_script_ok(const char* s) {
     return e[0] == '.' && (e[1] == 'k' || e[1] == 'K') && (e[2] == 'c' || e[2] == 'C') && (e[3] == 'l' || e[3] == 'L');
 }
 
-// end (satoru)
+// end of file.

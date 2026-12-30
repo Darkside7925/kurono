@@ -1,0 +1,370 @@
+#!/usr/bin/env python3
+# ktest [names|all] [-k CLONE] [-n REPEATS] [-j PARALLEL]     run tests from frozen starts
+# ktest --changed [BASE] [-k CLONE]                           only the tests the changes since BASE can touch
+# ktest hunt NAME -n 100 [-j 8]                               one test over and over, bad machines kept
+# ktest list                                                  what there is
+# ktest open BADDIR                                           run a kept bad machine again and look at it
+#
+import os, sys, re, json, time, shutil, argparse, threading, importlib.util, functools
+from http.server import ThreadingHTTPServer, SimpleHTTPRequestHandler
+HERE = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, HERE)
+sys.dont_write_bytecode = True
+import klib, sched, changed
+from states import STATES, PORT
+
+
+def load():
+    out = {}
+    for f in sorted(os.listdir(HERE + '/tests')):
+        if f.startswith('t_') and f.endswith('.py'):
+            spec = importlib.util.spec_from_file_location(f[:-3], HERE + '/tests/' + f)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            for name, fn in getattr(mod, 'TESTS', {f[2:-3]: getattr(mod, 'test', None)}).items():
+                out[name] = (mod, fn)
+    return out
+
+
+def serve():
+    class Quiet(SimpleHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+    def run():
+        # another ktest may serve the same pages right now. when it ends its server goes too, and a firefox that still
+        # started here got "connection refused" and looked hung: take the port over at once.
+        while True:
+            try:
+                ThreadingHTTPServer(('127.0.0.1', PORT), functools.partial(Quiet, directory=HERE + '/web')).serve_forever()
+            except OSError:
+                time.sleep(0.2)
+    threading.Thread(target=run, daemon=True).start()
+
+
+class Ctx:
+    """what a test gets: m is the restored machine (None for host tests)"""
+    def __init__(self, tree, d, statedir):
+        self.tree, self.dir, self.state, self.m, self.note = tree, d, statedir, None, ''
+
+    def cold(self, **other):
+        """hard kill and a real start from the same disk"""
+        self.m = klib.cold_boot(self.m, **other)
+        return self.m
+
+
+def run_one(name, mod, fn, tree, statedir, k, keep):
+    d = '%s/%d-%s-%d' % (klib.RUNS, os.getpid(), name, k)
+    shutil.rmtree(d, ignore_errors=True)
+    os.makedirs(d)
+    t = Ctx(tree, d, statedir)
+    budget = getattr(mod, 'BUDGET', 5)
+    budget = budget.get(name, 5) if isinstance(budget, dict) else budget
+    fired = []
+    timer = threading.Timer(budget * 3 + 5, lambda: (fired.append(1), t.m and t.m.p.kill()))
+    t0, verdict, note = time.time(), 'ok', ''
+    try:
+        if statedir:
+            t.m = klib.restore(statedir, d, wav=d + '/sound.wav' if getattr(mod, 'WAV', False) else None)
+        timer.start()
+        fn(t)
+        if t.m:
+            faults = [p for p in t.m.panics() if not (getattr(mod, 'FAULTS_HANDLED', False) and 'handled by the program' in p)]
+            if getattr(mod, 'FAULTS_HANDLED', False) == 'any':   # its programs die on purpose: only the kernel counts
+                faults = [p for p in faults if re.search(r'PANIC|mmlk|runbits', p)]
+            if getattr(mod, 'FAULTS_HANDLED', False) == 'crash':
+                faults = []
+            if getattr(mod, 'FAULTS_EXPECTED', False):   # a test that crashes a program on purpose
+                faults = [p for p in faults if not any(k in p for k in ('[RAWEXC]', '[RAWEXC2]', '[usrflt]', '[ffault]', '[pfref]'))]
+            if faults:
+                raise klib.Bad('panic: ' + faults[0])
+            if klib.dropped_keys(t.m):
+                raise klib.NotRun('qemu dropped typed keys, the result means nothing')
+        note = t.note
+    except klib.NotRun as e:
+        verdict, note = 'NOT RUN', str(e)
+    except Exception as e:
+        verdict = 'BAD'
+        note = 'timeout' if fired else str(e) if isinstance(e, klib.Bad) else '%s: %s' % (type(e).__name__, e)
+    finally:
+        timer.cancel()
+    secs = time.time() - t0
+    if verdict == 'BAD' and t.m and keep:
+        where = klib.keep_bad(t.m, statedir or t.state, name, note)
+        note += '  [' + where + '/screen.png serial.log]'
+    elif verdict != 'ok':
+        note += '  [%s]' % d
+    if t.m:
+        t.m.kill()
+    if verdict == 'ok':
+        shutil.rmtree(d, ignore_errors=True)
+    return name, verdict, secs, note, budget
+
+
+def publish(a):
+    """run every test from this copy; with no BAD one, make it what $HOME/kw/fast/ktest runs. others decide
+    shipping with that link, so it never points at files somebody is working on."""
+    import subprocess, hashlib
+    args = [sys.executable, HERE + '/ktest', 'all'] + (['-k', a.clone] if a.clone else []) + (['-j', str(a.j)] if a.j else [])
+    r = subprocess.Popen(args, stdout=subprocess.PIPE, text=True)
+    last = ''
+    for line in r.stdout:
+        print(line, end='', flush=True)
+        last = line.strip() or last
+    r.wait()
+    if not re.search(r'\b0 bad\b', last):
+        print('NOT published: ' + last)
+        return 1
+    files = sorted(os.path.relpath(os.path.join(d, f), HERE) for d, _, fs in os.walk(HERE) for f in fs if '__pycache__' not in d)
+    h = hashlib.sha256(b''.join(f.encode() + open(HERE + '/' + f, 'rb').read() for f in files)).hexdigest()[:10]
+    out = klib.FAST + '/rel-' + h
+    if not os.path.exists(out):
+        shutil.copytree(HERE, out + '.new', ignore=shutil.ignore_patterns('__pycache__'))
+        os.rename(out + '.new', out)
+    link = klib.FAST + '/ktest'
+    if os.path.lexists(link + '.new'):
+        os.unlink(link + '.new')
+    os.symlink(out + '/ktest', link + '.new')
+    os.replace(link + '.new', link)        # one step: a run that starts now gets the old or the new, whole
+    old = sorted((x for x in os.listdir(klib.FAST) if x.startswith('rel-') and klib.FAST + '/' + x != out),
+                 key=lambda x: os.path.getmtime(klib.FAST + '/' + x))
+    for x in old[:-2]:
+        shutil.rmtree(klib.FAST + '/' + x, ignore_errors=True)
+    print('published %s -> %s (%s)' % (link, out, last))
+    return 0
+
+
+def alone(mod, name):
+    """a test that judges speed or timing says so: ALONE = True, or a set of its names.
+    SOLO = True: not even beside another timing test."""
+    a = getattr(mod, 'ALONE', False)
+    return name in a if isinstance(a, (set, tuple, list)) else bool(a)
+
+
+def known_times():
+    """seconds each test and state took last time: the seed in the tree, then this PC's own"""
+    t = {}
+    for f in (HERE + '/times.json', klib.FAST + '/times.json'):
+        try:
+            t.update(json.load(open(f)))
+        except (OSError, ValueError):
+            pass
+    return t
+
+
+def run_all(a, tests, names, tree, hunt, why):
+    """freeze states and run tests side by side, then the timing tests, then the failures once more alone"""
+    T0 = time.time()
+    serve()
+    klib.housekeeping()
+    reps = a.n or (100 if hunt else 1)
+    cores = os.cpu_count() or 4
+    cap = a.j or cores
+    times = known_times()
+    state_of = {n: getattr(tests[n][0], 'STATE', None) for n in names}
+    budget = lambda n: (lambda b: b.get(n, 5) if isinstance(b, dict) else b)(getattr(tests[n][0], 'BUDGET', 5))
+    est = lambda n: times.get(n, min(budget(n), 60))
+    need = sorted({s for s in state_of.values() if s})
+    states, results, lock, sig = {}, {}, threading.Lock(), None
+    os.makedirs(klib.FAST, exist_ok=True)
+    stamp = time.strftime('%m%d-%H%M%S')
+    summary = '%s/summary-%s-%d.txt' % (klib.FAST, stamp, os.getpid())
+    out = open(summary, 'w')
+    total = len(names) * reps
+
+    def say(line):
+        with lock:
+            print(line, flush=True)
+            out.write(line + '\n')
+            out.flush()
+
+    for line in why:
+        say(line)
+
+    def report(k, r, again=False):
+        n, v, secs, note, b = r
+        with lock:
+            results[k, n] = r
+        if hunt and v == 'ok' and len(results) % 20:
+            return
+        head = 'again alone' if again else '%*d/%d' % (len(str(total)), len(results), total)
+        say('%s %6.0fs  %-22s %-8s %6.1f s  %s%s' % (head, time.time() - T0, n, v, secs, 'over its %d s; ' % b if secs > b else '', note))
+
+    def test_job(n, k, again=None):
+        def go():
+            mod, fn = tests[n]
+            s = state_of[n]
+            d = states.get(s) if s else None
+            if isinstance(d, Exception):
+                return report(k, (n, 'NOT RUN', 0.0, 'state %s could not be frozen: %s' % (s, d), 5))
+            r = run_one(n, mod, fn, tree, d, k if again is None else k + 1000, True)
+            if again is None:
+                return report(k, r)
+            first = again
+            # the words are followed by a path, and a folder may be called w-panic-tmp: five tests that passed alone
+            # were counted as bad for that
+            if r[1] == 'ok' and not first[3].startswith('panic'):
+                r = (n, 'LOAD', r[2], 'ok alone, only under load: %s %s' % (first[1], first[3]), r[4])
+            elif r[1] != 'BAD' and first[1] == 'BAD':
+                r = (n, 'BAD', r[2], '%s; alone: %s %s' % (first[3], r[1], r[3]), r[4])
+            else:
+                r = (n, r[1], r[2], r[3] + ' (twice; first: %s)' % first[3][:200], r[4])
+            report(k, r, True)
+        ff = str(state_of[n]).startswith('ff')
+        gb = 2.2 if ff else 2.0 if not state_of[n] and not n.startswith('host_') else 0.6
+        deps = ['state ' + state_of[n]] if state_of[n] else []
+        return sched.Job('%s#%d%s' % (n, k, '' if again is None else 'again'), go, est(n), gb, deps,
+                         solo=getattr(tests[n][0], 'SOLO', False),
+                         cpu=2.0 if ff else 1.0 if n.startswith('host_') else 1.4)
+
+    def state_job(s):
+        def go():
+            t0 = time.time()
+            for attempt in (1, 2):
+                try:
+                    d = klib.freeze(tree, sig, s, STATES[s], say=say)
+                    states[s] = d
+                    if time.time() - t0 > 3:
+                        times['state ' + s] = round(time.time() - t0, 1)
+                    return
+                except Exception as e:
+                    states[s] = e
+                    say('state %s: freeze %d failed: %s' % (s, attempt, e))
+                    if ' needs ' in str(e):
+                        return
+        mine = [est(n) for n in names if state_of[n] == s]
+        ff = STATES[s].get('room')
+        return sched.Job('state ' + s, go, times.get('state ' + s, 25) + max(mine) + sum(mine) / 8, 2.0 if ff else 1.2,
+                         ['roomy'] if ff else ['prep'], freeze=True, cpu=3.0)
+
+    jobs = []
+    if need:
+        sig = klib.build_signature(tree)
+        klib.use(sig)
+        klib.housekeeping(sig)
+
+        def disk(make):
+            def go():
+                try:
+                    make(tree, sig)
+                except Exception as e:
+                    say('%s: %s' % (make.__name__, e))       # the states that need it say so too
+            return go
+        jobs.append(sched.Job('prep', disk(klib.prepared_disk), 1e6, 0.3))
+        if any(STATES[s].get('room') for s in need):
+            jobs.append(sched.Job('roomy', disk(klib.roomy_disk), 1e5, 1.5, ['prep']))
+        jobs += [state_job(s) for s in need]
+    say('%d test(s), %d state(s), up to %d at once' % (total, len(need), cap))
+    late = []
+    for k in range(reps):
+        for n in names:
+            if not hunt and alone(tests[n][0], n):
+                late.append(test_job(n, k))
+            else:
+                jobs.append(test_job(n, k))
+    pool = sched.Pool(cap, gated=not a.j)
+    pool.run(jobs)
+    T1 = time.time()
+    if late:
+        say('the %d timing test(s), at most 2 at once, nothing else running' % len(late))
+        for j in late:
+            j.deps = set()
+        second = sched.Pool(min(2, cap), gated=False)
+        second.run(late)
+        pool.errors += second.errors
+    T2 = time.time()
+    if not hunt:
+        again = [test_job(r[0], k, again=r) for (k, _), r in sorted(results.items()) if r[1] != 'ok' and r[2] > 0]
+        for j in again:
+            j.deps = set()
+        third = sched.Pool(1, gated=False)
+        third.run(again)
+        pool.errors += third.errors
+
+    out.write('\n%-22s %-8s %7s  %s\n' % ('test', 'result', 'seconds', 'note'))
+    by = {}
+    for (k, n), r in results.items():
+        by.setdefault(n, []).append(r)
+    for n in names:
+        rs = by.get(n, [])
+        secs = sorted(r[2] for r in rs)
+        if len(rs) == 1:
+            _, v, s, note, b = rs[0]
+            out.write('%-22s %-8s %7.2f  %s%s\n' % (n, v, s, 'over its %d s; ' % b if s > b else '', note))
+            if v == 'ok':
+                times[n] = round(s, 1)
+        elif rs:
+            ok = sum(r[1] == 'ok' for r in rs)
+            nr = sum(r[1] == 'NOT RUN' for r in rs)
+            first = next((r[3] for r in rs if r[1] != 'ok'), '')
+            v = 'ok' if ok == len(rs) else 'BAD' if ok + nr < len(rs) else 'NOT RUN'
+            say('%-22s %-8s %7.2f  %d of %d ok, %d not run, median s; %s' % (n, v, secs[len(secs) // 2], ok, len(rs), nr, first))
+    try:
+        json.dump(times, open(klib.FAST + '/times.json', 'w'), indent=0, sort_keys=True)
+    except OSError:
+        pass
+    if sig:
+        klib.housekeeping(sig)
+    res = list(results.values())
+    for r in res:
+        if r[1] != 'ok':
+            say('  %-22s %-8s %s' % (r[0], r[1], r[3]))
+    for e in pool.errors:
+        say('ktest itself failed in ' + e)
+    ok = sum(r[1] == 'ok' for r in res)              # one that only passed alone is a group of its own, not ok
+    load_ = sum(r[1] == 'LOAD' for r in res)
+    bad = sum(r[1] == 'BAD' for r in res) + len(pool.errors)
+    nr = sum(r[1] == 'NOT RUN' for r in res) + total - len(res)
+    say('full table: ' + summary)
+    say('%d ok, %d bad, %d not run | %d only under load | most at once %d, main %.1f s, timing %.1f s, repeats %.1f s, total %.1f s' %
+        (ok, bad, nr, load_, pool.peak, T1 - T0, T2 - T1, time.time() - T2, time.time() - T0))
+    return 0 if ok == total and not pool.errors else 1 if bad or nr else 2      # 2: only under load
+
+
+def main():
+    ap = argparse.ArgumentParser(prog='ktest')
+    ap.add_argument('names', nargs='*', default=['all'])
+    ap.add_argument('--changed', nargs='?', const='HEAD', metavar='BASE')
+    ap.add_argument('-k', '--clone', help='clone name under $HOME/kw/wt, or a path')
+    ap.add_argument('-n', type=int, default=0)
+    ap.add_argument('-j', type=int, default=int(os.environ.get('KTEST_JOBS', '0')))
+    a = ap.parse_args()
+    tests = load()
+    if a.names[:1] == ['publish']:
+        return publish(a)
+    if a.names[:1] == ['list']:
+        for n, (mod, fn) in tests.items():
+            print('%-18s %-8s %s' % (n, getattr(mod, 'STATE', None) or 'host', (fn.__doc__ or '').strip().split('\n')[0]))
+        return 0
+    if a.names[:1] == ['open']:
+        m = klib.open_bad(a.names[1])
+        time.sleep(0.5)
+        print('running as pid %d, qmp %s, screen %s' % (m.p.pid, m.qmp, m.snap('screen')))
+        input('enter to stop it ')
+        m.kill()
+        return 0
+    hunt = a.names[:1] == ['hunt']
+    names = a.names[1:] if hunt else a.names
+    if 'all' in names:
+        names = [n for n, (mod, _) in tests.items() if not getattr(mod, 'HUNT_ONLY', False)]
+    missing = [n for n in names if n not in tests]
+    if missing:
+        sys.exit('no such test: %s (ktest list)' % ' '.join(missing))
+    here = [a.clone] if a.clone else [os.getcwd(), os.path.realpath(HERE + '/../..'), '$HOME/kw/wt/scjoin']
+    tree = next((x for x in here if os.path.exists(x + '/build/boot/iso_esp.img')), here[0])
+    if not os.path.isdir(tree):
+        tree = '$HOME/kw/wt/' + tree
+    why = []
+    if a.changed:
+        picked, why = changed.pick(tree, a.changed, tests, STATES)
+        if picked is not None:
+            left = [n for n in names if n not in picked]
+            names = [n for n in names if n in picked]
+            why.append('left out %d test(s) the change cannot touch: %s' % (len(left), ' '.join(left) or '-'))
+        if not names:
+            print('\n'.join(why) + '\n0 ok, 0 bad, 0 not run')
+            return 0
+    return run_all(a, tests, names, tree, hunt, why)
+
+
+if __name__ == '__main__':
+    sys.exit(main())

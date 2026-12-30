@@ -1,6 +1,12 @@
 #include "pkgmgr.h"
+#include "../security/admin.h"
+#include "../fs/pathbuf.h"
+#include "../shell/clistyle.h"
+#include "kpkg_repo.h"
 #include "../shell/shell.h"
 #include "../fs/kvfs.h"
+#include "../fs/datafs.h"
+#include "../fs/vfs_walk.h"   // mount-aware tree removal for /apps
 #include "../drivers/serial.h"
 #include "../drivers/e1000.h"
 #include "../drivers/timer.h"
@@ -9,18 +15,21 @@
 #include "../net/tcpip.h"
 #include "../system/gpu_driver_installer.h"
 #include "../system/system_update.h"
-#include "../system/kpkg_daemon.h"   // background (non-blocking) install routing (satoru)
+#include "../system/kpkg_daemon.h"   // background (non-blocking) install routing
 #include "../virt/debian_data.h"
 #include "../ui/notification.h"
-#include "../drivers/disklog.h"   // FIREFOX.TAR root file install source (satoru)
+#include "../drivers/disklog.h"   // FIREFOX.TAR root file install source
+#include "../system/ui_config.h"  // firefox.next
 #include "../kernel/pmm.h"
-#include "../fs/persist.h"           // claude install: volume store (satoru)
-#include "../kernel/userspace.h"     // kfetch runs as a ring 3 helper (satoru)
+#include "../fs/persist.h"           // claude install: volume store
+#include "../kernel/userspace.h"     // kfetch runs as a ring 3 helper
 #include "../kernel/elf_loader.h"
 #include "../linux/linux_syscall.h"
 #include "../proc/scheduler.h"
 #include "../system/claude_host.h"
-#include "../kernel/taskmem.h"   // kurono.taskmem=1 frame charges (satoru)
+#include "../system/opencode_host.h"   // kpkg install opencode
+#include "../store/store_inflate.h"    // its release is a tar.gz
+#include "../kernel/taskmem.h"   // kurono.taskmem=1 frame charges
 
 Package PackageManager::packages[PKG_MAX_PACKAGES];
 int PackageManager::package_count = 0;
@@ -39,9 +48,9 @@ static const int PKG_REPOSITORY_PATH_COUNT =
 static const uint32_t PKG_REPOSITORY_IP_FALLBACKS[] = {
     // origin box that actually serves /packages/* (apache, additive web root).
     // kurono.satorut.com now resolves to a cloudflare-fronted spa that 404s the
-    // package paths, so we try the origin ip first. (satoru)
-    (((uint32_t)92 << 24) | ((uint32_t)5 << 16) |
-     ((uint32_t)63 << 8) | (uint32_t)184),
+    // package paths, so we try the origin ip first.
+    (((uint32_t)38 << 24) | ((uint32_t)49 << 16) |
+     ((uint32_t)215 << 8) | (uint32_t)151),
     (((uint32_t)104 << 24) | ((uint32_t)21 << 16) |
      ((uint32_t)44 << 8) | (uint32_t)39),
     (((uint32_t)172 << 24) | ((uint32_t)67 << 16) |
@@ -49,10 +58,9 @@ static const uint32_t PKG_REPOSITORY_IP_FALLBACKS[] = {
 };
 static const int PKG_REPOSITORY_IP_FALLBACK_COUNT =
     (int)(sizeof(PKG_REPOSITORY_IP_FALLBACKS) / sizeof(PKG_REPOSITORY_IP_FALLBACKS[0]));
-// Repository fetch buffer: bumped from 64 KB to 16 MB so that larger
-// .tar/.tar.gz packages (and Packages indexes for big repos) round-trip
-// in a single phttp_get(). For the 108 MB Debian rootfs we still need a
-// proper streaming download - that's tracked separately.
+// repository fetch buffer, 16 MB, so that larger .tar and .tar.gz packages (and Packages
+// indexes for big repos) come back in a single phttp_get(). A 108 MB Debian rootfs does not fit,
+// so that one needs a streaming download.
 static const int PKG_HTTP_BUFFER_MAX = 16 * 1024 * 1024;
 
 static bool pkg_repo_synced = false;
@@ -170,6 +178,9 @@ static int pbuild_connect_targets(const char* host, uint32_t* ips, int max_ips) 
 }
 static void pset_sync_message(const char* msg) {
     pcpy(pkg_last_sync_message, msg, (int)sizeof(pkg_last_sync_message));
+    SerialLogger::Log("[kpkg:msg] ");
+    SerialLogger::Log(pkg_last_sync_message);
+    SerialLogger::Log("\r\n");
 }
 static void pset_sync_message_http(const char* prefix, int status, const char* path) {
     char msg[160];
@@ -293,7 +304,7 @@ static void pdirname(const char* path, char* out, int max_out) {
 
 struct KroManifestInfo {
     char app_name[PKG_MAX_NAME];
-    char app_entry[KVFS_MAX_PATH];
+    PathBuf app_entry;
     char app_version[16];
     char app_author[64];
 };
@@ -301,7 +312,7 @@ struct KroManifestInfo {
 static void pkro_init_manifest(KroManifestInfo* info) {
     if (!info) return;
     info->app_name[0] = 0;
-    pcpy(info->app_entry, "main.kcl", (int)sizeof(info->app_entry));
+    pcpy(info->app_entry, "main.kcl", KVFS_MAX_PATH);
     pcpy(info->app_version, "1.0.0", (int)sizeof(info->app_version));
     info->app_author[0] = 0;
 }
@@ -370,6 +381,14 @@ static bool pkro_manifest_value(const char* manifest, const char* key, char* out
     return false;
 }
 
+// the name becomes a directory under /apps that is emptied first: ".." was the
+// whole tree, and alpine holds every store app
+static bool pkro_safe_app_name(const char* n) {
+    if (n[0] == '.' || peq(n, "alpine")) return false;
+    for (int i = 0; n[i]; i++) if (n[i] == '/' || (unsigned char)n[i] < 32) return false;
+    return true;
+}
+
 static bool pkro_scan_archive(const uint8_t* payload, int payload_len, const char* source_path,
                               KroManifestInfo* info, char* err, int err_max) {
     pkro_init_manifest(info);
@@ -405,14 +424,15 @@ static bool pkro_scan_archive(const uint8_t* payload, int payload_len, const cha
             return false;
         }
 
-        char entry_name[KVFS_MAX_PATH];
+        PathBuf entry_name;
+        if (!entry_name.ok()) { pcpy(err, "Not enough memory.", err_max); return false; }
         for (uint32_t i = 0; i < name_len; i++) entry_name[i] = (char)payload[pos + i];
         entry_name[name_len] = 0;
         pos += (int)name_len;
 
         uint32_t data_len = pread_u32_le(payload + pos);
         pos += 4;
-        if (pos + (int)data_len > payload_len - 4) {
+        if (data_len > (uint32_t)(payload_len - 4 - pos)) {   // unsigned: a huge length went negative
             pcpy(err, "kro entry payload is truncated.", err_max);
             return false;
         }
@@ -430,7 +450,7 @@ static bool pkro_scan_archive(const uint8_t* payload, int payload_len, const cha
             manifest_buf[copy_len] = 0;
 
             pkro_manifest_value(manifest_buf, "app_name", info->app_name, (int)sizeof(info->app_name));
-            pkro_manifest_value(manifest_buf, "app_entry", info->app_entry, (int)sizeof(info->app_entry));
+            pkro_manifest_value(manifest_buf, "app_entry", info->app_entry, KVFS_MAX_PATH);
             pkro_manifest_value(manifest_buf, "app_version", info->app_version, (int)sizeof(info->app_version));
             pkro_manifest_value(manifest_buf, "app_author", info->app_author, (int)sizeof(info->app_author));
             have_manifest = true;
@@ -448,6 +468,10 @@ static bool pkro_scan_archive(const uint8_t* payload, int payload_len, const cha
         pcpy(err, "kro manifest is missing app_name.", err_max);
         return false;
     }
+    if (!pkro_safe_app_name(info->app_name)) {
+        pcpy(err, "kro manifest app_name is not allowed.", err_max);
+        return false;
+    }
     if (!pkro_safe_rel_path(info->app_entry)) {
         pcpy(err, "kro manifest app_entry is invalid.", err_max);
         return false;
@@ -458,7 +482,7 @@ static bool pkro_scan_archive(const uint8_t* payload, int payload_len, const cha
 static bool pkro_extract_archive(const uint8_t* payload, int payload_len, const char* dest_root,
                                  char* err, int err_max) {
     (void)payload_len;
-    if (KVFS::Exists(dest_root)) KVFS::RmTree(dest_root);
+    if (KVFS::Exists(dest_root)) VfsWalk::RmTree(dest_root);
     KVFS::Mkdirs(dest_root);
 
     uint32_t entry_count = pread_u32_le(payload + 4);
@@ -467,7 +491,10 @@ static bool pkro_extract_archive(const uint8_t* payload, int payload_len, const 
         uint32_t name_len = pread_u32_le(payload + pos);
         pos += 4;
 
-        char entry_name[KVFS_MAX_PATH];
+        PathBuf entry_name;
+        PathBuf full_path;
+        PathBuf parent;
+        if (!entry_name.ok() || !full_path.ok() || !parent.ok()) { pcpy(err, "Not enough memory.", err_max); return false; }
         for (uint32_t i = 0; i < name_len; i++) entry_name[i] = (char)payload[pos + i];
         entry_name[name_len] = 0;
         pos += (int)name_len;
@@ -475,14 +502,12 @@ static bool pkro_extract_archive(const uint8_t* payload, int payload_len, const 
         uint32_t data_len = pread_u32_le(payload + pos);
         pos += 4;
 
-        char full_path[KVFS_MAX_PATH];
         int fp = 0;
-        fp = pa(full_path, fp, sizeof(full_path), dest_root);
-        if (fp == 0 || full_path[fp - 1] != '/') fp = pac(full_path, fp, sizeof(full_path), '/');
-        fp = pa(full_path, fp, sizeof(full_path), entry_name);
+        fp = pa(full_path, fp, KVFS_MAX_PATH, dest_root);
+        if (fp == 0 || full_path[fp - 1] != '/') fp = pac(full_path, fp, KVFS_MAX_PATH, '/');
+        fp = pa(full_path, fp, KVFS_MAX_PATH, entry_name);
 
-        char parent[KVFS_MAX_PATH];
-        pdirname(full_path, parent, sizeof(parent));
+        pdirname(full_path, parent, KVFS_MAX_PATH);
         KVFS::Mkdirs(parent);
         if (KVFS::WriteFile(full_path, payload + pos, data_len) < 0) {
             pcpy(err, "failed to extract a .kro archive entry.", err_max);
@@ -495,9 +520,7 @@ static bool pkro_extract_archive(const uint8_t* payload, int payload_len, const 
     return true;
 }
 
-// step logging for `kpkg sync` - writes each HTTP milestone to the serial
-// console so a failed sync against kurono.satorut.com shows exactly where it
-// stopped (dns/connect/send/headers/body/done). internal only. (satoru)
+// internal only.
 static void phttp_log(const char* msg) {
     SerialLogger::Log("[kpkg:http] ");
     SerialLogger::Log(msg);
@@ -518,15 +541,11 @@ static void phttp_log_num(const char* msg, int n) {
     SerialLogger::Log("\r\n");
 }
 
-// set true while the kpkg-daemon WORKER process runs an install: it suppresses
-// the inline PumpUI() calls in the download/extract paths below. the separate
-// GUIProcess already renders the desktop + cursor on demand, so a second
-// full-screen blit driven from the worker thread just competes for the one
-// active core and stalls its network recv (the tcp window keeps closing),
-// crawling the download. the synchronous (main-loop) install path leaves this
-// false and keeps pumping, because there it IS the only thing that can. (satoru)
+// set while the package worker runs an install, to suppress the inline ui pump. the
+// separate gui process already renders the desktop, and a second blit from the worker
+// competed for the core and slowed the network. the main-loop install still pumps.
 static volatile bool g_kpkg_bg_install = false;
-void PackageManager::SetBackgroundInstall(bool on) { g_kpkg_bg_install = on; }
+void PackageManager::SetBackgroundInstall(bool on) { g_kpkg_bg_install = on; KpkgRepo::SetBackground(on); }
 
 static bool phttp_get(const char* host, const char* path,
                       char* body_out, int body_max,
@@ -636,7 +655,7 @@ static bool phttp_get(const char* host, const char* path,
             }
             TCPStack::Tick();
             // pump ui at ~10 fps, not per recv iteration: a per-chunk full-screen
-            // repaint throttled downloads to the ui frame rate. (satoru)
+            // repaint throttled downloads to the ui frame rate.
             if ((uint32_t)(Timer::GetTicks() - last_pump_ms) >= 100u) {
                 if (!g_kpkg_bg_install) KuronoShell::PumpUI();
                 last_pump_ms = Timer::GetTicks();
@@ -777,7 +796,7 @@ static void sha_init(sha256_ctx* c) {
 static void sha_update(sha256_ctx* c, const uint8_t* d, int n) {
     c->bits += (uint64_t)n * 8u;
     // whole blocks straight from the input: hashing a 330 mb binary one byte at a
-    // time through the staging buffer was the slow part. (satoru)
+    // time through the staging buffer was the slow part.
     while (n >= 64 && c->buf_len == 0) { sha_compress(c, d); d += 64; n -= 64; }
     while (n > 0) {
         int take = 64 - c->buf_len;
@@ -964,7 +983,7 @@ static bool ustar_extract(const char* archive, int archive_len, const char* base
     bool any = false;
     while (pos + 512 <= archive_len) {
         if (!g_kpkg_bg_install) KuronoShell::PumpUI();
-        Scheduler::CondResched();   // per tar entry: the firefox launch unpacks several (satoru)
+        Scheduler::CondResched();   // per tar entry: the firefox launch unpacks several
         const char* hdr = archive + pos;
         // empty block = end
         bool empty = true;
@@ -1022,7 +1041,7 @@ static bool ustar_extract(const char* archive, int archive_len, const char* base
 }
 
 // public wrapper so other subsystems (e.g. the firefox launcher unpacking the
-// embedded xkeyboard-config tree) can extract an in-memory ustar blob. (satoru)
+// embedded xkeyboard-config tree) can extract an in-memory ustar blob.
 bool PackageManager::ExtractTar(const char* archive, int archive_len, const char* base_dir) {
     return ustar_extract(archive, archive_len, base_dir);
 }
@@ -1226,10 +1245,10 @@ static bool pfetch_package_payload(Package* pkg) {
             p = pa(msg, p, sizeof(msg), pkg->name);
             p = pa(msg, p, sizeof(msg), " (expected ");
             for (int i = 0; i < 8 && pkg->sha256[i]; i++) p = pac(msg, p, sizeof(msg), pkg->sha256[i]);
-            p = pa(msg, p, sizeof(msg), "...) -- continuing without verify.");
+            p = pa(msg, p, sizeof(msg), "...). Not installed.");
             pset_sync_message(msg);
-            // Note: in this build we warn but continue, since dummy hashes
-            // are sometimes published. Strict mode can be enabled later.
+            KernelHeap::Free(payload);   // freed after the unpack in every case
+            return false;
         }
     }
 
@@ -1247,37 +1266,31 @@ static bool pfetch_package_payload(Package* pkg) {
     return true;
 }
 
-// streaming firefox installer
-// firefox ships as an ~84 mb .tar.gz / ~235 mb uncompressed .tar - far past
-// the 16 mb single-shot phttp_get() buffer, and the in-kernel ustar reader
-// only handles uncompressed tar. so we fetch the uncompressed tar over a long
-// streaming http recv loop and feed it through a ustar state machine that
-// writes each entry straight into kvfs, never buffering the whole archive.
-// the closure lays out as "firefox/..." in the tar; we remap that prefix onto
-// /apps/firefox/ (the launcher + manifest expect /apps/firefox/firefox and
-// /apps/firefox/lib/). only ONE entry's content is in flight at a time
-// (libxul.so is a single ~174 mb block). (satoru)
+// the firefox installer streams the tar over http into a state machine that writes
+// each entry straight into kvfs, because the archive is far too big to buffer. the
+// tar's firefox prefix is remapped to /apps/firefox, and only one entry is in flight.
 
 // origin host that actually serves /packages/firefox/* (see ip fallbacks).
 static const char* FF_ORIGIN_HOST = "kurono.satorut.com";
-// the -full tar is the COMPLETE package: binaries + the 88-lib closure PLUS the
-// gecko app resources (omni.ja, browser/omni.ja, application.ini, greprefs.js,
-// defaults/, fonts/) the old tar was missing - without these no window renders.
-// ustar layout, longest entry 51 chars (under the 100-byte name field).
-// full2: libglycin-2.so.0 is swapped for a no-tls no-op stub. firefox uses its
-// own image/decoders, not gdk-pixbuf's glycin loader, so glycin is dead weight;
-// the real glycin carried the ONLY dlopen-time PT_TLS in the gtk closure and
-// tripped musl's dynamic-tls-on-dlopen path (EINVAL -> "Couldn't load XPCOM").
-// the stub exports the gly_* symbols libgdk_pixbuf needs as no-ops with no
-// PT_TLS segment, so it loads cleanly and the dlopen chain proceeds. (satoru)
+// the full firefox package includes the binaries, library closure and gecko resources.
+// one library is swapped for a no-op stub because its tls segment broke musl at dlopen.
 static const char* FF_TAR_PATH    = "/packages/firefox/firefox-140.11.0esr-full2.tar";
-// the real origin. a dev-only slirp mirror (10.0.2.100) may be swapped in here
-// UNCOMMITTED while iterating, but every commit ships this real ip. (satoru)
+// the first launch download has no signed index to lean on, so it is pinned: size and sha-256 of exactly this
+// tar (the same hashes the signed index lists for the firefox package). a different tar needs a new kernel or
+// the signed route. kurono.ffmirror (a test mirror) skips the pin.
+static const char* FF_TAR_SHA256  = "2cb67f7c17c37676a5b485c74e3dc1f367c8e00b32a5662f565ab85ed7fabec4";
+static const int   FF_TAR_SIZE    = 274565120;
+// the only FFNEXT.TAR that is used: the 153 esr package rebuilt from the official apks
+// (tools/media-av/mkffnext.sh). a file of another size or hash is refused before unpacking.
+static const char* FFNEXT_TAR_SHA256 = "ebab44c0a5b80847d667be02bdf1f22dbd52f855bdf4a2eff306f29746c75105";
+static const uint64_t FFNEXT_TAR_SIZE = 379197440ull;
+// the package origin ip; a dev-only slirp mirror (10.0.2.100) can be used locally while
+// iterating, but commits keep this ip.
 static const uint32_t FF_ORIGIN_IP =
     // the real firefox package origin. a dev-only slirp/tap mirror may be swapped
-    // in here UNCOMMITTED while iterating; every commit ships this real ip. (satoru)
-    (((uint32_t)92 << 24) | ((uint32_t)5 << 16) |
-     ((uint32_t)63 << 8) | (uint32_t)184);
+    // in here UNCOMMITTED while iterating; every commit ships this real ip.
+    (((uint32_t)38 << 24) | ((uint32_t)49 << 16) |
+     ((uint32_t)215 << 8) | (uint32_t)151);
 
 // remap a tar entry name ("firefox/lib/libxul.so", "firefox/firefox", or a
 // bare "firefox/") to an absolute kvfs path under /apps/firefox. returns false
@@ -1300,7 +1313,7 @@ static bool ff_map_entry(const char* name, char* out, int out_max) {
 }
 
 // running count only: the package size changes between firefox builds and the
-// stream does not carry a total, so a fixed "of N MB" went past 100%. (satoru)
+// stream does not carry a total, so a fixed "of N MB" went past 100%.
 static void ff_progress(int bytes_done) {
     char line[96];
     int lp = 0;
@@ -1313,22 +1326,23 @@ static void ff_progress(int bytes_done) {
 // ustar streaming state. we never hold more than one entry's body at once.
 struct FfTarState {
     // header accumulation (always exactly 512 bytes once we have one).
-    uint8_t  hdr[512];
-    int      hdr_fill;
-    bool     in_body;          // currently consuming an entry body
-    uint8_t* body;             // staging buffer for the current entry (or null)
-    unsigned int body_size;    // entry data size
-    unsigned int body_got;     // bytes of body received so far
-    unsigned int body_pad;     // padding bytes remaining after body
-    char     cur_path[KVFS_MAX_PATH];
-    bool     cur_skip;         // entry not under firefox/ -> drop
-    int      files;            // file entries extracted
-    int      bytes_extracted;  // running content total for progress
-    bool     error;
+    uint8_t  hdr[512] = {};
+    int      hdr_fill = 0;
+    bool     in_body = false;  // currently consuming an entry body
+    uint8_t* body = nullptr;   // staging buffer for the current entry (or null)
+    unsigned int body_size = 0;    // entry data size
+    unsigned int body_got = 0;     // bytes of body received so far
+    unsigned int body_pad = 0;  // padding bytes remaining after body
+    PathBuf  cur_path;
+    bool     cur_skip = false;  // entry not under firefox/ -> drop
+    int      files = 0;         // file entries extracted
+    int      bytes_extracted = 0;  // running content total for progress
+    bool     error = false;
 };
 
-// consume `len` bytes from the stream into the ustar state machine. (satoru)
+// consume `len` bytes from the stream into the ustar state machine.
 static void ff_tar_feed(FfTarState* st, const uint8_t* data, int len) {
+    if (!st->cur_path.ok()) { st->error = true; return; }
     int off = 0;
     while (off < len && !st->error) {
         if (!st->in_body) {
@@ -1356,7 +1370,7 @@ static void ff_tar_feed(FfTarState* st, const uint8_t* data, int len) {
             st->body_size = fsize;
             st->body_got = 0;
             st->body_pad = (512u - (fsize & 511u)) & 511u;
-            st->cur_skip = !ff_map_entry(name, st->cur_path, (int)sizeof(st->cur_path));
+            st->cur_skip = !ff_map_entry(name, st->cur_path, KVFS_MAX_PATH);
 
             if (typeflag == '5') {
                 // directory entry.
@@ -1365,8 +1379,9 @@ static void ff_tar_feed(FfTarState* st, const uint8_t* data, int len) {
             } else if (typeflag == '0' || typeflag == 0 || typeflag == '7') {
                 if (!st->cur_skip && fsize > 0) {
                     // ensure parent dir, then stage the body.
-                    char parent[KVFS_MAX_PATH];
-                    pdirname(st->cur_path, parent, (int)sizeof(parent));
+                    PathBuf parent;
+                    if (!parent.ok()) { st->error = true; return; }
+                    pdirname(st->cur_path, parent, KVFS_MAX_PATH);
                     KVFS::Mkdirs(parent);
                     st->body = (uint8_t*)KernelHeap::Alloc(fsize);
                     if (!st->body) {
@@ -1376,8 +1391,9 @@ static void ff_tar_feed(FfTarState* st, const uint8_t* data, int len) {
                     }
                 } else if (!st->cur_skip && fsize == 0) {
                     // zero-length regular file (touch it).
-                    char parent[KVFS_MAX_PATH];
-                    pdirname(st->cur_path, parent, (int)sizeof(parent));
+                    PathBuf parent;
+                    if (!parent.ok()) { st->error = true; return; }
+                    pdirname(st->cur_path, parent, KVFS_MAX_PATH);
                     KVFS::Mkdirs(parent);
                     KVFS::WriteFile(st->cur_path, "", 0);
                     st->files++;
@@ -1427,21 +1443,170 @@ static void ff_tar_feed(FfTarState* st, const uint8_t* data, int len) {
 
 // kurono.ffmirror=a.b.c.d on the cmdline swaps the download origin ip (test
 // mirrors); 0 keeps the real origin. kurono.ffnolocal=1 skips the partition
-// file below. (satoru)
+// file below.
 uint32_t g_ff_origin_override = 0;
+bool g_ff_pin_force = false;       // kurono.ffpin=1: check the pinned hash even against a test mirror
 bool g_ff_nolocal = false;
 
-// install from the root file FIREFOX.TAR on the KURONO fat32 partition (no
-// network needed, the laptop's ethernet is unproven). read only; the whole tar
-// is read into one pmm block then fed through the same ustar state machine as
-// the download. returns 1 installed, 0 file absent (fall back to the network),
-// -1 file present but the install failed (do NOT silently re-download). (satoru)
+// install firefox from the root file FIREFOX.TAR on the KURONO partition. it reads the
+// whole tar into one buffer, returns 0 when the file is absent and -1 when the
+// install failed, and saves the source size so a different package replaces the install.
+static const char* const FF_PKG_STAMP = "/home/user/.kurono/ffpkg.stamp";
+// the newer firefox package is FFNEXT.TAR on the KURONO partition (153 esr), the default
+// when present and whole; discord's calls need 142 or newer. back to 140: FIREFOX.TAR,
+// `firefox use 140`, firefox.next=0 or kurono.firefox=esr; it also gets its own profile.
+int g_ff_channel = -1;   // boot flag: -1 ui.conf decides, 0 esr, 1 next
+// the refusal marker: after a failed profile copy (no room), start is refused until
+// `firefox use 153` asks again, so the package is not unpacked every start.
+static const char* const FF_NEXT_REFUSED = "/home/user/.kurono/ffnext.nospace";
+bool FfNextRefused() { return KVFS::Exists(FF_NEXT_REFUSED); }
+void FfNextRefuse() { KVFS::Mkdirs("/home/user/.kurono"); KVFS::WriteString(FF_NEXT_REFUSED, "no room for the firefox 153 profile copy\n"); }
+void FfNextRefusalClear() { KVFS::Unlink(FF_NEXT_REFUSED); }
+bool FfNextWanted() {
+    if (g_ff_channel == 0) return false;
+    if (g_ff_channel < 0 && UIConfig::Int("firefox.next", 1) == 0) return false;
+    return !FfNextRefused();
+}
+static int ff_tar_check(const char* name83, uint64_t sz);   // 1 whole, 0 cut/not this package, -1 read error
+static const char* ff_tar83() {
+    static const char kEsr[11]  = { 'F','I','R','E','F','O','X',' ','T','A','R' };
+    static const char kNext[11] = { 'F','F','N','E','X','T',' ',' ','T','A','R' };
+    if (!FfNextWanted()) return kEsr;
+    uint64_t sz = 0;
+    if (DiskLog::StatRootFile(kNext, &sz) != 0 || !sz) {
+        if (g_ff_channel == 1)
+            SerialLogger::Log("[fftl] the next firefox is asked for but FFNEXT.TAR is not on the KURONO partition\r\n");
+        return kEsr;
+    }
+    static uint64_t s_whole = 0;   // the size that was checked and is complete
+    if (s_whole != sz) {
+        int r = ff_tar_check(kNext, sz);
+        if (r == 0) return kEsr;
+        if (r < 0) return kNext;   // a read error keeps what is installed
+        s_whole = sz;
+    }
+    return kNext;
+}
+// the next package is chosen and complete: safe to check room before it is unpacked.
+bool FfNextUsable() { return ff_tar83()[2] == 'N'; }
+// the major version of the installed package, 0 when there is none
+int FfInstalledMajor() {
+    char b[2048];
+    int n = KVFS::ReadFile("/apps/firefox/application.ini", b, sizeof(b) - 1);
+    if (n <= 0) return 0;
+    b[n] = 0;
+    for (const char* p = b; *p; p++) {
+        if (p != b && p[-1] != '\n') continue;
+        const char* k = "Version=";
+        const char* q = p;
+        while (*k && *q == *k) { q++; k++; }
+        if (*k) continue;
+        int v = 0;
+        while (*q >= '0' && *q <= '9') v = v * 10 + (*q++ - '0');
+        return v;
+    }
+    return 0;
+}
+static void ff_pkg_stamp_write(uint64_t sz) {
+    char b[24]; int n = 0; char t[24]; int k = 0;
+    do { t[k++] = (char)('0' + (int)(sz % 10)); sz /= 10; } while (sz && k < 20);
+    while (k) b[n++] = t[--k];
+    b[n++] = '\n';
+    KVFS::Mkdirs("/home/user/.kurono");
+    KVFS::WriteFile(FF_PKG_STAMP, b, (uint32_t)n);
+}
+// FIREFOX.TAR is copied by hand, so walk its headers first: every entry inside the file,
+// libxul there, then the end block. kurono.fftarcheck=0 skips the walk.
+bool g_ff_tarcheck = true;
+// 1 the file matches, 0 it does not, -1 it could not be read.
+static int ff_root_sha256(const char* name83, uint64_t sz, uint8_t out[32]) {
+    if (!sz) return 1;
+    const uint32_t CH = 4u << 20;
+    uint8_t* buf = (uint8_t*)KernelHeap::Alloc(CH);
+    if (!buf) return -1;
+    sha256_ctx c; sha_init(&c);
+    int r = 1;
+    for (uint64_t off = 0; off < sz; ) {
+        uint32_t n = (sz - off) > CH ? CH : (uint32_t)(sz - off);
+        int64_t got = DiskLog::ReadRootFileAt(name83, off, buf, n);
+        if (got != (int64_t)n) { r = -1; break; }
+        sha_update(&c, buf, (int)n);
+        off += n;
+    }
+    KernelHeap::Free(buf);
+    if (r == 1) sha_final(&c, out);
+    return r;
+}
+static int ff_next_pin(const char* name83, uint64_t sz) {
+    if (sz != FFNEXT_TAR_SIZE) return 0;
+    uint8_t dg[32];
+    int r = ff_root_sha256(name83, sz, dg);
+    if (r != 1) return r;
+    return sha_eq_hex(dg, FFNEXT_TAR_SHA256) ? 1 : 0;
+}
+static int ff_tar_check(const char* name83, uint64_t sz) {
+    if (name83[2] == 'N') {   // FFNEXT.TAR: only the rebuilt package, checked by size and sha256
+        static uint64_t s_pin_ok = 0;
+        if (s_pin_ok != sz) {
+            int pr = ff_next_pin(name83, sz);
+            if (pr < 0) {
+                SerialLogger::Log("[fftl] FFNEXT.TAR could not be read: keeping the installed package\r\n");
+                return -1;
+            }
+            if (pr == 0) {
+                SerialLogger::Log("[fftl] FFNEXT.TAR does not match its pinned checksum: not used\r\n");
+                return 0;
+            }
+            s_pin_ok = sz;
+        }
+        return 1;
+    }
+    if (!g_ff_tarcheck) return 1;
+    uint8_t h[512];
+    bool xul = false;
+    for (uint64_t off = 0; off + 512 <= sz; ) {
+        int64_t got = DiskLog::ReadRootFileAt(name83, off, h, 512);
+        if (got != 512) {
+            if (got < 0 || got > 0) {
+                SerialLogger::Log(name83[2] == 'N' ? "[fftl] FFNEXT.TAR" : "[fftl] FIREFOX.TAR");
+                SerialLogger::Log(" could not be read: keeping the installed package\r\n");
+                return -1;
+            }
+            break;
+        }
+        bool zero = true;
+        for (int i = 0; i < 512 && zero; i++) zero = h[i] == 0;
+        if (zero) { if (xul) return 1; break; }
+        char name[101];
+        for (int i = 0; i < 100; i++) name[i] = (char)h[i];
+        name[100] = 0;
+        if (peq((name[0] == '.' && name[1] == '/') ? name + 2 : name, "firefox/libxul.so")) xul = true;
+        uint64_t n = oct_to_uint((const char*)h + 124, 12);
+        off += 512 + ((n + 511) & ~511ull);
+    }
+    SerialLogger::Log(name83[2] == 'N' ? "[fftl] FFNEXT.TAR" : "[fftl] FIREFOX.TAR");
+    SerialLogger::Log(" is cut short or not a firefox package: not used\r\n");
+    return 0;
+}
+// true when FIREFOX.TAR is on the partition and is not the package the saved
+// install came from (no stamp yet counts as different). no local package: false.
+bool FfPkgStampDiffers() {
+    const char* T83 = ff_tar83();
+    uint64_t sz = 0;
+    if (DiskLog::StatRootFile(T83, &sz) != 0 || sz == 0) return false;
+    char b[32]; int n = KVFS::ReadFile(FF_PKG_STAMP, b, sizeof(b) - 1);
+    if (n <= 0) return ff_tar_check(T83, sz) == 1;
+    uint64_t v = 0;
+    for (int i = 0; i < n && b[i] >= '0' && b[i] <= '9'; i++) v = v * 10 + (uint64_t)(b[i] - '0');
+    return v != sz && ff_tar_check(T83, sz) == 1;
+}
+
 static int ff_local_install() {
-    static const char F83[11] = { 'F','I','R','E','F','O','X',' ','T','A','R' };
+    const char* F83 = ff_tar83();
     uint64_t sz = 0;
     int rc = DiskLog::StatRootFile(F83, &sz);
     // an empty FIREFOX.TAR counts as absent (StatRootFile now reports empty
-    // files as present), so the network fallback still runs. (satoru)
+    // files as present), so the network fallback still runs.
     if (rc != 0 || sz == 0) {
         phttp_log_num("firefox: no FIREFOX.TAR on KURONO partition, rc ", rc);
         return 0;
@@ -1451,6 +1616,17 @@ static int ff_local_install() {
         return -1;
     }
     phttp_log_num("firefox: FIREFOX.TAR found, MB ", (int)(sz >> 20));
+    {
+        int tr = ff_tar_check(F83, sz);
+        if (tr < 0) {
+            pset_sync_message("FIREFOX.TAR on the KURONO partition could not be read.");
+            return -1;
+        }
+        if (tr == 0) {
+            pset_sync_message("FIREFOX.TAR on the KURONO partition is incomplete: copy it again.");
+            return -1;
+        }
+    }
     uint64_t alloc = (sz + 4095) & ~4095ull;
     uint8_t* buf = (uint8_t*)PMM::AllocBytes((size_t)alloc); TaskMem::ChargeFrames(buf, (size_t)alloc);
     if (!buf) { pset_sync_message("Not enough free memory to load FIREFOX.TAR."); return -1; }
@@ -1464,10 +1640,10 @@ static int ff_local_install() {
     }
     phttp_log_num("firefox: [fftl] FIREFOX.TAR read end, ms ", (int)(Timer::GetTicks() - t0));
     phttp_log("firefox: [fftl] extract start");
-    if (KVFS::Exists("/apps/firefox")) KVFS::RmTree("/apps/firefox");
+    if (KVFS::Exists("/apps/firefox")) VfsWalk::RmTree("/apps/firefox");
     KVFS::Mkdirs("/apps/firefox");
     FfTarState st;
-    memset(&st, 0, sizeof(st));
+    if (!st.cur_path.ok()) { pset_sync_message("Not enough memory."); return -1; }
     uint64_t off = 0;
     while (off < sz && !st.error) {
         uint64_t n = sz - off;
@@ -1485,6 +1661,7 @@ static int ff_local_install() {
     phttp_log("firefox: [fftl] extract end");
     phttp_log_num("firefox: FIREFOX.TAR entries extracted ", st.files);
     phttp_log_num("firefox: FIREFOX.TAR install ms ", (int)(Timer::GetTicks() - t0));
+    ff_pkg_stamp_write(sz);
     return 1;
 }
 
@@ -1523,7 +1700,7 @@ static bool ff_stream_install() {
     }
 
     // wipe any partial prior install so a retry is clean.
-    if (KVFS::Exists("/apps/firefox")) KVFS::RmTree("/apps/firefox");
+    if (KVFS::Exists("/apps/firefox")) VfsWalk::RmTree("/apps/firefox");
     KVFS::Mkdirs("/apps/firefox");
 
     const int RBUF = 64 * 1024;
@@ -1531,7 +1708,9 @@ static bool ff_stream_install() {
     if (!rbuf) { TCPStack::Close(sock); pset_sync_message("No heap for firefox recv buffer."); return false; }
 
     FfTarState st;
-    memset(&st, 0, sizeof(st));
+    if (!st.cur_path.ok()) { TCPStack::Close(sock); pset_sync_message("Not enough memory."); return false; }
+    sha256_ctx ffh;                 // over the whole body, checked against the pin at the end
+    sha_init(&ffh);
 
     // header skip + chunked support, both done incrementally.
     bool headers_done = false;
@@ -1559,13 +1738,13 @@ static bool ff_stream_install() {
         // pump the ui at most ~10 fps, NOT every recv iteration: a full-screen
         // software repaint per 64 kb chunk throttled the download to the desktop
         // frame rate (~0.5 mb/s regardless of link speed). gating it lets recv
-        // run at network/extract speed while the progress ui still updates. (satoru)
+        // run at network/extract speed while the progress ui still updates.
         if ((uint32_t)(Timer::GetTicks() - last_pump_ms) >= 100u) {
             if (!g_kpkg_bg_install) KuronoShell::PumpUI();
             last_pump_ms = Timer::GetTicks();
         }
         // byte-progress to serial so a headless run shows download liveness.
-        // (satoru)
+        //
         int cur_mb = total_body / (1024 * 1024);
         if (cur_mb != last_logged_mb) {
             last_logged_mb = cur_mb;
@@ -1626,6 +1805,7 @@ static bool ff_stream_install() {
         // dechunking on the way if needed.
         if (!chunked) {
             total_body += (got - off);
+            sha_update(&ffh, rbuf + off, got - off);
             ff_tar_feed(&st, rbuf + off, got - off);
             if (st.error) break;
         } else {
@@ -1645,6 +1825,7 @@ static bool ff_stream_install() {
                     int avail = got - off;
                     int take = (avail < chunk_remaining) ? avail : chunk_remaining;
                     total_body += take;
+                    sha_update(&ffh, rbuf + off, take);
                     ff_tar_feed(&st, rbuf + off, take);
                     off += take;
                     chunk_remaining -= take;
@@ -1662,6 +1843,8 @@ static bool ff_stream_install() {
     }
 
     KernelHeap::Free(rbuf);
+    phttp_log_num("firefox: stream ended, body bytes ", total_body);
+    phttp_log_num("firefox: stream ended, tar error ", st.error ? 1 : 0);
     if (st.body) KernelHeap::Free(st.body);
     TCPStack::Close(sock);
 
@@ -1672,15 +1855,26 @@ static bool ff_stream_install() {
         return false;
     }
 
+    if (!g_ff_origin_override || g_ff_pin_force) {
+        uint8_t dg[32];
+        sha_final(&ffh, dg);
+        if (total_body != FF_TAR_SIZE || !sha_eq_hex(dg, FF_TAR_SHA256)) {
+            phttp_log("firefox: pinned checksum MISMATCH, removing /apps/firefox");
+            VfsWalk::RmTree("/apps/firefox");
+            pset_sync_message("The Firefox download does not match its pinned checksum; it was removed. Use a verified source (kpkg sync, then kpkg install firefox).");
+            return false;
+        }
+    }
+    phttp_log("firefox: pinned checksum ok (or test mirror)");
     phttp_log_num("firefox: entries extracted ", st.files);
     return true;
 }
 
-// post-extract wiring so ld-kurono + the launcher can find everything. (satoru)
+// post-extract wiring so ld-kurono + the launcher can find everything.
 static void ff_finalize_install() {
     // the exe's PT_INTERP is the absolute "/lib/ld-musl-x86_64.so.1"; the loader
     // (== musl libc) ships inside the closure, so point that path + the search
-    // fallbacks at it. KVFS::Resolve follows intermediate symlinks. (satoru)
+    // fallbacks at it. KVFS::Resolve follows intermediate symlinks.
     KVFS::Mkdirs("/lib");
     KVFS::Symlink("/lib/ld-musl-x86_64.so.1", "/apps/firefox/lib/ld-musl-x86_64.so.1");
     KVFS::Symlink("/system/lib/ld-musl-x86_64.so.1", "/apps/firefox/lib/ld-musl-x86_64.so.1");
@@ -1690,13 +1884,8 @@ static void ff_finalize_install() {
     KVFS::Chmod("/apps/firefox/firefox", 0755);
     KVFS::Chmod("/apps/firefox/firefox-bin", 0755);
 
-    // gecko's nsAppRunner refuses to run when geteuid()==0 but a key user dir is
-    // owned by a different uid ("Running ... as root in a regular user's session
-    // is not supported ($X is ... owned by uid 1000)"). it walks $HOME,
-    // $XDG_RUNTIME_DIR, $XDG_CONFIG_HOME, $XDG_DATA_HOME, $XDG_CACHE_HOME and
-    // $TMPDIR. kurono runs the browser as the system uid (0); MOZ_ALLOW_ROOT
-    // didn't take (lost across the launcher's re-exec), so make every dir gecko
-    // stats owned by 0 to match geteuid() and pass the guard. (satoru)
+    // gecko refuses to run with uid 0 when a user directory belongs to another uid. the
+    // browser runs as the system uid, so make the directories it checks owned by that uid too.
     KVFS::Chown("/home/user", 0, 0);
     KVFS::Chown("/home/user/.config", 0, 0);
     KVFS::Chown("/home/user/.cache", 0, 0);
@@ -1708,7 +1897,7 @@ static void ff_finalize_install() {
 
     // the launcher's IsInstalled() gate wants a readable deps manifest at
     // /system/lib/firefox-deps.manifest. the package ships its own list at
-    // /apps/firefox/firefox-deps.manifest - copy it across (small text). (satoru)
+    // /apps/firefox/firefox-deps.manifest - copy it across (small text).
     if (KVFS::Exists("/apps/firefox/firefox-deps.manifest")) {
         int sz = KVFS::GetFileSize("/apps/firefox/firefox-deps.manifest");
         if (sz > 0 && sz < 64 * 1024) {
@@ -1725,11 +1914,20 @@ static void ff_finalize_install() {
     }
     if (!KVFS::Exists("/system/lib/firefox-deps.manifest")) {
         // fall back to a stamp so the launcher gate passes even if the package
-        // omitted the manifest. (satoru)
+        // omitted the manifest.
         KVFS::WriteString("/system/lib/firefox-deps.manifest",
                           "# firefox deps resolved from /apps/firefox/lib\n");
     }
 }
+
+// post-install steps a signed index may name (kpkg_repo.cpp never runs anything else).
+static bool kpkg_post_hook(const char* name) {
+    if (peq(name, "firefox")) { ff_finalize_install(); return true; }
+    return false;
+}
+
+// kurono.kpkg.legacy=1: the old unsigned index + manifest installer stays usable (test rig only)
+bool g_kpkg_allow_legacy = false;
 
 void PackageManager::AddDefaultPackages() {
     auto add = [](const char* name, const char* ver, const char* desc, const char* cat, PkgState st, unsigned int sz) {
@@ -1763,6 +1961,7 @@ void PackageManager::AddDefaultPackages() {
     add("serial-driver",    "1.0.0", "COM1 serial driver",            "drivers", PKG_INSTALLED, 8);
 
     add("claude",           "-",     "Claude Code (Anthropic official release)", "apps", PKG_AVAILABLE, 319000);
+    add("opencode",         "-",     "OpenCode (official release)", "apps", PKG_AVAILABLE, 223000);
     add("calculator",       "1.0.0", "Calculator application",        "apps",    PKG_INSTALLED, 32);
     add("file-browser",     "1.0.0", "File browser application",      "apps",    PKG_INSTALLED, 48);
     add("terminal",         "1.0.0", "Terminal emulator",             "apps",    PKG_INSTALLED, 64);
@@ -1910,37 +2109,91 @@ void PackageManager::Init() {
     pkg_last_sync_ok = false;
     pset_sync_message("Repository not synced yet.");
     AddDefaultPackages();
+    KpkgRepo::SetPostHook(kpkg_post_hook);
     SerialLogger::Log("PkgMgr: Initialized\r\n");
 }
 
-// claude code installer
-// `kpkg install claude` pulls anthropic's own release of claude code straight
-// from anthropic's release storage (downloads.claude.ai), the same way their
-// install.sh does: latest -> manifest.json -> binary, then the sha256 from the
-// manifest must match before anything is installed. NOTHING of claude code is
-// mirrored on a kurono server, bundled in the repo or embedded in the iso.
-// the in-kernel http client is plain http only, so the https transfer is done
-// by /usr/bin/kfetch (ring 3, musl + bearssl, see userprogs/kfetch.c). the
-// kernel owns the memory and the hash: the binary is pulled in 16 mb ranges
-// straight into one physical buffer through a vfs sink node, so there is no
-// heap copy and no 330 mb file ever grows through kvfs. no token, login or
-// credential is read, sent or logged by any of this. (satoru)
+static bool g_repo_lazy_done = false;
+
+void PackageManager::PruneFakeDefaults() {
+    int w = 0;
+    for (int r = 0; r < package_count; r++) {
+        Package& q = packages[r];
+        bool fake = !q.v3 && q.state == PKG_AVAILABLE && !peq(q.name, "claude");
+        if (fake) continue;
+        if (w != r) packages[w] = q;
+        w++;
+    }
+    package_count = w;
+}
+
+void PackageManager::AdoptRepoItems() {
+    PruneFakeDefaults();
+    for (int i = 0; i < KpkgRepo::Count(); i++) {
+        const KpkgRepo::Item* it = KpkgRepo::At(i);
+        Package* p = FindOrCreate(it->name);
+        if (!p) continue;
+        const KpkgRepo::Installed* in = KpkgRepo::InstalledFind(it->name);
+        bool builtin = !in && KpkgRepo::IsBuiltIn(it);
+        pcpy(p->latest_version, it->version, (int)sizeof(p->latest_version));
+        pcpy(p->version, in ? in->version : (builtin ? it->version : "-"), (int)sizeof(p->version));
+        pcpy(p->description, it->desc, PKG_MAX_DESC);
+        pcpy(p->category, it->category[0] ? it->category : "apps", (int)sizeof(p->category));
+        pcpy(p->license, it->license, (int)sizeof(p->license));
+        pcpy(p->source, it->source, (int)sizeof(p->source));
+        pcpy(p->download_url, it->url, (int)sizeof(p->download_url));
+        pcpy(p->sha256, it->sha256, (int)sizeof(p->sha256));
+        p->size_bytes = it->size;
+        p->size = (unsigned int)((it->size + 1023) / 1024);
+        p->dep_count = 0;
+        for (int d = 0; d < it->ndeps && d < PKG_MAX_DEPS; d++) pcpy(p->deps[p->dep_count++], it->deps[d], PKG_MAX_NAME);
+        p->v3 = 1;
+        p->builtin = builtin ? 1 : 0;
+        p->state = (in || builtin) ? PKG_INSTALLED : PKG_AVAILABLE;
+    }
+}
+
+void PackageManager::LazyRepo() {
+    if (g_repo_lazy_done) return;
+    g_repo_lazy_done = true;
+    KpkgRepo::SetPostHook(kpkg_post_hook);
+    if (!KpkgRepo::Loaded() && KpkgRepo::LoadCached()) AdoptRepoItems();
+}
+
+int PackageManager::GetRepoProgress(char* name_out, int name_max, char* phase_out, int phase_max,
+                                    unsigned long long* done, unsigned long long* total) {
+    KpkgRepo::Progress pr;
+    KpkgRepo::GetProgress(&pr);
+    if (name_out && name_max > 0) pcpy(name_out, pr.name, name_max);
+    if (phase_out && phase_max > 0) pcpy(phase_out, pr.phase, phase_max);
+    if (done) *done = pr.done;
+    if (total) *total = pr.total;
+    return pr.pct;
+}
+
+bool PackageManager::UnsignedOn() { return g_kpkg_allow_legacy; }
+bool PackageManager::RepoSigned() { return KpkgRepo::Loaded(); }
+bool PackageManager::LastMessageShown() { return KpkgRepo::LastMessageShown() && peq(pkg_last_sync_message, KpkgRepo::LastMessage()); }
+
+// the claude code installer downloads anthropic's release and checks its checksum
+// from the manifest. nothing is mirrored or bundled, https is done by the ring-3
+// downloader, and the binary streams into memory without a file copy or any credential.
 static const char* CL_BASE     = "https://downloads.claude.ai/claude-code-releases";
-static const char* CL_PLATFORM = "linux-x64-musl";   // the libc kurono's launcher runs (satoru)
+static const char* CL_PLATFORM = "linux-x64-musl";   // the libc kurono's launcher runs
 static const char* CL_OPT_BIN  = "/opt/claude/claude";
-static const char* CL_RUN_BIN  = "/system/bin/claude";
+static const char* CL_RUN_BIN  = "/system/bin/claude-real";
 static const char* CL_MARKER   = "/etc/kpkg/claude.version";
-static const char* CL_SINK     = "/system/tmp/kpkg-sink";
+static const char* CL_SINK     = "/system/stage/kpkg-sink";
 static const uint64_t CL_RANGE = 16ull << 20;
 
-static bool g_cl_changed = false;        // the last InstallClaude call really installed something (satoru)
-static uint8_t* g_cl_sink = nullptr;     // physical buffer the sink node fills (satoru)
+static bool g_cl_changed = false;        // the last InstallClaude call really installed something
+static uint8_t* g_cl_sink = nullptr;     // physical buffer the sink node fills
 static uint64_t g_cl_sink_cap = 0;
-static uint64_t g_cl_sink_base = 0;      // file offset of the range being fetched (satoru)
-static uint64_t g_cl_sink_hi = 0;        // highest byte written + 1 in this range (satoru)
+static uint64_t g_cl_sink_base = 0;      // file offset of the range being fetched
+static uint64_t g_cl_sink_hi = 0;        // highest byte written + 1 in this range
 
 // vfs write hook of the sink node. it runs inside KVFS::Write, so it only
-// copies; progress and ui work happen on the kpkg thread between ranges. (satoru)
+// copies; progress and ui work happen on the kpkg thread between ranges.
 static int cl_sink_write(KVFSNode*, uint32_t off, uint32_t len, const uint8_t* buf) {
     uint64_t at = g_cl_sink_base + off;
     if (!g_cl_sink || at + len > g_cl_sink_cap) return KVFS_ERR_NO_MEM;
@@ -1972,7 +2225,7 @@ static void cl_say_mb(const char* what, uint64_t done, uint64_t total) {
 }
 
 // run /usr/bin/kfetch once. returns its exit code (0 ok), or -1 if it could not
-// start. console output (its only chatter) lands in why for the error message. (satoru)
+// start. console output (its only chatter) lands in why for the error message.
 static int cl_run_kfetch(const char* range, const char* url, const char* outpath,
                          char* why, int why_max) {
     if (why && why_max > 0) why[0] = 0;
@@ -1990,6 +2243,7 @@ static int cl_run_kfetch(const char* range, const char* url, const char* outpath
     av[ac] = nullptr;
     const char* envp[] = { "PATH=/usr/bin", "HOME=/root", nullptr };
     LinuxSyscall::ClearConsoleOutput();
+    AdminGate::StageLease lease(proc->pid);
     int rc = Userspace::RunProcessWithArgs(proc, av, envp);
     if (why && why_max > 1) {
         int n = LinuxSyscall::ReadConsoleOutput(why, why_max - 1);
@@ -2014,10 +2268,11 @@ static const char* cl_kfetch_reason(int rc) {
     }
 }
 
-// small text download into buf (nul terminated). returns length or -1. (satoru)
+// small text download into buf (nul terminated). returns length or -1.
 static int cl_fetch_small(const char* url, char* buf, int max, char* why, int why_max) {
-    static const char* tmp = "/system/tmp/kpkg-claude.txt";
-    KVFS::Mkdirs("/system/tmp");
+    static const char* tmp = "/system/stage/kpkg-claude.txt";
+    KVFS::Mkdirs("/system/stage");
+
     KVFS::Unlink(tmp);
     int rc = cl_run_kfetch(nullptr, url, tmp, why, why_max);
     if (rc != 0) { KVFS::Unlink(tmp); pset_sync_message(cl_kfetch_reason(rc)); return -1; }
@@ -2029,7 +2284,7 @@ static int cl_fetch_small(const char* url, char* buf, int max, char* why, int wh
 }
 
 static bool cl_is_version(const char* s) {
-    // ^[0-9]+\.[0-9]+\.[0-9]+ then only url-safe version suffix characters (satoru)
+    // ^[0-9]+\.[0-9]+\.[0-9]+ then only url-safe version suffix characters
     int i = 0, parts = 0;
     while (parts < 3) {
         int d = 0;
@@ -2048,7 +2303,7 @@ static bool cl_is_version(const char* s) {
 }
 
 // pull "checksum" (64 lowercase hex) and "size" out of platforms[CL_PLATFORM]
-// without a json library: find the platform key, then stay inside its object. (satoru)
+// without a json library: find the platform key, then stay inside its object.
 static bool cl_manifest_entry(const char* js, char hex[65], uint64_t* size) {
     char key[40];
     int kn = pa(key, 0, sizeof(key), "\"");
@@ -2089,7 +2344,7 @@ static bool cl_manifest_entry(const char* js, char hex[65], uint64_t* size) {
     return hex[0] && *size;
 }
 
-// the marker holds "<version> <sha256> <size>\n". version is what is installed. (satoru)
+// the marker holds "<version> <sha256> <size>\n". version is what is installed.
 static bool cl_read_marker(char ver[16], char hex[65], uint64_t* size) {
     char b[200];
     int n = KVFS::ReadFile(CL_MARKER, b, sizeof(b) - 1);
@@ -2139,7 +2394,7 @@ bool PackageManager::InstallClaude(const char* channel, bool only_if_newer) {
     char url[260];
     char ver[64];
 
-    // 1. which version. a pinned x.y.z skips the lookup, like install.sh. (satoru)
+    // a pinned x.y.z skips the version lookup, like install.sh.
     if (cl_is_version(channel)) {
         pcpy(ver, channel, (int)sizeof(ver));
     } else if (peq(channel, "latest") || peq(channel, "stable")) {
@@ -2156,7 +2411,7 @@ bool PackageManager::InstallClaude(const char* channel, bool only_if_newer) {
         if (e - a <= 0 || e - a >= (int)sizeof(ver)) { pset_sync_message("downloads.claude.ai returned no version."); return false; }
         for (int i = 0; i < e - a; i++) ver[i] = vb[a + i];
         ver[e - a] = 0;
-        // an html error page or anything else that is not a version stops here (satoru)
+        // an html error page or anything else that is not a version stops here
         if (!cl_is_version(ver)) {
             pset_sync_message("downloads.claude.ai returned something that is not a version number.");
             return false;
@@ -2191,7 +2446,7 @@ bool PackageManager::InstallClaude(const char* channel, bool only_if_newer) {
         cl_say(b);
     }
 
-    // 3. manifest: platform entry with the sha256 and the size. (satoru)
+    // 3. manifest: platform entry with the sha256 and the size.
     int u = pa(url, 0, sizeof(url), CL_BASE);
     u = pac(url, u, sizeof(url), '/');
     u = pa(url, u, sizeof(url), ver);
@@ -2220,14 +2475,14 @@ bool PackageManager::InstallClaude(const char* channel, bool only_if_newer) {
         cl_say(b);
     }
 
-    // 4. one physical buffer for the whole binary, filled range by range. (satoru)
+    // 4. one physical buffer for the whole binary, filled range by range.
     if (!PMM::ImageWindowFullyReserved() && !PMM::TryReserveImageWindow())
         cl_say("note: the fixed-image memory window is busy; reboot before running claude");
     uint64_t alloc = (want_size + 4095) & ~4095ull;
     uint8_t* buf = (uint8_t*)PMM::AllocBytes((size_t)alloc); TaskMem::ChargeFrames(buf, (size_t)alloc);
     if (!buf) { pset_sync_message("Not enough free memory for the Claude Code binary."); return false; }
 
-    KVFS::Mkdirs("/system/tmp");
+    KVFS::Mkdirs("/system/stage");
     KVFS::Unlink(CL_SINK);
     KVFS::CreateFile(CL_SINK);
     KVFSNode* sink = KVFS::Resolve(CL_SINK);
@@ -2259,7 +2514,7 @@ bool PackageManager::InstallClaude(const char* channel, bool only_if_newer) {
             g_cl_sink_base = first; g_cl_sink_hi = 0;
             rc = cl_run_kfetch(rng, url, CL_SINK, why, sizeof(why));
             if (rc == 0 && g_cl_sink_hi == last + 1) break;
-            if (rc == 0) rc = 6;     // exit 0 but the range did not land whole (satoru)
+            if (rc == 0) rc = 6;     // exit 0 but the range did not land whole
             SerialLogger::Log("[kpkg] claude: range failed, retrying: ");
             SerialLogger::Log(why);
             SerialLogger::Log("\r\n");
@@ -2290,7 +2545,7 @@ bool PackageManager::InstallClaude(const char* channel, bool only_if_newer) {
     }
 
     // 5. verify. the hash is computed here in the kernel over the buffer, not
-    // taken from the helper; a mismatch installs nothing. (satoru)
+    // taken from the helper; a mismatch installs nothing.
     cl_say("verifying sha256 ...");
     sha256_ctx sc;
     sha_init(&sc);
@@ -2325,10 +2580,18 @@ bool PackageManager::InstallClaude(const char* channel, bool only_if_newer) {
     // 6. install. both vfs nodes borrow the one buffer (no copy). /opt/claude
     // is what the volume store saves, /system/bin/claude is what the launcher
     // runs. an older image from this boot is left allocated: a claude that is
-    // running may still be mapped from it, and it is released at reboot. (satoru)
+    // running may still be mapped from it, and it is released at reboot.
     KVFS::Mkdirs("/opt/claude");
     KVFS::Mkdirs("/system/bin");
-    if (KVFS::WriteFileStatic(CL_OPT_BIN, buf, (uint32_t)want_size) != KVFS_OK ||
+    // on a data volume the file is written beside the old one and renamed, so a power
+    // cut leaves the old program or the new one
+    static const char* const CL_OPT_NEW = "/opt/claude/claude.new";
+    bool vol = VfsWalk::OnMount("/opt/claude");
+    int wr = KVFS::WriteFileStatic(vol ? CL_OPT_NEW : CL_OPT_BIN, buf, (uint32_t)want_size);
+    if (vol && wr == KVFS_OK && DataFs::Sync() != 0) wr = -1;
+    if (vol && wr == KVFS_OK) wr = KVFS::Move(CL_OPT_NEW, CL_OPT_BIN);
+    if (vol && wr != KVFS_OK) KVFS::Unlink(CL_OPT_NEW);
+    if (wr != KVFS_OK ||
         KVFS::WriteFileStatic(CL_RUN_BIN, buf, (uint32_t)want_size) != KVFS_OK) {
         pset_sync_message("Could not register the binary in the vfs.");
         return false;
@@ -2366,8 +2629,11 @@ bool PackageManager::InstallClaude(const char* channel, bool only_if_newer) {
     }
 
     // 7. persist so it survives a reboot (the marker under /etc also changes
-    // the volume fingerprint, so the save is never skipped as "unchanged"). (satoru)
-    if (PersistStore::Available()) {
+    // the volume fingerprint, so the save is never skipped as "unchanged").
+    if (DataFs::Active() && !DataFs::ReadOnly()) {
+        DataFs::SyncAll();   // /opt/claude is a file on the data volume
+        cl_say("saved; it will still be here after a reboot");
+    } else if (PersistStore::Available()) {
         cl_say("saving to the persistent store ...");
         if (PersistStore::SaveTree() && PersistStore::ClaudeImage(nullptr, nullptr, false)) {
             cl_say("saved; it will still be here after a reboot");
@@ -2389,14 +2655,14 @@ bool PackageManager::RemoveClaude() {
     if (!had) { pset_sync_message("Claude Code is not installed."); return false; }
     // point both nodes at a 1 byte static so the volume store saves "empty" and
     // the buffer can go; the nodes are kept, not unlinked, because freeing a
-    // borrowed buffer through a node is not safe. (satoru)
+    // borrowed buffer through a node is not safe.
     KVFS::Mkdirs("/opt/claude");
     KVFS::WriteFileStatic(CL_OPT_BIN, gone, 1);
     KVFS::WriteFileStatic(CL_RUN_BIN, gone, 1);
     ClaudeHost::AdoptImage(nullptr, 0);
     KVFS::Unlink(CL_MARKER);
     KVFS::Mkdirs("/etc/kpkg");
-    KVFS::WriteString("/etc/kpkg/claude.removed", "removed\n");   // changes the volume fingerprint (satoru)
+    KVFS::WriteString("/etc/kpkg/claude.removed", "removed\n");   // changes the volume fingerprint
     Package* pkg = FindOrCreate("claude");
     if (pkg) pkg->state = PKG_AVAILABLE;
     if (PersistStore::Available()) PersistStore::SaveTree();
@@ -2404,27 +2670,67 @@ bool PackageManager::RemoveClaude() {
     return true;
 }
 
-bool PackageManager::Install(const char* name) {
+#include "kpkg_opencode.inc"
+
+bool PackageManager::Install(const char* name) { return InstallForce(name, false); }
+
+bool PackageManager::InstallForce(const char* name, bool force) {
     if (peq(name, "claude")) return InstallClaude("latest", false);
-    // firefox ships as a ~235 mb tar that must be STREAMED (the generic buffered
-    // path below caps at 16 mb), then finalized (launcher symlinks + deps
-    // manifest) and registered. route it here so non-shell callers -- notably the
-    // kpkg-daemon worker -- install it correctly too, not just `kpkg install`.
-    // without this the daemon pulled a truncated 16 mb firefox and launching it
-    // faulted (#UD). (satoru)
-    if (peq(name, "firefox") || peq(name, "firefox-esr")) {
+    if (peq(name, "opencode")) return InstallOpenCode("latest");
+    // a package the signed v3 index lists is installed by kpkg_repo.cpp: signature,
+    // per-chunk checksums, resumable streaming, dependencies.
+    LazyRepo();
+    // firefox first: the FIREFOX.TAR root file on the KURONO partition needs no network. otherwise the package comes
+    // through the repository engine (the signed index's entry, or the same package compiled into the kernel when no
+    // index is loaded: per chunk checksums, resumable). the launcher must not wait on an index fetch, an older
+    // server has no signed index at all.
+    bool is_ff = peq(name, "firefox") || peq(name, "firefox-esr");
+    if (is_ff) {
+        name = "firefox";
+        if (!g_ff_nolocal) {
+            int lr = ff_local_install();
+            if (lr == 1) {
+                KpkgRepo::DropHalf("firefox");
+                ff_finalize_install();
+                Package* fp = FindOrCreate("firefox");
+                if (fp) {
+                    pcpy(fp->version, "140.11.0esr", (int)sizeof(fp->version));
+                    pcpy(fp->latest_version, "140.11.0esr", (int)sizeof(fp->latest_version));
+                    pcpy(fp->description, "Firefox 140.11.0esr (musl/Wayland)", PKG_MAX_DESC);
+                    pcpy(fp->category, "apps", (int)sizeof(fp->category));
+                    fp->state = PKG_INSTALLED;
+                    pregister_installed(fp);
+                }
+                pset_sync_message("firefox installed from FIREFOX.TAR on the KURONO partition");
+                return true;
+            }
+            if (lr < 0) return false;
+        }
+        bool ok = (KpkgRepo::Loaded() && KpkgRepo::Find("firefox")) ? KpkgRepo::Install("firefox", force)
+                                                                     : KpkgRepo::InstallBuiltin("firefox", force);
+        pset_sync_message(KpkgRepo::LastMessage());
+        AdoptRepoItems();
+        if (ok || !g_kpkg_allow_legacy) return ok;
+        // kurono.kpkg.legacy=1 only: the old pinned plain-http stream as a last resort
         if (!ff_stream_install()) return false;
         ff_finalize_install();
-        Package* fp = FindOrCreate("firefox");
-        if (fp) {
-            pcpy(fp->version, "140.11.0esr", (int)sizeof(fp->version));
-            pcpy(fp->latest_version, "140.11.0esr", (int)sizeof(fp->latest_version));
-            pcpy(fp->description, "Firefox 140.11.0esr (musl/Wayland)", PKG_MAX_DESC);
-            pcpy(fp->category, "apps", (int)sizeof(fp->category));
-            fp->state = PKG_INSTALLED;
-            pregister_installed(fp);
-        }
         return true;
+    }
+    if (!KpkgRepo::Loaded() && !pkg_repo_synced) SyncRepository();
+    if (KpkgRepo::Loaded() && KpkgRepo::Find(name)) {
+        bool ok = KpkgRepo::Install(name, force);
+        pset_sync_message(KpkgRepo::LastMessage());
+        AdoptRepoItems();
+        return ok;
+    }
+    if (!g_kpkg_allow_legacy) {
+        char m[160]; int p = pa(m, 0, sizeof(m), "No package '");
+        p = pa(m, p, sizeof(m), name);
+        pa(m, p, sizeof(m), "' in the signed repository (unsigned installs are off).");
+        if (KpkgRepo::Loaded()) { pset_sync_message(m); return false; }
+        // no verified index at all: say why instead of "not found"
+        pset_sync_message(KpkgRepo::LastMessage());
+        return false;
     }
     Package* pkg = Find(name);
     if (!pkg) {
@@ -2489,10 +2795,11 @@ bool PackageManager::InstallKro(const char* path, char* app_name_out, int app_na
         return false;
     }
 
-    char app_root[KVFS_MAX_PATH];
+    PathBuf app_root;
+    if (!app_root.ok()) { KernelHeap::Free(payload); pset_sync_message("Not enough memory."); return false; }
     int rp = 0;
-    rp = pa(app_root, rp, sizeof(app_root), "/apps/");
-    rp = pa(app_root, rp, sizeof(app_root), info.app_name);
+    rp = pa(app_root, rp, KVFS_MAX_PATH, "/apps/");
+    rp = pa(app_root, rp, KVFS_MAX_PATH, info.app_name);
 
     if (!pkro_extract_archive((const uint8_t*)payload, got, app_root, err, (int)sizeof(err))) {
         KernelHeap::Free(payload);
@@ -2500,11 +2807,12 @@ bool PackageManager::InstallKro(const char* path, char* app_name_out, int app_na
         return false;
     }
 
-    char entry_path[KVFS_MAX_PATH];
+    PathBuf entry_path;
+    if (!entry_path.ok()) { KernelHeap::Free(payload); pset_sync_message("Not enough memory."); return false; }
     int ep = 0;
-    ep = pa(entry_path, ep, sizeof(entry_path), app_root);
-    if (ep == 0 || entry_path[ep - 1] != '/') ep = pac(entry_path, ep, sizeof(entry_path), '/');
-    ep = pa(entry_path, ep, sizeof(entry_path), info.app_entry);
+    ep = pa(entry_path, ep, KVFS_MAX_PATH, app_root);
+    if (ep == 0 || entry_path[ep - 1] != '/') ep = pac(entry_path, ep, KVFS_MAX_PATH, '/');
+    ep = pa(entry_path, ep, KVFS_MAX_PATH, info.app_entry);
     if (!KVFS::Exists(entry_path)) {
         KernelHeap::Free(payload);
         pset_sync_message("kro app entry was not found after extraction.");
@@ -2543,19 +2851,52 @@ bool PackageManager::InstallKro(const char* path, char* app_name_out, int app_na
     return true;
 }
 
-bool PackageManager::Remove(const char* name) {
+bool PackageManager::Remove(const char* name) { return RemoveForce(name, false); }
+
+bool PackageManager::RemoveForce(const char* name, bool force) {
     if (peq(name, "claude")) return RemoveClaude();
+    if (peq(name, "opencode")) return RemoveOpenCode();
+    LazyRepo();
+    if (KpkgRepo::InstalledFind(name) || (KpkgRepo::Loaded() && KpkgRepo::Find(name))) {
+        bool ok = KpkgRepo::Remove(name, force);
+        pset_sync_message(KpkgRepo::LastMessage());
+        AdoptRepoItems();
+        return ok;
+    }
     Package* pkg = Find(name);
     if (!pkg || pkg->state != PKG_INSTALLED) return false;
     if (peq(pkg->category, "core")) return false;
+    // the files too: this only changed the state in the list and reported success. a
+    // package of the old format is one tree under /apps.
+    char dir[96]; int dp = pa(dir, 0, sizeof(dir), "/apps/");
+    pa(dir, dp, sizeof(dir), name);
+    PersistStore::RestoreApps();
+    if (!name[0] || !KVFS::IsDir(dir)) {
+        pset_sync_message("This package has no uninstaller; nothing was removed.");
+        return false;
+    }
+    VfsWalk::RmTree(dir);
+    if (peq(name, "firefox")) KVFS::Unlink("/system/lib/firefox-deps.manifest");
     pkg->state = PKG_AVAILABLE;
+    if (PersistStore::Available()) { PersistStore::SaveTree(); PersistStore::HasPersistedFirefox(); }
     return true;
 }
 
 bool PackageManager::Update(const char* name) {
+    LazyRepo();
+    if (KpkgRepo::InstalledFind(name)) {
+        bool ok = KpkgRepo::Update(name);
+        pset_sync_message(KpkgRepo::LastMessage());
+        AdoptRepoItems();
+        return ok;
+    }
     Package* pkg = Find(name);
     if (!pkg || pkg->state != PKG_INSTALLED) {
         pset_sync_message("Package is not installed.");
+        return false;
+    }
+    if (!g_kpkg_allow_legacy) {
+        pset_sync_message("That package is not in the signed repository; unsigned updates are off.");
         return false;
     }
     if (!pkg_repo_synced && !SyncRepository()) return false;
@@ -2578,6 +2919,14 @@ bool PackageManager::Update(const char* name) {
 bool PackageManager::UpdateAll() {
     if (!SyncRepository()) return false;
     bool ok = true;
+    if (KpkgRepo::Loaded()) {
+        int n = 0;
+        ok = KpkgRepo::UpdateAll(&n);
+        pset_sync_message(KpkgRepo::LastMessage());
+        AdoptRepoItems();
+        return ok;
+    }
+    if (!g_kpkg_allow_legacy) return false;
     for (int i = 0; i < package_count; i++) {
         if (!g_kpkg_bg_install) KuronoShell::PumpUI();
         if (packages[i].state == PKG_INSTALLED &&
@@ -2592,6 +2941,42 @@ bool PackageManager::UpdateAll() {
 bool PackageManager::SyncRepository() {
     pkg_repo_synced = false;
     pkg_last_sync_ok = false;
+    KpkgRepo::SetPostHook(kpkg_post_hook);
+    g_repo_lazy_done = true;
+    {
+        // the signed v3 index first. a bad signature, an older serial or a malformed index is final:
+        // there is no fallback to an unsigned list. only "no v3 index reachable" falls through.
+        bool v3 = KpkgRepo::Sync(true);
+        if (v3) {
+            AdoptRepoItems();
+            pkg_repo_synced = true;
+            pkg_last_sync_ok = true;
+            pset_sync_message(KpkgRepo::LastMessage());
+            NotificationManager::Post("kpkg", "repository sync complete", NotificationManager::ICON_SUCCESS, 4000);
+            return true;
+        }
+        pset_sync_message(KpkgRepo::LastMessage());
+        if (KpkgRepo::LastFailure() == 2) {
+            NotificationManager::Post("kpkg", pkg_last_sync_message, NotificationManager::ICON_ERROR, 5000);
+            return false;
+        }
+        if (KpkgRepo::Loaded() || KpkgRepo::LoadCached()) {
+            // offline: the last verified index keeps working
+            AdoptRepoItems();
+            char m[200]; int p = pa(m, 0, sizeof(m), "Offline: using the last verified index (serial ");
+            p = pai(m, p, sizeof(m), KpkgRepo::Serial());
+            p = pa(m, p, sizeof(m), "). ");
+            pa(m, p, sizeof(m), KpkgRepo::LastMessage());
+            pset_sync_message(m);
+            return false;
+        }
+        // nothing verified to fall back to. the old unsigned index and installer are for test rigs only
+        // (kurono.kpkg.legacy=1): a network that drops the signature file must not be able to turn them on.
+        if (!g_kpkg_allow_legacy) {
+            NotificationManager::Post("kpkg", pkg_last_sync_message, NotificationManager::ICON_ERROR, 5000);
+            return false;
+        }
+    }
 
     for (int i = 0; i < package_count; i++) {
         pcpy(packages[i].latest_version, packages[i].version, (int)sizeof(packages[i].latest_version));
@@ -2610,7 +2995,7 @@ bool PackageManager::SyncRepository() {
     bool synced = false;
     int parsed = 0;
 
-    // Phase 1: try modern JSON index.
+    // try the modern JSON index first.
     {
         int status = 0, body_len = 0;
         if (phttp_get(PKG_REPOSITORY_HOST, PKG_INDEX_PATH, manifest, PKG_HTTP_BUFFER_MAX + 1, &status, &body_len)
@@ -2633,7 +3018,7 @@ bool PackageManager::SyncRepository() {
         }
     }
 
-    // Phase 2: fallback Debian-style.
+    // fallback: the Debian-style index.
     if (!synced) {
     for (int i = 0; i < PKG_REPOSITORY_PATH_COUNT; i++) {
         int status = 0;
@@ -2671,7 +3056,7 @@ bool PackageManager::SyncRepository() {
     KernelHeap::Free(manifest);
     pkg_repo_synced = synced;
     pkg_last_sync_ok = synced;
-    // surface the sync outcome as a toast for the desktop. (satoru)
+    // surface the sync outcome as a toast for the desktop.
     if (synced)
         NotificationManager::Post("kpkg", "repository sync complete",
                                   NotificationManager::ICON_SUCCESS, 4000);
@@ -2689,6 +3074,7 @@ Package* PackageManager::Find(const char* name) {
 }
 
 int PackageManager::Search(const char* pattern, Package** results, int max_results) {
+    LazyRepo();
     int count = 0;
     for (int i = 0; i < package_count && count < max_results; i++) {
         if (pcontains(packages[i].name, pattern) || pcontains(packages[i].description, pattern)) {
@@ -2699,6 +3085,7 @@ int PackageManager::Search(const char* pattern, Package** results, int max_resul
 }
 
 int PackageManager::ListInstalled(Package** results, int max_results) {
+    LazyRepo();
     int count = 0;
     for (int i = 0; i < package_count && count < max_results; i++) {
         if (packages[i].state == PKG_INSTALLED) results[count++] = &packages[i];
@@ -2707,6 +3094,7 @@ int PackageManager::ListInstalled(Package** results, int max_results) {
 }
 
 int PackageManager::ListAll(Package** results, int max_results) {
+    LazyRepo();
     int count = 0;
     for (int i = 0; i < package_count && count < max_results; i++) {
         results[count++] = &packages[i];
@@ -2714,15 +3102,16 @@ int PackageManager::ListAll(Package** results, int max_results) {
     return count;
 }
 
-Package* PackageManager::GetPackages() { return packages; }
-int PackageManager::GetPackageCount() { return package_count; }
+Package* PackageManager::GetPackages() { LazyRepo(); return packages; }
+int PackageManager::GetPackageCount() { LazyRepo(); return package_count; }
 const char* PackageManager::GetRepositoryHost() { return PKG_REPOSITORY_HOST; }
 const char* PackageManager::GetLastSyncMessage() { return pkg_last_sync_message; }
 bool PackageManager::LastSyncSucceeded() { return pkg_last_sync_ok; }
 int PackageManager::GetPendingUpdateCount() {
-    int pending = 0;
+    LazyRepo();
+    int pending = KpkgRepo::PendingUpdates();
     for (int i = 0; i < package_count; i++) {
-        if (packages[i].state == PKG_INSTALLED &&
+        if (!packages[i].v3 && packages[i].state == PKG_INSTALLED &&
             packages[i].latest_version[0] &&
             !peq(packages[i].version, packages[i].latest_version)) {
             pending++;
@@ -2746,16 +3135,15 @@ int PackageManager::cmd_install(void* sh, int argc, const char** argv, char* out
     (void)sh;
     if (argc < 2) return pa(out, 0, mx, "Usage: install <package>\n");
 
-    // background install: `kpkg install --daemon <pkg>` (or `--bg`) hands the
-    // download+extract to kpkg-daemon's worker and returns IMMEDIATELY so a
-    // gui-initiated install never blocks the desktop. the foreground form (no
-    // flag) still runs inline for the cli, where blocking is expected. (satoru)
+    // background install: `kpkg install --daemon <pkg>` (or --bg) hands the download and
+    // extract to kpkg-daemon's worker and returns at once so a gui install never blocks the
+    // desktop. the foreground form runs inline for the cli, where blocking is expected.
     {
         bool bg = false;
         const char* bg_name = nullptr;
         for (int i = 1; i < argc; i++) {
             if (peq(argv[i], "--daemon") || peq(argv[i], "--bg")) { bg = true; continue; }
-            // first non-flag, non-subcommand token after argv0 is the package. (satoru)
+            // first non-flag, non-subcommand token after argv0 is the package.
             if (!bg_name && !peq(argv[i], "install") && !peq(argv[i], "kpkg") &&
                 argv[i][0] != '-') bg_name = argv[i];
         }
@@ -2771,6 +3159,50 @@ int PackageManager::cmd_install(void* sh, int argc, const char** argv, char* out
                 p = pa(out, p, mx, "kpkg-daemon is busy with another install; try again shortly.\n");
             }
             return p;
+        }
+    }
+
+    // --force / -f: replace a built in copy or reinstall (kpkg install --force git)
+    bool force = false;
+    const char* fargv[24];
+    {
+        int fc = 0;
+        for (int i = 0; i < argc && fc < 24; i++) {
+            if (i > 0 && (peq(argv[i], "--force") || peq(argv[i], "-f"))) { force = true; continue; }
+            fargv[fc++] = argv[i];
+        }
+        argc = fc;
+        argv = fargv;
+        if (argc < 2) return pa(out, 0, mx, "Usage: install <package>   (kpkg help for the rest)\n");
+    }
+
+    // kpkg <subcommand>: the package manager's own verbs. claude keeps its old handling below.
+    if (peq(argv[0], "kpkg")) {
+        const char* sub = argv[1];
+        bool is_claude = argc >= 3 && (peq(argv[2], "claude") || peq(argv[2], "opencode"));   // handled below
+        if (peq(sub, "help") || peq(sub, "--help") || peq(sub, "-h")) {
+            int p = 0;
+            p = pa(out, p, mx, "kpkg - Kurono package manager (signed repository kurono.satorut.com)\n"
+                               "  kpkg sync                 fetch and verify the package index\n"
+                               "  kpkg list [--all]         installed packages (--all: the whole repository)\n"
+                               "  kpkg search <text>        search names and descriptions\n"
+                               "  kpkg info <package>       version, size, license, dependencies, source\n"
+                               "  kpkg install [--force] <package>   install with dependencies (resumes after an interruption)\n"
+                               "  kpkg remove [--force] <package>    remove what the package installed\n"
+                               "  kpkg update [<package>]   update one package, or every installed one\n");
+            return p;
+        }
+        // a lookup is a lookup for claude too, so `kpkg info claude` only shows it.
+        bool lookup = peq(sub, "list") || peq(sub, "ls") || peq(sub, "search") || peq(sub, "info") || peq(sub, "show");
+        if (!is_claude || lookup) {
+            if (peq(sub, "list") || peq(sub, "ls")) return cmd_list(sh, argc - 1, argv + 1, out, mx);
+            if (peq(sub, "search")) return cmd_search(sh, argc - 1, argv + 1, out, mx);
+            if (peq(sub, "info") || peq(sub, "show")) return cmd_info(sh, argc - 1, argv + 1, out, mx);
+            if (peq(sub, "remove") || peq(sub, "uninstall") || peq(sub, "rm")) {
+                const char* rv[4] = { "remove", argc >= 3 ? argv[2] : nullptr, force ? "--force" : nullptr, nullptr };
+                return cmd_remove(sh, argc >= 3 ? (force ? 3 : 2) : 1, rv, out, mx);
+            }
+            if (peq(sub, "update") || peq(sub, "upgrade")) return cmd_update(sh, argc - 1, argv + 1, out, mx);
         }
     }
 
@@ -2800,7 +3232,29 @@ int PackageManager::cmd_install(void* sh, int argc, const char** argv, char* out
     if (peq(argv[0], "kpkg") && argc >= 3) name = argv[2];
 
     // claude code: anthropic's own release over https (kfetch), never from a
-    // kurono server. `kpkg update claude` only acts on an installed copy. (satoru)
+    // kurono server. `kpkg update claude` only acts on an installed copy.
+    if (peq(name, "opencode")) {
+        const bool kp = peq(argv[0], "kpkg");
+        const bool upd = kp && argc >= 3 && (peq(argv[1], "update") || peq(argv[1], "upgrade"));
+        const bool rem = kp && argc >= 3 && (peq(argv[1], "remove") || peq(argv[1], "uninstall") || peq(argv[1], "rm"));
+        const char* chan = "latest";
+        const int ci = kp ? 3 : 2;
+        if (argc > ci && argv[ci][0] != '-') chan = argv[ci];
+        bool ok;
+        if (rem) ok = RemoveOpenCode();
+        else if (upd && !OpenCodeHost::Installed()) { pset_sync_message("OpenCode is not installed; run: kpkg install opencode"); ok = false; }
+        else ok = InstallOpenCode(chan);
+        SerialLogger::Log(ok ? "[kpkg] opencode: done: " : "[kpkg] opencode: FAILED: ");
+        SerialLogger::Log(GetLastSyncMessage());
+        SerialLogger::Log("\r\n");
+        int p = pa(out, 0, mx, ok ? "\xE2\x9C\x93 " : "\xE2\x9C\x97 ");
+        p = pa(out, p, mx, GetLastSyncMessage());
+        p = pac(out, p, mx, '\n');
+        if (ok && !rem) p = pa(out, p, mx, "  start it with: opencode\n  Log in yourself; kpkg never reads or stores your credentials.\n");
+        KuronoShell::EmitIncrementalRange(out, 0, p);   // text after a streamed line is dropped otherwise
+        return p;
+    }
+
     if (peq(name, "claude")) {
         bool kp = peq(argv[0], "kpkg");
         bool upd = kp && argc >= 3 && (peq(argv[1], "update") || peq(argv[1], "upgrade"));
@@ -2825,7 +3279,7 @@ int PackageManager::cmd_install(void* sh, int argc, const char** argv, char* out
         Package* cp = Find("claude");
         p = 0;
         if (ok && !g_cl_changed) {
-            // already current: the stream above said so, nothing more to print (satoru)
+            // already current: the stream above said so, nothing more to print
         } else if (ok) {
             p = pa(out, p, mx, "\xE2\x9C\x93 ");
             p = pa(out, p, mx, GetLastSyncMessage());
@@ -2839,19 +3293,20 @@ int PackageManager::cmd_install(void* sh, int argc, const char** argv, char* out
             p = pac(out, p, mx, '\n');
         }
         // the terminal drops the returned text once anything was streamed, so the
-        // closing message goes through the stream too. (satoru)
+        // closing message goes through the stream too.
         KuronoShell::EmitIncrementalRange(out, 0, p);
         return p;
     }
 
     if (pends_with(name, ".kro") && KVFS::Exists(name)) {
         char app_name[PKG_MAX_NAME];
-        char entry_path[KVFS_MAX_PATH];
+        PathBuf entry_path;
+        if (!entry_path.ok()) return pa(out, 0, mx, "Not enough memory.\n");
         int p = 0;
         p = pa(out, p, mx, "Installing local .kro app from ");
         p = pa(out, p, mx, name);
         p = pa(out, p, mx, "...\n");
-        if (InstallKro(name, app_name, (int)sizeof(app_name), entry_path, (int)sizeof(entry_path))) {
+        if (InstallKro(name, app_name, (int)sizeof(app_name), entry_path, KVFS_MAX_PATH)) {
             Package* pkg = Find(app_name);
             p = pa(out, p, mx, "OK installed ");
             p = pa(out, p, mx, app_name);
@@ -2875,9 +3330,8 @@ int PackageManager::cmd_install(void* sh, int argc, const char** argv, char* out
     // stage it to disk, write pending-update marker, prompt reboot.
     if (peq(name, "debian")) {
         int p = 0;
-        // resolve the real rootfs url + size from the published manifest rather
-        // than a stale hardcoded path (the old "/dist/debian-minbase.ext4" 404s
-        // - the artifact lives under /packages/debian/ per manifest.json). (satoru)
+        // resolve the rootfs url and size from the published manifest rather than a hardcoded
+        // path; the artifact lives under /packages/debian/ per manifest.json.
         Package* dpkg = Find("debian");
         if (!dpkg && SyncRepository()) dpkg = Find("debian");
         if (!dpkg) {
@@ -2893,10 +3347,9 @@ int PackageManager::cmd_install(void* sh, int argc, const char** argv, char* out
         if (!dpath[0]) {
             return pa(out, p, mx, "\xE2\x9C\x97 Debian manifest carries no download url.\n");
         }
-        // the single-shot path buffers the whole image in ram; the full rootfs
-        // needs a streaming download + persistent storage (this build boots from
-        // CD with a ram-backed fs). be honest about the limit instead of silently
-        // truncating or timing out at the 20s recv cap. (satoru)
+        // the single-shot path buffers the whole image in ram, and the full rootfs needs a
+        // streaming download plus persistent storage (this build boots from CD with a ram-backed
+        // fs). fail clearly instead of silently truncating or timing out at the 20 s recv cap.
         unsigned int rootfs_kb = dpkg->size;  // manifest size, already in KB
         if (rootfs_kb > (unsigned int)(PKG_HTTP_BUFFER_MAX / 1024)) {
             p = pa(out, p, mx, "\xE2\x9C\x97 Debian rootfs is ");
@@ -2971,14 +3424,15 @@ int PackageManager::cmd_install(void* sh, int argc, const char** argv, char* out
     // 174 mb libxul, ~235 mb closure). it ships as one big tar that's far past
     // the generic 16 mb single-shot installer, so it gets a dedicated streaming
     // download+extract straight into /apps/firefox/, then the launcher symlinks
-    // + deps manifest are wired. (satoru)
-    if (peq(name, "firefox") || peq(name, "firefox-esr")) {
+    // + deps manifest are wired.
+    if (peq(name, "firefox") || peq(name, "firefox-esr")) name = "firefox";
+    if (peq(name, "firefox") && g_kpkg_allow_legacy) {      // the old plain-http stream, test rigs only
         int p = 0;
         p = pa(out, p, mx, "Installing Firefox 140.11.0esr from ");
         p = pa(out, p, mx, FF_ORIGIN_HOST);
         p = pa(out, p, mx, "\n(~275 MB download - this takes a while)...\n");
         // stream to terminal now so the user sees we started before the long
-        // blocking download. (satoru)
+        // blocking download.
         KuronoShell::EmitIncrementalRange(out, 0, p);
 
         if (!ff_stream_install()) {
@@ -3014,34 +3468,38 @@ int PackageManager::cmd_install(void* sh, int argc, const char** argv, char* out
     p = pa(out, p, mx, " from ");
     p = pa(out, p, mx, PKG_REPOSITORY_HOST);
     p = pa(out, p, mx, "...\n");
+    KuronoShell::EmitIncrementalRange(out, 0, p);
 
-    if (Install(name)) {
-        Package* pkg = Find(name);
-        p = pa(out, p, mx, "✓ ");
-        p = pa(out, p, mx, name);
-        p = pa(out, p, mx, " ");
-        if (pkg) p = pa(out, p, mx, pkg->version);
-        p = pa(out, p, mx, " installed successfully.\n");
-    } else {
-        p = pa(out, p, mx, "✗ ");
+    bool ok = InstallForce(name, force);
+    p = 0;
+    if (!LastMessageShown()) {          // the v3 installer already printed its own last line
+        p = pa(out, p, mx, ok ? "OK: " : "ERROR: ");
         p = pa(out, p, mx, GetLastSyncMessage());
         p = pac(out, p, mx, '\n');
     }
+    KuronoShell::EmitIncrementalRange(out, 0, p);   // streamed text hides the return value
     return p;
 }
 
 int PackageManager::cmd_remove(void* sh, int argc, const char** argv, char* out, int mx) {
     (void)sh;
-    if (argc < 2) return pa(out, 0, mx, "Usage: remove <package>\n");
+    bool force = false;
+    const char* name = nullptr;
+    for (int i = 1; i < argc; i++) {
+        if (!argv[i]) continue;
+        if (peq(argv[i], "--force") || peq(argv[i], "-f")) force = true;
+        else if (!name) name = argv[i];
+    }
+    if (!name) return pa(out, 0, mx, "Usage: remove [--force] <package>\n");
 
     int p = 0;
-    if (Remove(argv[1])) {
-        p = pa(out, p, mx, "✓ ");
-        p = pa(out, p, mx, argv[1]);
+    if (RemoveForce(name, force)) {
+        p = pa(out, p, mx, "OK: ");
+        p = pa(out, p, mx, name);
         p = pa(out, p, mx, " removed.\n");
     } else {
-        p = pa(out, p, mx, "✗ Cannot remove: ");
-        p = pa(out, p, mx, argv[1]);
+        p = pa(out, p, mx, "ERROR: ");
+        p = pa(out, p, mx, GetLastSyncMessage());
         p = pac(out, p, mx, '\n');
     }
     return p;
@@ -3051,7 +3509,7 @@ int PackageManager::cmd_update(void* sh, int argc, const char** argv, char* out,
     (void)sh;
     int p = 0;
     // claude code updates straight from anthropic, not from the kurono repo, so
-    // it must not wait for (or fail with) the repository sync below. (satoru)
+    // it must not wait for (or fail with) the repository sync below.
     if (argc >= 2 && peq(argv[1], "claude")) {
         p = pa(out, p, mx, "Updating Claude Code from Anthropic's release storage (downloads.claude.ai)\n");
         KuronoShell::EmitIncrementalRange(out, 0, p);
@@ -3062,7 +3520,7 @@ int PackageManager::cmd_update(void* sh, int argc, const char** argv, char* out,
             p = pa(out, p, mx, GetLastSyncMessage());
             p = pac(out, p, mx, '\n');
         }
-        KuronoShell::EmitIncrementalRange(out, 0, p);   // see cmd_install: streamed text hides the return (satoru)
+        KuronoShell::EmitIncrementalRange(out, 0, p);   // see cmd_install: streamed text hides the return
         return p;
     }
     p = pa(out, p, mx, "Syncing repository from ");
@@ -3078,40 +3536,43 @@ int PackageManager::cmd_update(void* sh, int argc, const char** argv, char* out,
     p = pa(out, p, mx, GetLastSyncMessage());
     p = pac(out, p, mx, '\n');
 
+    KuronoShell::EmitIncrementalRange(out, 0, p);   // the update lines below stream; so must these
+    p = 0;
     if (argc >= 2) {
-        if (Update(argv[1])) {
-            p = pa(out, p, mx, "✓ ");
-            p = pa(out, p, mx, argv[1]);
-            p = pa(out, p, mx, " updated.\n");
-        } else {
-            p = pa(out, p, mx, "✗ ");
+        bool ok1 = Update(argv[1]);
+        if (!LastMessageShown()) {
+            p = pa(out, p, mx, ok1 ? "OK: " : "ERROR: ");
             p = pa(out, p, mx, GetLastSyncMessage());
             p = pac(out, p, mx, '\n');
         }
+        KuronoShell::EmitIncrementalRange(out, 0, p);
         return p;
     }
 
     int pending = GetPendingUpdateCount();
     if (pending == 0) {
-        p = pa(out, p, mx, "✓ All installed packages are already current.\n");
+        p = pa(out, p, mx, "\xE2\x9C\x93 All installed packages are already current.\n");
+        KuronoShell::EmitIncrementalRange(out, 0, p);
         return p;
     }
 
     if (UpdateAll()) {
-        p = pa(out, p, mx, "✓ Updated ");
+        p = pa(out, p, mx, "\xE2\x9C\x93 Updated ");
         p = pai(out, p, mx, (unsigned int)pending);
         p = pa(out, p, mx, " package(s).\n");
     } else {
-        p = pa(out, p, mx, "✗ ");
+        p = pa(out, p, mx, "\xE2\x9C\x97 ");
         p = pa(out, p, mx, GetLastSyncMessage());
         p = pac(out, p, mx, '\n');
     }
+    KuronoShell::EmitIncrementalRange(out, 0, p);
     return p;
 }
 
 int PackageManager::cmd_search(void* sh, int argc, const char** argv, char* out, int mx) {
     (void)sh;
     if (argc < 2) return pa(out, 0, mx, "Usage: search <term>\n");
+    LazyRepo();
 
     RefreshClaudeState();
     Package* results[32];
@@ -3124,17 +3585,14 @@ int PackageManager::cmd_search(void* sh, int argc, const char** argv, char* out,
         p = pa(out, p, mx, "'\n");
     } else {
         for (int i = 0; i < count; i++) {
-            p = pa(out, p, mx, results[i]->state == PKG_INSTALLED ? " [✓] " : " [ ] ");
-            p = pa(out, p, mx, results[i]->name);
-            int nl = plen(results[i]->name);
-            for (int j = nl; j < 22; j++) p = pac(out, p, mx, ' ');
-            p = pa(out, p, mx, results[i]->version);
-            if (results[i]->latest_version[0] && !peq(results[i]->version, results[i]->latest_version)) {
-                p = pa(out, p, mx, " -> ");
-                p = pa(out, p, mx, results[i]->latest_version);
-            }
-            p = pa(out, p, mx, "  ");
-            p = pa(out, p, mx, results[i]->description);
+            const Package* r = results[i];
+            bool in = r->state == PKG_INSTALLED;
+            p = Cli::Put(out, p, mx, "  ");
+            p = Cli::Dot(out, p, mx, in ? Cli::GOOD : Cli::OFF);
+            p = Cli::Put(out, p, mx, " ");
+            p = Cli::Col(out, p, mx, r->name, 22);
+            p = Cli::Col(out, p, mx, r->latest_version[0] ? r->latest_version : r->version, 16);
+            p = Cli::Dim(out, p, mx, r->description);
             p = pac(out, p, mx, '\n');
         }
     }
@@ -3145,32 +3603,52 @@ int PackageManager::cmd_list(void* sh, int argc, const char** argv, char* out, i
     (void)sh;
     bool installed_only = true;
     if (argc >= 2 && peq(argv[1], "--all")) installed_only = false;
+    LazyRepo();
     RefreshClaudeState();
 
     int p = 0;
-    p = pa(out, p, mx, "╔═══════════════════════════════════════════════════════╗\n");
-    p = pa(out, p, mx, installed_only ? "║            Installed Packages                        ║\n"
-                                       : "║            All Packages                              ║\n");
-    p = pa(out, p, mx, "╚═══════════════════════════════════════════════════════╝\n\n");
+    int have = 0, shown = 0;
+    for (int i = 0; i < package_count; i++) if (packages[i].state == PKG_INSTALLED) have++;
+    p = Cli::Title(out, p, mx, "Packages", installed_only ? "installed" : "everything in the store");
 
     for (int i = 0; i < package_count; i++) {
-        if (installed_only && packages[i].state != PKG_INSTALLED) continue;
+        const Package& k = packages[i];
+        bool in = k.state == PKG_INSTALLED;
+        if (installed_only && !in) continue;
+        shown++;
 
-        p = pa(out, p, mx, packages[i].state == PKG_INSTALLED ? " ● " : " ○ ");
-        p = pa(out, p, mx, packages[i].name);
-        int nl = plen(packages[i].name);
-        for (int j = nl; j < 22; j++) p = pac(out, p, mx, ' ');
-        p = pa(out, p, mx, packages[i].version);
-        if (packages[i].latest_version[0] && !peq(packages[i].version, packages[i].latest_version)) {
-            p = pa(out, p, mx, " -> ");
-            p = pa(out, p, mx, packages[i].latest_version);
+        p = Cli::Put(out, p, mx, "  ");
+        p = Cli::Dot(out, p, mx, in ? Cli::GOOD : Cli::OFF);
+        p = Cli::Put(out, p, mx, " ");
+        p = Cli::Col(out, p, mx, k.name, 22);
+        bool newer = k.latest_version[0] && !peq(k.version, k.latest_version);
+        if (newer) {
+            p = Cli::Put(out, p, mx, k.version);
+            p = Cli::Code(out, p, mx, "\033[33m");
+            p = Cli::Put(out, p, mx, " > ");
+            p = Cli::Put(out, p, mx, k.latest_version);
+            p = Cli::Code(out, p, mx, "\033[0m");
+            int w = Cli::Width(k.version) + 3 + Cli::Width(k.latest_version);
+            do p = Cli::Put(out, p, mx, " "); while (++w < 16);
+        } else {
+            p = Cli::Col(out, p, mx, k.version, 16);
         }
-        p = pa(out, p, mx, "  [");
-        p = pa(out, p, mx, packages[i].category);
-        p = pa(out, p, mx, "]  ");
-        p = pai(out, p, mx, packages[i].size);
-        p = pa(out, p, mx, " KB\n");
+        p = Cli::Code(out, p, mx, "\033[90m");
+        p = Cli::Col(out, p, mx, k.category, 14);
+        p = Cli::SizeKb(out, p, mx, k.size);
+        p = Cli::Code(out, p, mx, "\033[0m");
+        p = Cli::Put(out, p, mx, "\n");
     }
+    if (shown) p = Cli::Put(out, p, mx, "\n");
+    p = Cli::Put(out, p, mx, "  ");
+    p = Cli::Num(out, p, mx, have);
+    p = Cli::Put(out, p, mx, " installed");
+    if (!installed_only) {
+        p = Cli::Put(out, p, mx, ", ");
+        p = Cli::Num(out, p, mx, package_count - have);
+        p = Cli::Put(out, p, mx, " available");
+    }
+    p = Cli::Put(out, p, mx, "\n\n");
     return p;
 }
 
@@ -3178,49 +3656,49 @@ int PackageManager::cmd_info(void* sh, int argc, const char** argv, char* out, i
     (void)sh;
     if (argc < 2) return pa(out, 0, mx, "Usage: pkginfo <package>\n");
 
+    LazyRepo();
     if (peq(argv[1], "claude")) RefreshClaudeState();
+    if (peq(argv[1], "opencode")) RefreshOpenCodeState();
     Package* pkg = Find(argv[1]);
     if (!pkg) return pa(out, 0, mx, "Package not found\n");
 
     int p = 0;
-    p = pa(out, p, mx, "╔══════════════════════════════════╗\n");
-    p = pa(out, p, mx, "║          Package Info            ║\n");
-    p = pa(out, p, mx, "╠══════════════════════════════════╣\n");
-    p = pa(out, p, mx, "║ Name:     "); p = pa(out, p, mx, pkg->name);
-    for (int i = plen(pkg->name); i < 21; i++) p = pac(out, p, mx, ' ');
-    p = pa(out, p, mx, "║\n");
-    p = pa(out, p, mx, "║ Version:  "); p = pa(out, p, mx, pkg->version);
-    for (int i = plen(pkg->version); i < 21; i++) p = pac(out, p, mx, ' ');
-    p = pa(out, p, mx, "║\n");
-    p = pa(out, p, mx, "║ Latest:   "); p = pa(out, p, mx, pkg->latest_version[0] ? pkg->latest_version : pkg->version);
-    for (int i = plen(pkg->latest_version[0] ? pkg->latest_version : pkg->version); i < 21; i++) p = pac(out, p, mx, ' ');
-    p = pa(out, p, mx, "║\n");
-    p = pa(out, p, mx, "║ Category: "); p = pa(out, p, mx, pkg->category);
-    for (int i = plen(pkg->category); i < 21; i++) p = pac(out, p, mx, ' ');
-    p = pa(out, p, mx, "║\n");
-    p = pa(out, p, mx, "║ Status:   ");
-    if (pkg->state == PKG_INSTALLED) p = pa(out, p, mx, "Installed            ");
-    else if (pkg->state == PKG_UPDATING) p = pa(out, p, mx, "Updating             ");
-    else if (pkg->state == PKG_BROKEN) p = pa(out, p, mx, "Broken               ");
-    else p = pa(out, p, mx, "Available            ");
-    p = pa(out, p, mx, "║\n");
-    p = pa(out, p, mx, "║ Size:     ");
-    char sz[16]; int si = pai(sz, 0, 16, pkg->size);
-    p = pa(out, p, mx, sz);
-    p = pa(out, p, mx, " KB");
-    for (int i = si + 3; i < 21; i++) p = pac(out, p, mx, ' ');
-    p = pa(out, p, mx, "║\n");
-    p = pa(out, p, mx, "╠══════════════════════════════════╣\n");
-    p = pa(out, p, mx, "║ "); p = pa(out, p, mx, pkg->description);
-    int dl = plen(pkg->description);
-    for (int i = dl; i < 31; i++) p = pac(out, p, mx, ' ');
-    p = pa(out, p, mx, "║\n");
-    p = pa(out, p, mx, "╚══════════════════════════════════╝\n");
-    if (pkg->repo_path[0]) {
-        p = pa(out, p, mx, "Repo path: ");
-        p = pa(out, p, mx, pkg->repo_path);
+    Cli::Tone tone = Cli::OFF;
+    const char* word = "not installed";
+    if (pkg->state == PKG_INSTALLED)     { tone = Cli::GOOD; word = "installed"; }
+    else if (pkg->state == PKG_UPDATING) { tone = Cli::WARN; word = "updating"; }
+    else if (pkg->state == PKG_BROKEN)   { tone = Cli::BAD;  word = "broken"; }
+    p = Cli::TitleState(out, p, mx, pkg->name, tone, word);
+    if (pkg->description[0]) {
+        p = Cli::Put(out, p, mx, "  ");
+        p = Cli::Put(out, p, mx, pkg->description);
+        p = Cli::Put(out, p, mx, "\n\n");
+    }
+    p = Cli::Row(out, p, mx, "version", pkg->version);
+    if (pkg->latest_version[0] && !peq(pkg->version, pkg->latest_version))
+        p = Cli::RowState(out, p, mx, "newest", Cli::WARN, pkg->latest_version);
+    p = Cli::Row(out, p, mx, "category", pkg->category);
+    p = Cli::Key(out, p, mx, "size");
+    p = Cli::SizeKb(out, p, mx, pkg->size);
+    p = pac(out, p, mx, '\n');
+    if (pkg->v3) {
+        p = Cli::Key(out, p, mx, "download");
+        p = Cli::SizeKb(out, p, mx, (long long)(pkg->size_bytes >> 10));
         p = pac(out, p, mx, '\n');
     }
+    if (pkg->v3 && pkg->license[0]) p = Cli::Row(out, p, mx, "license", pkg->license);
+    if (pkg->v3 && pkg->source[0])  p = Cli::Row(out, p, mx, "source", pkg->source);
+    if (pkg->v3 && pkg->dep_count) {
+        p = Cli::Key(out, p, mx, "needs");
+        for (int i = 0; i < pkg->dep_count; i++) { if (i) p = pa(out, p, mx, ", "); p = pa(out, p, mx, pkg->deps[i]); }
+        p = pac(out, p, mx, '\n');
+    }
+    if (pkg->repo_path[0]) p = Cli::Row(out, p, mx, "repo path", pkg->repo_path);
+    if (pkg->v3 && pkg->builtin) {
+        p = pac(out, p, mx, '\n');
+        p = Cli::Note(out, p, mx, "part of this system, not installed by kpkg (install --force replaces it)");
+    }
+    p = pac(out, p, mx, '\n');
     return p;
 }
 

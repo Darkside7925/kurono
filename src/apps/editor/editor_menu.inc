@@ -1,5 +1,5 @@
 // editor_menu.inc: the menu bar, tab strip, file sidebar and their hit tests. included by
-// text_editor.cpp only. (satoru)
+// text_editor.cpp only.
 
 void TextEditorApp::ResetMenuRects() {
     for (int i = 0; i < 4; i++) {
@@ -25,7 +25,7 @@ void TextEditorApp::DrawMenuBar(kui::Canvas& c) {
         if (menu_open == i) c.RoundRect(x, 2, bw, menu_h - 4, 6, col.panel3, 255);
         else if (over) c.RoundRect(x, 2, bw, menu_h - 4, 6, col.tab_hover, 255);
         uint32_t tc = (menu_open == i) ? col.accent : col.text;
-        int ty = (menu_h - (int)px_ui) / 2 - 2;
+        int ty = UiTop(0, menu_h);
         if (ty < 2) ty = 2;
         UiText(c, x + 9, ty, labels[i], tc);
         x += bw + 4;
@@ -35,7 +35,7 @@ void TextEditorApp::DrawMenuBar(kui::Canvas& c) {
     if (ntabs > 1) { int_to_str(ntabs, right, sizeof(right)); sapp(right, " tabs", sizeof(right)); }
     else scpy(right, "Text Editor", sizeof(right));
     int rw = UiWidth(right);
-    int ry = (menu_h - (int)px_ui) / 2 - 2;
+    int ry = UiTop(0, menu_h);
     if (ry < 2) ry = 2;
     UiText(c, cw - rw - pad - 2, ry, right, col.text2);
 }
@@ -58,6 +58,7 @@ void TextEditorApp::DrawDropdown(kui::Canvas& c) {
     if (x < 4) x = 4;
     int y = menu_h;
     menu_y[menu_open] = y;
+    drop_x = x;
     menu_w[menu_open] = w;
     c.Shadow(x, y, w, h, 10, 18, 4, 70);
     c.RoundRect(x, y, w, h, 10, col.panel2, 255);
@@ -75,12 +76,13 @@ void TextEditorApp::DrawDropdown(kui::Canvas& c) {
             menu_hover = i;
             c.RoundRect(x + 4, iy, w - 8, rh, 6, col.accent, col.dark ? 70 : 46);
         }
-        int ty = iy + (rh - (int)px_ui) / 2 - 2;
+        int ty = UiTop(iy, rh);
         if (ty < iy) ty = iy + 2;
         UiText(c, x + 14, ty, items[i].label, col.text);
-        if (items[i].key[0]) {
-            int kw = UiWidth(items[i].key);
-            UiText(c, x + w - kw - 14, ty, items[i].key, col.text2);
+        const char* key = items[i].act == A_WRAP ? (wrap ? "On" : "Off") : items[i].act == A_LINES ? (show_numbers ? "On" : "Off") : items[i].key;
+        if (key[0]) {
+            int kw = UiWidth(key);
+            UiText(c, x + w - kw - 14, ty, key, col.text2);
         }
         iy += rh;
     }
@@ -114,8 +116,9 @@ void TextEditorApp::RunMenuAction(int menu, int item) {
     case A_SIDE: sidebar = !sidebar; break;
     case A_WRAP: wrap = !wrap; if (wrap) D()->xcol = 0; EnsureCaretVisible(); break;
     case A_LINES: show_numbers = !show_numbers; break;
-    case A_BIGGER: if (zoom_pct < 200) zoom_pct += 10; UpdateMetrics(); EnsureCaretVisible(); break;
-    case A_SMALLER: if (zoom_pct > 70) zoom_pct -= 10; UpdateMetrics(); EnsureCaretVisible(); break;
+    case A_BIGGER: Zoom(zoom_pct + 10); break;
+    case A_SMALLER: Zoom(zoom_pct - 10); break;
+    case A_ZOOM0: Zoom(100); break;
     case A_KEYS: OpenDialog(ED_DLG_HELP, 0, ED_ACT_NONE); break;
     case A_ABOUT: SetStatus("Kurono Text Editor", kui::NowMs()); break;
     default: break;
@@ -133,14 +136,14 @@ bool TextEditorApp::MenuClick(int x, int y) {
         int iy = ry + 4;
         for (int i = 0; i < n; i++) {
             int ih = items[i].act == A_NONE ? 9 : rh;
-            if (items[i].act != A_NONE && In(menu_x[m], iy, w, ih, x, y)) {
+            if (items[i].act != A_NONE && In(drop_x, iy, w, ih, x, y)) {
                 menu_open = -1;
                 RunMenuAction(m, i);
                 return true;
             }
             iy += ih;
         }
-        if (In(menu_x[m], ry, w, 8 + n * rh, x, y)) { menu_open = -1; return true; }
+        if (In(drop_x, ry, w, 8 + n * rh, x, y)) { menu_open = -1; return true; }
         menu_open = -1;
         if (y < menu_h) {
             static const char* labels[4] = { "File", "Edit", "View", "Help" };
@@ -167,6 +170,14 @@ void TextEditorApp::DrawTabBar(kui::Canvas& c) {
     c.FillRect(0, y, cw, tab_h, col.tab_bg);
     c.FillRect(0, y + tab_h - 1, cw, 1, col.line);
     int x = pad;
+    // many tabs get narrower, they ran out of the window together with the plus
+    const int room = cw - pad - 40;
+    int total = 0;
+    for (int i = 0; i < ntabs; i++) {
+        int n = UiWidth(docs[i].named ? base_name(docs[i].path) : "Untitled") + UiWidth(" *") + 52;
+        total += clampi(n, 120, 240);
+    }
+    const int most = total > room ? (room / ntabs > 34 ? room / ntabs : 34) : 240;
     for (int i = 0; i < ntabs; i++) {
         ed::Doc* d = &docs[i];
         char name[96];
@@ -175,7 +186,8 @@ void TextEditorApp::DrawTabBar(kui::Canvas& c) {
         if (d->modified) sapp(name, " *", sizeof(name));
         int tw = UiWidth(name) + 52;
         if (tw < 120) tw = 120;
-        if (tw > 240) tw = 240;
+        if (tw > most) tw = most;
+        const bool can_close = tw >= 64;
         tab_x[i] = x;
         tab_w[i] = tw;
         bool act = (i == active);
@@ -187,16 +199,18 @@ void TextEditorApp::DrawTabBar(kui::Canvas& c) {
             c.FillRect(x + 1, y + tab_h - 2, tw - 6, 2, col.tab_active);
         }
         uint32_t tc = act ? col.tab_text : col.tab_dim;
-        int ty = y + (tab_h - (int)px_ui) / 2 - 2;
+        int ty = UiTop(y, tab_h);
         if (ty < y + 4) ty = y + 4;
-        UiTextFit(c, x + 12, ty, name, tc, tw - 40);
+        UiTextFit(c, x + (can_close ? 12 : 6), ty, name, tc, can_close ? tw - 40 : tw - 16);
         int cx = x + tw - 21;
-        bool ch = In(cx - 5, y + (tab_h - 18) / 2, 18, 18, mx, my);
+        bool ch = can_close && In(cx - 9, y + (tab_h - 18) / 2, 18, 18, mx, my);
         close_hover[i] = ch;
         if (ch) c.Circle(cx, y + tab_h / 2, 8, col.panel3, 255);
         uint32_t xc = ch ? col.text : col.tab_dim;
-        c.DrawLine(cx - 3, y + tab_h / 2 - 3, cx + 3, y + tab_h / 2 + 3, xc, 1);
-        c.DrawLine(cx + 3, y + tab_h / 2 - 3, cx - 3, y + tab_h / 2 + 3, xc, 1);
+        if (can_close) {
+            c.DrawLine(cx - 3, y + tab_h / 2 - 3, cx + 3, y + tab_h / 2 + 3, xc, 1);
+            c.DrawLine(cx + 3, y + tab_h / 2 - 3, cx - 3, y + tab_h / 2 + 3, xc, 1);
+        }
         x += tw;
     }
     int pw = 26;
@@ -213,7 +227,7 @@ int TextEditorApp::TabAt(int x, int y, bool* close) {
     if (y < menu_h || y >= menu_h + tab_h) return -1;
     for (int i = 0; i < ntabs; i++) {
         if (x >= tab_x[i] && x < tab_x[i] + tab_w[i]) {
-            if (close) *close = (x >= tab_x[i] + tab_w[i] - 28);
+            if (close) *close = tab_w[i] >= 64 && x >= tab_x[i] + tab_w[i] - 32 && x < tab_x[i] + tab_w[i] - 8;
             return i;
         }
     }
@@ -250,9 +264,10 @@ void TextEditorApp::DrawSidebar(kui::Canvas& c) {
     char name[96];
     scpy(name, base_name(folder), sizeof(name));
     if (!name[0]) scpy(name, "/", sizeof(name));
-    int ty = side_y + 9;
+    const int ty = UiTop(side_y, hdr - 1);
     UiTextBold(c, side_x + 12, ty, name, col.text);
-    UiTextFit(c, side_x + 12 + UiWidth(name) + 8, ty + 2, folder, col.text2, side_w - 40 - UiWidth(name));
+    const int nmw = kui::MeasureWidth(ui_bold, px_ui, name);
+    if (side_w - 32 - nmw > 24) UiTextFit(c, side_x + 12 + nmw + 8, ty, folder, col.text2, side_w - 32 - nmw);
     c.FillRect(side_x + 8, side_y + hdr - 1, side_w - 16, 1, col.line);
     int list_y = side_y + hdr;
     int list_h = side_h - hdr - 30;
@@ -270,11 +285,10 @@ void TextEditorApp::DrawSidebar(kui::Canvas& c) {
         int ix = side_x + 12;
         int iy = ry + row_h / 2;
         if (idx == 0) {
-            c.FillRect(ix + 1, iy - 5, 10, 2, col.text2);
-            c.FillRect(ix + 1, iy - 5, 2, 10, col.text2);
-            c.DrawLine(ix + 3, iy - 3, ix + 8, iy, col.text2, 1);
-            c.DrawLine(ix + 8, iy, ix + 3, iy + 3, col.text2, 1);
-            UiText(c, ix + 18, ry + (row_h - (int)px_ui) / 2 - 2, "..", col.text2);
+            c.FillRect(ix + 6, iy - 5, 2, 11, col.text2);   // up
+            c.DrawLine(ix + 2, iy - 1, ix + 6, iy - 5, col.text2, 1);
+            c.DrawLine(ix + 7, iy - 5, ix + 11, iy - 1, col.text2, 1);
+            UiText(c, ix + 22, UiTop(ry, row_h), "..", col.text2);
             continue;
         }
         kui::DirEntry* e = &side_entries[idx - 1];
@@ -292,13 +306,13 @@ void TextEditorApp::DrawSidebar(kui::Canvas& c) {
         char nm[96];
         scpy(nm, e->name, sizeof(nm));
         if (e->dir) sapp(nm, "/", sizeof(nm));
-        UiTextFit(c, tx, ry + (row_h - (int)px_ui) / 2 - 2, nm, e->dir ? col.text : col.text2, tw);
+        UiTextFit(c, tx, UiTop(ry, row_h), nm, e->dir ? col.text : col.text2, tw);
     }
     int by = side_y + side_h - 27;
     bool bhot = In(side_x + 8, by, side_w - 16, 22, mx, my);
     c.RoundRect(side_x + 8, by, side_w - 16, 22, 6, bhot ? col.panel3 : col.panel2, 255);
     int bw = UiWidth("Open Folder");
-    UiText(c, side_x + (side_w - bw) / 2, by + 3, "Open Folder", bhot ? col.text : col.text2);
+    UiText(c, side_x + (side_w - bw) / 2, UiTop(by, 22), "Open Folder", bhot ? col.text : col.text2);
 }
 
 bool TextEditorApp::SidebarClick(int x, int y) {
@@ -334,4 +348,4 @@ bool TextEditorApp::SidebarClick(int x, int y) {
     return true;
 }
 
-// end (satoru)
+// end of file.

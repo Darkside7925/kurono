@@ -10,11 +10,11 @@
 # usage: regress_drm_bochs_killloop.sh <mirror|extend|primary>
 # env: KLD_SCRATCH, KLD_KILLS (10), KLD_REG_TIMEOUT (600), KLD_SMP (4),
 #      KLD_MEM_MB (2048), KLD_EXTRA, KLD_NOBUILD=1.
-# end (satoru)
+# end
 set -u
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 MODE=${1:-primary}
-SCRATCH_ROOT=${KLD_SCRATCH:-/mnt/windows/Users/ibrah/kw/scratch/kld}
+SCRATCH_ROOT=${KLD_SCRATCH:-$HOME/kw/scratch/kld}
 STAMP=$(date -u +%Y%m%d_%H%M%S)_$$
 SCRATCH="$SCRATCH_ROOT/regress_drm_bochs_killloop_${MODE}_$STAMP"
 LOG="$SCRATCH/serial.log"
@@ -24,7 +24,7 @@ TIMEOUT=${KLD_REG_TIMEOUT:-600}
 SMP=${KLD_SMP:-4}
 MEM=${KLD_MEM_MB:-2048}
 NEED_KB=$((MEM * 1024 + 6 * 1024 * 1024))
-LINUX=${LINUX:-/mnt/windows/Users/ibrah/kw/scratch/kld/linux-6.12.99}
+LINUX=${LINUX:-$HOME/kw/scratch/kld/linux-6.12.99}
 QP=
 mkdir -p "$SCRATCH"
 cleanup() {
@@ -43,7 +43,7 @@ if [ "${KLD_NOBUILD:-0}" != 1 ]; then
     cp "$ROOT/kld/build/bochs/kld-bochs.elf" "$ROOT/src/userprogs/kld_bochs.elf" || fail "copy container"
 fi
 make -C "$ROOT/src" iso -j"$(nproc)" KURONO_KERNEL_BASE=0x14000000 KURONO_KLD_EMBED=1 \
-    KURONO_EXTRA_CMDLINE="kurono.kld=auto kurono.kld.take=1234:1111@0:4.0 kurono.kld.display=$MODE kurono.kld.display.killloop=1 kurono.kld.aliastest=1 kurono.ptaudit=1 kurono.autologin=1 kurono.gfxstats=1 ${KLD_EXTRA:-}" \
+    KURONO_EXTRA_CMDLINE="kurono.kld.iommu=0 kurono.kld=auto kurono.kld.take=1234:1111@0:4.0 kurono.kld.display=$MODE kurono.kld.display.killloop=1 kurono.kld.aliastest=1 kurono.ptaudit=1 kurono.autologin=1 kurono.gfxstats=1 ${KLD_EXTRA:-}" \
     > "$SCRATCH/build_iso.log" 2>&1 || fail "iso build (see $SCRATCH/build_iso.log)"
 cp "$ROOT/build/kurono.iso" "$ISO" || fail "copy iso"
 
@@ -68,7 +68,7 @@ while [ "$SECONDS" -lt "$end" ]; do
     kill -0 "$QP" 2>/dev/null || break
     sleep 2
 done
-sleep 8   # the last release and restart settle (satoru)
+sleep 8   # the last release and restart settle
 kill "$QP" 2>/dev/null; wait "$QP" 2>/dev/null; QP=
 
 python3 -I - "$LOG" "$MODE" "$KILLS" "$ROOT/kld/tests/warn_allowlist.txt" <<'PY'
@@ -79,7 +79,7 @@ kills = t.count('killtest: asking the container to exit')
 exits = t.count('container exited rc=')
 alias_pass = len(re.findall(r'\[kld-bochs\] aliastest .* PASS', t))
 alias_fail = len(re.findall(r'\[kld-bochs\] aliastest .* FAIL', t))
-aud = len(re.findall(r'\[PTAUDIT\] \S+ va=', t))   # not the 'armed' banner (satoru)
+aud = len(re.findall(r'\[PTAUDIT\] \S+ va=', t))   # not the 'armed' banner
 panic = len(re.findall(r'KERNEL PANIC|PANIC:', t))
 ffault = t.count('[ffault]')
 wd = t.count('unresponsive')
@@ -92,7 +92,7 @@ try:
 except Exception: pass
 warns = [l for l in t.splitlines() if '[kld-warn]' in l and not any(k in l for k in keys)]
 pmm = [int(x) for x in re.findall(r'pmm_used_mb=(\d+)', t)]
-# baseline: the first sample after the first desktop setup; end: the last. (satoru)
+# baseline: the first sample after the first desktop setup; end: the last.
 first_setup = t.find('desktop ')
 base = None
 for m in re.finditer(r'pmm_used_mb=(\d+)', t):
@@ -106,4 +106,4 @@ print('REGRESS drm_bochs_killloop %s: %s kills=%d exits=%d aliastest_pass=%d fai
 for l in warns[:5]: print('  warn: ' + l)
 sys.exit(0 if ok else 1)
 PY
-# end (satoru)
+# end

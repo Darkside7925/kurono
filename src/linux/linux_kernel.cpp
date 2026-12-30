@@ -4,12 +4,20 @@
 #include "linux_syscall.h"
 #include "shared_mount.h"
 #include "../kernel/heap.h"
-#include "../kernel/memacct.h"   // real meminfo (satoru)
+#include "../kernel/memacct.h"   // real meminfo
 #include "../kernel/time.h"
 #include "../proc/scheduler.h"
 #include "../drivers/serial.h"
-#include "../drivers/cpu_detect.h"   // real /proc/cpuinfo contents (satoru)
+#include "../drivers/cpu_detect.h"   // real /proc/cpuinfo contents
 #include "../fs/kvfs.h"
+#include "../drivers/blockdev.h"
+
+// live /proc text, the same ring-3 reads (ls_fs.cpp)
+namespace lsx {
+int proc_format_uptime(char* out, int mx);
+int proc_format_netdev(char* out, int mx);
+int proc_format_sys_stat(char* out, int mx);
+}
 
 bool         LinuxKernel::running = false;
 uint32_t     LinuxKernel::start_time = 0;
@@ -157,7 +165,7 @@ void LinuxKernel::Tick(uint32_t now_ms) {
         for (int i = 0; i < LINUX_MAX_THREADS; i++) {
             if (threads[i].active) running_count++;
         }
-        // exponential moving average (simplified)
+        // exponential moving average, in a simple form.
         load_1  = (load_1  * 90 + running_count * 100 * 10) / 100;
         load_5  = (load_5  * 98 + running_count * 100 *  2) / 100;
         load_15 = (load_15 * 99 + running_count * 100 *  1) / 100;
@@ -190,7 +198,7 @@ void LinuxKernel::InitProcFS() {
     // /proc/net/dev
     RegisterProcEntry("dev", "/proc/net", PROC_FILE, GenNetDev, nullptr);
 
-    // /proc/self → symlink to current pid
+    // /proc/self is a symlink to the current pid.
     RegisterProcEntry("self", "/proc", PROC_LINK, nullptr, nullptr);
 
     // create in kvfs
@@ -217,8 +225,8 @@ void LinuxKernel::RegisterProcEntry(const char* name, const char* parent,
 }
 
 int LinuxKernel::ProcIndex(const char* path) {
-    // path = "/proc/version" → name="version", parent="/proc"
-    // find last '/'
+    // splits a path such as /proc/version into the name (version) and the parent (/proc). It
+    // looks for the last '/' first.
     int last_slash = -1;
     for (int i = 0; path[i]; i++) {
         if (path[i] == '/') last_slash = i;
@@ -228,7 +236,7 @@ int LinuxKernel::ProcIndex(const char* path) {
     char parent[64], name[64];
     // bound the parent copy to the buffer: last_slash can be the full path
     // length, which would overflow parent[] (and the nul write). truncating an
-    // over-long parent prefix just makes it not match a registered entry. (satoru)
+    // over-long parent prefix just makes it not match a registered entry.
     int plen = last_slash;
     if (plen > (int)sizeof(parent) - 1) plen = (int)sizeof(parent) - 1;
     memcpy(parent, path, plen);
@@ -284,28 +292,22 @@ int LinuxKernel::GenVersion(char* buf, int mx, void*) {
 }
 
 int LinuxKernel::GenUptime(char* buf, int mx, void*) {
-    uint32_t uptime_s = GetUptime();
-    int p = 0;
-    p = PutDec(buf, p, mx, (int)uptime_s);
-    p = PutStr(buf, p, mx, ".00 ");
-    p = PutDec(buf, p, mx, (int)(uptime_s * 90 / 100));  // idle ~90%
-    p = PutStr(buf, p, mx, ".00\n");
-    return p;
+    return lsx::proc_format_uptime(buf, mx);
 }
 
 int LinuxKernel::GenMeminfo(char* buf, int mx, void*) {
-    // real pmm numbers; the old body derived cached/buffers/anon as fractions of free ram. (satoru)
+    // meminfo comes from the pmm numbers; cached, buffers and anon are not derived
+    // from free ram.
     return MemAcct::FormatMeminfo(buf, mx);
 }
 
 int LinuxKernel::GenCpuinfo(char* buf, int mx, void*) {
-    // this was a fixed "KuronoVirt" / sse2-only identity. report the real cpu
-    // so a linux app that parses flags (and then picks an isa path) sees the
-    // same capabilities cpuid gives it. (satoru)
+    // report the actual cpu, not a fixed "KuronoVirt" sse2-only identity, so a linux
+    // app that parses flags and picks an isa path sees what cpuid gives it.
     CpuInfo cpu = CPUDetect::GetInfo();
     const char* vendor = cpu.vendor_string[0] ? cpu.vendor_string : "unknown";
     const char* brand = cpu.brand_string[0] ? cpu.brand_string : vendor;
-    int mhz = cpu.frequency.base_mhz > 0 ? cpu.frequency.base_mhz : 1000;
+    int mhz = cpu.frequency.base_mhz;   // 0 = unknown
     int cache_kb = 0;
     for (int i = 0; i < cpu.num_caches; i++)
         if (cpu.cache[i].size_kb > cache_kb) cache_kb = cpu.cache[i].size_kb;
@@ -317,7 +319,7 @@ int LinuxKernel::GenCpuinfo(char* buf, int mx, void*) {
     p = PutStr(buf, p, mx, "model\t\t: "); p = PutDec(buf, p, mx, cpu.model); p = PutStr(buf, p, mx, "\n");
     p = PutLine(buf, p, mx, "model name", brand);
     p = PutStr(buf, p, mx, "stepping\t: "); p = PutDec(buf, p, mx, cpu.stepping); p = PutStr(buf, p, mx, "\n");
-    p = PutStr(buf, p, mx, "cpu MHz\t\t: "); p = PutDec(buf, p, mx, mhz); p = PutStr(buf, p, mx, ".000\n");
+    if (mhz > 0) { p = PutStr(buf, p, mx, "cpu MHz\t\t: "); p = PutDec(buf, p, mx, mhz); p = PutStr(buf, p, mx, ".000\n"); }
     p = PutStr(buf, p, mx, "cache size\t: "); p = PutDec(buf, p, mx, cache_kb); p = PutStr(buf, p, mx, " KB\n");
     p = PutLine(buf, p, mx, "fpu",        "yes");
     p = PutLine(buf, p, mx, "fpu_exception", "yes");
@@ -326,72 +328,19 @@ int LinuxKernel::GenCpuinfo(char* buf, int mx, void*) {
     p = PutStr(buf, p, mx, "flags\t\t:");
     p += CPUDetect::FormatFeatureFlags(buf + p, mx - 1 - p);
     p = PutStr(buf, p, mx, "\n");
-    p = PutStr(buf, p, mx, "bogomips\t: "); p = PutDec(buf, p, mx, mhz * 2); p = PutStr(buf, p, mx, ".00\n");
+    if (mhz > 0) { p = PutStr(buf, p, mx, "bogomips\t: "); p = PutDec(buf, p, mx, mhz * 2); p = PutStr(buf, p, mx, ".00\n"); }
     p = PutStr(buf, p, mx, "\n");
     return p;
 }
 
 int LinuxKernel::GenStat(char* buf, int mx, void*) {
-    int p = 0;
-    // cpu line: user nice sys idle iowait irq softirq steal guest guest_nice
-    p = PutStr(buf, p, mx, "cpu  ");
-    p = PutDec(buf, p, mx, (int)(jiffies / 10)); p = PutStr(buf, p, mx, " 0 ");
-    p = PutDec(buf, p, mx, (int)(jiffies / 20)); p = PutStr(buf, p, mx, " ");
-    p = PutDec(buf, p, mx, (int)(jiffies * 9 / 10)); p = PutStr(buf, p, mx, " 0 0 0 0 0 0\n");
-
-    p = PutStr(buf, p, mx, "cpu0 ");
-    p = PutDec(buf, p, mx, (int)(jiffies / 10)); p = PutStr(buf, p, mx, " 0 ");
-    p = PutDec(buf, p, mx, (int)(jiffies / 20)); p = PutStr(buf, p, mx, " ");
-    p = PutDec(buf, p, mx, (int)(jiffies * 9 / 10)); p = PutStr(buf, p, mx, " 0 0 0 0 0 0\n");
-
-    p = PutStr(buf, p, mx, "intr 0\n");
-    p = PutStr(buf, p, mx, "ctxt ");
-    p = PutDec(buf, p, mx, (int)(jiffies * 2));
-    p = PutStr(buf, p, mx, "\n");
-    p = PutStr(buf, p, mx, "btime ");
-    p = PutDec(buf, p, mx, (int)(start_time / 1000));
-    p = PutStr(buf, p, mx, "\n");
-    p = PutStr(buf, p, mx, "processes ");
-    p = PutDec(buf, p, mx, LinuxSyscall::ActiveProcessCount() + 10);
-    p = PutStr(buf, p, mx, "\n");
-    p = PutStr(buf, p, mx, "procs_running ");
-    p = PutDec(buf, p, mx, LinuxSyscall::ActiveProcessCount());
-    p = PutStr(buf, p, mx, "\n");
-    p = PutStr(buf, p, mx, "procs_blocked 0\n");
-    return p;
+    return lsx::proc_format_sys_stat(buf, mx);
 }
 
 int LinuxKernel::GenLoadavg(char* buf, int mx, void*) {
-    int p = 0;
-    p = PutDec(buf, p, mx, load_1 / 100); p = PutStr(buf, p, mx, ".");
-    int frac = (load_1 % 100);
-    if (frac < 10) p = PutStr(buf, p, mx, "0");
-    p = PutDec(buf, p, mx, frac);
-    p = PutStr(buf, p, mx, " ");
-
-    p = PutDec(buf, p, mx, load_5 / 100); p = PutStr(buf, p, mx, ".");
-    frac = (load_5 % 100);
-    if (frac < 10) p = PutStr(buf, p, mx, "0");
-    p = PutDec(buf, p, mx, frac);
-    p = PutStr(buf, p, mx, " ");
-
-    p = PutDec(buf, p, mx, load_15 / 100); p = PutStr(buf, p, mx, ".");
-    frac = (load_15 % 100);
-    if (frac < 10) p = PutStr(buf, p, mx, "0");
-    p = PutDec(buf, p, mx, frac);
-    p = PutStr(buf, p, mx, " ");
-
-    int running_count = 0, total_count = 0;
-    for (int i = 0; i < LINUX_MAX_THREADS; i++) {
-        if (threads[i].active) { total_count++; running_count++; }
-    }
-    p = PutDec(buf, p, mx, running_count);
-    p = PutStr(buf, p, mx, "/");
-    p = PutDec(buf, p, mx, total_count);
-    p = PutStr(buf, p, mx, " ");
-    p = PutDec(buf, p, mx, next_tid);
-    p = PutStr(buf, p, mx, "\n");
-    return p;
+    if (mx < 32) return 0;
+    Scheduler::GetLoadAverageStr(buf, mx);
+    return lk_slen(buf);
 }
 
 int LinuxKernel::GenMounts(char* buf, int mx, void*) {
@@ -454,7 +403,7 @@ int LinuxKernel::GenPidStatus(char* buf, int mx, void* ctx) {
     p = PutDec(buf, p, mx, (int)proc->gid);
     p = PutStr(buf, p, mx, "\t");
     p = PutDec(buf, p, mx, (int)proc->egid);
-    // real rss from the page-table walk (the lines were fixed 4096 / 2048 kB literals). (satoru)
+    // real rss from the page-table walk (the lines were fixed 4096 / 2048 kB literals).
     MemAcct::SpaceMem sm = {0, 0, 0, 0};
     if (proc->task && proc->task->address_space) MemAcct::QuerySpace(proc->task->address_space, 1000, &sm);
     p = PutStr(buf, p, mx, "\nVmRSS:\t");
@@ -478,28 +427,30 @@ int LinuxKernel::GenPidStat(char* buf, int mx, void* ctx) {
 }
 
 int LinuxKernel::GenPidMaps(char* buf, int mx, void*) {
-    int p = 0;
-    p = PutStr(buf, p, mx, "08048000-08100000 r-xp 00000000 00:00 0  [text]\n");
-    p = PutStr(buf, p, mx, "08100000-0c000000 rw-p 00000000 00:00 0  [heap]\n");
-    p = PutStr(buf, p, mx, "bf800000-c0000000 rw-p 00000000 00:00 0  [stack]\n");
-    return p;
+    // the real maps are generated in linux_syscall.cpp
+    if (mx > 0) buf[0] = 0;
+    return 0;
 }
 
 int LinuxKernel::GenNetDev(char* buf, int mx, void*) {
-    int p = 0;
-    p = PutStr(buf, p, mx, "Inter-|   Receive                                                |  Transmit\n");
-    p = PutStr(buf, p, mx, " face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n");
-    p = PutStr(buf, p, mx, "    lo:       0       0    0    0    0     0          0         0        0       0    0    0    0     0       0          0\n");
-    p = PutStr(buf, p, mx, "  eth0:    1024      16    0    0    0     0          0         0      512       8    0    0    0     0       0          0\n");
-    return p;
+    return lsx::proc_format_netdev(buf, mx);
 }
 
 int LinuxKernel::GenPartitions(char* buf, int mx, void*) {
     int p = 0;
     p = PutStr(buf, p, mx, "major minor  #blocks  name\n\n");
-    p = PutStr(buf, p, mx, "   8        0    262144 sda\n");      // 256mb total
-    p = PutStr(buf, p, mx, "   8        1     65536 sda1\n");     // 64mb kurono
-    p = PutStr(buf, p, mx, "   8        2    196608 sda2\n");     // 192mb linux ext4
+    for (int i = 0; i < BlockDev::Count(); i++) {
+        BlockDevice* d = BlockDev::Get(i);
+        if (!d) continue;
+        bool nvme = d->name[0] == 'n';
+        p = PutStr(buf, p, mx, nvme ? " 259 " : "   8 ");
+        p = PutDec(buf, p, mx, i);
+        p = PutStr(buf, p, mx, " ");
+        p = PutDec(buf, p, mx, (int)(d->capacity_lba * d->sector_size / 1024));
+        p = PutStr(buf, p, mx, " ");
+        p = PutStr(buf, p, mx, d->name);
+        p = PutStr(buf, p, mx, "\n");
+    }
     return p;
 }
 
@@ -535,14 +486,6 @@ void LinuxKernel::InitSysFS() {
     add_sys("/sys/class/net/lo/address",  "00:00:00:00:00:00", false);
     add_sys("/sys/class/net/lo/mtu",      "65536", true);
     add_sys("/sys/class/net/lo/operstate","up", false);
-    add_sys("/sys/class/net/eth0/address","02:42:ac:11:00:02", false);
-    add_sys("/sys/class/net/eth0/mtu",    "1500", true);
-    add_sys("/sys/class/net/eth0/operstate","up", false);
-    add_sys("/sys/class/net/eth0/speed",  "1000", false);
-    add_sys("/sys/class/block/sda/size",  "524288", false);  // 256mb in sectors
-    add_sys("/sys/class/block/sda/queue/scheduler", "cfq", true);
-    add_sys("/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq", "1000000", false);
-
     SerialLogger::Log("[LinuxKernel] /sys initialized (");
     SerialLogger::LogDec(sys_count);
     SerialLogger::Log(" entries)\r\n");
@@ -871,12 +814,11 @@ const char* LinuxKernel::GetMachine()    { return LINUX_KERNEL_MACHINE; }
 const char* LinuxKernel::GetDomainname() { return "(none)"; }
 
 int LinuxKernel::GetRandom(void* buf, uint32_t len) {
-    // route to the chacha20 crng (rdseed/rdrand-keyed) so /dev/random serves
-    // the same crypto-grade stream as getrandom(2) - the old xorshift here had
-    // a static seed, so every boot's "random" was the same sequence. (satoru)
+    // route to the chacha20 crng (rdseed/rdrand-keyed), so /dev/random serves the same
+    // crypto-grade stream as getrandom(2).
     return (int)LinuxSyscall::GetRandomBytes(buf, (uint64_t)len);
 }
 
 int LinuxKernel::GetURandom(void* buf, uint32_t len) {
-    return GetRandom(buf, len);  // same for now; /dev/urandom = /dev/random
+    return GetRandom(buf, len);  // /dev/urandom and /dev/random are the same device here.
 }

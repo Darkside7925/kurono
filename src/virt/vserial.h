@@ -1,8 +1,7 @@
-//  kurono os - virtual serial port (8250/16550a uart) emulation
-//  full-featured com port emulation for guest vm serial i/o.
-//  supports: tx/rx fifo, interrupt generation, modem control,
-//            baud rate divisor, line/modem status, scratch register.
-//  reference: pc16550d datasheet, osdev 8250 uart
+// kurono os: virtual serial port (8250/16550a uart) emulation
+// a com port for the guest's serial i/o. it has tx and rx fifos, interrupt generation,
+// modem control, a baud rate divisor, line and modem status, and a scratch register.
+// reference: pc16550d datasheet, osdev 8250 uart
 #pragma once
 #include <stdint.h>
 #include <stddef.h>

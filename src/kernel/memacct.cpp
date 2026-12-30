@@ -5,8 +5,8 @@
 #include "kmemx.h"
 #include "../drivers/timer.h"
 
-extern uint64_t pmm_installed_ram_bytes();      // pmm.cpp (satoru)
-extern uint64_t linux_shm_total_bytes();        // linux_syscall.cpp: live memfd object bytes (satoru)
+extern uint64_t pmm_installed_ram_bytes();      // pmm.cpp
+extern uint64_t linux_shm_total_bytes();        // linux_syscall.cpp: live memfd object bytes
 
 namespace MemAcct {
 namespace {
@@ -14,7 +14,7 @@ namespace {
 // side table: the last walk per address space. lock-free; a slot is claimed by
 // zeroing root, filling the fields, then publishing root last. a reader copies
 // the fields and re-checks root, so a slot rewritten under it is just a miss.
-// the values are display-only, so a lost race between two writers is harmless. (satoru)
+// the values are display-only, so a lost race between two writers is harmless.
 struct Slot {
     volatile uint64_t root;
     uint32_t rss_kb, shared_kb, pss_kb, pt_kb;
@@ -28,7 +28,7 @@ inline uint64_t ephys(uint64_t e) { return e & 0x000FFFFFFFFFF000ULL; }
 
 // a table pointer is only followed if it is inside ram and the pmm says the
 // frame is allocated: a table freed and reused mid-walk then reads as garbage
-// ram, and a stray value can never point the walk at the pci hole. (satoru)
+// ram, and a stray value can never point the walk at the pci hole.
 inline bool table_ok(uint64_t phys, uint64_t top) {
     return phys && phys < top && PMM::IsFrameUsed(phys);
 }
@@ -58,7 +58,7 @@ bool walk_space(uint64_t root, SpaceMem* o) {
                 uint64_t e2 = l2[i2];
                 if ((e2 & UP) != UP) continue;
                 uint64_t p1 = ephys(e2);
-                if (e2 & PTE_HUGE) {         // a user 2 mb page: not created today, counted if it ever is (satoru)
+                if (e2 & PTE_HUGE) {         // a user 2 mb page: not created today, counted if it ever is
                     if (p1 < top) {
                         rss += 512;
                         if (e2 & PTE_SHARED) shr += 512;
@@ -181,7 +181,7 @@ int FormatMeminfo(char* buf, int mx) {
     buf[0] = 0;
     p = put_kb(buf, p, mx, "MemTotal",     m.total_kb);
     p = put_kb(buf, p, mx, "MemFree",      m.free_kb);
-    // nothing in kurono is reclaimable on demand (kvfs lives in the kernel heap, no page cache): available == free. (satoru)
+    // nothing in kurono is reclaimable on demand (kvfs lives in the kernel heap, no page cache): available == free.
     p = put_kb(buf, p, mx, "MemAvailable", m.free_kb);
     p = put_kb(buf, p, mx, "Buffers",      0);
     p = put_kb(buf, p, mx, "Cached",       0);
@@ -195,4 +195,4 @@ int FormatMeminfo(char* buf, int mx) {
 
 }   // namespace MemAcct
 
-// end (satoru)
+// end of file.

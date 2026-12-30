@@ -732,11 +732,11 @@ static Value eval_mul(Parser& p, Env& env) {
         if (c == '*') {
             if (lhs.type == V_STR && rhs.type == V_INT) {
                 // compute the repeat count in 64-bit and reject overflow/oversize
-                // BEFORE allocating so the fill loop can never outrun the buffer (satoru)
+                // BEFORE allocating so the fill loop can never outrun the buffer
                 long long n = rhs.i; if (n < 0) n = 0;
                 long long slen = (long long)lhs.slen; if (slen < 0) slen = 0;
-                long long total64 = slen * n;            // can't wrap: both <= 2^31 (satoru)
-                const long long REPEAT_CAP = 8 * 1024 * 1024; // a few MB sanity cap (satoru)
+                long long total64 = slen * n;            // can't wrap: both <= 2^31
+                const long long REPEAT_CAP = 8 * 1024 * 1024; // a few MB sanity cap
                 if (total64 > REPEAT_CAP) {
                     perr(p, "string repeat too large");
                 } else {
@@ -744,7 +744,7 @@ static Value eval_mul(Parser& p, Env& env) {
                     char* buf = (char*)KernelHeap::Alloc((unsigned)(total + 1));
                     if (buf) {
                         int o = 0;
-                        // bound the loop by total so it never exceeds the alloc (satoru)
+                        // bound the loop by total so it never exceeds the alloc
                         for (long long k = 0; k < n && o < total; k++)
                             for (int j = 0; j < lhs.slen && o < total; j++) buf[o++] = lhs.s[j];
                         buf[o] = 0;
@@ -1200,7 +1200,7 @@ int PythonInterp::RunFile(const char* vfs_path, char* out, int max_out) {
         return s.len;
     }
     // heap-allocate: an 8KB stack buffer overflows the 8KB shell process
-    // stack this runs on. (satoru)
+    // stack this runs on.
     char* buf = (char*)KernelHeap::Alloc(8192);
     if (!buf) return 0;
     int r = KVFS::ReadFile(vfs_path, buf, 8192 - 1);

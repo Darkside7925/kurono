@@ -1,24 +1,28 @@
 #!/bin/bash
-# gen_config - configure the shared pinned tree under an exclusive lock and
-# snapshot the generated headers into THIS worktree (kld/build/kgen).
-#
-# the three workers share one linux tree; whoever configured it last used to
-# decide every worker's CONFIG_* view. the snapshot makes each worktree's build
-# independent after this point. (satoru)
+# gen_config: configures the shared pinned tree under an exclusive lock, then copies the generated
+# headers into this worktree (kld/build/kgen). Several builds share one linux tree. Whoever configured
+# it last decides every build's CONFIG_* view. The copy makes each worktree's build independent from
+# that point on.
 set -eu
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 KVER=$(cat "$ROOT/kld/KLD_KERNEL_VERSION")
-TREE=${LINUX:-/mnt/windows/Users/ibrah/kw/scratch/kld/linux-$KVER}
-LOCK=/mnt/windows/Users/ibrah/kw/scratch/kld/linux-tree.lock
+TREE=${LINUX:-$HOME/kw/scratch/kld/linux-$KVER}
+LOCK=$HOME/kw/scratch/kld/linux-tree.lock
+# a family with its own pinned tree (nouveau) must not hold up the builds of
+# the shared one.
+[ -f "$ROOT/kld/KLD_KERNEL_VERSION.${KLD_DRIVER:-none}" ] && LOCK="${LOCK%.lock}-$KLD_DRIVER.lock"
 KGEN=${KLD_KGEN:-"$ROOT/kld/build/kgen"}
 SRC="$ROOT/kld/config/kld.config"
 # a family with its own overlay (kld/config/<family>.config, e.g. i915) gets
 # its own snapshot (KLD_KGEN) from kld.config + the overlay; every other
-# family keeps the shared one unchanged. (satoru)
+# family keeps the shared one unchanged.
 if [ -n "${KLD_CONFIG_OVERLAY:-}" ]; then
     mkdir -p "$KGEN"
-    # last line wins per symbol, as merge_config does. (satoru)
-    cat "$SRC" "$KLD_CONFIG_OVERLAY" | awk '
+    # last line wins per symbol, as merge_config does.
+    # KLD_CONFIG_OVERLAY may name two files (the group overlay, then the
+    # driver's own), so it is word-split on purpose.
+    # shellcheck disable=SC2086
+    cat "$SRC" $KLD_CONFIG_OVERLAY | awk '
         { k = $0; if ($0 ~ /^CONFIG_/) { sub(/=.*/, "", k) } else if ($0 ~ /^# CONFIG_.* is not set$/) { k = $2 } else { k = "" } }
         { line[NR] = $0; key[NR] = k; if (k != "") last[k] = NR }
         END { for (i = 1; i <= NR; i++) if (key[i] == "" || last[key[i]] == i) print line[i] }' > "$KGEN/merged.config"
@@ -40,7 +44,7 @@ fi
 cd "$TREE"
 echo "[kgen] configuring $TREE from a fresh x86_64_defconfig + kld.config"
 # always start from defconfig: inheriting the previous worker's .config made
-# the snapshot depend on history. (satoru)
+# the snapshot depend on history.
 make -s ARCH=x86_64 x86_64_defconfig >/dev/null
 TMP=$(mktemp)
 cp "$SRC" "$TMP"
@@ -57,4 +61,4 @@ cp .config "$KGEN/dot-config"
 sha256sum "$KGEN/include/generated/autoconf.h" | awk '{print $1}' > "$KGEN/config.sha256"
 printf '%s\n' "$SRCSHA" > "$KGEN/source.sha256"
 echo "[kgen] snapshot $(cat "$KGEN/config.sha256")"
-# end (satoru)
+# end

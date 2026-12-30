@@ -1,22 +1,7 @@
 #!/bin/bash
-# list_firmware - the firmware files the iwlwifi driver can request, from the
-# driver's own data, and what of that is on this host.
-#
-# Runs the built iwlwifi KLD container on the host with --kld-fw. That mode
-# registers the family with the pci bus disabled and prints, per pci id entry,
-# the cfg fields the driver carries: fw_name_pre and the ucode API range for
-# the entries that name a full cfg, and every dev_info candidate of the same
-# device family for the entries whose driver_data is a trans cfg (the probe
-# reads the card's mac/rf/step registers before it can pick the full cfg).
-#
-# For each candidate the script builds the file name the driver would request
-# (iwl-drv.c iwl_request_firmware: <prefix>-<api>.ucode, api from max down to
-# min), checks the host's /lib/firmware for the newest one that exists and
-# prints its size. Nothing is downloaded and nothing is embedded.
-#
-# usage: list_firmware.sh [output-file]
-# env: LINUX (configured tree), KLD_BUILD (default kld/build)
-# end (satoru)
+# list_firmware - lists the firmware files the iwlwifi driver can request, taken from the driver's own
+# tables, and shows which of them this host has. It runs the built iwlwifi container with --kld-fw and
+# the pci bus disabled, and prints the cfg fields of each pci id entry.
 set -u
 
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
@@ -28,8 +13,8 @@ IDS=$BUILD/ids/iwlwifi.fw
 
 if [ -z "${LINUX:-}" ]; then
     for c in "$ROOT/../third_party/linux-$KVER" \
-             "/mnt/windows/Users/ibrah/kw/scratch/kld/linux-$KVER" \
-             "/mnt/windows/Users/ibrah/Downloads/OS/third_party/linux-$KVER"; do
+             "$HOME/kw/scratch/kld/linux-$KVER" \
+             "$HOME/kurono/third_party/linux-$KVER"; do
         if [ -d "$c/include/linux" ]; then LINUX="$c"; break; fi
     done
 fi
@@ -175,4 +160,4 @@ print("# total size if every Intel card in the table were covered: %.1f MiB (%d 
       % (total / (1024.0 * 1024.0), total, sum(1 for _ in chosen)))
 PY
 
-# end (satoru)
+# end

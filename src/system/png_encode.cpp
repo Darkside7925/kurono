@@ -2,7 +2,7 @@
 
 namespace {
 
-// crc32 (png chunk crc), table built on first use. (satoru)
+// crc32 (png chunk crc), table built on first use.
 uint32_t g_crc_table[256];
 bool     g_crc_ready = false;
 
@@ -25,7 +25,7 @@ void put_be32(uint8_t* p, uint32_t v) {
     p[2] = (uint8_t)(v >> 8);  p[3] = (uint8_t)v;
 }
 
-// lsb-first bit writer, as deflate wants. (satoru)
+// lsb-first bit writer, as deflate wants.
 struct Bits {
     uint8_t* out;
     uint32_t pos, cap;
@@ -41,7 +41,7 @@ struct Bits {
             n -= 8;
         }
     }
-    // huffman codes go out msb-first. (satoru)
+    // huffman codes go out msb-first.
     void huff(uint32_t code, int bits) {
         uint32_t r = 0;
         for (int i = 0; i < bits; i++) { r = (r << 1) | (code & 1); code >>= 1; }
@@ -50,7 +50,7 @@ struct Bits {
     void flush() { if (n > 0) put(0, 8 - n); }
 };
 
-// fixed huffman literal/length symbol. (satoru)
+// fixed huffman literal/length symbol.
 void put_sym(Bits& b, int sym) {
     if (sym < 144)      b.huff(0x30u + (uint32_t)sym, 8);
     else if (sym < 256) b.huff(0x190u + (uint32_t)(sym - 144), 9);
@@ -96,7 +96,7 @@ uint32_t RawSize(int w, int h) {
 
 uint32_t MaxSize(int w, int h) {
     uint32_t raw = RawSize(w, h);
-    // 9 bits per literal at worst, plus signature, chunks and zlib framing. (satoru)
+    // 9 bits per literal at worst, plus signature, chunks and zlib framing.
     return raw + raw / 8u + 256u;
 }
 
@@ -107,7 +107,7 @@ uint32_t Encode(const uint8_t* src, int w, int h, uint32_t pitch, int src_bpp,
     if (out_cap < MaxSize(w, h)) return 0;
     if (!g_crc_ready) crc_init();
 
-    // scanlines, filter type 0, rgb. (satoru)
+    // scanlines, filter type 0, rgb.
     const uint32_t stride = 1u + 3u * (uint32_t)w;
     for (int y = 0; y < h; y++) {
         const uint8_t* s = src + (uint64_t)y * pitch;
@@ -133,7 +133,7 @@ uint32_t Encode(const uint8_t* src, int w, int h, uint32_t pitch, int src_bpp,
     uint32_t p = 0;
     for (int i = 0; i < 8; i++) out[p++] = sig[i];
 
-    // IHDR (satoru)
+    // IHDR
     put_be32(out + p, 13); p += 4;
     uint32_t ihdr = p;
     out[p++] = 'I'; out[p++] = 'H'; out[p++] = 'D'; out[p++] = 'R';
@@ -142,15 +142,15 @@ uint32_t Encode(const uint8_t* src, int w, int h, uint32_t pitch, int src_bpp,
     out[p++] = 8; out[p++] = 2; out[p++] = 0; out[p++] = 0; out[p++] = 0;
     put_be32(out + p, crc_update(0xFFFFFFFFu, out + ihdr, 17) ^ 0xFFFFFFFFu); p += 4;
 
-    // IDAT: zlib header, one fixed-huffman block, adler32. (satoru)
+    // IDAT: zlib header, one fixed-huffman block, adler32.
     uint32_t idat_len_at = p; p += 4;
     uint32_t idat = p;
     out[p++] = 'I'; out[p++] = 'D'; out[p++] = 'A'; out[p++] = 'T';
     out[p++] = 0x78; out[p++] = 0x01;
     Bits b;
     b.out = out; b.pos = p; b.cap = out_cap - 24u; b.acc = 0; b.n = 0; b.overflow = false;
-    b.put(1, 1);   // bfinal (satoru)
-    b.put(1, 2);   // btype 01 = fixed huffman (satoru)
+    b.put(1, 1);   // bfinal
+    b.put(1, 2);   // btype 01 = fixed huffman
     uint32_t i = 0;
     while (i < n) {
         int best = 0, bd = 0;
@@ -182,7 +182,7 @@ uint32_t Encode(const uint8_t* src, int w, int h, uint32_t pitch, int src_bpp,
     put_be32(out + idat_len_at, p - idat - 4u);
     put_be32(out + p, crc_update(0xFFFFFFFFu, out + idat, p - idat) ^ 0xFFFFFFFFu); p += 4;
 
-    // IEND (satoru)
+    // IEND
     put_be32(out + p, 0); p += 4;
     uint32_t iend = p;
     out[p++] = 'I'; out[p++] = 'E'; out[p++] = 'N'; out[p++] = 'D';
@@ -192,4 +192,4 @@ uint32_t Encode(const uint8_t* src, int w, int h, uint32_t pitch, int src_bpp,
 
 }  // namespace PngEncode
 
-// end (satoru)
+// end of file.

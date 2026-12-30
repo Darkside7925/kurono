@@ -6,19 +6,20 @@
 // and device-specific methods (_DSM, e.g. the i2c-hid descriptor address).
 //
 //   kld-acpi --tables DIR [--devices] [--crs PATH]... [--eval PATH]...
-//            [--i2chid PATH]...
+//            [--i2chid PATH]... [--pcipower] [--gpupower PATH]
 //
 // DIR holds acpidump/acpixtract output (one raw table per *.dat file). Inside
 // Kurono the same binary runs with --broker (tables + hardware via the kernel
-// broker, kld_acpi_broker.c). (satoru)
+// broker, kld_acpi_broker.c).
 //
-// end (satoru)
+// end
 
 #define _GNU_SOURCE
 #include <dirent.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include <acpi/acpi.h>
 #include "accommon.h"
@@ -61,7 +62,7 @@ static int kld_load_dir(const char *dir)
         struct acpi_table_header *t = calloc(1, (size_t)sz + 4096);
         if (fread(t, 1, (size_t)sz, f) != (size_t)sz) { fclose(f); free(t); continue; }
         fclose(f);
-        if (t->length > (u32)sz) {   // FACS has no checksum, length is authoritative (satoru)
+        if (t->length > (u32)sz) {   // FACS has no checksum, length is authoritative
             fprintf(stderr, "[kld-acpi] %s: truncated\n", e->d_name);
             free(t);
             continue;
@@ -90,7 +91,7 @@ static int kld_build_root(void)
         fprintf(stderr, "[kld-acpi] need at least FACP and DSDT\n");
         return -1;
     }
-    // point the FADT at our copies of the DSDT/FACS and re-checksum it. (satoru)
+    // point the FADT at our copies of the DSDT/FACS and re-checksum it.
     struct acpi_table_fadt *fadt = (struct acpi_table_fadt *)facp->t;
     fadt->dsdt = (u32)dsdt->pa;
     if (fadt->header.length >= ACPI_FADT_OFFSET(Xdsdt) + 8) fadt->Xdsdt = dsdt->pa;
@@ -104,7 +105,7 @@ static int kld_build_root(void)
     fadt->header.checksum = 0;
     fadt->header.checksum = (u8)(0 - kld_cksum(fadt, fadt->header.length));
 
-    // XSDT: every table except DSDT and FACS (those are reached via the FADT). (satoru)
+    // XSDT: every table except DSDT and FACS (those are reached via the FADT).
     int n = 0;
     for (int i = 0; i < kld_ntbl; i++)
         if (memcmp(kld_tbls[i].t->signature, "DSDT", 4) && memcmp(kld_tbls[i].t->signature, "FACS", 4)) n++;
@@ -138,7 +139,7 @@ static int kld_build_root(void)
 }
 
 // _STA as an integer (acpi_evaluate_integer is a linux drivers/acpi helper,
-// not part of ACPICA, so it is spelled out here). (satoru)
+// not part of ACPICA, so it is spelled out here).
 static acpi_status kld_eval_int(acpi_handle h, const char *m, u64 *out)
 {
     union acpi_object o;
@@ -162,7 +163,7 @@ static acpi_status kld_dev_cb(acpi_handle h, u32 level, void *ctx, void **ret)
     if (ACPI_FAILURE(acpi_get_name(h, ACPI_FULL_PATHNAME, &path))) return AE_OK;
     if (ACPI_SUCCESS(acpi_get_object_info(h, &info))) {
         u64 sta = ACPI_UINT32_MAX;
-        // _STA: absent method means "present" per the spec. (satoru)
+        // _STA: absent method means "present" per the spec.
         if (ACPI_FAILURE(kld_eval_int(h, "_STA", &sta))) sta = 0x0F;
         if (sta & ACPI_STA_DEVICE_PRESENT) kld_ndev_present++;
         if (verbose && (info->valid & ACPI_VALID_HID)) {
@@ -254,6 +255,173 @@ static void kld_print_obj(const union acpi_object *o, int depth)
     }
 }
 
+// --pcipower: every device with an _ADR and power resources (_PR0/_PR3), its
+// _STA, and each power resource's name and _STA (1 = on). read only: the
+// laptop's nvidia dgpu was missing from the pci scan in hybrid mode, and a pcie
+// root port whose power resource is off has no link and no device behind it.
+// linux turns those on (acpi _ON) while it enumerates; kurono never does.
+static void kld_pr_list(acpi_handle h, const char *m)
+{
+    struct acpi_buffer out = { ACPI_ALLOCATE_BUFFER, NULL };
+    if (ACPI_FAILURE(acpi_evaluate_object(h, (char *)m, NULL, &out)) || !out.pointer) return;
+    const union acpi_object *o = out.pointer;
+    if (o->type == ACPI_TYPE_PACKAGE) {
+        for (u32 i = 0; i < o->package.count; i++) {
+            const union acpi_object *e = &o->package.elements[i];
+            if (e->type != ACPI_TYPE_LOCAL_REFERENCE || !e->reference.handle) continue;
+            struct acpi_buffer nm = { ACPI_ALLOCATE_BUFFER, NULL };
+            u64 sta = ACPI_UINT32_MAX;
+            acpi_status ss = kld_eval_int(e->reference.handle, "_STA", &sta);
+            if (ACPI_SUCCESS(acpi_get_name(e->reference.handle, ACPI_FULL_PATHNAME, &nm))) {
+                printf("    %s %s _STA=%s%llx\n", m, (char *)nm.pointer,
+                       ACPI_SUCCESS(ss) ? "0x" : "fail:", ACPI_SUCCESS(ss) ? (unsigned long long)sta : 0ull);
+                ACPI_FREE(nm.pointer);
+            }
+        }
+    }
+    ACPI_FREE(out.pointer);
+}
+
+static acpi_status kld_pcipower_cb(acpi_handle h, u32 level, void *ctx, void **ret)
+{
+    (void)level; (void)ctx; (void)ret;
+    acpi_handle t;
+    u8 pr0 = ACPI_SUCCESS(acpi_get_handle(h, "_PR0", &t));
+    u8 pr3 = ACPI_SUCCESS(acpi_get_handle(h, "_PR3", &t));
+    u8 ps0 = ACPI_SUCCESS(acpi_get_handle(h, "_PS0", &t));
+    if (!pr0 && !pr3 && !ps0) return AE_OK;
+    struct acpi_device_info *info = NULL;
+    if (ACPI_FAILURE(acpi_get_object_info(h, &info))) return AE_OK;
+    if (info->valid & ACPI_VALID_ADR) {
+        struct acpi_buffer path = { ACPI_ALLOCATE_BUFFER, NULL };
+        if (ACPI_SUCCESS(acpi_get_name(h, ACPI_FULL_PATHNAME, &path))) {
+            u64 sta = 0x0F;
+            if (ACPI_FAILURE(kld_eval_int(h, "_STA", &sta))) sta = 0x0F;
+            printf("pcipower %s adr 0x%llx sta 0x%llx%s%s%s\n", (char *)path.pointer,
+                   (unsigned long long)info->address, (unsigned long long)sta,
+                   pr0 ? " _PR0" : "", pr3 ? " _PR3" : "", ps0 ? " _PS0" : "");
+            if (pr0) kld_pr_list(h, "_PR0");
+            if (pr3) kld_pr_list(h, "_PR3");
+            ACPI_FREE(path.pointer);
+        }
+    }
+    ACPI_FREE(info);
+    return AE_OK;
+}
+
+static void kld_pcipower(void)
+{
+    acpi_walk_namespace(ACPI_TYPE_DEVICE, ACPI_ROOT_OBJECT, ACPI_UINT32_MAX,
+                        kld_pcipower_cb, NULL, NULL, NULL);
+    printf("[kld-acpi] pcipower walk done\n");
+}
+
+// --gpupower PATH runs PXP_._ON and PXSX._PS0 for the kurono.vm.gpu=nvidia power-on.
+// exit 0 means _ON ran, 10 no such object, 11 wrong path, 12 failed, 13 timed out.
+static double kld_now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1e6;
+}
+
+// one read-only value for the log: an integer object or a method
+static void kld_gp_show(const char *label, const char *path, int has_arg, u64 arg)
+{
+    union acpi_object a;
+    struct acpi_object_list al = { 1, &a };
+    union acpi_object o;
+    struct acpi_buffer b = { sizeof(o), &o };
+    a.type = ACPI_TYPE_INTEGER;
+    a.integer.value = arg;
+    acpi_status st = acpi_evaluate_object_typed(NULL, (char *)path, has_arg ? &al : NULL, &b, ACPI_TYPE_INTEGER);
+    if (ACPI_SUCCESS(st))
+        printf("[gpupower] acpi: %s = 0x%llx\n", label, (unsigned long long)o.integer.value);
+    else
+        printf("[gpupower] acpi: %s: %s\n", label, st == AE_NOT_FOUND ? "no such ACPI object" : acpi_format_exception(st));
+}
+
+static int kld_gp_sta(acpi_handle h, const char *what, u64 *out)
+{
+    u64 sta = 0;
+    acpi_status st = kld_eval_int(h, "_STA", &sta);
+    if (ACPI_SUCCESS(st)) {
+        printf("[gpupower] acpi: %s _STA = 0x%llx\n", what, (unsigned long long)sta);
+        if (out) *out = sta;
+        return 0;
+    }
+    printf("[gpupower] acpi: %s _STA: %s\n", what, acpi_format_exception(st));
+    return -1;
+}
+
+static int kld_gpupower(const char *rp)
+{
+    char p[160];
+    acpi_handle hrp, hpxp, hdev, t;
+    printf("[gpupower] acpi: root port %s\n", rp);
+    if (ACPI_FAILURE(acpi_get_handle(NULL, (char *)rp, &hrp))) {
+        printf("[gpupower] acpi: %s: no such ACPI object, nothing evaluated\n", rp);
+        return 10;
+    }
+    u64 adr = ~0ull;
+    if (ACPI_FAILURE(kld_eval_int(hrp, "_ADR", &adr)) || adr != 0x00060000ull) {
+        printf("[gpupower] acpi: %s _ADR 0x%llx is not 00:06.0, nothing evaluated\n", rp, (unsigned long long)adr);
+        return 11;
+    }
+    snprintf(p, sizeof(p), "%s.PXP_", rp);
+    if (ACPI_FAILURE(acpi_get_handle(NULL, p, &hpxp)) || ACPI_FAILURE(acpi_get_handle(hpxp, "_ON", &t))) {
+        printf("[gpupower] acpi: %s._ON: no such ACPI object, nothing evaluated\n", p);
+        return 10;
+    }
+    // config writes from here on: this port and the buses behind it only
+    struct acpi_pci_id rpid = { 0, 0, 6, 0 };
+    u64 bn = 0;
+    acpi_os_read_pci_configuration(&rpid, 0x18, &bn, 32);
+    kld_pciw_bus = 0; kld_pciw_dev = 6; kld_pciw_fn = 0;
+    kld_pciw_sec = (unsigned)((bn >> 8) & 0xFF);
+    kld_pciw_sub = (unsigned)((bn >> 16) & 0xFF);
+    printf("[gpupower] acpi: %s is 00:06.0, buses %02x-%02x\n", rp, kld_pciw_sec, kld_pciw_sub);
+    kld_pr_list(hrp, "_PR0");
+
+    // what PXP_._ON branches on (all reads): VDID is the port's id, NVID the
+    // card's, DGPV the board's dgpu vendor; the power-on body runs only when the
+    // ec's HPFF (REJF 2) is not 1 or DSMF is 2; PXSX._STA is 0 while CUMA
+    // (REJF 3) is 1.
+    snprintf(p, sizeof(p), "%s.VDID", rp);           kld_gp_show("port VDID", p, 0, 0);
+    snprintf(p, sizeof(p), "%s.PXSX.NVID", rp);      kld_gp_show("dgpu NVID", p, 0, 0);
+    kld_gp_show("DGPV", "\\DGPV", 0, 0);
+    kld_gp_show("DSMF", "\\DSMF", 0, 0);
+    kld_gp_show("TDGC", "\\_SB.PC00.TDGC", 0, 0);
+    kld_gp_show("EC REJF(2) HPFF", "\\_SB.PC00.LPCB.EC0.REJF", 1, 2);
+    kld_gp_show("EC REJF(3) CUMA", "\\_SB.PC00.LPCB.EC0.REJF", 1, 3);
+
+    u64 before = ~0ull, after = ~0ull;
+    snprintf(p, sizeof(p), "%s.PXP_", rp);
+    kld_gp_sta(hpxp, "PXP_ before", &before);
+    double t0 = kld_now_ms();
+    acpi_status st = acpi_evaluate_object(hpxp, "_ON", NULL, NULL);
+    printf("[gpupower] acpi: %s._ON: %s (%.0f ms)\n", p, acpi_format_exception(st), kld_now_ms() - t0);
+    kld_gp_sta(hpxp, "PXP_ after", &after);
+    snprintf(p, sizeof(p), "%s.PXSX.NVID", rp);      kld_gp_show("dgpu NVID after", p, 0, 0);
+    if (st == AE_AML_LOOP_TIMEOUT) return 13;
+    if (ACPI_FAILURE(st)) return 12;
+
+    snprintf(p, sizeof(p), "%s.PXSX", rp);
+    if (ACPI_FAILURE(acpi_get_handle(NULL, p, &hdev))) {
+        printf("[gpupower] acpi: %s: no such ACPI object (no _PS0 to run)\n", p);
+        return 0;
+    }
+    if (ACPI_SUCCESS(acpi_get_handle(hdev, "_PS0", &t))) {
+        t0 = kld_now_ms();
+        acpi_status s2 = acpi_evaluate_object(hdev, "_PS0", NULL, NULL);
+        printf("[gpupower] acpi: %s._PS0: %s (%.0f ms)\n", p, acpi_format_exception(s2), kld_now_ms() - t0);
+    } else {
+        printf("[gpupower] acpi: %s._PS0: no such ACPI object (skipped)\n", p);
+    }
+    kld_gp_sta(hdev, "PXSX", NULL);
+    return 0;
+}
+
 static void kld_eval(const char *path)
 {
     struct acpi_buffer out = { ACPI_ALLOCATE_BUFFER, NULL };
@@ -278,7 +446,7 @@ static void kld_crs(const char *path)
 
 // i2c-hid: _DSM(3cdff6f7-4267-4555-ad05-b30a3d8938de, rev 1, func 1) returns the
 // HID descriptor register, exactly what drivers/hid/i2c-hid/i2c-hid-acpi.c asks.
-// (satoru)
+//
 static void kld_i2chid(const char *path)
 {
     static const u8 uuid[16] = { 0xf7, 0xf6, 0xdf, 0x3c, 0x67, 0x42, 0x55, 0x45,
@@ -302,15 +470,8 @@ static void kld_i2chid(const char *path)
     if (out.pointer) ACPI_FREE(out.pointer);
 }
 
-// NVS seeding (file mode)
-// firmware fills its NVS area (GNVS) before the OS runs, and module-level AML
-// branches on it ("If (PCHA != Zero) { Device (PC02) ... }"). simulated memory
-// reads as zero, which hides whole subtrees. --nvs NAME=VALUE seeds a named NVS
-// field with a value the operator knows from the real machine (for this laptop:
-// facts Linux observed, e.g. PC02 exists, TPD0 is ELAN06FA). pass 1 asks
-// ACPICA's own field object where NAME lives; the tool then re-executes itself
-// with --poke ADDR:BIT:LEN=VALUE applied to simulated memory BEFORE any table is
-// loaded. every seed is printed - nothing is applied silently. (satoru)
+// --nvs NAME=VALUE seeds one named field because simulated memory reads zero. the
+// tool finds where the name lives, then re-runs itself with a poke before tables load.
 struct kld_poke { u64 addr; u32 bit, len; u64 val; };
 static struct kld_poke kld_pokes[64];
 static int kld_npokes;
@@ -349,10 +510,9 @@ static int kld_locate_field(const char *name, struct kld_poke *out)
 
 int kld_acpi_broker_init(void) __attribute__((weak));
 
-// the broker refuses writes to registers the kernel owns but returns the written
-// value on the next read, so acpica's write-then-verify pattern works while the
-// kernel's pic/pit/cmos state and a device's bars are untouched. this self test
-// is the C5.4 proof for that contract. (satoru)
+// the broker refuses writes to registers the kernel owns but returns the written value on
+// the next read, so acpica's write-then-verify works while the kernel's pic/pit/cmos
+// state and a device's bars stay untouched.
 extern acpi_status acpi_os_read_port(acpi_io_address addr, u32 *value, u32 width);
 extern acpi_status acpi_os_write_port(acpi_io_address addr, u32 value, u32 width);
 extern acpi_status acpi_os_read_pci_configuration(struct acpi_pci_id *id, u32 reg,
@@ -382,16 +542,103 @@ static int kld_shadow_self_test(void)
     return okp && okc ? 0 : 1;
 }
 
+// --sleep N / --wake N: what the firmware wants to hear around a sleep state, in linux's
+// order (drivers/acpi/sleep.c): _TTS, _PTS and the lamp before, the lamp, _WAK and _TTS(0)
+// after. objects a machine does not have are skipped.
+static int kld_one_int(const char *path, u64 v)
+{
+    union acpi_object a;
+    struct acpi_object_list al = { 1, &a };
+    a.type = ACPI_TYPE_INTEGER;
+    a.integer.value = v;
+    acpi_status st = acpi_evaluate_object(NULL, (char *)path, &al, NULL);
+    if (st == AE_NOT_FOUND) return 0;
+    printf("[s3] acpi: %s(%llu): %s\n", path, (unsigned long long)v, ACPI_SUCCESS(st) ? "ok" : acpi_format_exception(st));
+    return ACPI_SUCCESS(st) ? 0 : 1;
+}
+
+// the lid, the buttons and the built-in keyboard may wake the machine: each names its gpe in
+// _PRW and is told by _DSW (or the older _PSW). the kernel switches the gpes on, it gets
+// their numbers in KLD_WAKE_FILE, one per line.
+#define KLD_WAKE_FILE "/tmp/s3wake"
+static FILE *kld_wake_f;
+static acpi_status kld_wake_cb(acpi_handle h, u32 level, void *ctx, void **ret)
+{
+    (void)level; (void)ret;
+    const int state = ctx ? 3 : 0;
+    struct acpi_buffer b = { ACPI_ALLOCATE_BUFFER, NULL }, nb = { ACPI_ALLOCATE_BUFFER, NULL };
+    if (ACPI_FAILURE(acpi_evaluate_object(h, "_PRW", NULL, &b))) return AE_OK;
+    union acpi_object *o = b.pointer;
+    if (o && o->type == ACPI_TYPE_PACKAGE && o->package.count >= 2 &&
+        o->package.elements[0].type == ACPI_TYPE_INTEGER && o->package.elements[1].type == ACPI_TYPE_INTEGER &&
+        o->package.elements[1].integer.value >= 3) {   // the deepest state it can wake from
+        union acpi_object a[3];
+        struct acpi_object_list al = { 3, a };
+        a[0].type = a[1].type = a[2].type = ACPI_TYPE_INTEGER;
+        a[0].integer.value = state != 0;
+        a[1].integer.value = (u64)state;
+        a[2].integer.value = state ? 3 : 0;
+        if (acpi_evaluate_object(h, "_DSW", &al, NULL) == AE_NOT_FOUND) {
+            al.count = 1;
+            acpi_evaluate_object(h, "_PSW", &al, NULL);
+        }
+        unsigned gpe = (unsigned)o->package.elements[0].integer.value;
+        acpi_get_name(h, ACPI_FULL_PATHNAME, &nb);
+        if (state) {
+            printf("[s3] acpi: %s wakes by gpe 0x%x\n", nb.pointer ? (char *)nb.pointer : "?", gpe);
+            if (kld_wake_f) fprintf(kld_wake_f, "%u\n", gpe);
+        }
+        free(nb.pointer);
+    }
+    free(b.pointer);
+    return AE_OK;
+}
+
+static void kld_wake_devices(int on)
+{
+    static const char *const ids[] = { "PNP0C0D", "PNP0C0C", "PNP0C0E", "PNP0303" };
+    if (on) kld_wake_f = fopen(KLD_WAKE_FILE, "w");
+    for (unsigned i = 0; i < sizeof(ids) / sizeof(ids[0]); i++)
+        acpi_get_devices((char *)ids[i], kld_wake_cb, on ? (void *)1 : NULL, NULL);
+    if (kld_wake_f) fclose(kld_wake_f);
+    kld_wake_f = NULL;
+}
+
+static int kld_sleep(int state, int wake)
+{
+    int bad = 0;
+    if (!wake) {
+        kld_wake_devices(1);
+        bad |= kld_one_int("\\_TTS", (u64)state);
+        bad |= kld_one_int("\\_PTS", (u64)state);
+        kld_one_int("\\_SI._SST", 3);
+    } else {
+        kld_one_int("\\_SI._SST", 2);
+        bad |= kld_one_int("\\_WAK", (u64)state);
+        kld_wake_devices(0);
+        bad |= kld_one_int("\\_TTS", 0);
+        kld_one_int("\\_SI._SST", 1);
+    }
+    return bad ? 14 : 0;
+}
+
 int main(int argc, char **argv)
 {
     const char *dir = NULL;
+    const char *gp_path = NULL;   // --gpupower PATH
     int devices = 0, hid_i2c = 0, shadowtest = 0;
+    int sleep_n = 0, sleep_up = 0;   // --sleep N, --wake N
     setvbuf(stdout, NULL, _IOLBF, 0);
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--tables") && i + 1 < argc) dir = argv[++i];
         else if (!strcmp(argv[i], "--broker")) kld_osl_broker_mode = 1;
         else if (!strcmp(argv[i], "--quiet")) kld_acpi_quiet = 1;
         else if (!strcmp(argv[i], "--shadowtest")) shadowtest = 1;
+        else if (!strcmp(argv[i], "--gpupower") && i + 1 < argc) gp_path = argv[++i];
+        else if ((!strcmp(argv[i], "--sleep") || !strcmp(argv[i], "--wake")) && i + 1 < argc) {
+            sleep_up = argv[i][2] == 'w';
+            sleep_n = atoi(argv[++i]);
+        }
         else if (!strcmp(argv[i], "--poke") && i + 1 < argc && kld_npokes < 64) {
             struct kld_poke *p = &kld_pokes[kld_npokes];
             if (sscanf(argv[++i], "%llx:%u:%u=%llx", (unsigned long long *)&p->addr, &p->bit, &p->len,
@@ -399,7 +646,7 @@ int main(int argc, char **argv)
         }
     }
     if (kld_osl_broker_mode) {
-        // inside Kurono only fd 2 reaches the serial console. (satoru)
+        // inside Kurono only fd 2 reaches the serial console.
         dup2(2, 1);
         if (!kld_acpi_broker_init || kld_acpi_broker_init() != 0) {
             fprintf(stderr, "[kld-acpi] broker backend unavailable\n");
@@ -416,17 +663,29 @@ int main(int argc, char **argv)
     acpi_status st;
     if (ACPI_FAILURE(st = acpi_initialize_subsystem())) { fprintf(stderr, "init subsystem: %s\n", acpi_format_exception(st)); return 3; }
     if (ACPI_FAILURE(st = acpi_initialize_tables(NULL, 32, FALSE))) { fprintf(stderr, "init tables: %s\n", acpi_format_exception(st)); return 3; }
+    // --gpupower: config writes are filtered from the first aml on (the port
+    // is not known yet, so none pass until it is), and the ecam opregions get
+    // their handler before any table loads.
+    if (gp_path) {
+        kld_pciw_filter = 1;
+        kld_ecam_install();
+    }
     if (ACPI_FAILURE(st = acpi_load_tables())) { fprintf(stderr, "load tables: %s\n", acpi_format_exception(st)); return 3; }
     // no hardware takeover: the kernel stays in charge of the sci, the pm1
-    // registers and the switch into acpi mode. (satoru)
+    // registers and the switch into acpi mode.
     u32 fl = ACPI_NO_ACPI_ENABLE | ACPI_NO_HARDWARE_INIT;
     if (!kld_osl_broker_mode) fl |= ACPI_NO_EVENT_INIT | ACPI_NO_HANDLER_INIT;
+    // --gpupower touches no event hardware either (the fixed-event and gpe
+    // enable registers stay as the kernel has them) and runs no device _INI:
+    // the PXP_._ON path reads nothing an _INI sets, and the _INIs of the other
+    // devices are theirs. _REG still runs.
+    if (gp_path || sleep_n) fl |= ACPI_NO_EVENT_INIT | ACPI_NO_HANDLER_INIT;
     if (ACPI_FAILURE(st = acpi_enable_subsystem(fl))) { fprintf(stderr, "enable: %s\n", acpi_format_exception(st)); return 3; }
-    if (ACPI_FAILURE(st = acpi_initialize_objects(ACPI_FULL_INITIALIZATION))) { fprintf(stderr, "init objects: %s\n", acpi_format_exception(st)); return 3; }
+    if (ACPI_FAILURE(st = acpi_initialize_objects(gp_path || sleep_n ? ACPI_NO_DEVICE_INIT : ACPI_FULL_INITIALIZATION))) { fprintf(stderr, "init objects: %s\n", acpi_format_exception(st)); return 3; }
     printf("[kld-acpi] ACPICA %08x namespace initialized (%s mode)\n", ACPI_CA_VERSION,
            kld_osl_broker_mode ? "broker" : "file");
 
-    // pass 1 of --nvs: resolve names, re-exec with pokes. (satoru)
+    // pass 1 of --nvs: resolve names, re-exec with pokes.
     if (!kld_npokes) {
         char *nav[256];
         char pk[64][64];
@@ -458,12 +717,26 @@ int main(int argc, char **argv)
         }
     }
 
+    if (sleep_n) {
+        int rc = kld_sleep(sleep_n, sleep_up);
+        fflush(stdout);
+        return rc;
+    }
+
+    if (gp_path) {
+        int rc = kld_gpupower(gp_path);
+        printf("[gpupower] acpi: done rc=%d\n", rc);
+        fflush(stdout);
+        return rc;
+    }
+
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--devices")) devices = 1;
         else if (!strcmp(argv[i], "--hid-i2c")) hid_i2c = 1;
         else if (!strcmp(argv[i], "--eval") && i + 1 < argc) kld_eval(argv[++i]);
         else if (!strcmp(argv[i], "--crs") && i + 1 < argc) kld_crs(argv[++i]);
         else if (!strcmp(argv[i], "--i2chid") && i + 1 < argc) kld_i2chid(argv[++i]);
+        else if (!strcmp(argv[i], "--pcipower")) kld_pcipower();
     }
     if (hid_i2c)
         kld_acpi_hid_i2c_scan();
@@ -475,4 +748,4 @@ int main(int argc, char **argv)
     return 0;
 }
 
-// end (satoru)
+// end of file.

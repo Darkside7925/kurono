@@ -1,27 +1,4 @@
 #!/bin/bash
-# pack_firmware - build the KURONO firmware store for one driver family from
-# the host's /lib/firmware, using the driver's OWN id/cfg table.
-#
-#   pack_firmware.sh <family> [--device vvvv:dddd] [--file NAME]... <outdir>
-#
-# with --device only the files that card can request are packed (every API
-# version in the cfg's min..max that exists on the host, the pnvm files, plus
-# regulatory.db). without it, every card in the family's table.
-#
-# The KURONO partition is FAT32 and the kernel's existing FAT32 reader has no
-# long names, so files are stored under unique 8.3 names and MANIFEST.TXT maps
-# the exact driver name to the store name, size and sha256:
-#
-#   <outdir>/firmware/<family>/MANIFEST.TXT
-#   <outdir>/firmware/<family>/FWnnnnnn.BIN
-#   <outdir>/firmware/REGULATO.DB        (regulatory.db)
-#   <outdir>/firmware/REGULATO.P7S       (regulatory.db.p7s)
-#
-# Copies the result onto a FAT32 KURONO partition with mtools. Nothing is
-# downloaded. Prints the total size.
-#
-# env: LINUX (configured tree), FW_DIR (default /lib/firmware), KLD_BUILD
-# end (satoru)
 set -u
 
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
@@ -62,8 +39,8 @@ if [ ${#FILES[@]} -eq 0 ]; then
     # the driver's own data through the --kld-fw host run.
     if [ -z "${LINUX:-}" ]; then
         for c in "$ROOT/../third_party/linux-$KVER" \
-                 "/mnt/windows/Users/ibrah/kw/scratch/kld/linux-$KVER" \
-                 "/mnt/windows/Users/ibrah/Downloads/OS/third_party/linux-$KVER"; do
+                 "$HOME/kw/scratch/kld/linux-$KVER" \
+                 "$HOME/kurono/third_party/linux-$KVER"; do
             if [ -d "$c/include/linux" ]; then LINUX="$c"; break; fi
         done
     fi
@@ -183,7 +160,7 @@ for i, (name, path) in enumerate(sorted(wanted.items())):
     total += sz
 
 # the manifest lines carry the exact name, the 8.3 store name, the size and
-# the sha256 of the bytes. (satoru)
+# the sha256 of the bytes.
 man_path = os.path.join(famdir, "MANIFEST.TXT")
 with open(man_path, "w") as m:
     for name, store83 in manifest:
@@ -196,4 +173,4 @@ print("pack_firmware: %s, %d files, %d bytes (%.2f MiB) in %s" %
       (family, count, total, total / (1024.0 * 1024.0), base))
 PY
 
-# end (satoru)
+# end

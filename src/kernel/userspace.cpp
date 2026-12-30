@@ -1,4 +1,6 @@
 #include "userspace.h"
+#include "../store/app_sandbox.h"
+extern uint8_t g_proc_appprof[];   // linux_syscall.cpp
 
 #include "heap.h"
 #include "pmm.h"
@@ -6,11 +8,12 @@
 #include "../drivers/serial.h"
 #include "../hal/hal.h"
 #include "../linux/linux_syscall.h"
-#include "../drivers/timer.h"   // sched=2 detached wait bounds (satoru)
+#include "../drivers/timer.h"   // sched=2 detached wait bounds
+#include "../linux/uaccess.h"   // SMAP AC window for the initial user stack
 
 bool Userspace::initialized = false;
 UserspaceCpuState Userspace::cpu_state[SMP_MAX_CPUS] = {};
-//  the calling cpu's user-execution context (bsp = index 0). (satoru)
+//  the calling cpu's user-execution context (bsp = index 0).
 UserspaceCpuState& Userspace::cpu() { return cpu_state[SMP::CpuIndex()]; }
 
 namespace {
@@ -41,7 +44,7 @@ uint64_t Userspace::SessionIdleRsp(uint32_t cpu) {
     if (cpu >= SMP_MAX_CPUS || !cpu_state[cpu].return_context_valid) return 0;
     uint64_t r = cpu_state[cpu].return_context.kernel_rsp;
     if (!r) return 0;
-    return (r - 1024) & ~0xFULL;   // a margin below the saved frame, 16-aligned (satoru)
+    return (r - 1024) & ~0xFULL;   // a margin below the saved frame, 16-aligned
 }
 
 int Userspace::SessionCpuOf(const Process* p) {
@@ -55,7 +58,7 @@ int Userspace::SessionCpuOf(const Process* p) {
 // smp thread dispatch: an ap resumes claimed sibling threads directly (no
 // RunProcessWithArgs session), so it must mark its per-cpu active process
 // explicitly or every IsActive() gate on that cpu stays false and the linux
-// syscall layer silently no-ops there. (satoru)
+// syscall layer silently no-ops there.
 void Userspace::SetActiveForThisCpu(Process* p) {
     cpu().active_process = p;
 }
@@ -140,30 +143,14 @@ static size_t kstrcpy(char* dst, const char* src) {
     return n;
 }
 
-// Build a System-V x86_64 initial process stack.  Layout (high → low):
-//
-//   string area  : argv[i] strings, envp[i] strings, 16 random bytes,
-//                  then a "x86_64\0" string for AT_PLATFORM
-//   alignment pad
-//   auxv         : AT_PHDR (skipped - caller doesn't always know),
-//                  AT_PAGESZ=4096, AT_RANDOM=ptr, AT_PLATFORM=ptr,
-//                  AT_UID=0, AT_EUID=0, AT_GID=0, AT_EGID=0,
-//                  AT_SECURE=0, AT_NULL=0
-//   envp[]+NULL
-//   argv[]+NULL
-//   argc
-//
-// All pointers are absolute user-space VAs.  Returns the new RSP that
-// should be loaded into the user process on entry.  Returns 0 on error.
-//
-// IMPORTANT: this function runs in kernel context with the user's
-// address space active (caller has activated it).  The user stack is
-// identity-mapped via the address-space clone of the kernel PML4, so we
-// can write through the user VA directly.
 static uint64_t build_initial_stack(uint64_t stack_top,
                                     const char* const* argv,
                                     const char* const* envp,
                                     const Process* proc) {
+    // every store below writes the new process's user stack through its user VA
+    // while the child's address space is active: a declared user write, so open
+    // the SMAP AC window for the whole build.
+    UAccess::AcScope _ac;
     // Default to a minimal "argv[0]=program" if caller passed nullptr.
     static const char* default_argv[] = { "program", nullptr };
     if (!argv) argv = default_argv;
@@ -209,16 +196,12 @@ static uint64_t build_initial_stack(uint64_t stack_top,
     }
     envp_user[envc] = 0;
 
-    // 16 bytes of "randomness" for AT_RANDOM (used by glibc/musl for
-    // stack canary + pointer mangling secret).  Use TSC for now.
-    uint32_t tsc_lo, tsc_hi;
-    asm volatile("rdtsc" : "=a"(tsc_lo), "=d"(tsc_hi));
-    uint64_t tsc = ((uint64_t)tsc_hi << 32) | tsc_lo;
+    // 16 bytes of randomness for AT_RANDOM (used by glibc/musl for the stack canary
+    // and pointer mangling secret), from the same generator as getrandom(2).
+    uint8_t rnd[kRandomBytes];
+    LinuxSyscall::GetRandomBytes(rnd, kRandomBytes);
     uint8_t* rndp = (uint8_t*)p;
-    for (size_t i = 0; i < kRandomBytes; ++i) {
-        tsc = tsc * 6364136223846793005ULL + 1442695040888963407ULL;
-        rndp[i] = (uint8_t)(tsc >> 33);
-    }
+    for (size_t i = 0; i < kRandomBytes; ++i) rndp[i] = rnd[i];
     uint64_t random_ptr = (uint64_t)(uintptr_t)rndp;
     p += kRandomBytes;
 
@@ -248,7 +231,7 @@ static uint64_t build_initial_stack(uint64_t stack_top,
 
     // at_phdr/phent/phnum/entry let musl locate pt_tls + pt_gnu_relro and the
     // program entry. at_base=0 (static, no dynamic loader). a zero at_phdr is
-    // safely ignored by musl (treated as absent). (satoru)
+    // safely ignored by musl (treated as absent).
     uint64_t at_phdr  = proc ? proc->user_phdr_va : 0;
     uint64_t at_phent = proc ? proc->user_phent  : 0;
     uint64_t at_phnum = proc ? proc->user_phnum  : 0;
@@ -302,16 +285,9 @@ static uint64_t build_initial_stack(uint64_t stack_top,
 
 }  // namespace
 
-// sched=2 detached launch
-// the old launcher entered ring 3 ON THE CALLING CPU and only came back when the
-// program exited, so the calling kernel proc (the shell, which serves every
-// terminal and every desktop launch) was frozen for the program's whole life,
-// and ring 3 owned the bsp the kernel services need. under sched=2 a call from a
-// kernel proc instead builds the program's first user frame, marks it
-// ap-resumable and lets the application processors run it like any other task,
-// while the caller waits cooperatively (SleepMs keeps every other kernel proc on
-// the bsp running). same contract for the caller: blocks until exit, returns the
-// exit code, the caller still owns proc. (satoru)
+// under sched=2 the caller builds the first user frame, marks it ap-resumable and
+// lets the aps run it while it waits. the contract is the same: block until exit,
+// return the code, own the process.
 static Process* g_cancel_owner = nullptr;
 static bool (*g_cancel_probe)() = nullptr;
 void Userspace::SetCancelProbe(Process* owner, bool (*probe)()) {
@@ -323,7 +299,7 @@ static bool detached_eligible() {
     if (!Scheduler::DetachedLaunch() || !SMP::ApThreadSched()) return false;
     // cpu 0, or a service cpu (kurono.svccpu): the launchers and the shell live
     // on the desktop cpu there, and the old in-place launch would run the
-    // program on that cpu, under the gui. (satoru)
+    // program on that cpu, under the gui.
     if (SMP::OnlineCount() < 2 || !Scheduler::KernelProcCpu(SMP::CpuIndex())) return false;
     if (!Scheduler::IsPreemptiveKernelSchedulerActive()) return false;
     Process* me = Scheduler::GetCurrentProcess();
@@ -331,7 +307,7 @@ static bool detached_eligible() {
 }
 
 // true while `p` still has a cpu under it: running somewhere, or its last cpu
-// has not yet left its kernel stack (on_cpu, published by FinishSwitch). (satoru)
+// has not yet left its kernel stack (on_cpu, published by FinishSwitch).
 static bool task_on_some_cpu(Process* p) {
     if (__atomic_load_n(&p->on_cpu, __ATOMIC_ACQUIRE)) return true;
     for (uint32_t ci = 0; ci < SMP::CpuCount(); ci++) {
@@ -341,19 +317,14 @@ static bool task_on_some_cpu(Process* p) {
     return false;
 }
 
-// async ring-3 spawn (phase3 finding 1). builds the program's linux record and first
-// user frame and hands it to the application processors, then returns at once: no
-// launcher frame, no per-cpu return context, nothing for a second runner (firefox's
-// cmd_firefox) to clobber, and the caller is free. sched=2: any ap may run it, as for
-// RunDetached. old mode: the leader and the threads it creates are pinned to one ap
-// (the highest online one) and never run on the bsp, so the daemon can neither starve
-// the cooperative kernel procs there nor busy-wait in their place (findings 2/3).
-// returns 0 and fills *h, or <0. (satoru)
+// this builds a program's linux record and first user frame, hands them to the
+// aps and returns at once. sched=2 lets any ap run it; the old mode pins the
+// leader and its threads to an ap.
 static int spawn_ap_cpu() {
-    // the highest ap that is really online: a contained-fault ap parks itself and
-    // lowers OnlineCount, so count-1 can name a dead cpu (review). (satoru)
+    // the highest ap that is really online: an ap whose fault was contained parks itself and lowers
+    // OnlineCount, so count-1 can name a dead cpu.
     uint32_t n = SMP::CpuCount();
-    if (n > 8) n = 8;   // cpu_affinity is 8 bits (satoru)
+    if (n > 8) n = 8;   // cpu_affinity is 8 bits
     for (int c = (int)n - 1; c >= 1; c--) {
         PerCpu* pc = SMP::ByIndex((uint32_t)c);
         if (pc && pc->online) return c;
@@ -378,8 +349,9 @@ int Userspace::SpawnDetached(Process* proc, const char* const* argv, const char*
     uint32_t lpid = 0;
     if (lp) {
         lp->task = proc;
+        g_proc_appprof[slot] = (uint8_t)AppSandbox::TakeSpawn(proc);   // store app profile
         lpid = lp->pid;
-        // same high brk window as the bsp launcher below (see its comment). (satoru)
+        // same high brk window as the bsp launcher below (see its comment).
         constexpr uint64_t HIGH_BRK_BASE = 0x0000180000000000ULL;
         constexpr uint64_t HIGH_BRK_SIZE = 0x0000000010000000ULL;
         lp->brk_base    = HIGH_BRK_BASE;
@@ -388,12 +360,13 @@ int Userspace::SpawnDetached(Process* proc, const char* const* argv, const char*
     }
     LinuxSyscall::LayerUnlock();
     if (!lp) return -3;
-    LinuxSyscall::SetProcessCmdline(slot, argv);   // /proc/<pid>/cmdline (satoru)
+    LinuxSyscall::SetProcessCmdline(slot, argv);   // /proc/<pid>/cmdline
     h->proc = proc; h->slot = slot; h->lpid = lpid; h->as = proc->address_space; h->kpid = proc->pid;
+    h->as_gen = KernelVMM::AddressSpaceGen(proc->address_space);
 
     // build the sysv stack with the program's address space active on this
     // cpu (the writes go through its user va), then return to ours. a dynamic
-    // pie came with its stack already built by ld-kurono. (satoru)
+    // pie came with its stack already built by ld-kurono.
     uint64_t entry_rsp;
     {
         uint64_t kas = KernelVMM::GetCurrentAddressSpace();
@@ -410,7 +383,7 @@ int Userspace::SpawnDetached(Process* proc, const char* const* argv, const char*
     // the first user frame: every gpr zero (the sysv entry contract, and glibc
     // reads rdx as rtld_fini), user selectors, IF on. fs base and the fxsave
     // image are already in proc (ld-kurono's install_main_tls / the seeded
-    // default) and LoadUserFrame installs them. (satoru)
+    // default) and LoadUserFrame installs them.
     memset(&proc->user_frame, 0, sizeof(proc->user_frame));
     proc->user_frame.rip    = proc->rip;
     proc->user_frame.rsp    = entry_rsp;
@@ -422,12 +395,12 @@ int Userspace::SpawnDetached(Process* proc, const char* const* argv, const char*
     proc->on_cpu = 0;
     if (pin > 0) {
         // old mode: one ap only. migrating between aps is the old mode's unsafe hand-off,
-        // and the bsp must stay with the kernel procs. (satoru)
+        // and the bsp must stay with the kernel procs.
         proc->cpu_affinity = (uint8_t)(1u << pin);
         proc->last_run_cpu = (uint8_t)pin;
     }
     proc->state = Process_Ready;
-    Scheduler::MarkApResumable(proc);   // from here an ap may claim it (satoru)
+    Scheduler::MarkApResumable(proc);   // from here an ap may claim it
     Scheduler::KickIdleCpu();
 
     SerialLogger::Log(Scheduler::SchedV2() ? "[sched2] spawned pid=" : "[spawn] detached pid=");
@@ -442,8 +415,8 @@ int Userspace::SpawnDetached(Process* proc, const char* const* argv, const char*
 
 bool Userspace::DetachedAlive(DetachedHandle& h) {
     // by pid under the scheduler lock: a group kill can reap the leader and the
-    // free-later ring free it while a slow supervisor still holds h (review). the
-    // exit code is copied the first time the leader is seen Terminated. (satoru)
+    // free-later ring free it while a slow supervisor still holds h. the
+    // exit code is copied the first time the leader is seen Terminated.
     int st = 0, code = -1;
     if (!h.proc || !Scheduler::TaskStateByPid(h.kpid, h.proc, &st, &code)) return false;
     if (st == (int)Process_Terminated) {
@@ -461,7 +434,7 @@ int Userspace::RunDetached(Process* proc, const char* const* argv,
     if (sr < 0) return sr == -3 ? -3 : -1;
 
     // wait for the leader, cooperatively. ctrl+c from the owning terminal kills
-    // the whole group. (satoru)
+    // the whole group.
     bool cancelled = false;
     while (DetachedAlive(h)) {
         if (!cancelled && g_cancel_probe && (waiter == g_cancel_owner || !g_cancel_owner) && g_cancel_probe()) {
@@ -471,16 +444,16 @@ int Userspace::RunDetached(Process* proc, const char* const* argv,
         }
         Scheduler::SleepMs(5);
     }
-    // a leader reaped within one 5 ms poll was never seen Terminated: read its code
-    // the old way, the free-later ring keeps the struct >= 2 s (and the caller owns
-    // proc). only this 5 ms waiter may do that, not a slow supervisor. (satoru)
+    // a leader reaped within one 5 ms poll never shows as Terminated, so its exit code is read here.
+    // The free-later ring keeps the struct for at least 2 s, and the caller owns proc. Only this 5 ms
+    // waiter may do that, not a slow supervisor.
     if (!h.exit_known) { h.exit_code = proc->exit_code; h.exit_known = true; }
     return ReapDetached(h);
 }
 
 // the leader is dead (DetachedAlive false), or the caller gave up on it: kill what is
 // left of the group, wait for it to drain, release the linux record. callable from a
-// kernel proc only (it sleeps). returns the leader's exit code. (satoru)
+// kernel proc only (it sleeps). returns the leader's exit code.
 int Userspace::ReapDetached(DetachedHandle& h) {
     Process* proc = h.proc;
     if (!proc) return -1;
@@ -492,27 +465,64 @@ int Userspace::ReapDetached(DetachedHandle& h) {
         while (DetachedAlive(h) && Timer::GetRealMs64() - t0w < 3000) Scheduler::SleepMs(5);
     }
     // the struct is only touched while it is still in the task list (then the
-    // free-later ring keeps it for >= 2 s); a reaped leader is just "gone". (satoru)
+    // free-later ring keeps it for >= 2 s); a reaped leader is just "gone".
+    const bool termcheck = Scheduler::TermCheck();
     int exit_code = h.exit_known ? h.exit_code : -1;
-    if (!Scheduler::TaskStateByPid(h.kpid, proc, nullptr, h.exit_known ? nullptr : &exit_code)) proc = nullptr;
+    if (!termcheck) {
+        if (!Scheduler::TaskStateByPid(h.kpid, proc, nullptr, h.exit_known ? nullptr : &exit_code)) proc = nullptr;
+    } else if (!h.exit_known) {
+        int st = 0;
+        if (Scheduler::TaskStateByPid(h.kpid, proc, &st, &exit_code)) h.exit_code = exit_code;
+    }
 
     // the leader is dead. give siblings that did not go down with it (a leader
     // that ended with a plain exit, e.g. firefox's exit_group exemption) a
     // moment, then kill what is left so nothing keeps running in the address
-    // space the caller is about to release. (satoru)
+    // space the caller is about to release.
     uint64_t as = h.as;
+    // the address space may already be gone and its root frame reused by a new process.
+    // checking on every poll prevents killing a stranger, and release only takes members
+    // already detached.
     uint64_t t0 = Timer::GetRealMs64();
     bool killed_rest = false;
     for (;;) {
-        uint32_t live = Scheduler::FindLivePidInAddressSpace(as);
-        // old mode: an exited task's on_cpu stays 1, so "current on no cpu" is the proof. (satoru)
-        if (proc && !Scheduler::TaskStateByPid(h.kpid, proc, nullptr, nullptr)) proc = nullptr;
-        bool on = proc && (Scheduler::SchedV2() ? task_on_some_cpu(proc) : Scheduler::IsCurrentAnywhere(proc));
-        bool busy = on || (as && Scheduler::AddressSpaceLiveElsewhere(as, proc));
+        uint32_t live;
+        bool busy;
+        if (termcheck) {
+            // test h.proc directly; never null it from a ready_queue-only lookup, since
+            // MarkProcessExited already dequeued the killed task. do not zero `as` on a gen
+            // mismatch: keep it for the busy check; gate only straggler and stranger tests with as_ours.
+            const bool as_ours = as && !(h.as_gen && KernelVMM::AddressSpaceGen(as) != h.as_gen);
+            live = as_ours ? Scheduler::FindLivePidInAddressSpace(as) : 0;
+            // h.proc may only be dereferenced while its record still owns it: the
+            // free-later ring can free the struct 2 s after the exit.
+            bool owned = false, on = false;
+            LinuxSyscall::LayerLock();
+            LinuxProcess* lp = LinuxSyscall::GetProcess(slot);
+            if (lp && lp->pid == lpid && lp->task == proc) {
+                owned = true;
+                on = Scheduler::TaskMayUseRecord(proc);
+            }
+            LinuxSyscall::LayerUnlock();
+            busy = on || (as_ours && Scheduler::AddressSpaceLiveElsewhere(as, owned ? proc : nullptr));
+        } else {
+            if (as && h.as_gen && KernelVMM::AddressSpaceGen(as) != h.as_gen) as = 0;
+            live = Scheduler::FindLivePidInAddressSpace(as);
+            // old mode: an exited task's on_cpu stays 1, so "current on no cpu" is the proof.
+            if (proc && !Scheduler::TaskStateByPid(h.kpid, proc, nullptr, nullptr)) proc = nullptr;
+            bool on = proc && (Scheduler::SchedV2() ? task_on_some_cpu(proc) : Scheduler::IsCurrentAnywhere(proc));
+            busy = on || (as && Scheduler::AddressSpaceLiveElsewhere(as, proc));
+        }
         if (!live && !busy) break;
         uint64_t el = Timer::GetRealMs64() - t0;
         if (live && !killed_rest && el > 300) {
             killed_rest = true;
+            // the group can finish dying between the find and here and its
+            // root go to a new process: look again right before the kill.
+            if (h.as_gen && KernelVMM::AddressSpaceGen(as) != h.as_gen) {
+                if (!termcheck) as = 0;
+                continue;
+            }
             Scheduler::KillProcessGroupAsync(live, nullptr);
         }
         if (el > 3000) {
@@ -523,26 +533,21 @@ int Userspace::ReapDetached(DetachedHandle& h) {
     }
 
     // release the linux record exactly once: the task manager may already have
-    // destroyed (and an exec reused) this slot, so revalidate by pid. (satoru)
+    // destroyed (and an exec reused) this slot, so revalidate by pid.
     LinuxSyscall::LayerLock();
-    // members killed with the group never ran sys_exit, so their records would
-    // stay active and leak LINUX_MAX_PROCS slots (fix agent's note). (satoru)
-    LinuxSyscall::ReleaseDeadGroupRecords(h.proc, as);   // compared, never dereferenced (satoru)
+    // members killed with the group never ran sys_exit, so their records would stay
+    // active and leak LINUX_MAX_PROCS slots.
+    uint64_t rel_as = as;
+    if (rel_as && h.as_gen && KernelVMM::AddressSpaceGen(rel_as) != h.as_gen) rel_as = 0;
+    LinuxSyscall::ReleaseDeadGroupRecords(h.proc, rel_as);   // compared, never dereferenced
     LinuxProcess* lp2 = LinuxSyscall::GetProcess(slot);
     if (lp2 && lp2->pid == lpid && (lp2->task == h.proc || lp2->task == nullptr))
         LinuxSyscall::DestroyProcess(slot);
     LinuxSyscall::LayerUnlock();
 
-    // a leader that ended with a normal exit is Terminated but never reaped:
-    // MarkProcessExited took it off the task list, its parent is the kernel
-    // runner that loaded it (this caller), which never waitpid()s, and the group
-    // drain above only kills what is still live. its address space (~2100 frames
-    // per churn/audiod run) stayed allocated forever. reap it like a waitpid
-    // would: WaitForChild finds it under the tree lock only while it is still an
-    // unreaped child (so the pointer is live), DestroyProcess claims it
-    // atomically (a concurrent reaper wins harmlessly), refuses to free page
-    // tables still live elsewhere, and parks the struct in the free-later ring.
-    // a caller that is not the leader's parent finds nothing and changes nothing. (satoru)
+    // a leader that exited normally is terminated but never reaped, because its parent is
+    // the kernel runner that never waits. reap it like waitpid: claim it atomically, check
+    // its page tables, and park the struct for later free.
     {
         Process* self = Scheduler::GetCurrentProcess();
         Process* z = self ? Scheduler::WaitForChild(self, h.kpid, nullptr) : nullptr;
@@ -573,7 +578,7 @@ int Userspace::RunProcessWithArgs(Process* proc, const char* const* argv,
     if (!proc || !proc->is_user()) return -1;
     if (detached_eligible()) return RunDetached(proc, argv, envp, uid, gid);
     // per-cpu context: this cpu runs its own active user process. another core
-    // can be running a different one at the same time. (satoru)
+    // can be running a different one at the same time.
     UserspaceCpuState& u = cpu();
     if (u.active_process) return -2;
 
@@ -592,18 +597,9 @@ int Userspace::RunProcessWithArgs(Process* proc, const char* const* argv,
     LinuxProcess* linux_proc = LinuxSyscall::GetProcess(u.active_linux_process);
     if (linux_proc) {
         linux_proc->task = proc;
-        // relocate the brk heap above all identity-mapped physical ram. the
-        // default brk window (0x08100000..0x0C000000) ALIASES low physical
-        // addresses - the framebuffer, kernel heap, and pmm frames all live
-        // there - and the kernel reaches every physical frame through the low
-        // identity map (phys==virt). when a user brk page is mapped at e.g. va
-        // 0x83f9000 and later released, it clears that frame's identity leaf in
-        // the process's private page tables, so the kernel's next identity write
-        // to that physical frame (pmm zero-on-alloc) #pf'd. firefox's heap grew
-        // into that range and crashed the kernel. park brk at 24tb - above ram,
-        // clear of the mmap arena (16tb) and ld-kurono's aslr region (64tb+). we
-        // set it here, in an allowed file, via the public accessor - the default
-        // is assigned in linux_syscall (a separately-owned file). (satoru)
+        // move the brk heap above all physical memory. the old range aliased low physical
+        // addresses, so a released user page could clear the kernel's identity mapping for a
+        // live frame and crash it.
         constexpr uint64_t HIGH_BRK_BASE = 0x0000180000000000ULL;
         constexpr uint64_t HIGH_BRK_SIZE = 0x0000000010000000ULL;  // 256mb window
         linux_proc->brk_base    = HIGH_BRK_BASE;
@@ -611,7 +607,7 @@ int Userspace::RunProcessWithArgs(Process* proc, const char* const* argv,
         linux_proc->brk_max     = HIGH_BRK_BASE + HIGH_BRK_SIZE;
     }
 
-    LinuxSyscall::SetProcessCmdline(u.active_linux_process, argv);   // /proc/<pid>/cmdline (satoru)
+    LinuxSyscall::SetProcessCmdline(u.active_linux_process, argv);   // /proc/<pid>/cmdline
     LinuxSyscall::SetCurrent(u.active_linux_process);
 
     Scheduler::SetCurrentForThisCpu(proc);
@@ -619,12 +615,9 @@ int Userspace::RunProcessWithArgs(Process* proc, const char* const* argv,
     HAL::SetKernelStack(proc->kernel_stack_top);
     KernelVMM::ActivateAddressSpace(proc->address_space);
 
-    // Build SysV initial stack with argc/argv/envp/auxv.  Must happen
-    // *after* address-space activation so writes land in the user's
-    // physical pages.  a dynamic pie is the exception: ld-kurono already
-    // built its stack (with the complete auxv: at_phdr/at_base/at_entry of the
-    // loaded image) at proc->rsp, so enter there as-is - rebuilding would drop
-    // that auxv and break musl's tls/dynamic startup. (satoru)
+    // build the initial user stack after the address space is active so writes land in
+    // user pages. a dynamic pie already had its stack built by the loader with the full
+    // auxv, so enter it as it is.
     uint64_t entry_rsp;
     if (proc->flags & PROCESS_FLAG_STACK_READY) {
         entry_rsp = proc->rsp;
@@ -633,21 +626,15 @@ int Userspace::RunProcessWithArgs(Process* proc, const char* const* argv,
         if (!entry_rsp) entry_rsp = proc->user_stack_top;
     }
 
-    // enter ring-3. the tls thread pointer (fs base) is programmed INSIDE
-    // UserspaceEnter - after it reloads the fs selector (which on x86-64 zeroes
-    // fsbase) and right before iretq. a dynamic pie set proc->fs_base via
-    // ld-kurono's install_main_tls; static binaries pass 0 and set their own fs
-    // later via arch_prctl. resume (preempt) reprograms fs via LoadUserFrame. (satoru)
-    // mark the launcher return context LIVE across UserspaceEnter: a fault-exit
-    // on THIS cpu may UserspaceResume back to here. cleared right after so a
-    // later fault on this same cpu (now running a dispatched thread with no
-    // launcher frame) can't longjmp through a stale context. (satoru)
+    // enter ring 3. the thread pointer for %fs is written after the selector load clears
+    // the base, and only when the task is about to return; static binaries pass 0 and set
+    // it themselves. the launcher return context is live only across entry, never stale.
     u.return_context_valid = true;
     int exit_code = UserspaceEnter(proc->rip, entry_rsp, &u.return_context, proc->fs_base);
     u.return_context_valid = false;
     // sched=2: we are back on the launcher's stack, so the leader's frame is
     // done with - publish on_cpu=0, or DestroyProcess would treat the dead
-    // leader as still live and leak it. (satoru)
+    // leader as still live and leak it.
     if (Scheduler::SchedV2()) {
         Scheduler::ReleaseOnCpu(proc);
         Scheduler::FinishSwitch();
@@ -673,13 +660,9 @@ void Userspace::HandleProcessExit(int exit_code) {
     UserspaceCpuState& u = cpu();
     if (!u.active_process) return;
 
-    // ONLY longjmp back to the launcher if this cpu actually HAS a live launcher
-    // frame. an AP running a dispatched thread (ap_enter_user_frame) set
-    // active_process but never ran RunProcessWithArgs, so return_context is
-    // ZERO - UserspaceResume on it restored rip=0/rsp=0 and, already inside the
-    // #PF handler, that second null-jump faulted into a #DF (rip=0 rsp=0), the
-    // ap firefox-crash kernel panic. return instead so the caller (hal.cpp ap
-    // containment) marks the group + parks this cpu. (satoru)
+    // only jump back to the launcher if this cpu actually has a live launcher frame. an
+    // application processor running a dispatched thread has none, and jumping restored
+    // rip=0 and rsp=0 and panicked.
     if (!u.return_context_valid) {
         Scheduler::MarkProcessExited(u.active_process, exit_code);
         return;

@@ -1,0 +1,43 @@
+# Kurono lock screen - /etc/kurono/lockscreen.conf
+#
+# key = value, one per line, '#' starts a comment. A missing key or a bad
+# value quietly keeps its default, so a typo here never stops you signing in.
+# Colours are #RRGGBB (or 0xRRGGBB). Font sizes are points on a 1080-line
+# screen and scale with it. Changes apply the next time the lock screen opens.
+# Settings > Appearance > Lock screen keeps its choices as lock.* keys in
+# /etc/kurono/ui.conf, and those win over the same keys here.
+
+# background
+background        = smoke          # smoke | color | image
+background.color  = #15120F        # used by 'color', and around a 'fit' image
+background.image  =                # e.g. /home/user/Pictures/wall.jpg (png / jpeg)
+background.fill   = fill           # fill | fit | stretch | center | tile
+background.blur   = 32             # 0..64, softness behind the clock
+login.blur        = 0              # 0..64, softness behind the sign-in
+background.dim    = 10             # 0..90 percent darker
+smoke.speed       = 100            # 0..400 percent (0 = still smoke)
+smoke.color       = #A89F95        # the light end of the smoke
+smoke.base        = #121010        # the dark end of the smoke
+
+# clock and date
+clock.show        = 1
+clock.position    = top-center     # top-left | top-center | top-right | center-left |
+                                   # center | center-right | bottom-left |
+                                   # bottom-center | bottom-right
+clock.format      = 24h            # 24h | 12h
+clock.seconds     = 0
+clock.size        = 70             # 24..200
+date.show         = 1
+date.format       = dddd, MMMM dd, yyyy   # dddd ddd dd d MMMM MMM MM M yyyy yy
+date.size         = 14             # 8..60
+
+# sign-in
+login.position    = center         # center | left | right
+accent            = #FFFFFF        # tint of the password field and buttons
+accent.from_user  = 0              # 1 = use the account's own accent colour
+hint              = Press any key  # the line at the bottom of the lock screen
+signature         = 1              # 'Kurono, a product of Amanaric'
+
+# motion
+animations        = 1              # 0 turns every animation off
+animation.speed   = 100            # 25..400 percent (200 = twice as fast)

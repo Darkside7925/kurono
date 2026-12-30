@@ -3,8 +3,8 @@
 //  memory virtualization for intel vt-x and amd-v
 #include "../kernel/types.h"
 
-//  intel ept - 4-level page table (pml4 → pdpt → pd → pt)
-//  each entry is 64 bits. we use 4kb pages for fine-grained control.
+// intel ept - 4-level page table (pml4, pdpt, pd, pt)
+// each entry is 64 bits. The mappings use 4 KB pages, for fine-grained control.
 
 #define EPT_READ        (1ULL << 0)   // allow read
 #define EPT_WRITE       (1ULL << 1)   // allow write
@@ -102,11 +102,11 @@ public:
     static void Init();
 
     static EPT_PML4* CreateEPT();
-    static void      DestroyEPT(EPT_PML4* pml4);
+    static bool      DestroyEPT(EPT_PML4* pml4);   // false: the hypervisor still has the guest, tables kept
     static uint64_t  BuildEPTP(EPT_PML4* pml4);  // build eptp value for vmcs
 
     static NPT_PML4* CreateNPT();
-    static void       DestroyNPT(NPT_PML4* pml4);
+    static bool      DestroyNPT(NPT_PML4* pml4);
     static uint64_t   BuildNCR3(NPT_PML4* pml4);  // build ncr3 for vmcb
 
     static bool MapGuestPhysical(EPT_PML4* pml4, uint64_t guest_phys,
@@ -151,9 +151,12 @@ public:
     // `guest_phys` (no create), or nullptr if the upper levels are absent or the
     // mapping is served by a large page (kmemx only compresses 4kb leaves). lets
     // the memory-compression engine read/clear/restore a single guest page's ept
-    // entry at the hypervisor level without exposing the private walker. (satoru)
+    // entry at the hypervisor level without exposing the private walker.
     static uint64_t* KmemxLeafEntry(EPT_PML4* pml4, uint64_t guest_phys);
-    // clear the 4 kb leaves of a range (free page reporting); the caller invalidates (satoru)
+    // clear the 4 kb leaves of a range (free page reporting); the caller invalidates
+    // the 2 mb entry over guest_phys, its tables made on demand
+    static uint64_t* PdEntry(EPT_PML4* pml4, uint64_t guest_phys, bool create);
+    static void FreeTableOf(uint64_t pd_entry);    // the page table an entry pointed to, after a flush
     static void UnmapRange(EPT_PML4* pml4, uint64_t guest_phys, uint64_t size);
 
 private:

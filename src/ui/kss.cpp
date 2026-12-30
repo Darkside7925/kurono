@@ -1,15 +1,16 @@
-//  kurono os - kurono style sheet (kss): theme tokens + widget toolkit. (satoru)
+//  kurono os - kurono style sheet (kss): theme tokens + widget toolkit.
 #include "kss.h"
+#include "theme.h"
 #include "../drivers/graphics.h"
 #include "font.h"
-#include "ui_elements.h"   // Animation easing helpers for the tween engine (satoru)
+#include "ui_elements.h"   // Animation easing helpers for the tween engine
 #include "../system/ui_config.h"
 
 namespace KSS {
 
 // active theme: a modern black/grey chrome (windows/macos-dark flavor) with the
 // user's chosen accent kept for interactive highlights. overridable per-token in
-// /etc/kurono/ui.conf via theme.* keys. (satoru)
+// /etc/kurono/ui.conf via theme.* keys.
 static Theme g_theme = {
     /*bg*/         0xFF1B1B1D,
     /*surface*/    0xFF2A2A2D,
@@ -30,6 +31,37 @@ static Theme g_theme = {
     /*pad*/        16,
 };
 
+// a theme's colours over the tokens. alpha colours are flattened on the window
+// body since these tokens are opaque.
+static uint32_t over(uint32_t c, uint32_t bg) {
+    int a = (int)(c >> 24);
+    uint32_t r = 0xFF000000u;
+    for (int s = 0; s < 24; s += 8)
+        r |= (uint32_t)((((c >> s) & 255) * a + ((bg >> s) & 255) * (255 - a)) / 255) << s;
+    return r;
+}
+static void ApplyShellTheme() {
+    const ::Theme::Colors& c = ::Theme::C();
+    const ::Theme::Def& d = ::Theme::Cur();
+    uint32_t win = ::Theme::Opaque(c.win);
+    g_theme.bg = win;
+    g_theme.surface = over(c.card, win);
+    g_theme.surface_hi = over(c.hover, win);
+    g_theme.sel = over(c.sel, win);
+    g_theme.header = over(c.win2, win);
+    g_theme.text = over(c.text, win);
+    g_theme.text_dim = over(c.text2, win);
+    g_theme.heading = g_theme.text;
+    g_theme.border = over(c.line, win);
+    g_theme.accent = ::Theme::Opaque(c.accent);
+    g_theme.on = ::Theme::Opaque(c.ok);
+    g_theme.off = over(c.hover, win);
+    g_theme.track = over(c.line, win);
+    g_theme.white = ::Theme::Opaque(c.accentInk);
+    g_theme.shadow = ::Theme::Opaque(c.shadow);
+    g_theme.radius = d.r_ctl;
+}
+
 void Reload() {
     g_theme.bg         = UIConfig::Color("theme.bg",         0xFF1B1B1D);
     g_theme.surface    = UIConfig::Color("theme.surface",    0xFF2A2A2D);
@@ -48,6 +80,7 @@ void Reload() {
     g_theme.shadow     = UIConfig::Color("theme.shadow",     0xFF050507);
     g_theme.radius     = UIConfig::Int  ("theme.radius",     10);
     g_theme.pad        = UIConfig::Int  ("theme.pad",        16);
+    if (::Theme::Active()) ApplyShellTheme();
 }
 
 void Init() { Reload(); }
@@ -57,7 +90,7 @@ uint32_t Accent() { return g_theme.accent; }
 float BodyPx()    { return 16.0f; }
 
 // vertical text-box top so a pxh line sits centered in [ty, ty+h]. fontttf's y
-// is the box top and the visible cap height is ~0.72*pxh. (satoru)
+// is the box top and the visible cap height is ~0.72*pxh.
 static inline int vcenter_y(int ty, int h, float pxh) {
     int vis = (int)(pxh * 0.72f + 0.5f);
     return ty + (h - vis) / 2;
@@ -128,7 +161,7 @@ int SliderHit(int x, int y, int w, int mx, int my) {
 void Button(int x, int y, int w, int h, const char* label, bool hot) {
     // ease the fill between resting and hover (accent) colors so hover/leave
     // animates instead of snapping. key the tween by the button's on-screen
-    // position so each button keeps its own state across frames. (satoru)
+    // position so each button keeps its own state across frames.
     uint32_t target = hot ? g_theme.accent : g_theme.surface_hi;
     uint32_t id   = 0xB0000000u ^ ((uint32_t)x << 16) ^ ((uint32_t)y << 4) ^ (uint32_t)w;
     uint32_t fill = Anim::Color(id, target, 140, Anim::OutCubic);
@@ -143,7 +176,7 @@ void Tile(int x, int y, int w, int h, const char* label, bool on) {
     if (!on) Graphics::DrawRect(x, y, w, h, g_theme.border);
     if (label) {
         uint32_t lc = on ? g_theme.white : g_theme.text;
-        // label sits along the lower third of the tile. (satoru)
+        // label sits along the lower third of the tile.
         FontTTF::DrawStringCenter(x + w / 2, y + h - 22, BodyPx(), label, lc);
     }
 }
@@ -183,7 +216,7 @@ static float ease_apply(int e, float t) {
     }
 }
 
-// find the slot for `id`, or claim a free/LRU one (resetting it). (satoru)
+// find the slot for `id`, or claim a free/LRU one (resetting it).
 static ASlot* slot_for(uint32_t id) {
     ASlot* freeslot = nullptr;
     ASlot* lru = nullptr;
@@ -215,7 +248,7 @@ static uint32_t cur_color(ASlot* s) {
 
 void Tick(uint32_t now_ms) {
     g_now = now_ms;
-    // drop ids not touched for a couple seconds so the table can't fill up. (satoru)
+    // drop ids not touched for a couple seconds so the table can't fill up.
     for (int i = 0; i < ANIM_MAX; i++)
         if (g_anim[i].used && (now_ms - g_anim[i].last_seen) > 2000) g_anim[i].used = false;
 }
@@ -225,16 +258,23 @@ bool Active() {
         ASlot* s = &g_anim[i];
         if (!s->used || !s->init || s->dur_ms == 0) continue;
         if ((g_now - s->start_ms) >= s->dur_ms) continue;
-        // only count a slot as "in flight" when it actually has motion: a fresh
-        // seed (first sight of an id) sets from==to with no visible change, so it
-        // must NOT keep the compositor repainting for dur_ms over nothing. a
-        // color slot leaves its float pair at 0==0 and vice-versa, so this is
-        // true only when BOTH pairs are settled - exactly the no-motion case.
-        // keeps idle cost unchanged when a window's titlebar tweens merely seed
-        // (first appearance) instead of forcing ~140ms of needless repaint. (satoru)
+        // count a slot as in flight only when it actually has motion. a fresh seed sets start
+        // equal to target, and a color slot leaves its other pair equal, so seeding does not
+        // make the compositor repaint over nothing.
         if (s->f_from != s->f_to || s->c_from != s->c_to) return true;
     }
     return false;
+}
+
+int ActiveIds(uint32_t* out, int max) {
+    int n = 0;
+    for (int i = 0; i < ANIM_MAX && out && n < max; i++) {
+        ASlot* s = &g_anim[i];
+        if (!s->used || !s->init || s->dur_ms == 0) continue;
+        if ((g_now - s->start_ms) >= s->dur_ms) continue;
+        if (s->f_from != s->f_to || s->c_from != s->c_to) out[n++] = s->id;
+    }
+    return n;
 }
 
 float Float(uint32_t id, float target, uint32_t dur_ms, Ease e) {
@@ -278,7 +318,7 @@ uint32_t Now() { return g_now; }
 // stylesheet layer
 namespace Sheet {
 
-// small freestanding string helpers - no libc. (satoru)
+// small freestanding string helpers - no libc.
 static bool seq(const char* a, const char* b) {
     if (!a || !b) return false;
     while (*a && *b && *a == *b) { a++; b++; }
@@ -292,24 +332,24 @@ static const int RULE_MAX  = 48;   // selectors
 static const int KF_MAX    = 24;   // keyframe tracks
 static const int KF_STOPS  = 8;    // stops per track
 
-// per-property transition spec on a rule. (satoru)
+// per-property transition spec on a rule.
 struct Trans { uint32_t dur_ms; int ease; bool on; };
 
 struct Keyframes {
     bool  used;
     char  name[24];
-    int   prop;                 // which Prop this track drives (satoru)
+    int   prop;                 // which Prop this track drives
     int   n;
-    float off[KF_STOPS];        // ascending 0..1 (satoru)
+    float off[KF_STOPS];        // ascending 0..1
     float val[KF_STOPS];
 };
 
 struct Rule {
     bool used;
     char sel[40];
-    Style base;                 // the target ("source of truth") values (satoru)
-    Trans trans[P_COUNT];       // optional per-prop transitions (satoru)
-    // active keyframe binding (one track per rule, the common case). (satoru)
+    Style base;                 // the target ("source of truth") values
+    Trans trans[P_COUNT];       // optional per-prop transitions
+    // active keyframe binding (one track per rule, the common case).
     bool     kf_on;
     int      kf_idx;            // index into g_kf
     uint32_t kf_start;
@@ -325,10 +365,12 @@ static bool      g_init = false;
 static inline bool is_color_prop(int p) { return p >= P_BG && p <= P_SHADOW; }
 
 // stable per-(rule,prop) transition id for the Anim engine. high bit set so it
-// never collides with widget-address-based ids used elsewhere. (satoru)
+// never collides with widget-address-based ids used elsewhere.
 static inline uint32_t trans_id(int rule, int p) {
     return 0x5000000u | ((uint32_t)rule << 8) | (uint32_t)p;
 }
+
+void Retheme() { g_init = false; Init(); }
 
 void Init() {
     if (g_init) return;
@@ -338,7 +380,7 @@ void Init() {
 
     const Theme& t = T();
     // seed a handful of builtin rules from the theme so scripts/host code have
-    // sensible defaults to read and override. (satoru)
+    // sensible defaults to read and override.
     struct Seed { const char* sel; uint32_t bg, fg, border, accent; int radius, pad; };
     Seed seeds[] = {
         { "root",          t.bg,         t.text,     t.border, t.accent, t.radius, t.pad },
@@ -369,13 +411,13 @@ void Init() {
         SetScalar(r, P_DY,       0.0f);
     }
     // give the interactive rules a default color transition so a script (or the
-    // host) flipping button -> button:hover eases instead of snapping. (satoru)
+    // host) flipping button -> button:hover eases instead of snapping.
     int rb = FindRule("button");
     if (rb >= 0) { SetTransition(rb, P_BG, 140, Anim::OutCubic);
                    SetTransition(rb, P_FG, 140, Anim::OutCubic); }
     // give the window rule's accent a default transition so a script (or
     // SetAccent) that retargets the live accent eases it instead of snapping. a
-    // 0ms first set still seeds without a visible jump. (satoru)
+    // 0ms first set still seeds without a visible jump.
     int rw = FindRule("window");
     if (rw >= 0) SetTransition(rw, P_ACCENT, 220, Anim::OutCubic);
 }
@@ -385,7 +427,7 @@ uint32_t LiveAccent() {
     int rw = FindRule("window");
     if (rw < 0) return T().accent;
     // resolving the rule reads the live eased value if a transition is in flight,
-    // else the settled base color. (satoru)
+    // else the settled base color.
     Style s; Resolve(rw, s);
     uint32_t a = s.color[P_ACCENT];
     return a ? a : T().accent;
@@ -461,7 +503,7 @@ void SetTransition(int rule, Prop p, uint32_t dur_ms, Anim::Ease e) {
 }
 
 // keyframe value at offset 0..1 (linear between stops; the Anim ease is applied
-// to the playback clock by the caller). (satoru)
+// to the playback clock by the caller).
 static float kf_sample(const Keyframes& k, float t) {
     if (k.n <= 0) return 0.0f;
     if (t <= k.off[0])       return k.val[0];
@@ -484,7 +526,7 @@ void Resolve(int rule, Style& out) {
     }
     Rule& r = g_rule[rule];
     out = r.base;
-    // overlay in-flight transitions (read the live eased value from Anim). (satoru)
+    // overlay in-flight transitions (read the live eased value from Anim).
     for (int p = 0; p < P_COUNT; p++) {
         if (!r.trans[p].on) continue;
         if (is_color_prop(p))
@@ -494,7 +536,7 @@ void Resolve(int rule, Style& out) {
             out.scalar[p - 5] = Anim::Float(trans_id(rule, p), r.base.scalar[p - 5],
                                             r.trans[p].dur_ms, (Anim::Ease)r.trans[p].ease);
     }
-    // overlay an active keyframe track (drives one prop). (satoru)
+    // overlay an active keyframe track (drives one prop).
     if (r.kf_on && r.kf_idx >= 0 && r.kf_idx < KF_MAX && g_kf[r.kf_idx].used) {
         const Keyframes& k = g_kf[r.kf_idx];
         uint32_t elapsed = Anim::Now() - r.kf_start;
@@ -505,7 +547,7 @@ void Resolve(int rule, Style& out) {
                                    : (elapsed > r.kf_dur ? r.kf_dur : elapsed);
             t = (float)m / (float)r.kf_dur;
         }
-        // run the playback clock through the chosen ease before sampling. (satoru)
+        // run the playback clock through the chosen ease before sampling.
         float te = Animation::Ease(t,
             r.kf_ease == Anim::OutCubic   ? Animation::EaseOutCubic :
             r.kf_ease == Anim::InOutQuint ? Animation::EaseInOutQuint :
@@ -536,7 +578,7 @@ int DefineKeyframes(const char* name, Prop p, const float* offsets,
                     const float* values, int n_stops) {
     if (!name || !offsets || !values || n_stops <= 0) return -1;
     if (n_stops > KF_STOPS) n_stops = KF_STOPS;
-    // reuse a track with the same name if present. (satoru)
+    // reuse a track with the same name if present.
     int idx = -1;
     for (int i = 0; i < KF_MAX; i++) if (g_kf[i].used && seq(g_kf[i].name, name)) { idx = i; break; }
     if (idx < 0) for (int i = 0; i < KF_MAX; i++) if (!g_kf[i].used) { idx = i; break; }
@@ -565,7 +607,7 @@ void StopKeyframes(int rule) { if (rule_ok(rule)) g_rule[rule].kf_on = false; }
 
 void Tick() {
     // retire non-looping tracks whose single play finished, so Active() can
-    // drop and the render gate releases. (satoru)
+    // drop and the render gate releases.
     uint32_t now = Anim::Now();
     for (int i = 0; i < RULE_MAX; i++) {
         Rule& r = g_rule[i];
@@ -588,4 +630,4 @@ bool Active() {
 } // namespace Sheet
 
 } // namespace KSS
-// end (satoru)
+// end of file.

@@ -9,9 +9,9 @@
 // for the whole container (lx_data.c). The shim therefore never uses `current`
 // to find a task; it uses lx_current(), which is per thread (__thread). Inline
 // header code that writes current->__state only scribbles on the dummy, which
-// nothing reads. (satoru)
+// nothing reads.
 //
-// end (satoru)
+// end
 
 #include <linux/kernel.h>
 #include <linux/sched.h>
@@ -22,7 +22,7 @@
 
 #include "lx_kshim.h"
 
-// KLD_STATS=1 instrumentation, one per shim thread. (satoru)
+// KLD_STATS=1 instrumentation, one per shim thread.
 struct lx_stat {
     unsigned long long waits, runs, wakes;
     unsigned long long lat_sum, lat_max, lat_n;
@@ -31,22 +31,28 @@ struct lx_stat {
 };
 
 struct lx_task {
-    struct task_struct ts;          // first: lx_task_of() is a cast (satoru)
+    struct task_struct ts;          // first: lx_task_of() is a cast
     unsigned int magic;
-    volatile unsigned int woken;    // sticky wake word (futex) (satoru)
+    volatile unsigned int woken;    // sticky wake word (futex)
     int (*fn)(void *);
     void *arg;
-    volatile unsigned int started;  // kthreads start parked until woken (satoru)
+    volatile unsigned int started;  // kthreads start parked until woken
     volatile int should_stop;
-    volatile unsigned int exited;   // futex: 1 once fn returned (satoru)
+    // kthread_park(): the request word the thread reads, the "I am parked"
+    // futex kthread_park waits on, and the sequence an unpark bumps so a
+    // parked thread's wait cannot miss the wake.
+    volatile int park_requested;
+    volatile unsigned int parked;
+    volatile unsigned int park_seq;
+    volatile unsigned int exited;   // futex: 1 once fn returned
     int exit_code;
     char name[TASK_COMM_LEN];
-    // stats (only touched when g_stats_on) (satoru)
+    // stats (only touched when g_stats_on)
     struct lx_stat st;
     unsigned long long wait_start_ns, wait_key, wake_ns, yield_start_ns;
 };
 
-// every lx_task ever created, for the periodic dump. (satoru)
+// every lx_task ever created, for the periodic dump.
 #define LX_STAT_TASKS 64
 static struct lx_task *g_stat_tasks[LX_STAT_TASKS];
 static volatile int g_stat_task_n;
@@ -66,6 +72,9 @@ static struct lx_task *lx_task_alloc(const char *name)
         return NULL;
     memset(t, 0, sizeof(*t));
     t->magic = LX_TASK_MAGIC;
+    // the thread holds its own task: a zero count made the first get_task_struct report a
+    // refcount bug that was not one
+    refcount_set(&t->ts.usage, 1);
     strscpy(t->name, name ? name : "lx", sizeof(t->name));
     strscpy(t->ts.comm, t->name, sizeof(t->ts.comm));
     t->ts.pid = 0;
@@ -78,7 +87,7 @@ static struct lx_task *lx_task_alloc(const char *name)
 }
 
 // the calling thread's task. threads the shim did not start (main) get one
-// lazily. (satoru)
+// lazily.
 struct lx_task *lx_current(void)
 {
     if (!lx_self) {
@@ -92,6 +101,19 @@ struct lx_task *lx_current(void)
 }
 
 struct task_struct *lx_task_ts(struct lx_task *t) { return t ? &t->ts : NULL; }
+
+// the kernel's `current` for the scheduler/time core translation units
+// (shim-timer/asm/current.h): the calling thread's real (zeroed) task_struct,
+// the same object lx_task_park/wake operate on.
+struct task_struct *lx_current_task(void) { return lx_task_ts(lx_current()); }
+
+// kthread_create_on_node's data argument, for kthread_data()/probe_data().
+//
+void *lx_task_arg(struct task_struct *ts)
+{
+    struct lx_task *t = lx_task_of(ts);
+    return t ? t->arg : NULL;
+}
 const char *lx_current_name(void)
 {
     struct lx_task *t = lx_current();
@@ -102,7 +124,7 @@ struct lx_task *lx_task_of(struct task_struct *ts)
 {
     struct lx_task *t = (struct lx_task *)ts;
     if (!t || t->magic != LX_TASK_MAGIC)
-        return NULL;   // the shared `current` dummy, or garbage (satoru)
+        return NULL;   // the shared `current` dummy, or garbage
     return t;
 }
 
@@ -136,7 +158,19 @@ int lx_task_wake(struct lx_task *t)
         lx_os_futex_wake(&t->woken, 1);
         return 1;
     }
-    return 0;   // already had a pending wake (satoru)
+    return 0;   // already had a pending wake
+}
+
+// for lx_sync's checked park: lx_task is private to this file.
+int lx_task_wake_take(struct lx_task *t)
+{
+    return t && __atomic_exchange_n(&t->woken, 0, __ATOMIC_ACQUIRE);
+}
+
+void lx_task_wait_wake(struct lx_task *t, long long timeout_ns)
+{
+    if (t)
+        lx_os_futex_wait(&t->woken, 0, timeout_ns);
 }
 
 static void lx_task_entry(void *p)
@@ -144,7 +178,7 @@ static void lx_task_entry(void *p)
     struct lx_task *t = p;
     lx_self = t;
     lx_rcu_thread_register(t);
-    // linux kthreads are created stopped and start on wake_up_process. (satoru)
+    // linux kthreads are created stopped and start on wake_up_process.
     while (!__atomic_load_n(&t->started, __ATOMIC_ACQUIRE))
         lx_os_futex_wait(&t->started, 0, -1);
     t->exit_code = t->fn ? t->fn(t->arg) : 0;
@@ -173,7 +207,7 @@ struct lx_task *lx_task_spawn(const char *name, int (*fn)(void *), void *arg)
     return lx_task_create(name, fn, arg, 1);
 }
 
-// wake_up_process on a not-yet-started kthread starts it. (satoru)
+// wake_up_process on a not-yet-started kthread starts it.
 static void lx_task_start(struct lx_task *t)
 {
     if (!__atomic_exchange_n(&t->started, 1, __ATOMIC_RELEASE))
@@ -210,16 +244,17 @@ int kthread_stop(struct task_struct *k)
     if (!t)
         return -EINVAL;
     __atomic_store_n(&t->should_stop, 1, __ATOMIC_RELEASE);
+    kthread_unpark(k);           // linux does: a parked thread never sees should_stop
     lx_task_start(t);
     lx_task_wake(t);
     while (!__atomic_load_n(&t->exited, __ATOMIC_ACQUIRE))
         lx_os_futex_wait(&t->exited, 0, -1);
-    // the task struct stays allocated: a driver may still hold the pointer. a
-    // tiny leak per stopped kthread is the honest price. (satoru)
+    // the task struct stays allocated, since a driver may still hold the pointer. The price is a
+    // small leak for each stopped kthread.
     return t->exit_code;
 }
 
-// wait for a shim thread to return from its function. (satoru)
+// wait for a shim thread to return from its function.
 void lx_task_join(struct lx_task *t)
 {
     if (!t || t == lx_current())
@@ -228,7 +263,73 @@ void lx_task_join(struct lx_task *t)
         lx_os_futex_wait(&t->exited, 0, -1);
 }
 
-// starting a kthread is a wake. (satoru)
+// kthread park/unpark
+// Linux parks a kthread cooperatively: kthread_park() sets SHOULD_PARK and
+// waits for the thread to report that it has parked itself with parkme(). The
+// same contract here, on the shim's futex words. A thread that never calls
+// parkme() will not report parked, exactly as on Linux, so drivers only park
+// threads that cooperate. (linux: kernel/kthread.c)
+bool kthread_should_park(void)
+{
+    struct lx_task *t = lx_current();
+    return t && __atomic_load_n(&t->park_requested, __ATOMIC_ACQUIRE);
+}
+
+void kthread_parkme(void)
+{
+    struct lx_task *t = lx_current();
+
+    if (!t)
+        return;
+    for (;;) {
+        unsigned int seq;
+
+        if (!__atomic_load_n(&t->park_requested, __ATOMIC_ACQUIRE))
+            break;
+        seq = __atomic_load_n(&t->park_seq, __ATOMIC_ACQUIRE);
+        __atomic_store_n(&t->parked, 1, __ATOMIC_RELEASE);
+        lx_os_futex_wake(&t->parked, 0x7fffffff);
+        while (__atomic_load_n(&t->park_requested, __ATOMIC_ACQUIRE))
+            lx_os_futex_wait(&t->park_seq, seq, -1);
+        __atomic_store_n(&t->parked, 0, __ATOMIC_RELEASE);
+    }
+}
+
+int kthread_park(struct task_struct *k)
+{
+    struct lx_task *t = lx_task_of(k);
+
+    if (!t)
+        return -ENOSYS;
+    __atomic_store_n(&t->park_requested, 1, __ATOMIC_RELEASE);
+    // parking yourself cannot wait for your own parkme (linux does the same).
+    if (t == lx_current())
+        return 0;
+    // a kthread that has not been started yet still has to run up to parkme.
+    lx_task_start(t);
+    lx_task_wake(t);
+    while (!__atomic_load_n(&t->parked, __ATOMIC_ACQUIRE))
+        if (__atomic_load_n(&t->exited, __ATOMIC_ACQUIRE))
+            break;
+        else
+            lx_os_futex_wait(&t->parked, 0, -1);
+    return 0;
+}
+
+void kthread_unpark(struct task_struct *k)
+{
+    struct lx_task *t = lx_task_of(k);
+
+    if (!t)
+        return;
+    __atomic_store_n(&t->park_requested, 0, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&t->park_seq, 1, __ATOMIC_RELEASE);
+    lx_os_futex_wake(&t->park_seq, 0x7fffffff);
+    lx_task_start(t);
+    lx_task_wake(t);
+}
+
+// starting a kthread is a wake.
 void lx_sched_wake_start(struct task_struct *p)
 {
     struct lx_task *t = lx_task_of(p);
@@ -270,7 +371,7 @@ void lx_stats_jiffies(unsigned long long stale_ns)
 
 // KLD_STATS=1 instrumentation
 // a small table of the newest futex wake per address, for the direct
-// lx_os_futex_wait callers (net, irq, rcu, ...). (satoru)
+// lx_os_futex_wait callers (net, irq, rcu, ...).
 struct lx_wake_rec { const void *key; unsigned long long ns; };
 static struct lx_wake_rec g_wake_rec[32];
 static volatile unsigned int g_wake_rec_next;
@@ -314,7 +415,7 @@ void lx_stats_wait_end(void)
         wake = t->wake_ns;
         t->wake_ns = 0;
     } else {
-        // direct futex wait: newest recorded wake for this address. (satoru)
+        // direct futex wait: newest recorded wake for this address.
         unsigned int n = __atomic_load_n(&g_wake_rec_next, __ATOMIC_RELAXED);
         if (n > 32) n = 32;
         for (unsigned int i = 0; i < n; i++) {
@@ -446,4 +547,4 @@ void lx_stats_start(void)
     lx_log("[lx_stat] instrumentation on (KLD_STATS=1), dumping every 5 s\n");
 }
 
-// end (satoru)
+// end of file.

@@ -42,7 +42,7 @@ public:
     static void SendEOI(uint8_t irq);     // send end-of-interrupt
     // kurono.straytest=1: raise each stray-vector case once on this cpu (int 0xa9,
     // a self ipi on 0xa9, int 4, the 8259 on vector base 0) and check the tick
-    // survives. needs interrupts on (a kernel proc). (satoru)
+    // survives. needs interrupts on (a kernel proc).
     static void StrayVectorSelfTest();
 
     typedef void (*IRQHandler)(InterruptFrame*);
@@ -52,7 +52,7 @@ public:
 
     // bring an application processor's cpu state up to par with the bsp: its own
     // gdt + tss (so faults / int 0x80 don't share one rsp0 stack), the shared
-    // idt, and the per-core SYSCALL msrs. called from ap_entry. (satoru)
+    // idt, and the per-core SYSCALL msrs. called from ap_entry.
     static void SetupAPCpuState();
 
     // Configure MSRs for the x86_64 SYSCALL/SYSRET fast path.
@@ -64,40 +64,54 @@ public:
     static void Reboot();
 
     // soft power-off: acpi s5, then emulator/acpi poweroff ports, then the efi
-    // runtime reset service, then halt. does not return on success. (satoru)
+    // runtime reset service, then halt. does not return on success.
     [[noreturn]] static void PowerOff();
 
-    // acpi s3 suspend-to-ram. attempts to locate pm1a_cnt_blk + the \_s3
-    // slp_typ via a minimal rsdp/rsdt/xsdt/fadt walk and enter s3. returns
-    // false (and stays running) when the acpi tables cannot be parsed
-    // safely. (satoru)
-    static bool Suspend();
+    // this holds the registers and numbers for acpi s3 (system/suspend.cpp).
+    struct AcpiSleep {
+        uint16_t cnt_a, cnt_b, evt_a, evt_b, gpe0, gpe1, smi_cmd, cnt_was;
+        uint8_t  evt_len, gpe0_len, gpe1_len, gpe1_base, acpi_enable, typ_a, typ_b;
+        uint64_t facs;
+    };
+    static bool GetAcpiSleep(AcpiSleep* out);
+    static void AcpiTakeOver();   // smi_cmd = acpi_enable, once, before the keyboard
 
     // acpi fadt reset register (the method linux tries first on modern intel
     // laptops). returns false when the fadt has no usable reset register or
-    // the write did not take. (satoru)
+    // the write did not take.
     static bool AcpiReset();
 
     // acpi s5 soft off through pm1a_cnt_blk + \_S5. returns false when the
-    // tables cannot be parsed or the write did not take. (satoru)
+    // tables cannot be parsed or the write did not take.
     static bool AcpiPowerOff();
+    // its two registers and the values for off, for src/hyper
+    static bool GetAcpiOff(uint16_t* pm1a, uint16_t* pm1b, uint8_t* typa, uint8_t* typb);
+    // pm1 control ports always, and the _S5 sleep type when the dsdt names one
+    static bool GetAcpiPm1(uint16_t* pm1a, uint16_t* pm1b, uint8_t* offa, uint8_t* offb);
 
-    // the panic path's reset: acpi fadt reset register, 0xcf9 (0x02 then 0x06),
-    // 8042 pulse (0xfe), triple fault. each step is logged and flushed to the
-    // disk log first, with ~0.5 s between steps. no efi runtime call: from a
-    // dying kernel it can fault or hang. interrupts off, never returns. skip
-    // mask (kurono.panic.noacpi / nocf9 / nokbd = 1 / 2 / 4) lets qemu show the
-    // fallbacks. (satoru)
+    // the panic path's reset: acpi reset register, port reset, keyboard pulse, then triple
+    // fault. each step is logged and flushed first, and the skip mask
+    // kurono.panic.noacpi / nocf9 / nokbd lets qemu show fallbacks.
     [[noreturn]] static void PanicReset();
     static void SetPanicResetSkip(uint32_t mask);
 
     // efi runtime ResetSystem (type: 1 warm reset, 2 cold reset, 3 shutdown).
-    // returns false when the boot did not hand us a system table. (satoru)
+    // returns false when the boot did not hand us a system table.
     static bool EfiReset(uint32_t type);
+
+    // efi runtime variable services for the shared boot entry. the functions return
+    // false when this boot was not loaded by efi or the call failed, and attr uses
+    // the spec's variable flags.
+    static bool EfiSetVariable(const uint16_t* name, const uint8_t guid[16],
+                               uint32_t attr, uint64_t len, const void* data);
+    static uint64_t EfiGetVariableStatus(const uint16_t* name, const uint8_t guid[16],
+                                         uint32_t* attr, uint64_t* len, void* data);
+    static bool EfiGetVariable(const uint16_t* name, const uint8_t guid[16],
+                               uint32_t* attr, uint64_t* len, void* data);
 
     // arm the acpi power button fixed event and poll its status. the button
     // must be serviced even on machines whose sci line this kernel does not
-    // route, so callers poll instead of relying on an irq. (satoru)
+    // route, so callers poll instead of relying on an irq.
     static bool AcpiPowerButtonInit();
     static bool AcpiPowerButtonPressed();
     static uint16_t AcpiPowerButtonStatus();
@@ -123,8 +137,8 @@ private:
 };
 
 // per-cpu scheduler accounting: busy and total milliseconds, split by the
-// ring the timer interrupted. read by /proc/stat and /proc/<pid>/stat. (satoru)
-// per-cpu accounting slots: every cpu Kurono brings up (SMP_MAX_CPUS). (satoru)
+// ring the timer interrupted. read by /proc/stat and /proc/<pid>/stat.
+// per-cpu accounting slots: every cpu Kurono brings up (SMP_MAX_CPUS).
 constexpr int HAL_CPU_SLOTS = 32;
 extern volatile uint64_t g_cpu_busy_ticks[HAL_CPU_SLOTS];
 extern volatile uint64_t g_cpu_total_ms[HAL_CPU_SLOTS];
@@ -135,4 +149,4 @@ uint64_t hal_pid_busy_ms(uint32_t pid);
 void     hal_pid_cpu_ms(uint32_t pid, uint64_t* user_ms, uint64_t* sys_ms, uint64_t* total_ms);
 void     hal_pid_cpu_forget(uint32_t pid);
 uint64_t hal_kernel_cpu_ms();
-// end (satoru)
+// end of file.

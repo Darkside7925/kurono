@@ -1,6 +1,4 @@
 #pragma once
-//  kurono os - ken security engine
-//  user auth, sessions, audit logging, permissions
 
 #define KEN_MAX_USERS     16
 #define KEN_MAX_SESSIONS   8
@@ -14,7 +12,7 @@ enum KENLevel {
     KEN_USER      = 1,
     KEN_ADMIN     = 2,
     KEN_ROOT      = 3,
-    KEN_SOVEREIGN = 4   // root-equivalent owner; only role allowed --sovereign-override (satoru)
+    KEN_SOVEREIGN = 4   // root-equivalent owner; only role allowed --sovereign-override
 };
 
 enum KENAction {
@@ -22,12 +20,12 @@ enum KENAction {
     ACT_CREATE_USER, ACT_DELETE_USER, ACT_CHANGE_PWD,
     ACT_ESCALATE, ACT_FILE_ACCESS, ACT_EXEC_CMD,
     ACT_PERMISSION_DENIED,
-    // ksa / auth-policy actions - audited even when ksa is disabled. (satoru)
+    // ksa / auth-policy actions - audited even when ksa is disabled.
     ACT_POLICY_CHANGE, ACT_KSA_PROMPT, ACT_KSA_APPROVE, ACT_KSA_DENY,
     ACT_SOVEREIGN_OVERRIDE, ACT_RISK_WARNING
 };
 
-// auth policy - which factors a privilege escalation must satisfy. (satoru)
+// auth policy - which factors a privilege escalation must satisfy.
 enum KENAuthMode {
     AUTH_PASSWD = 0,   // password prompt only (default)
     AUTH_KVAULT = 1,   // ksa hypervisor prompt only
@@ -35,11 +33,11 @@ enum KENAuthMode {
 };
 
 // the persisted auth policy. both factors are tracked independently so the
-// policy layer can detect (and block) the "both disabled" loophole. (satoru)
+// policy layer can detect (and block) the "both disabled" loophole.
 struct KENAuthPolicy {
     bool passwd_enabled;   // password factor required for escalation
     bool kvault_enabled;   // ksa hypervisor factor required for escalation
-    bool ksa_enabled;      // the settings switch: false = ksa is off for now (satoru)
+    bool ksa_enabled;      // the settings switch. false means ksa is off.
 };
 
 struct KENUser {
@@ -108,29 +106,28 @@ public:
     static KENAuthPolicy GetPolicy();
 
     // verify a credential against root/sovereign without mutating the session.
-    // used by the escalation gate as the password factor. (satoru)
+    // used by the escalation gate as the password factor.
     static bool VerifyEscalationPassword(const char* password);
 
     // run the full escalation gate for the current session: applies the policy
     // (password and/or ksa) and returns true only if every required factor
     // passed.  pw may be nullptr (then the password factor, if required, fails
     // and the caller is expected to have prompted).  every path is audited.
-    // (satoru)
+    //
     static bool RunEscalationGate(int session_id, const char* password,
                                   const char* reason);
 
-    // sudo-style escalation for `ken <cmd>`: a line-based shell command can't
-    // prompt for a password inline, so this runs the policy gate collecting the
-    // credential/approval through the interactive ksa modal (available whenever
-    // the hypervisor is, even if kvault is policy-off - it's just the secure
-    // prompt). on success it elevates the session to root and writes the
-    // pre-elevation user index to *out_saved; call SudoEnd to restore. (satoru)
+    // sudo-style escalation for `ken <cmd>`: runs the policy gate through the interactive ksa modal,
+    // since a shell cannot prompt inline. on success it raises the session to root and returns
+    // the previous user index; SudoEnd restores it.
     static bool SudoBegin(int session_id, const char* reason, int* out_saved_user);
     static void SudoEnd(int session_id, int saved_user);
+    // false while an amdo elevation is up and the caller is not the command that got it
+    static bool SudoCoversCaller();
 
-    // policy mutation - these enforce the loophole rules and audit. each
-    // returns true on success.  err (optional) receives a human reason on
-    // failure. sovereign_override gates the dangerous "disable both" path.
+    // changes the auth policy. these enforce the loophole rules and are audited. each one
+    // returns true on success. err (optional) receives a human reason on failure.
+    // sovereign_override gates the dangerous "disable both" path.
     static bool SetAuthMode(int session_id, KENAuthMode mode,
                             bool sovereign_override, char* err, int err_max);
     static bool DisableKvault(int session_id, bool force, bool ack_risk,
@@ -140,32 +137,31 @@ public:
     static bool EnableKvault(int session_id, char* err, int err_max);
     static bool EnablePasswd(int session_id, char* err, int err_max);
 
-    // the "KSA off for now" switch (Settings > Users & Security). turning it OFF
-    // needs proof: the account password, or an amdo approval (a session already
-    // elevated to root). turning it back ON needs nothing. while off, the
-    // hypervisor prompt is not used and every approval is password-only. refused
-    // when the password factor is off (that would leave no factor). audited and
-    // persisted (security.ksa in ui.conf). (satoru)
+    // the KSA off switch in Settings. turning it off needs the password or an already elevated
+    // session; turning it back on needs nothing. while off, the hypervisor prompt is unused and
+    // approvals are password-only. refused if the password factor is off.
     static bool IsKsaEnabled();
     static bool SetKsaEnabled(int session_id, bool enable, const char* password,
                               char* err, int err_max);
-    // boot: re-apply the persisted switch. (satoru)
+    // boot: re-apply the persisted switch.
     static void ApplyPersistedKsa();
     // the account whose password unlocks an escalation, and the check of a
-    // credential digest the prompt returned against it (admin gate, password-only). (satoru)
+    // credential digest the prompt returned against it (admin gate, password-only).
     static const char* EscalationAccount();
     static bool EscalationDigestOk(const unsigned char* digest);
 
     // true if both factors are off - every escalation must then show a risk
-    // warning before proceeding. (satoru)
+    // warning before proceeding.
     static bool BothAuthDisabled();
 
     // exercise the policy/loophole state machine deterministically and log each
     // assertion to serial. used by the boot self-test (kurono.ksa.test). does
-    // not touch hardware; restores the prior policy on exit. (satoru)
+    // not touch hardware; restores the prior policy on exit.
     static bool PolicySelfTest();
+    // looks only: does the live approval switch still match the saved setting?
+    // cheap and changes nothing, so it is what a running system uses.
+    static bool PolicyMatchesSaved();
 
-    // audit
     static void Log(KENAction action, const char* username, const char* detail);
     static int  GetAuditLog(KENAuditEntry* entries, int max_entries);
 
@@ -181,5 +177,5 @@ private:
     static KENAuditEntry audit_log[KEN_MAX_LOG];
     static int audit_count;
     static unsigned int rng_state;
-    static KENAuthPolicy policy;   // active auth policy (satoru)
+    static KENAuthPolicy policy;   // active auth policy
 };

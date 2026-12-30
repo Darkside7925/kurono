@@ -15,12 +15,12 @@
 //
 //  it is destructive to the data disk (it formats a fresh KFS volume), so it only
 //  runs when explicitly requested and the disk is a dedicated scratch image. it
-//  powers the machine off when done so a headless qemu run terminates. (satoru)
+//  powers the machine off when done so a headless qemu run terminates.
 
 class KfsBench {
 public:
     //  run the full suite against the nvme data disk and log results. returns
-    //  false if no nvme device is present. (satoru)
+    //  false if no nvme device is present.
     static bool Run();
 };
-// end (satoru)
+// end of file.

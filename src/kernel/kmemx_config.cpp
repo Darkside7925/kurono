@@ -8,14 +8,8 @@
 #include "../drivers/cpu_detect.h"
 #include "../shell/shell.h"
 
-//  KMemX toggle + config + disclaimer/status text (stage 11). (satoru)
-//
-//  the engine's persistent state lives in UIConfig under the kmemx.* keys
-//  (read by Settings + this file) and is mirrored to a human-readable
-//  /kurono/system/config/kmemx.conf the installer + boot path use. enable/disable
-//  orchestrate the worker process + a full pool drain on disable. all the
-//  user-facing disclaimer/status strings are assembled here so the shell, the
-//  Settings panel, and the installer share one source of truth. (satoru)
+// the compressor's settings, stored in UIConfig under kmemx.* and mirrored to a
+// config file. disabling it drains the pool, and the user-facing strings all come from here.
 
 namespace KMemX {
 
@@ -38,7 +32,7 @@ static int sappend_u(char* out, int pos, int mx, uint64_t v) {
 
 void WriteConfFile() {
     // a small, readable conf mirroring the live config. the boot path logs from
-    // it; the installer writes it directly. (satoru)
+    // it; the installer writes it directly.
     char buf[256]; int p = 0;
     p = sappend(buf, p, sizeof(buf), "# kurono memory compression engine (KMemX)\n");
     p = sappend(buf, p, sizeof(buf), "enabled=");
@@ -51,25 +45,31 @@ void WriteConfFile() {
     KVFS::WriteString("/kurono/system/config/kmemx.conf", buf);
 }
 
-// task 20 a/b: cmdline kurono.kmemx=0 hard-disables the engine, overriding
-// the persisted kmemx.enabled config (ApplyConfig honors it below). (satoru)
+// kurono.kmemx=0 hard-disables the engine, overriding the persisted kmemx.enabled config;
+// ApplyConfig honours it below.
 static bool g_cmdline_forced_off = false;
 void ForceDisable() {
     g_cmdline_forced_off = true;
     SetEnabled(false);
 }
 
+static bool g_cmdline_on = false;
+void ForceEnable() { g_cmdline_on = true; }
+
 void ApplyConfig() {
     // pool size + aggressiveness first (so an enable starts with the right
-    // params), then the enable bit. defaults: enabled, 20% pool, threshold 8. (satoru)
+    // params), then the enable bit. defaults: off, 20% pool, threshold 8.
     int pct = UIConfig::Int("kmemx.pool_pct", 20);
     int thr = UIConfig::Int("kmemx.threshold", 8);
     SetPoolPct(pct);
     SetThreshold(thr);
 
-    bool want = UIConfig::Bool("kmemx.enabled", true);
-    if (g_cmdline_forced_off) want = false;   // cmdline a/b override (satoru)
-    if (IsLowRamOff()) want = false;          // below the ram floor: fully off (satoru)
+    // "kmemx.on" is the persisted switch, written by the settings switch and the kmemx
+    // command. a stray "kmemx.enabled" in ui.conf is ignored.
+    bool want = g_cmdline_on || UIConfig::Bool("kmemx.on", false);
+    if (g_cmdline_forced_off) want = false;   // cmdline a/b override
+    if (IsLowRamOff()) want = false;          // below the ram floor: fully off
+    if (want && !IsInitialized() && !Init(pct)) want = false;   // the tables are not taken at boot.
     SetEnabled(want);
 
     if (want && IsInitialized()) {
@@ -83,7 +83,7 @@ void ApplyConfig() {
     } else {
         SetEnabled(false);
         // off: hand back the table + scratch Init took at boot, so a disabled
-        // engine costs no memory at all. (satoru)
+        // engine costs no memory at all.
         ReleaseResources();
         if (IsLowRamOff()) SerialLogger::Log("[KMemX] off: RAM below 256 MB (nothing reserved)\r\n");
         else SerialLogger::Log("[KMemX] disabled by user configuration (nothing reserved)\r\n");
@@ -93,12 +93,12 @@ void ApplyConfig() {
 
 bool Enable() {
     // the tables are released while the engine is off; take them back now.
-    // below the ram floor (or if the pmm cannot give them) stay off. (satoru)
+    // below the ram floor (or if the pmm cannot give them) stay off.
     if (!IsInitialized() && !Init(PoolPct())) {
         SerialLogger::Log("[KMemX] enable refused: could not allocate tables (or RAM below 256 MB)\r\n");
         return false;
     }
-    UIConfig::SetInt("kmemx.enabled", 1, true);
+    UIConfig::SetInt("kmemx.on", 1, true);
     UIConfig::Save();
     SetEnabled(true);
     StartProcess();
@@ -108,11 +108,11 @@ bool Enable() {
 }
 
 int Disable() {
-    // stop scanning first so the worker does not re-compress while we drain. (satoru)
+    // stop scanning first so the worker does not re-compress while we drain.
     SetEnabled(false);
-    int restored = DecompressAll();   // pull every pooled page back into ram (satoru)
-    ReleaseResources();               // empty chunks + tables back to the pmm (satoru)
-    UIConfig::SetInt("kmemx.enabled", 0, true);
+    int restored = DecompressAll();   // pull every pooled page back into ram
+    ReleaseResources();               // empty chunks + tables back to the pmm
+    UIConfig::SetInt("kmemx.on", 0, true);
     UIConfig::Save();
     WriteConfFile();
     SerialLogger::Log("[KMemX] disabled by user; pages restored=");
@@ -235,13 +235,13 @@ static void bench_make(uint8_t* p, int kind, uint32_t seed) {
     uint32_t s = seed ? seed : 1;
     auto nx = [&]() { s ^= s << 13; s ^= s >> 17; s ^= s << 5; return s; };
     switch (kind) {
-        case 0: for (int i = 0; i < 4096; i++) p[i] = 0; break;                       // zero (satoru)
-        case 1: { static const char* a = "the quick brown fox abcdefgh \n";          // text (satoru)
+        case 0: for (int i = 0; i < 4096; i++) p[i] = 0; break;                       // zero
+        case 1: { static const char* a = "the quick brown fox abcdefgh \n";          // text
                   int n = 0; while (a[n]) n++;
                   for (int i = 0; i < 4096; i++) p[i] = (uint8_t)a[nx() % (uint32_t)n]; break; }
-        case 2: { uint8_t r[64]; for (int i = 0; i < 64; i++) r[i] = (uint8_t)(nx() & 0xFF);  // structured (satoru)
+        case 2: { uint8_t r[64]; for (int i = 0; i < 64; i++) r[i] = (uint8_t)(nx() & 0xFF);  // structured
                   for (int i = 0; i < 4096; i++) p[i] = r[i & 63]; break; }
-        default: for (int i = 0; i < 4096; i++) p[i] = (uint8_t)(nx() & 0xFF); break;  // random (satoru)
+        default: for (int i = 0; i < 4096; i++) p[i] = (uint8_t)(nx() & 0xFF); break;  // random
     }
 }
 }  // namespace
@@ -258,7 +258,7 @@ int Benchmark(char* out, int mx) {
         return p;
     }
     uint64_t hz = CPUDetect::GetInfo().frequency.tsc_frequency;
-    if (hz == 0) hz = 1000000000ULL;   // assume ~1ghz if unknown (satoru)
+    if (hz == 0) hz = 1000000000ULL;   // assume ~1ghz if unknown
 
     int p = 0;
     p = sappend(out, p, mx, "KMemX micro-benchmark (synthetic 4KB pages)\n");
@@ -268,13 +268,13 @@ int Benchmark(char* out, int mx) {
     const int ITERS = 2000;
     for (int kind = 0; kind < 4; kind++) {
         bench_make(src, kind, 0x1234u + (uint32_t)kind * 777u);
-        // compress timing. (satoru)
+        // compress timing.
         uint64_t c0 = bench_rdtsc();
         int csz = 0;
         for (int it = 0; it < ITERS; it++)
             csz = KMemXLZ4::Compress(src, PAGE, cmp, CAP, scr);
         uint64_t c1 = bench_rdtsc();
-        // decompress timing (only if it compressed). (satoru)
+        // decompress timing (only if it compressed).
         uint64_t d0 = 0, d1 = 0; int ratio_x100 = 100;
         if (csz > 0) {
             ratio_x100 = (PAGE * 100) / csz;
@@ -283,7 +283,7 @@ int Benchmark(char* out, int mx) {
                 KMemXLZ4::Decompress(cmp, csz, dec, PAGE);
             d1 = bench_rdtsc();
         }
-        // MB/s = bytes / seconds = (ITERS*4096) / (cycles/hz). (satoru)
+        // MB/s = bytes / seconds = (ITERS*4096) / (cycles/hz).
         uint64_t cbytes = (uint64_t)ITERS * PAGE;
         uint64_t ccyc = c1 - c0; if (ccyc == 0) ccyc = 1;
         uint64_t dcyc = d1 - d0; if (dcyc == 0) dcyc = 1;
@@ -312,7 +312,7 @@ int Benchmark(char* out, int mx) {
 
 // shell command
 namespace {
-// parse a "key=value" arg's integer, accepting an optional trailing '%'. (satoru)
+// parse a "key=value" arg's integer, accepting an optional trailing '%'.
 static int parse_int_arg(const char* s) {
     int v = 0; bool any = false;
     while (*s && *s != '=') s++;
@@ -329,7 +329,7 @@ static bool arg_is(const char* a, const char* b) {
 int CmdKmemx(void* /*sh*/, int argc, const char** argv, char* out, int mx) {
     const char* sub = (argc >= 2) ? argv[1] : "status";
     // an engine that is off holds no tables (nothing reserved), so only
-    // status and enable make sense until Enable() re-allocates them. (satoru)
+    // status and enable make sense until Enable() re-allocates them.
     if (!IsInitialized() && !arg_is(sub, "enable") && !arg_is(sub, "status")) {
         return sappend(out, 0, mx, IsLowRamOff() ? "kmemx: off (RAM below 256 MB)\n"
                                                  : "kmemx: engine off, nothing reserved (kmemx enable)\n");
@@ -339,15 +339,14 @@ int CmdKmemx(void* /*sh*/, int argc, const char** argv, char* out, int mx) {
         return StatusText(out, mx);
     }
     if (arg_is(sub, "stats")) {
-        // stats [--firefox|--guests]: the base stats plus a scope note. the
-        // engine does not bucket by process name yet, so the flags annotate the
-        // same live figures honestly. (satoru)
+        // stats [--firefox|--guests]: the base stats plus a scope note. The engine does not bucket by
+        // process name yet, so the flags only annotate the same live figures.
         int p = StatusText(out, mx);
         if (argc >= 3 && arg_is(argv[2], "--firefox"))
             p = sappend(out, p, mx, "(scope: linux runtime incl. firefox - per-process bucketing not yet tracked)\n");
         else if (argc >= 3 && arg_is(argv[2], "--guests")) {
             p = sappend(out, p, mx, "(scope: hypervisor guests - registered guests: ");
-            p = sappend_u(out, p, mx, 0);   // guest count is internal; 0 when none (satoru)
+            p = sappend_u(out, p, mx, 0);   // guest count is internal; 0 when none
             p = sappend(out, p, mx, ")\n");
         }
         return p;
@@ -364,7 +363,7 @@ int CmdKmemx(void* /*sh*/, int argc, const char** argv, char* out, int mx) {
     }
     if (arg_is(sub, "compress")) {
         if (argc >= 3 && arg_is(argv[2], "--all")) {
-            // compress every eligible user process. (satoru)
+            // compress every eligible user process.
             int total = 0;
             for (uint32_t pid = 1; pid < 4096; pid++) total += CompressProcess(pid);
             int p = sappend(out, 0, mx, "kmemx: compressed ");
@@ -429,7 +428,7 @@ int CmdKmemx(void* /*sh*/, int argc, const char** argv, char* out, int mx) {
             }
             return sappend(out, 0, mx, "usage: kmemx config [pool=NN%] [threshold=N]\n");
         }
-        // print current config. (satoru)
+        // print current config.
         int p = sappend(out, 0, mx, "kmemx config:\n  pool_pct=");
         p = sappend_u(out, p, mx, (uint64_t)PoolPct());
         p = sappend(out, p, mx, "\n  threshold=");
@@ -441,7 +440,7 @@ int CmdKmemx(void* /*sh*/, int argc, const char** argv, char* out, int mx) {
     if (arg_is(sub, "enable")) {
         // show the disclaimer, then enable (the shell is non-interactive here, so
         // we print the disclaimer + proceed; the GUI toggle is the interactive
-        // path). (satoru)
+        // path).
         int p = EnableDisclaimer(out, mx, PMM::GetTotalMemory() / (1024 * 1024));
         Enable();
         p = sappend(out, p, mx, "\n-> KMemX enabled.\n");
@@ -473,4 +472,4 @@ void RegisterShellCommands(void* shell) {
 
 }  // namespace KMemX
 
-// end (satoru)
+// end of file.

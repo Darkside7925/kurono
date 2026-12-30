@@ -1,5 +1,5 @@
-// mplat.h: the few platform services the media engine needs, so the same sources build in the (satoru)
-// kernel and in ring 3. heap, log and the monotonic clock are the only kernel things the engine used. (satoru)
+// mplat.h: the few platform services the media engine needs, so the same sources build in the
+// kernel and in ring 3. heap, log and the monotonic clock are the only kernel things the engine used.
 #pragma once
 #include <stdint.h>
 #include <stddef.h>
@@ -16,11 +16,11 @@
 
 namespace MPlat {
 
-// kernel: kui::Alloc is KernelHeap; ring 3: malloc. (satoru)
+// kernel: kui::Alloc is KernelHeap; ring 3: malloc.
 inline void* Alloc(size_t n) { return kui::Alloc(n); }
 inline void  Free(void* p) { kui::Free(p); }
 
-// kernel: the serial log; ring 3: stderr. (satoru)
+// kernel: the serial log; ring 3: stderr.
 inline void Log(const char* s) {
 #ifndef KUI_BACKEND_WAYLAND
     SerialLogger::Log(s);
@@ -36,7 +36,7 @@ inline void LogDec(int v) {
 #endif
 }
 
-// monotonic ms widened past the 32-bit wrap, so clock origins never jump back. (satoru)
+// monotonic ms widened past the 32-bit wrap, so clock origins never jump back.
 inline uint64_t NowMs64() {
     static uint32_t last = 0;
     static uint64_t hi = 0;
@@ -48,4 +48,4 @@ inline uint64_t NowMs64() {
 
 }  // namespace MPlat
 
-// end (satoru)
+// end of file.

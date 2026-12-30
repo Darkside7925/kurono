@@ -1,5 +1,5 @@
 // dw_i2c_model: behavioural Synopsys DesignWare I2C master.
-// end (satoru)
+// end
 #ifndef KLD_DW_I2C_MODEL_H
 #define KLD_DW_I2C_MODEL_H
 #include <linux/types.h>
@@ -18,4 +18,4 @@ unsigned long dw_i2c_tx_empty_irqs(void);
 unsigned long dw_i2c_rx_full_irqs(void);
 void dw_i2c_withhold_stop(int on);
 #endif
-// end (satoru)
+// end of file.

@@ -9,18 +9,18 @@
 #
 # env: LINUX, KLD_SCRATCH, KLD_REG_TIMEOUT (default 300), KLD_SMP (4),
 #      KLD_MEM_MB (2048)
-# end (satoru)
+# end
 set -u
 
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 KVER=$(cat "$ROOT/kld/KLD_KERNEL_VERSION")
-SCRATCH_ROOT=${KLD_SCRATCH:-/mnt/windows/Users/ibrah/kw/scratch/kld}
+SCRATCH_ROOT=${KLD_SCRATCH:-$HOME/kw/scratch/kld}
 STAMP=$(date -u +%Y%m%d_%H%M%S)_$$
 SCRATCH="$SCRATCH_ROOT/regress_apitest_$STAMP"
 LOG="$SCRATCH/serial.log"
 ISO="$SCRATCH/kurono_apitest_$STAMP.iso"
 TIMEOUT=${KLD_REG_TIMEOUT:-300}
-# 4 vCPUs is the accepted slot; 2 vCPUs is the known starved diagnostic. (satoru)
+# 4 vCPUs is the accepted slot; 2 vCPUs is the known starved diagnostic.
 GUEST_SMP=${KLD_SMP:-4}
 GUEST_RAM_MB=${KLD_MEM_MB:-2048}
 GUEST_RAM_KB=$((GUEST_RAM_MB * 1024))
@@ -46,7 +46,7 @@ fail() {
 }
 
 # a [kld-warn] line is a FAIL unless it matches warn_allowlist.txt. after a
-# merge, a new warn is the most valuable line in the log. (satoru)
+# merge, a new warn is the most valuable line in the log.
 check_kld_warns() {
     local allow="$ROOT/kld/tests/warn_allowlist.txt" bad=0 w a key ok
     [ -f "$LOG" ] || return 0
@@ -72,7 +72,7 @@ trap cleanup EXIT
 if [ -z "${LINUX:-}" ]; then
     for c in "$ROOT/../third_party/linux-$KVER" \
              "$SCRATCH_ROOT/linux-$KVER" \
-             "/mnt/windows/Users/ibrah/Downloads/OS/third_party/linux-$KVER"; do
+             "$HOME/kurono/third_party/linux-$KVER"; do
         if [ -d "$c/include/linux" ]; then LINUX="$c"; break; fi
     done
 fi
@@ -96,7 +96,7 @@ cp "$ROOT/kld/build/apitest/kld-apitest.elf" "$SCRATCH/kld-apitest.elf" || fail 
 echo "[regress] building the ISO with KURONO_KLD_FW=1" >&2
 make -C "$ROOT/src" iso -j"$(nproc)" KURONO_KERNEL_BASE=0x14000000 \
     KURONO_KLD_EMBED=1 KURONO_KLD_FW=1 \
-    KURONO_EXTRA_CMDLINE='kurono.kld=apitest kurono.sched=2' \
+    KURONO_EXTRA_CMDLINE='kurono.kld.iommu=0 kurono.kld=apitest kurono.sched=2' \
     >"$SCRATCH/iso.log" 2>&1 || fail "iso build (see $SCRATCH/iso.log)"
 [ -f "$ROOT/build/kurono.iso" ] || fail "iso missing after build"
 cp "$ROOT/build/kurono.iso" "$ISO" || fail "copy iso"
@@ -159,4 +159,4 @@ check_kld_warns
 echo "REGRESS apitest: PASS"
 exit 0
 
-# end (satoru)
+# end

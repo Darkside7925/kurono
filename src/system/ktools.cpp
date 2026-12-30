@@ -24,28 +24,21 @@
 #include "../fs/kvfs.h"
 #include "../fs/persist.h"
 
-// kdrv: list / inspect / reload / unload / start the drivers kurono has.
-// ksys: read-only diagnostics that reuse the existing commands and counters.
-//
-// what can really be stopped and started (checked against the driver code, not
-// guessed): the nic (e1000 re-inits from the saved mmio window, igc via kdf),
-// audio (hda and usb audio have Restart()), and usb hid input (a real enable
-// flag). everything else is either protected on purpose (storage holding
-// KURONO.LOG / KURONO.KFS, the display path, timer and interrupt core, the usb
-// host controller, ps/2 input) or has no clean stop in this build. there is no
-// loader for new binaries: "start" only brings up a built-in driver that is
-// present but inactive. nothing here writes to a disk, nic nvm or firmware. (satoru)
+// kdrv lists, inspects, reloads, unloads and starts the drivers kurono has. ksys holds read only
+// diagnostics that reuse the existing commands and counters. only what the code really supports can be
+// stopped and started: the nic (e1000 re-inits from the saved mmio window, igc goes through kdf),
+// audio (hda and usb audio have Restart()), and usb hid input (a real enable flag).
 
 namespace KTools {
 
 namespace {
 
 KuronoShell*  g_sh = nullptr;
-volatile int  g_agent = 0;    // >0 while a /dev/kshell command is running (satoru)
+volatile int  g_agent = 0;    // >0 while a /dev/kshell command is running
 bool          g_nic_stopped = false;
 bool          g_hid_stopped = false;
 
-// tiny output helpers (no libc in the kernel) (satoru)
+// tiny output helpers (no libc in the kernel)
 int ap(char* out, int p, int mx, const char* s) {
     while (s && *s && p < mx - 1) out[p++] = *s++;
     out[p] = 0;
@@ -72,7 +65,7 @@ bool eq(const char* a, const char* b) {
 }
 int slen(const char* s) { int n = 0; while (s && s[n]) n++; return n; }
 
-// count occurrences of needle in the captured boot log (satoru)
+// count occurrences of needle in the captured boot log
 int count_in_log(const char* needle) {
     const char* d = SerialLogger::CaptureData();
     uint32_t len = SerialLogger::CaptureLen();
@@ -88,7 +81,7 @@ int count_in_log(const char* needle) {
 }
 
 // run an existing shell command's handler straight into a buffer (reuse, not
-// reimplementation). returns bytes written. (satoru)
+// reimplementation). returns bytes written.
 int run_cmd(const char* name, const char* a1, char* out, int mx) {
     ShellCommand* c = KuronoShell::FindCommand(name);
     if (!c || !c->handler || mx < 2) return 0;
@@ -99,7 +92,7 @@ int run_cmd(const char* name, const char* a1, char* out, int mx) {
     return slen(out);
 }
 
-// driver table (satoru)
+// driver table
 struct Drv {
     const char* name;
     const char* cat;
@@ -109,11 +102,11 @@ struct Drv {
     bool        (*do_reload)();              // null = no clean reload
     bool        (*do_unload)();              // null = no clean unload
     bool        (*do_start)();               // null = no start
-    bool        agent_unload_ok;             // false: console only (satoru)
-    const char* protect;                     // non-null: refused for every change (satoru)
+    bool        agent_unload_ok;             // false: console only
+    const char* protect;                     // non-null: refused for every change
 };
 
-// nic (satoru)
+// nic
 const char* nic_state() {
     if (g_nic_stopped) return "stopped";
     return E1000::IsDetected() ? "running" : "absent";
@@ -134,14 +127,14 @@ int nic_detail(char* out, int p, int mx) {
 }
 bool nic_reload() { bool ok = E1000::Restart(); if (ok) g_nic_stopped = false; return ok; }
 bool nic_unload() {
-    if (Igc::IsDetected()) return false;     // igc/igb has no stop, only restart (satoru)
+    if (Igc::IsDetected()) return false;     // igc/igb has no stop, only restart
     if (!E1000::Stop()) return false;
     g_nic_stopped = true;
     return true;
 }
 bool nic_start() { return nic_reload(); }
 
-// audio (satoru)
+// audio
 bool usb_audio_active() {
     return AudioServer::ActiveBackend() != nullptr &&
            AudioServer::ActiveBackend() == AudioServer::FindBackend("usbaudio");
@@ -157,10 +150,10 @@ int audio_detail(char* out, int p, int mx) {
 bool audio_reload() {
     if (usb_audio_active()) return UsbAudio::Restart();
     if (HDAudio::IsDetected()) return HDAudio::Restart();
-    return false;                            // sb16 has no restart (satoru)
+    return false;                            // sb16 has no restart
 }
 
-// usb hid input (satoru)
+// usb hid input
 const char* hid_state() {
     if (!USB::IsDetected()) return "absent";
     return USB::IsHIDInputEnabled() ? "running" : "stopped";
@@ -179,7 +172,7 @@ bool hid_reload() {
 bool hid_unload() { USB::SetHIDInputEnabled(false); g_hid_stopped = true; return true; }
 bool hid_start()  { USB::SetHIDInputEnabled(true);  g_hid_stopped = false; return true; }
 
-// read-only / protected rows (satoru)
+// read-only / protected rows
 const char* st_active() { return "active"; }
 const char* tcpip_state() { return TCPStack::IsUp() ? "running" : "stopped"; }
 int tcpip_detail(char* out, int p, int mx) {
@@ -266,7 +259,7 @@ int kdrv_list(char* out, int mx, bool all) {
         if (d.detail) p = d.detail(out, p, mx);
         p = ap(out, p, mx, "\n");
     }
-    // kinit-managed services are listed read-only (satoru)
+    // kinit-managed services are listed read-only
     int sc = KInit::GetServiceCount();
     KInit::KService* sv = KInit::GetServices();
     if (all && sv && sc > 0) {
@@ -292,7 +285,7 @@ int kdrv_info(const char* name, char* out, int mx) {
     const Drv* d = find_drv(name);
     int p = 0;
     if (!d) {
-        // a kinit service name? (satoru)
+        // a kinit service name?
         int sc = KInit::GetServiceCount();
         KInit::KService* sv = KInit::GetServices();
         for (int i = 0; sv && i < sc; i++) {
@@ -318,7 +311,7 @@ int kdrv_info(const char* name, char* out, int mx) {
     if (d->do_unload && !d->agent_unload_ok)
         p = ap(out, p, mx, "\nnote     : unload is console-only; from an agent use reload (unloading would cut your own link)");
     // the kdf sandbox view, when this driver is registered there under the same
-    // or the obvious name (satoru)
+    // or the obvious name
     const char* kn = eq(d->name, "nic") ? "igc" : eq(d->name, "storage") ? "nvme" : d->name;
     int kid = KDF::FindDriver(kn);
     if (kid >= 0) {
@@ -386,14 +379,14 @@ int cmd_kdrv(KuronoShell*, int argc, const char** argv, char* out, int mx) {
         "  protected drivers (storage, display, timer, interrupts, usb-host, ps2-input) are refused.\n");
 }
 
-// ksys (satoru)
+// ksys
 int sys_log(int lines, char* out, int mx) {
     int p = 0;
     uint32_t len = SerialLogger::CaptureLen();
     const char* d = SerialLogger::CaptureData();
     if (len + 2 >= SerialLogger::CaptureCap()) {
         // the linear capture is full and holds only the early boot; the mirrored
-        // serial log has the recent lines, so reuse dmesg (satoru)
+        // serial log has the recent lines, so reuse dmesg
         p = ap(out, p, mx, "(boot capture is full; showing the mirrored serial log)\n");
         return p + run_cmd("dmesg", nullptr, out + p, mx - p);
     }
@@ -406,7 +399,7 @@ int sys_log(int lines, char* out, int mx) {
     uint32_t room = (uint32_t)(mx - 120);
     if (len - start > room) {
         start = len - room;
-        while (start < len && d[start] != '\n') start++;   // drop the cut first line (satoru)
+        while (start < len && d[start] != '\n') start++;   // drop the cut first line
         if (start < len) start++;
     }
     p = ap(out, p, mx, "== kernel log, last "); p = apu(out, p, mx, (uint64_t)lines);
@@ -485,7 +478,7 @@ int sys_health(char* out, int mx) {
     int stk    = count_in_log("[STKCORRUPT]");
     int rawexc = count_in_log("[RAWEXC]");
     int kdfcr  = count_in_log("kdf crash");
-    int panics = count_in_log("PANIC");
+    int panics = count_in_log("KERNEL PANIC");   // "KPANIC.LOG" is in every healthy log
     p = ap(out, p, mx, "\nfaults   : usrflt "); p = apu(out, p, mx, (uint64_t)usrflt);
     p = ap(out, p, mx, ", STKCORRUPT "); p = apu(out, p, mx, (uint64_t)stk);
     p = ap(out, p, mx, ", RAWEXC "); p = apu(out, p, mx, (uint64_t)rawexc);
@@ -536,6 +529,54 @@ void SetAgentCaller(bool on) {
     else if (g_agent > 0) __atomic_sub_fetch(&g_agent, 1, __ATOMIC_SEQ_CST);
 }
 
+int NativeCount() { return kDriverCount; }
+
+bool NativeAt(int i, NativeRow* out) {
+    if (i < 0 || i >= kDriverCount || !out) return false;
+    const Drv& d = kDrivers[i];
+    out->name = d.name;
+    out->state = d.state();
+    out->why_not = d.protect;
+    out->restartable = d.do_reload != nullptr && d.protect == nullptr;
+    out->detail[0] = 0;
+    if (d.detail) {
+        int p = d.detail(out->detail, 0, (int)sizeof(out->detail));
+        out->detail[p < (int)sizeof(out->detail) ? p : (int)sizeof(out->detail) - 1] = 0;
+    }
+    return true;
+}
+
+bool NativeRestart(const char* name, char* why, int cap) {
+    if (why && cap > 0) why[0] = 0;
+    const Drv* d = find_drv(name ? name : "");
+    if (!d) {
+        if (why && cap > 0) {
+            int k = 0; const char* s = "no such native driver";
+            while (*s && k < cap - 1) why[k++] = *s++;
+            why[k] = 0;
+        }
+        return false;
+    }
+    if (d->protect) {
+        if (why && cap > 0) {
+            int k = 0; const char* s = d->protect;
+            while (*s && k < cap - 1) why[k++] = *s++;
+            why[k] = 0;
+        }
+        return false;
+    }
+    if (!d->do_reload) {
+        if (why && cap > 0) {
+            int k = 0; const char* s = "it has no clean stop and start in this build";
+            while (*s && k < cap - 1) why[k++] = *s++;
+            why[k] = 0;
+        }
+        return false;
+    }
+    g_agent = 0;
+    return d->do_reload();
+}
+
 void RegisterShellCommands(void* shell) {
     g_sh = (KuronoShell*)shell;
     KuronoShell::RegisterCommand("kdrv", "kdrv list|info|reload|unload|start <driver>", ENV_AUTO, "system", cmd_kdrv);
@@ -544,4 +585,4 @@ void RegisterShellCommands(void* shell) {
 
 }  // namespace KTools
 
-// end (satoru)
+// end of file.

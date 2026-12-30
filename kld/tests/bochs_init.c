@@ -4,7 +4,7 @@
 // the vram/ttm gem helpers and the tiny bochs driver. a real kernel runs
 // drm_core_init() at module_init before the pci driver's probe; the container
 // has no initcall sections, so the harness runs the two module entries in that
-// order. (satoru)
+// order.
 
 #include <linux/kernel.h>
 #include <linux/pci.h>
@@ -33,8 +33,8 @@
 extern int kld_init_drm_drv(void);
 extern int kld_init_bochs(void);
 extern struct pci_dev *lx_pci_bound_dev(void);
-extern int kdrm_uapi_start(struct drm_device *dev);   /* kld/drm/kdrm_uapi.c (satoru) */
-extern int lx_main_argc;      // lx_main.c (satoru)
+extern int kdrm_uapi_start(struct drm_device *dev);   /* kld/drm/kdrm_uapi.c */
+extern int lx_main_argc;      // lx_main.c
 extern char **lx_main_argv;
 
 int kld_family_init(void)
@@ -62,7 +62,7 @@ int kld_family_init(void)
 // arena pages goes through the broker alias op, is checked against the
 // frames' own arena mapping, a hostile munmap of it must be refused, one
 // vunmap/vmap round trip runs, and the last alias stays live for the
-// container's lifetime so kill loops tear it down. (satoru)
+// container's lifetime so kill loops tear it down.
 static void bochs_alias_selfcheck(void)
 {
     enum { N = 48 };
@@ -70,12 +70,12 @@ static void bochs_alias_selfcheck(void)
     int ok = 1;
     for (int i = 0; i < N; i++) {
         keep[i] = alloc_page(GFP_KERNEL);
-        gap[i] = alloc_page(GFP_KERNEL);   // leaves a hole after every kept page (satoru)
+        gap[i] = alloc_page(GFP_KERNEL);   // leaves a hole after every kept page
         if (!keep[i] || !gap[i]) { ok = 0; break; }
     }
     void *va = ok ? vmap(keep, N, VM_MAP, PAGE_KERNEL) : NULL;
     if (va) {
-        vunmap(va);   // round trip: the broker drops the alias (satoru)
+        vunmap(va);   // round trip: the broker drops the alias
         va = vmap(keep, N, VM_MAP, PAGE_KERNEL);
     }
     int same = 0;
@@ -104,7 +104,7 @@ static void bochs_alias_selfcheck(void)
 
     // case 2: 70 adjacent arena pages (a run that crosses a broker DMA record
     // boundary, the arena chunk is 64 pages) plus one separate page, so vmap
-    // must take the alias path and split the run at the record edge. (satoru)
+    // must take the alias path and split the run at the record edge.
     enum { R = 70 };
     struct page *run = lx_alloc_page_run(R);
     struct page *extra = alloc_page(GFP_KERNEL);
@@ -136,7 +136,7 @@ static void bochs_alias_selfcheck(void)
 // served, a second in-kernel drm client (the stand-in for a userspace master)
 // commits a solid magenta framebuffer, then drm_client_dev_restore() runs the
 // way lastclose does; the translator's .restore must put the desktop back.
-// the host takes a screendump after each log line. (satoru)
+// the host takes a screendump after each log line.
 static struct drm_device *g_restore_dev;
 
 static void bochs_restore_test(void *arg)
@@ -163,7 +163,7 @@ static void bochs_restore_test(void *arg)
         return;
     }
     // commit first, map after (a vmap before the commit pins the bo in
-    // system memory and the plane then scans vram offset 0). (satoru)
+    // system memory and the plane then scans vram offset 0).
     mutex_lock(&intruder.modeset_mutex);
     ms->fb = fb->fb;
     mutex_unlock(&intruder.modeset_mutex);
@@ -194,7 +194,7 @@ void kld_family_after_probe(void)
         if (lx_main_argv[i] && !strcmp(lx_main_argv[i], "aliastest"))
             bochs_alias_selfcheck();
     if (dev)
-        kdrm_uapi_start(dev);   /* /dev/dri, only when the kernel flag is on (satoru) */
+        kdrm_uapi_start(dev);   /* /dev/dri, only when the kernel flag is on */
     if (dev && !kdrm_client_setup(dev)) {
         for (int i = 1; i < lx_main_argc; i++)
             if (lx_main_argv[i] && !strcmp(lx_main_argv[i], "restoretest")) {
@@ -209,7 +209,7 @@ void kld_family_after_probe(void)
 // family half of the client's per-commit report (d3 device-side check): the
 // buffer object the plane scans out, as the vram helper places it, next to
 // the pointer the translator copies into. bochs_hw_setbase programs the
-// device's x/y offset from exactly this offset. (satoru)
+// device's x/y offset from exactly this offset.
 void kld_family_after_commit(struct drm_framebuffer *fb, const void *vaddr,
                              bool is_iomem)
 {
@@ -231,4 +231,4 @@ void kld_family_after_commit(struct drm_framebuffer *fb, const void *vaddr,
     lx_log(is_iomem ? " iomem\n" : " sysmem\n");
 }
 
-// end (satoru)
+// end of file.

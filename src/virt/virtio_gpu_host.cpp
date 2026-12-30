@@ -347,7 +347,7 @@ bool VirtIOGPUHost::BarRead(VPCIDevice*, int bar, uint32_t off,
     if (off >= BAR_ISR_OFF && off < BAR_ISR_OFF + BAR_ISR_LEN) {
         value = isr_status;
         isr_status = 0; // read-clear
-        // reading the isr deasserts intx (virtio 1.x 4.1.4.5) (satoru)
+        // reading the isr deasserts intx (virtio 1.x 4.1.4.5)
         VirtualDevices::GetSlavePIC().SetIRQ(dev.irq_line - 8, false);
         return true;
     }
@@ -530,7 +530,7 @@ void VirtIOGPUHost::WriteCommonCfg(uint32_t off, uint8_t size, uint32_t value) {
 void VirtIOGPUHost::NotifyQueue(int qid) {
     if (qid < 0 || qid >= VIRTIO_GPU_MAX_QUEUES) return;
     VirtQGpu& q = queues[qid];
-    if (!q.enable || !q.desc_addr || !q.avail_addr || !q.used_addr) return;
+    if (!q.enable || !q.desc_addr || !q.avail_addr || !q.used_addr || !q.size) return;   // it is divided by the size
 
     // read avail.idx
     uint16_t avail_idx = 0;
@@ -565,7 +565,7 @@ void VirtIOGPUHost::NotifyQueue(int qid) {
     // raise virtio isr (used buffer notification = bit 0)
     isr_status |= 0x01;
     // and actually assert intx: irq 11 = slave pic pin 3. without it the
-    // guest driver slept forever waiting for its first response (satoru)
+    // guest driver slept forever waiting for its first response
     VirtualDevices::GetSlavePIC().SetIRQ(dev.irq_line - 8, true);
 }
 
@@ -627,7 +627,7 @@ void VirtIOGPUHost::TransferToHost(VGpuResource* r, uint32_t x, uint32_t y,
     // reject out-of-range / overflowing rects up front (64-bit to dodge
     // wraparound). without this a guest x >= width made (width - x) underflow
     // below into a huge `copy`, smashing host_pixels past its end (oob write).
-    // (satoru)
+    //
     if (x >= r->width || y >= r->height ||
         (uint64_t)x + w > r->width || (uint64_t)y + h > r->height) {
         return;
@@ -682,7 +682,7 @@ static uint32_t read_in(const DescChain& dc, void* dst, uint32_t bytes) {
     uint32_t copied = 0;
     for (int i = 0; i < dc.n_in && copied < bytes; i++) {
         uint32_t take = dc.in_len[i];
-        if (copied + take > bytes) take = bytes - copied;
+        if (take > bytes - copied) take = bytes - copied;   // the sum of the two wrapped
         GuestMemoryManager::ReadGuestPhys(dc.in_addr[i], p + copied, take);
         copied += take;
     }
@@ -695,7 +695,7 @@ static uint32_t write_out(const DescChain& dc, const void* src, uint32_t bytes) 
     uint32_t written = 0;
     for (int i = 0; i < dc.n_out && written < bytes; i++) {
         uint32_t take = dc.out_len[i];
-        if (written + take > bytes) take = bytes - written;
+        if (take > bytes - written) take = bytes - written;
         GuestMemoryManager::WriteGuestPhys(dc.out_addr[i], p + written, take);
         written += take;
     }
@@ -748,6 +748,12 @@ uint32_t VirtIOGPUHost::ProcessCommand(VirtQGpu& q, uint16_t head,
             r->width  = req.width;
             r->height = req.height;
             uint32_t bpp = bytes_per_pixel_for_format(r->format);
+            // counted in 64 bits: a size that wrapped gave a small buffer for a large picture, and the guest's
+            // pixels went on behind it
+            if (!r->width || !r->height || (uint64_t)r->width * r->height * bpp > (256ull << 20)) {
+                FreeRes(r);
+                return respond_simple(VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY);
+            }
             r->host_pixels_size = r->width * r->height * bpp;
             r->host_pixels = (uint8_t*)KernelHeap::Alloc(r->host_pixels_size);
             if (!r->host_pixels) {
@@ -880,7 +886,8 @@ void VirtIOGPUHost::PresentScanout0() {
 
     uint32_t w = scanouts[0].width;
     uint32_t h = scanouts[0].height;
-    if (w == 0 || h == 0 || w > r->width || h > r->height) return;
+    if (w == 0 || h == 0 || w > r->width || h > r->height ||
+        scanouts[0].x > r->width - w || scanouts[0].y > r->height - h) return;   // x and y are the guest's too
 
     uint32_t bpp = bytes_per_pixel_for_format(r->format);
     uint32_t pitch = r->width * bpp;

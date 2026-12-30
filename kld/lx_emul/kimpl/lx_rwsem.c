@@ -8,9 +8,9 @@
 // readers may enter while the count is non-negative; a writer may enter only
 // at zero. every transition to zero wakes all waiters. that is enough for the
 // driver's "many readers, one writer" use and gives the apitest its writer
-// exclusion invariant under contention. (satoru)
+// exclusion invariant under contention.
 //
-// end (satoru)
+// end
 
 #include <linux/kernel.h>
 #include <linux/rwsem.h>
@@ -86,4 +86,4 @@ void up_write(struct rw_semaphore *sem)
     lx_rwsem_wake(sem);
 }
 
-// end (satoru)
+// end of file.

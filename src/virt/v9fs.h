@@ -1,14 +1,7 @@
-//  kurono os - virtual 9p filesystem (host ↔ guest shared fs)
-//
-//  implements a subset of 9p2000.l over the vmcall interface so that a
-//  guest vm can transparently access files on the host kvfs.
-//
-//  the guest issues vmcall 0x20 with a sub-function code in ecx and
-//  arguments in other registers.  the host processes the request and
-//  returns results via the guest's register file.
-//
-//  fid table: up to 64 open file handles, each associated with a
-//  path on kvfs.  fid 0 is always the root ("/").
+// kurono os - virtual 9p filesystem (shared fs between host and guest) implements a subset of 9p2000.l
+// over the vmcall interface, so a guest can access files on the host kvfs. the guest issues vmcall
+// 0x20 with a sub-function code in ecx and the arguments in other registers. the host handles the
+// request and returns the result in the guest's register file.
 #pragma once
 #include <stdint.h>
 #include <stddef.h>
@@ -52,7 +45,7 @@ constexpr uint32_t V9FS_ORDWR   = 2;
 constexpr uint32_t V9FS_OTRUNC  = 0x10;
 constexpr uint32_t V9FS_OAPPEND = 0x20;
 
-#define V9FS_ROOT "/home/user/vmshare"   // the only host directory a guest sees (satoru)
+#define V9FS_ROOT "/home/user/vmshare"   // the only host directory a guest sees
 constexpr int V9FS_MAX_FIDS     = 64;
 constexpr int V9FS_MAX_PATH     = 256;
 constexpr int V9FS_MAX_IOSIZE   = 4096;  // max single i/o transfer

@@ -4,13 +4,14 @@
 //  can sit above that window, so map it explicitly before the first deref
 #include "intel_gpu.h"
 #include "serial.h"
-#include "../kernel/vmm.h"   // map the (possibly high 64-bit) bar before deref (satoru)
-#include "../kernel/kld_auto.h"   // KldAuto::TakesDevice: a device taken for a kld container is left alone (satoru)
+#include "../kernel/vmm.h"   // map the (possibly high 64-bit) bar before deref
+#include "../kernel/kld_auto.h"   // KldAuto::TakesDevice: a device taken for a kld container is left alone
+#include "../kernel/pci.h"   // locked pci config access
 
 // identity-map a bar's register window as uncached mmio before any access.
 // the igpu gttmmaddr bar is 64-bit and can land above the boot identity map,
 // so a register read would #pf unmapped. mirrors nvme.cpp / virtio_gpu.cpp;
-// caps at 16mb (the gen register aperture fits) and is idempotent. (satoru)
+// caps at 16mb (the gen register aperture fits) and is idempotent.
 static void igpu_map_bar_window(uint64_t base, uint64_t size) {
     if (base == 0) return;
     uint64_t window = size ? size : 0x1000000ULL; // default 16mb if size unknown
@@ -24,27 +25,16 @@ static void igpu_map_bar_window(uint64_t base, uint64_t size) {
 
 IntelGPUInfo IntelGPU::gpu_info = {};
 
-static inline void _igpu_out32(uint16_t port, uint32_t val) {
-    __asm__ __volatile__("outl %0, %w1" : : "a"(val), "Nd"(port));
-}
-static inline uint32_t _igpu_in32(uint16_t port) {
-    uint32_t val;
-    __asm__ __volatile__("inl %w1, %0" : "=a"(val) : "Nd"(port));
-    return val;
-}
-
 uint32_t IntelGPU::PciRead(uint8_t bus, uint8_t dev, uint8_t func, uint8_t offset) {
     uint32_t addr = (1u << 31) | ((uint32_t)bus << 16) | ((uint32_t)dev << 11)
                   | ((uint32_t)func << 8) | (offset & 0xFC);
-    _igpu_out32(0xCF8, addr);
-    return _igpu_in32(0xCFC);
+    return PCI::Read32Raw(addr);
 }
 
 void IntelGPU::PciWrite(uint8_t bus, uint8_t dev, uint8_t func, uint8_t offset, uint32_t val) {
     uint32_t addr = (1u << 31) | ((uint32_t)bus << 16) | ((uint32_t)dev << 11)
                   | ((uint32_t)func << 8) | (offset & 0xFC);
-    _igpu_out32(0xCF8, addr);
-    _igpu_out32(0xCFC, val);
+    PCI::Write32Raw(addr, val);
 }
 
 uint64_t IntelGPU::ReadBAR(uint8_t bus, uint8_t dev, uint8_t func, uint8_t bar_idx) {
@@ -228,7 +218,7 @@ void IntelGPU::Init() {
                 uint32_t class_rev = PciRead(bus, dev, func, 0x08);
                 uint8_t base_class = (class_rev >> 24) & 0xFF;
                 if (base_class != 0x03) continue;
-                // a device taken for a kld container is not ours: no bar sizing write. (satoru)
+                // a device taken for a kld container is not ours: no bar sizing write.
                 if (KldAuto::TakesDevice((uint8_t)bus, (uint8_t)dev, (uint8_t)func, vid, did)) {
                     SerialLogger::Log("[GPU] Intel: taken by kld, skipped\r\n");
                     continue;
@@ -259,7 +249,7 @@ void IntelGPU::Init() {
 
                 // map the bar window before any register read (ReadPipeState
                 // below) - a high 64-bit bar isn't covered by the boot identity
-                // map and would #pf otherwise. (satoru)
+                // map and would #pf otherwise.
                 igpu_map_bar_window(gpu_info.bar0, gpu_info.bar0_size);
 
                 // enable memory space + bus mastering (igpu needs master for blitter DMA)
@@ -368,14 +358,8 @@ bool IntelGPU::IsPowerWellEnabled() {
     return (ctl & 0x02) != 0;  // bit 1 = power well state
 }
 
-// panel backlight (best effort)
-// two register layouts exist on the chips this driver knows: the north
-// display pair (BLC_PWM_CTL2/CTL, used from skylake through most soc parts)
-// and the pch pair (BLC_PWM_PCH_CTL1/CTL2). both carry frequency in the high
-// half of the duty register and duty in the low half, with the enable bit in
-// the companion register. we probe for one that is already enabled and
-// nonzero, then only rewrite the duty field - never the frequency or the
-// enable/polarity bits - so a wrong guess cannot disable a live panel. (satoru)
+// panel backlight, best effort. it finds a north display or pch pair that is
+// already enabled and nonzero, then rewrites only the duty field.
 namespace {
 struct BlPair { uint32_t duty_reg, enable_reg; };
 static const BlPair kBlPairs[] = {
@@ -394,7 +378,7 @@ bool IntelGPU::SetBacklightPercent(int pct) {
             // ice lake and newer (arrow lake too) reuse 0xC8250/0xC8254 as
             // BXT_BLC_PWM_CTL/FREQ: reading FREQ as "freq << 16 | duty" and
             // writing it back would reprogram the pwm frequency. system/backlight
-            // drives that layout instead. (satoru)
+            // drives that layout instead.
             if (kBlPairs[i].duty_reg == 0xC8254 && gpu_info.gen >= INTEL_GEN_11) continue;
             uint32_t duty = ReadReg(kBlPairs[i].duty_reg);
             uint32_t en   = ReadReg(kBlPairs[i].enable_reg);

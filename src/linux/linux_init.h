@@ -1,17 +1,18 @@
 #pragma once
-//  kurono os - linux init system
-//  bootstraps the linux subsystem like a real init/systemd process.
-//  this is pid 1 of the linux world inside kurono.
+// kurono os - linux init system
 //
-//  boot sequence:
+// bootstraps the linux subsystem the way an init process does. This is pid 1 of the linux
+// world inside kurono.
+//
+// boot sequence:
 //  1. mount virtual filesystems (/proc, /sys, /dev, /tmp)
 //  2. configure hostname, networking
 //  3. start essential services
 //  4. sync users from ken
 //  5. start default shell or login
 //
-//  services are managed similar to systemd targets:
-//    basic.target → networking.target → multi-user.target
+// services are managed similar to systemd targets: basic.target, then networking.target,
+// then multi-user.target.
 
 #include "../kernel/types.h"
 

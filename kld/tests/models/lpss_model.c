@@ -3,7 +3,7 @@
 // the register names and offsets are the driver's own LPSS_PRIV_* definitions
 // in drivers/mfd/intel-lpss.c. caps type=I2C (0), NO_IDMA set, so the probe
 // creates the i2c_designware cell only. the lower BAR (DesignWare) is left at
-// zero on purpose in this step and counted. (satoru)
+// zero on purpose in this step and counted.
 
 #include <linux/kernel.h>
 #include <linux/types.h>
@@ -48,7 +48,7 @@ void lpss_model_init(void *bar, unsigned long len)
     // caps read from THIS laptop's debugfs (sudo -n cat
     // /sys/kernel/debug/intel_lpss/0000:80:15.1/capabilities) = 0x00000201:
     // type bits 7:4 = 0 (I2C), BIT(9) and BIT(0) set, NO_IDMA clear, so the
-    // upstream probe creates the idma64 cell in addition to i2c_designware. (satoru)
+    // upstream probe creates the idma64 cell in addition to i2c_designware.
     g_regs[LPSS_CAPS + 0] = 0x01;
     g_regs[LPSS_CAPS + 1] = 0x02;
     g_reads = g_writes = 0;
@@ -59,4 +59,4 @@ void lpss_model_init(void *bar, unsigned long len)
 unsigned long lpss_model_reads(void) { return g_reads; }
 unsigned long lpss_model_writes(void) { return g_writes; }
 
-// end (satoru)
+// end of file.

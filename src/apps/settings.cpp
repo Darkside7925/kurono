@@ -1,4 +1,5 @@
 //  kurono os - settings application implementation
+#include "../ui/kcast.h"
 #include "settings.h"
 #include "../ui/window_manager.h"
 #include "../drivers/graphics.h"
@@ -28,11 +29,11 @@
 #include "media_player.h"
 #include "browser.h"
 #include "file_manager.h"
-#include "../drivers/timer.h"     // Timer::GetRealMs for tab/modal transitions (satoru)
-#include "../ui/kss.h"            // shared motion tokens (satoru)
-#include "../ui/ui_elements.h"    // Animation easing helpers (satoru)
-#include "../ui/frame_pacer.h"    // refresh rate goes through the pacer (satoru)
-#include "../kernel/taskmem.h"   // kurono.taskmem=1 app scopes (satoru)
+#include "../drivers/timer.h"     // Timer::GetRealMs for tab/modal transitions
+#include "../ui/kss.h"            // shared motion tokens
+#include "../ui/ui_elements.h"    // Animation easing helpers
+#include "../ui/frame_pacer.h"    // refresh rate goes through the pacer
+#include "../kernel/taskmem.h"   // kurono.taskmem=1 app scopes
 
 static const unsigned int S_BG       = 0xFF1A1A2E;
 static const unsigned int S_SIDEBAR  = 0xFF16213E;
@@ -276,7 +277,7 @@ static void DoApplyResolution(int idx) {
     if (fb) memset(fb, 0, (uint32_t)w * h * 4);
 
     // apply the current refresh rate target
-    // the frame pacer owns the rate; a resolution change keeps it. (satoru)
+    // the frame pacer owns the rate; a resolution change keeps it.
     Graphics::SetTargetFPS(FramePacer::CurrentHz());
 
     // reinit desktop/taskbar for new screen size + re-scale wallpaper
@@ -302,7 +303,7 @@ void SettingsApp::PollDeferredActions() {
 }
 
 static void ApplyRefreshRate(int hz) {
-    if (hz > 0) FramePacer::SetMode((uint32_t)hz);   // fixed cap through the pacer (satoru)
+    if (hz > 0) FramePacer::SetMode((uint32_t)hz);   // fixed cap through the pacer
 }
 
 static const unsigned int kAccentPalette[8] = {
@@ -386,7 +387,7 @@ void SettingsApp::Init(){
     Graphics::SetColorFilter(state.a11y_color_filter);
     Graphics::SetHighContrast(state.a11y_high_contrast);
     // restore software display brightness so the persisted level applies from
-    // boot, not just when the display panel is opened. (satoru)
+    // boot, not just when the display panel is opened.
     Graphics::SetBrightness(UIConfig::Int("display.brightness", 100));
     Keyboard::SetStickyKeys(state.a11y_sticky_keys);
     Keyboard::SetSlowKeys(state.a11y_slow_keys ? 250 : 0);
@@ -406,7 +407,7 @@ void SettingsApp::Init(){
 }
 
 int SettingsApp::Open(){
-    TaskMem::AppScope _tms(TaskMem::APP_SETTINGS);   // kurono.taskmem=1: charge to the app (satoru)
+    TaskMem::AppScope _tms(TaskMem::APP_SETTINGS);   // kurono.taskmem=1: charge to the app
     Init();
     RuntimeLog::LogAppEvent("settings", "open");
     int wid = WindowManager::CreateWindow("Settings", -1, -1, 580, 460,
@@ -416,7 +417,7 @@ int SettingsApp::Open(){
         (WindowInputFunc)[](Window* w,int ev,int p1,int p2){
             if(ev==1) SettingsApp::Input(w,p1,p2,true,0);
             else if(ev==2) SettingsApp::Input(w,0,0,false,(char)p1);
-            else if(ev==3) SettingsApp::Scroll(p1);   // mouse wheel (satoru)
+            else if(ev==3) SettingsApp::Scroll(p1);   // mouse wheel
         }
     );
     return wid;
@@ -436,7 +437,7 @@ void SettingsApp::RenderSidebar(int x,int y,int w,int h){
 
     // the selection highlight slides between tabs instead of snapping: its y eases
     // toward the active tab's row through the kss anim engine, keyed by the
-    // settings sidebar address so it keeps state across frames. (satoru)
+    // settings sidebar address so it keeps state across frames.
     float target_y = (float)(y + (int)current_tab * 32 + 6);
     float sel_y = KSS::Anim::Float((uint32_t)0x5E771000u, target_y,
                                    KSS::Motion::Window, KSS::Motion::Std);
@@ -445,7 +446,7 @@ void SettingsApp::RenderSidebar(int x,int y,int w,int h){
     Graphics::FillRect(x, isel, 3, 28, S_HEADING);
     // while the highlight is still sliding, damage just the sidebar column so the
     // present stays partial - the tab-switch content damage doesn't cover the
-    // sidebar (it sits left of the content panel). (satoru)
+    // sidebar (it sits left of the content panel).
     if (isel != (int)(target_y + 0.5f))
         Graphics::MarkDirty(x, y, SIDEBAR_W, h);
     for(int i=0;i<STAB_COUNT;i++){
@@ -845,7 +846,7 @@ void SettingsApp::RenderAbout(int x,int y,int w,int h){
     Graphics::DrawString(cx-tw/2, ly, title, S_WHITE, 0xFF000000);
     ly+=20;
 
-    const char* ver = "Version 1.0.0";
+    const char* ver = "Version 0.7.9";
     tw=slen(ver)*8;
     Graphics::DrawString(cx-tw/2, ly, ver, S_DIM, 0xFF000000);
     ly+=28;
@@ -939,11 +940,11 @@ void SettingsApp::Render(void* win_ptr,int cx,int cy,int cw,int ch){
     int pw=cw-SIDEBAR_W;
     // scrollable content panel: clip to the panel rect and shift content up by
     // scroll_offset so tall panels can be mouse-wheel scrolled. the sidebar is
-    // outside the clip so it never scrolls. (satoru)
+    // outside the clip so it never scrolls.
     Graphics::PushClipRect(px, cy, pw, ch);
     // tab-switch transition: the freshly-selected panel rises a few px and fades
     // in over Motion::Window. driven off elapsed ms (frame-rate independent), eased
-    // ease-out-cubic to match the rest of the desktop. (satoru)
+    // ease-out-cubic to match the rest of the desktop.
     uint32_t tsw = Timer::GetRealMs() - tab_switch_ms;
     float tab_t = (tab_switch_ms == 0 || tsw >= KSS::Motion::Window)
                       ? 1.0f
@@ -965,14 +966,14 @@ void SettingsApp::Render(void* win_ptr,int cx,int cy,int cw,int ch){
         case STAB_ACCESSIBILITY: RenderAccessibility(px,sy,pw,ch); break;
         default: break;
     }
-    // fade the panel in over the rise so the switch crossfades cleanly. (satoru)
+    // fade the panel in over the rise so the switch crossfades cleanly.
     if (tab_t < 1.0f) {
         uint8_t dim = (uint8_t)((1.0f - tab_t) * 200.0f);
         if (dim > 0) Graphics::FillRectAlpha(px, cy, pw, ch, dim, S_BG);
-        Graphics::MarkUIDirty();   // keep rendering until the transition settles (satoru)
+        Graphics::MarkUIDirty();   // keep rendering until the transition settles
         // scope the present to the content panel - the tab crossfade only touches
         // this rect, so the wallpaper/taskbar/other windows must not be re-copied
-        // to the framebuffer each frame of the transition. (satoru)
+        // to the framebuffer each frame of the transition.
         Graphics::MarkDirty(px, cy, pw, ch);
     }
     Graphics::PopClipRect();
@@ -980,13 +981,13 @@ void SettingsApp::Render(void* win_ptr,int cx,int cy,int cw,int ch){
     // modal: WiFi connect dialog
     if (wifi_dialog_open) {
         // backdrop fade + content scale-in over Motion::Window. the backdrop dim
-        // ramps to 160 and the dialog grows 88% -> 100% from its center. (satoru)
+        // ramps to 160 and the dialog grows 88% -> 100% from its center.
         uint32_t mdt = Timer::GetRealMs() - wifi_dialog_ms;
         float mt = (wifi_dialog_ms == 0 || mdt >= KSS::Motion::Window)
                        ? 1.0f
                        : Animation::EaseMs(mdt, KSS::Motion::Window, Animation::EaseOutCubic);
         int dw = 360, dh = 180;
-        // scale the dialog from its center as it appears. (satoru)
+        // scale the dialog from its center as it appears.
         float sc = 0.88f + 0.12f * mt;
         int sdw = (int)(dw * sc + 0.5f), sdh = (int)(dh * sc + 0.5f);
         int dx = cx + (cw - sdw) / 2;
@@ -996,12 +997,12 @@ void SettingsApp::Render(void* win_ptr,int cx,int cy,int cw,int ch){
         Graphics::DrawRect(dx, dy, sdw, sdh, S_HEADING);
         if (mt < 1.0f) {
             // hold the static layout until the grow settles; only the frame is
-            // animated so the text doesn't jitter mid-scale. keep rendering. (satoru)
+            // animated so the text doesn't jitter mid-scale. keep rendering.
             uint8_t cdim = (uint8_t)((1.0f - mt) * 220.0f);
             Graphics::FillRectAlpha(dx, dy, sdw, sdh, cdim, 0xFF1B1B2E);
             Graphics::MarkUIDirty();
             // the modal backdrop dim + scale-in only touches the settings window
-            // content rect; scope the present to it. (satoru)
+            // content rect; scope the present to it.
             Graphics::MarkDirty(cx, cy, cw, ch);
             return;
         }
@@ -1010,6 +1011,7 @@ void SettingsApp::Render(void* win_ptr,int cx,int cy,int cw,int ch){
         Graphics::DrawString(dx + 16, dy + 44, "SSID:", S_TEXT, 0xFF000000);
         Graphics::DrawString(dx + 80, dy + 44, wifi_dialog_ssid, S_WHITE, 0xFF000000);
         Graphics::DrawString(dx + 16, dy + 70, "Password:", S_TEXT, 0xFF000000);
+        KCast::AddSensitiveRect(dx + 100, dy + 66, dw - 116, 22);
         Graphics::FillRect(dx + 100, dy + 66, dw - 116, 22, 0xFF111122);
         Graphics::DrawRect(dx + 100, dy + 66, dw - 116, 22, S_BORDER);
         char masked[64] = {0};
@@ -1025,7 +1027,7 @@ void SettingsApp::Render(void* win_ptr,int cx,int cy,int cw,int ch){
 }
 
 // mouse-wheel scroll of the content panel. dz>0 = wheel up = toward the top.
-// ~24px per notch; clamped so it can't run far past the content. (satoru)
+// ~24px per notch; clamped so it can't run far past the content.
 void SettingsApp::Scroll(int dz){
     scroll_offset -= dz * 24;
     if(scroll_offset < 0) scroll_offset = 0;
@@ -1092,8 +1094,8 @@ bool SettingsApp::Input(void* win_ptr,int mx,int my,bool clicked,char key){
         int tab = (my - 6) / 32;
         if(tab>=0 && tab<STAB_COUNT){
             if((SettingsTab)tab != current_tab) {
-                scroll_offset = 0;                 // reset scroll per tab (satoru)
-                tab_switch_ms = Timer::GetRealMs(); // kick the crossfade+rise (satoru)
+                scroll_offset = 0;                 // reset scroll per tab
+                tab_switch_ms = Timer::GetRealMs(); // kick the crossfade+rise
                 Graphics::MarkUIDirty();
             }
             current_tab=(SettingsTab)tab;
@@ -1102,7 +1104,7 @@ bool SettingsApp::Input(void* win_ptr,int mx,int my,bool clicked,char key){
     }
 
     // content area clicks (right of sidebar). add scroll_offset so a click lands
-    // on the scrolled control, mirroring the Render shift. (satoru)
+    // on the scrolled control, mirroring the Render shift.
     int pw = w->w - 2 - SIDEBAR_W;
     int ph = w->h - WM_TITLEBAR_H - 1;
     int rx = mx - SIDEBAR_W;          // relative x within panel
@@ -1145,7 +1147,7 @@ bool SettingsApp::HandleDisplayInput(int rx, int ry, int pw, int ph) {
     //  276  = cursor blink toggle
     //  304  = dark mode toggle
     //  332  = animations toggle
-    int ly = 12 + 26; // = 38 → resolution row
+    int ly = 12 + 26; // y = 38, the resolution row
 
     // resolution < > buttons
     if (ry >= ly && ry < ly + 20) {
@@ -1164,9 +1166,9 @@ bool SettingsApp::HandleDisplayInput(int rx, int ry, int pw, int ph) {
             return true;
         }
     }
-    ly += 26; // = 64 → mode control info
-    ly += 26; // = 90 → monitor hz (read-only, skip)
-    ly += 26; // = 116 → max fps selector
+    ly += 26; // y = 64, mode control info
+    ly += 26; // y = 90, monitor hz (read-only, skip)
+    ly += 26; // y = 116, max fps selector
 
     // max fps < > buttons - expanded rate options including monitor-detected hz
     if (ry >= ly && ry < ly + 20) {
@@ -1217,7 +1219,7 @@ bool SettingsApp::HandleDisplayInput(int rx, int ry, int pw, int ph) {
             return true;
         }
     }
-    ly += 26; // = 142 → mouse sensitivity
+    ly += 26; // y = 142, mouse sensitivity
 
     if (ry >= ly && ry < ly + 20) {
         if (rx >= 140 && rx < 160) {
@@ -1232,10 +1234,10 @@ bool SettingsApp::HandleDisplayInput(int rx, int ry, int pw, int ph) {
         }
     }
 
-    ly += 26; // = 168 → fb cache (read-only)
-    ly += 26; // = 194 → response time (read-only)
-    ly += 26; // = 220 → color depth (read-only)
-    ly += 26; // = 246 → brightness
+    ly += 26; // y = 168, fb cache (read-only)
+    ly += 26; // y = 194, response time (read-only)
+    ly += 26; // y = 220, color depth (read-only)
+    ly += 26; // y = 246, brightness
 
     // brightness slider
     if (ry >= ly && ry < ly + 20) {
@@ -1248,19 +1250,19 @@ bool SettingsApp::HandleDisplayInput(int rx, int ry, int pw, int ph) {
             return true;
         }
     }
-    ly += 30; // → cursor blink
+    ly += 30; // cursor blink
 
     if (ry >= ly && ry < ly + 20 && rx >= 140 && rx < 180) {
         state.cursor_blink = !state.cursor_blink;
         return true;
     }
-    ly += 28; // → dark mode
+    ly += 28; // dark mode
 
     if (ry >= ly && ry < ly + 20 && rx >= 140 && rx < 180) {
         state.dark_mode = !state.dark_mode;
         return true;
     }
-    ly += 28; // → animations
+    ly += 28; // animations
 
     if (ry >= ly && ry < ly + 20 && rx >= 140 && rx < 180) {
         state.animations = !state.animations;
@@ -1316,7 +1318,6 @@ void SettingsApp::RenderSound(int x,int y,int w,int h){
     Graphics::DrawString(x+w-46,ly,">",S_WHITE,0xFF000000);
     ly+=28;
 
-    // spatial audio toggle
     Graphics::DrawString(x+12,ly,"Spatial Audio:",S_TEXT,0xFF000000);
     tc=state.spatial_audio?S_TOGGLE_ON:S_TOGGLE_OFF;
     Graphics::FillRoundedRect(x+140,ly,40,20,10,tc);
@@ -1391,7 +1392,6 @@ bool SettingsApp::HandleSoundInput(int rx, int ry, int pw, int ph){
         if(rx>=pw-50 && rx<pw-30){if(state.output_device<2)state.output_device++;return true;}
     }
     ly+=28;
-    // spatial audio toggle
     if(ry>=ly && ry<ly+20 && rx>=140 && rx<180){state.spatial_audio=!state.spatial_audio;return true;}
     return false;
 }
@@ -1514,9 +1514,6 @@ void SettingsApp::RenderPower(int x,int y,int w,int h){
     static const char* govs[]={"ondemand","performance","powersave"};
     Graphics::DrawString(x+140,ly,govs[state.power_plan],S_DIM,0xFF000000);
     ly+=18;
-    Graphics::DrawString(x+12,ly,"Thermal State:",S_TEXT,0xFF000000);
-    Graphics::DrawString(x+140,ly,"Normal (42C)",S_TOGGLE_ON,0xFF000000);
-    ly+=18;
     Graphics::DrawString(x+12,ly,"ACPI State:",S_TEXT,0xFF000000);
     Graphics::DrawString(x+140,ly,"S0 (Working)",S_DIM,0xFF000000);
     ly+=18;
@@ -1566,7 +1563,7 @@ bool SettingsApp::HandlePowerInput(int rx, int ry, int pw, int ph){
 
 //  personalization
 // ui scale helpers: the percent steps the compositor supports. the actual change is
-// requested here and applied by the gui loop (see Graphics::RequestUIScale). (satoru)
+// requested here and applied by the gui loop (see Graphics::RequestUIScale).
 static const int k_ui_steps[4] = {100, 125, 150, 200};
 static int ui_scale_pct(){ return Graphics::GetUIScale(); }
 static void ui_scale_step(int dir){
@@ -1599,7 +1596,6 @@ void SettingsApp::RenderPersonalize(int x,int y,int w,int h){
     }
     ly+=28;
 
-    // desktop icons toggle
     Graphics::DrawString(x+12,ly,"Desktop Icons:",S_TEXT,0xFF000000);
     unsigned int tc=state.show_desktop_icons?S_TOGGLE_ON:S_TOGGLE_OFF;
     Graphics::FillRoundedRect(x+140,ly,40,20,10,tc);
@@ -1670,7 +1666,6 @@ bool SettingsApp::HandlePersonalizeInput(int rx,int ry,int pw,int ph){
         }
     }
     ly+=28;
-    // desktop icons toggle
     if(ry>=ly && ry<ly+20 && rx>=140 && rx<180){state.show_desktop_icons=!state.show_desktop_icons;return true;}
     ly+=28;
     // taskbar pos
@@ -1706,7 +1701,7 @@ bool SettingsApp::HandlePersonalizeInput(int rx,int ry,int pw,int ph){
         }
     }
     ly+=28;
-    // ui scale: whole interface, stepped 100/125/150/200 % (satoru)
+    // ui scale: whole interface, stepped 100/125/150/200 %
     if(ry>=ly && ry<ly+20){
         if(rx>=140 && rx<160){ui_scale_step(-1);return true;}
         if(rx>=pw-50 && rx<pw-30){ui_scale_step(1);return true;}
@@ -1790,7 +1785,7 @@ void SettingsApp::RenderUpdates(int x,int y,int w,int h){
             Graphics::DrawString(x+12,ly,PackageManager::GetLastSyncMessage(),S_DIM,0xFF000000);
             break;
         }
-        case 5: { // server unreachable (honest state)
+        case 5: { // server unreachable
             Graphics::DrawString(x+12,ly,"Could not sync the package repository",0xFFE74C3C,0xFF000000);
             ly+=22;
             Graphics::DrawString(x+24,ly,PackageManager::GetLastSyncMessage(),S_DIM,0xFF000000);
@@ -1800,7 +1795,7 @@ void SettingsApp::RenderUpdates(int x,int y,int w,int h){
             Graphics::DrawString(x+24,ly,"against kurono.satorut.com and surfaces server errors.",S_DIM,0xFF000000);
             ly+=28;
             Graphics::FillCircle(x+24,ly+7,8,S_TOGGLE_ON);
-            Graphics::DrawString(x+40,ly,"Kurono OS v1.0.0 (installed)",S_TOGGLE_ON,0xFF000000);
+            Graphics::DrawString(x+40,ly,"Kurono OS 0.7.9 (installed)",S_TOGGLE_ON,0xFF000000);
             break;
         }
         default: {
@@ -1872,7 +1867,7 @@ bool SettingsApp::HandleNetworkInput(int rx, int ry, int pw, int ph) {
             WiFi::Scan();
             return true;
         }
-        if(rx>=188 && rx<288){    // Connect to first listed network → open dialog
+        if(rx>=188 && rx<288){    // connect to the first listed network: opens the dialog
             int n = WiFi::GetNetworkCount();
             if(n>0){
                 WiFiNetwork* list = WiFi::GetNetworks();
@@ -1887,7 +1882,7 @@ bool SettingsApp::HandleNetworkInput(int rx, int ry, int pw, int ph) {
                     wifi_dialog_pass[0] = 0;
                     wifi_dialog_pass_len = 0;
                     wifi_dialog_open = true;
-                    wifi_dialog_ms = Timer::GetRealMs();   // modal scale-in (satoru)
+                    wifi_dialog_ms = Timer::GetRealMs();   // modal scale-in
                 }
             }
             return true;
@@ -1911,7 +1906,7 @@ bool SettingsApp::HandleNetworkInput(int rx, int ry, int pw, int ph) {
                 wifi_dialog_pass[0] = 0;
                 wifi_dialog_pass_len = 0;
                 wifi_dialog_open = true;
-                wifi_dialog_ms = Timer::GetRealMs();   // modal scale-in (satoru)
+                wifi_dialog_ms = Timer::GetRealMs();   // modal scale-in
                 return true;
             }
         }
@@ -1984,7 +1979,7 @@ void SettingsApp::RenderAccessibility(int x,int y,int w,int h){
         {"Sticky Keys",     p_sk},
         {"Slow Keys",       p_sl},
         {"Bounce Keys",     p_bk},
-        {"Screen Reader",   p_sr},
+        {"Window Switch Sound", p_sr},
     };
     for(int i=0;i<6;i++){
         Graphics::DrawString(x+12,ly,rows[i].label,S_TEXT,0xFF000000);

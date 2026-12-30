@@ -2,7 +2,7 @@
 //
 // register offsets and bit names follow drivers/i2c/busses/i2c-designware-core.h.
 // the FIFO engine runs synchronously on the DATA_CMD write with STOP: no
-// sleeps, no model thread. a bus callback supplies the byte transaction. (satoru)
+// sleeps, no model thread. a bus callback supplies the byte transaction.
 
 #include <linux/kernel.h>
 #include <linux/types.h>
@@ -81,7 +81,7 @@ static unsigned long g_irqs, g_aborts, g_tx_max, g_rx_max;
 static unsigned long g_tx_empty_irqs, g_rx_full_irqs;
 static int g_withhold_stop;
 // one read burst per register write: the write bytes are the register address,
-// the read bytes come from the ELAN model through the bus callback. (satoru)
+// the read bytes come from the ELAN model through the bus callback.
 static u8 g_rd[2048];
 static int g_rd_len, g_rd_pos, g_rd_filled, g_had_read;
 
@@ -111,7 +111,7 @@ static void raise_irq(void)
 
     // the controller's line is the PCI function's vector, allocated by the
     // lpss-pci probe before the adapter exists; follow it until the test sets
-    // an explicit one. (satoru)
+    // an explicit one.
     if (irq < 0)
         irq = lx_pci_sim_irq();
     if (irq < 0)
@@ -142,7 +142,7 @@ static int execute(void)
     if (!g_bus)
         return -1;
     // a read transfer already handed the write bytes and the read buffer to
-    // the device model; a write transfer is delivered now, at STOP. (satoru)
+    // the device model; a write transfer is delivered now, at STOP.
     int rc = 0;
     if (!g_had_read)
         rc = g_bus(g_bus_ctx, (u8)g_addr, g_tx, g_tx_len, NULL, 0);
@@ -185,7 +185,7 @@ static void data_cmd(u32 val)
     if (val & 0x100) {
         // the first read command of the burst is where the bus transfers the
         // write bytes (the register address) and the device fills the read
-        // stream; later read commands only consume it. (satoru)
+        // stream; later read commands only consume it.
         u8 b = 0;
 
         g_had_read = 1;
@@ -342,4 +342,4 @@ unsigned long dw_i2c_rx_max(void) { return g_rx_max; }
 unsigned long dw_i2c_tx_empty_irqs(void) { return g_tx_empty_irqs; }
 unsigned long dw_i2c_rx_full_irqs(void) { return g_rx_full_irqs; }
 void dw_i2c_withhold_stop(int on) { g_withhold_stop = on; }
-// end (satoru)
+// end of file.

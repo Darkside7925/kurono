@@ -5,12 +5,12 @@
 #   ACPI_TABLES=... ACPI_NVS="GPDI=0xCB6 PCHA=1 TPTY=1 SDS1=1 PBSB=0x80"
 #   ./kld/tests/s3a_acpi_i2chid.sh
 #
-# end (satoru)
+# end
 set -u
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 KVER=$(cat "$ROOT/kld/KLD_KERNEL_VERSION")
-LINUX=${LINUX:-/mnt/windows/Users/ibrah/kw/scratch/kld/linux-$KVER}
-TABLES=${ACPI_TABLES:-/mnt/windows/Users/ibrah/Documents/vm-lab/acpi/tables}
+LINUX=${LINUX:-$HOME/kw/scratch/kld/linux-$KVER}
+TABLES=${ACPI_TABLES:-$HOME/Documents/vm-lab/acpi/tables}
 NVS=${ACPI_NVS:-GPDI=0xCB6 PCHA=1 TPTY=1 SDS1=1 PBSB=0x80}
 ELF=$ROOT/kld/build/acpi/kld-acpi.elf
 OUT=$(mktemp)
@@ -46,7 +46,7 @@ acpi_pin=$(echo "$acpi_gpio" | sed -n 's/.*pin=\([^ ]*\).*/\1/p')
 acpi_trig=$(echo "$acpi_gpio" | sed -n 's/.*trigger=\([^ ]*\).*/\1/p')
 acpi_pol=$(echo "$acpi_gpio" | sed -n 's/.*polarity=\([^ ]*\).*/\1/p')
 
-# host: every ACPI device whose modalias says PNP0C50. (satoru)
+# host: every ACPI device whose modalias says PNP0C50.
 host_dir=
 for d in /sys/bus/acpi/devices/*; do
     if grep -q 'PNP0C50' "$d/modalias" 2>/dev/null; then host_dir=$d; break; fi
@@ -105,4 +105,4 @@ printf '\nACPI PNP0C50 devices: %s\n' "$acpi_n"
 printf 'host irq line: %s\n' "${h_irqline:-?}"
 printf 'host gpio line: %s\n' "${h_gpio:-?}"
 
-# end (satoru)
+# end

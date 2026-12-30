@@ -14,8 +14,8 @@ structure and 64-bit mode.
 
 ## kurono_kernel.cpp is the real coordinator
 
-The whole high-level boot sequence lives in `src/kernel/kurono_kernel.cpp`. Not a stub, it's
-the project's boot script written in C++.
+The high-level boot sequence lives in `src/kernel/kurono_kernel.cpp`. It is the project's boot
+script, written in C++.
 
 It starts with four jobs:
 
@@ -107,8 +107,8 @@ Kurono's Linux subsystem and Kurono's hypervisor are related but not the same th
 `src/linux` is a personality and syscall environment implemented by the native kernel. `src/virt`
 is a separate machine route that boots embedded Linux guests.
 
-Normal boot defers the risky virtualization hardware bring-up until you explicitly ask for VM
-features. That's a deliberate safety choice for real laptops, not an omission.
+A normal boot leaves the risky virtualization hardware bring-up until VM features are asked for.
+That is on purpose, to keep real laptops safe.
 
 ## Desktop
 
@@ -132,8 +132,7 @@ interaction model that decides when they open and how they get events.
 10. update and render the desktop
 11. refresh the task manager and other periodic views
 
-Mostly polling. That choice shows up everywhere, from timer handling to input, and it's one of
-the strongest themes in the repo.
+Mostly polling. That choice shows up everywhere, from timer handling to input.
 
 ## Emergency mode
 

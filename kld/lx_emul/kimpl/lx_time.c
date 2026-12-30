@@ -1,15 +1,7 @@
-// lx_emul: time, delays, jiffies, timers, timecounter.
-//
-// The most-referenced group in the e1000e census (usleep_range_state 8,
-// __const_udelay 8, msleep 5) because hardware bring-up is mostly "poke a
-// register, wait, read it back".
-//
-// Delays must be REAL. A no-op delay is the classic foreign-driver-shim bug:
-// the driver polls a register the hardware has not had time to update, decides
-// the device is broken, and fails probe with an error that looks like a shim
-// gap somewhere else entirely.
-//
-// end (satoru)
+// lx_emul: time, delays, jiffies, timers, timecounter. The most referenced group in the e1000e census
+// (usleep_range_state 8, __const_udelay 8, msleep 5) because hardware bring-up is mostly "poke a
+// register, wait, read it back". Delays must be real. A no-op delay is a common foreign-driver shim
+// bug:
 
 #include <linux/kernel.h>
 #include <linux/delay.h>
@@ -25,7 +17,7 @@
 // the host clock
 // clock_gettime(CLOCK_MONOTONIC) via a direct syscall. We cannot call musl's
 // wrapper from kernel-context code (the headers collide), so issue it raw.
-// (satoru)
+//
 struct lx_timespec { long tv_sec; long tv_nsec; };
 
 static long lx_clock_gettime(struct lx_timespec *ts)
@@ -58,7 +50,7 @@ static void lx_time_init_once(void)
         lx_boot_ns = lx_now_ns();
 }
 
-// monotonic ns since the first call. (satoru)
+// monotonic ns since the first call, for the shim's own elapsed times.
 u64 lx_uptime_ns(void)
 {
     lx_time_init_once();
@@ -66,23 +58,36 @@ u64 lx_uptime_ns(void)
     return n > lx_boot_ns ? (n - lx_boot_ns) : 0;
 }
 
+// Linux's CLOCK_MONOTONIC counts from system boot, not container start:
+// drivers stamp frames and requests with it and user space compares them to
+// its own CLOCK_MONOTONIC.
+u64 lx_mono_ns(void)
+{
+    lx_time_init_once();
+    return lx_now_ns();
+}
+
 // keep the jiffies DATA symbol (lx_data.c) tracking real time. Anything that
-// reads jiffies for a timeout comparison depends on it advancing. (satoru)
+// reads jiffies for a timeout comparison depends on it advancing.
 void lx_jiffies_update(void)
 {
     jiffies = INITIAL_JIFFIES + (unsigned long)(lx_uptime_ns() / (1000000000ull / HZ));
+    // x86 aliases the two in the linker script; the container keeps them as
+    // two objects (lx_data.c) and every reader must see the same time.
+    //
+    jiffies_64 = jiffies;
 }
 
 // busy delays
 // udelay() expands to __const_udelay(usecs * 0x10C7) on x86, where the constant
 // is 2**32 / 1000000. Recover the microseconds from it rather than guessing.
-// (satoru)
+//
 #define LX_UDELAY_MULT 0x10c7ul
 
 void lx_cpu_relax_tick(void)
 {
     // keep jiffies fresh inside cpu_relax/udelay busy loops without a syscall
-    // per iteration: refresh at most every ~200k cycles (tens of us). (satoru)
+    // per iteration: refresh at most every ~200k cycles (tens of us).
     static u64 last;
     u32 lo, hi;
     __asm__ __volatile__("rdtsc" : "=a"(lo), "=d"(hi));
@@ -117,16 +122,9 @@ void __ndelay(unsigned long nsecs)
     lx_busy_wait_ns((u64)nsecs);
 }
 
-// sleeping delays
-// real nanosleep so the container yields the cpu instead of spinning. measured
-// ring-3 poll/nanosleep wake latency on Kurono is sub-millisecond at p99, so
-// these are accurate enough for device bring-up. (satoru)
-//
-// Kurono turns a sub-millisecond nanosleep into a plain yield and truncates
-// longer ones to whole milliseconds, so a sleep can return EARLY. A driver that
-// asked for usleep_range(50, 100) after poking a register must not get 0 us,
-// so: sleep the whole milliseconds, then yield-spin out the remainder against
-// the clock. Never shorter than asked. (satoru)
+// sleeping delays are real nanosleep so the container yields the cpu. Kurono turns sub-ms sleeps
+// into a yield and truncates longer ones to whole milliseconds, so a sleep can return early;
+// sleep the whole ms, then yield-spin the rest against the clock.
 static u64 g_lx_spin_max_ns;
 u64 lx_time_spin_max_ns(void) { return g_lx_spin_max_ns; }
 
@@ -141,7 +139,7 @@ static void lx_nanosleep_ns(u64 ns)
         if (rem >= 1000000ull) {
             // Sleep in <=1 s chunks: the kernel's x64 nanosleep truncates and
             // caps around 5 s, and a long yield-spin is a real CPU bug. Only
-            // the final sub-millisecond tail is spun. (satoru)
+            // the final sub-millisecond tail is spun.
             u64 chunk = rem > 1000000000ull ? 1000000000ull : rem;
             u64 ms_part = chunk - (chunk % 1000000ull);
             struct lx_timespec req;
@@ -154,11 +152,9 @@ static void lx_nanosleep_ns(u64 ns)
                                  : "rcx", "r11", "memory");
             (void)ret;
         } else {
-            // sub-millisecond remainder: BLOCK for one poll tick instead of a
-            // yield-spin. a yield loop here burns the shared app cpu and
-            // starves the very threads a driver sleep is waiting for (N2); the
-            // oversleep is bounded by the 1 ms poll tick and never returns
-            // early. (satoru)
+            // sub-millisecond remainder: block for one poll tick instead of a yield-spin. a yield
+            // loop here burns the shared app cpu and starves the threads a driver sleep waits for;
+            // the oversleep is bounded by the 1 ms poll tick and never returns early.
             u64 spin0 = lx_uptime_ns();
             lx_os_idle_ms(1);
             u64 spun = lx_uptime_ns() - spin0;
@@ -170,6 +166,16 @@ static void lx_nanosleep_ns(u64 ns)
     lx_jiffies_update();
 }
 
+// the timer core's tick thread needs the same never-early sleep; it lives here
+// because this file owns the monotonic clock.
+void lx_time_sleep_ns(u64 ns)
+{
+    lx_nanosleep_ns(ns);
+}
+
+// msleep/usleep_range_state/round_jiffies are defined by the real
+// kernel/time/timer.c in the TIMER_UPCORE_FAMILIES; do not define them twice.
+#ifndef KLD_TIMER_UPSTREAM
 void msleep(unsigned int msecs)
 {
     lx_nanosleep_ns((u64)msecs * 1000000ull);
@@ -189,11 +195,12 @@ void usleep_range_state(unsigned long min, unsigned long max, unsigned int state
     lx_nanosleep_ns((u64)min * 1000ull);
     lx_jiffies_update();
 }
+#endif // !KLD_TIMER_UPSTREAM
 
 // ktime / timekeeping
 void ktime_get_ts64(struct timespec64 *ts)
 {
-    u64 ns = lx_uptime_ns();
+    u64 ns = lx_mono_ns();
     ts->tv_sec  = (time64_t)(ns / 1000000000ull);
     ts->tv_nsec = (long)(ns % 1000000000ull);
 }
@@ -204,7 +211,7 @@ void ktime_get_raw_ts64(struct timespec64 *ts)
 }
 
 // no RTC in the container: report uptime rather than a fabricated wall clock, so
-// anything that logs a timestamp is obviously relative instead of wrong. (satoru)
+// anything that logs a timestamp is obviously relative instead of wrong.
 void ktime_get_real_ts64(struct timespec64 *ts)
 {
     ktime_get_ts64(ts);
@@ -212,7 +219,7 @@ void ktime_get_real_ts64(struct timespec64 *ts)
 
 time64_t ktime_get_seconds(void)
 {
-    return (time64_t)(lx_uptime_ns() / 1000000000ull);
+    return (time64_t)(lx_mono_ns() / 1000000000ull);
 }
 
 time64_t ktime_get_real_seconds(void)
@@ -223,7 +230,17 @@ time64_t ktime_get_real_seconds(void)
 ktime_t ktime_get_with_offset(enum tk_offsets offs)
 {
     (void)offs;
-    return (ktime_t)lx_uptime_ns();
+    return (ktime_t)lx_mono_ns();
+}
+
+// cfg80211's net/wireless/sysfs.c reads ktime_get_boottime_seconds() directly
+// (and that is ktime_get_coarse_with_offset(TK_OFFS_BOOT)>>30): the coarse
+// variant differs from ktime_get_with_offset only by sub-tick resolution,
+// which the container's uptime base does not have either way.
+ktime_t ktime_get_coarse_with_offset(enum tk_offsets offs)
+{
+    (void)offs;
+    return (ktime_t)lx_mono_ns();
 }
 
 struct timespec64 ns_to_timespec64(s64 nsec)
@@ -239,6 +256,7 @@ struct timespec64 ns_to_timespec64(s64 nsec)
     return ts;
 }
 
+#ifndef KLD_TIMER_UPSTREAM
 unsigned long round_jiffies(unsigned long j)
 {
     return j;   // rounding is a power-saving hint, not semantics
@@ -255,15 +273,25 @@ unsigned long round_jiffies_relative(unsigned long j)
     unsigned long now = jiffies;
     return round_jiffies(now + j) - now;
 }
+#endif // !KLD_TIMER_UPSTREAM
 
 ktime_t ktime_get(void)
 {
-    return (ktime_t)lx_uptime_ns();
+    return (ktime_t)lx_mono_ns();
 }
 
 u64 ktime_get_mono_fast_ns(void)
 {
-    return lx_uptime_ns();
+    return lx_mono_ns();
+}
+
+// kernel/sched/clock.c sched_clock(): ns since boot, the clock the kernel uses
+// for random seeds and printk timestamps. The container's monotonic uptime is
+// that clock; it is not the scheduler's per-cpu offset machinery, but every
+// caller only needs "a monotonic ns reading that moves".
+u64 sched_clock(void)
+{
+    return lx_mono_ns();
 }
 
 ktime_t ktime_mono_to_any(ktime_t tmono, enum tk_offsets offs)
@@ -273,7 +301,11 @@ ktime_t ktime_mono_to_any(ktime_t tmono, enum tk_offsets offs)
 }
 
 // timecounter (used by e1000e's PTP path)
+#ifdef KLD_LX618
+void timecounter_init(struct timecounter *tc, struct cyclecounter *cc,
+#else
 void timecounter_init(struct timecounter *tc, const struct cyclecounter *cc,
+#endif
                       u64 start_tstamp)
 {
     tc->cc = cc;
@@ -300,7 +332,7 @@ u64 timecounter_cyc2time(const struct timecounter *tc, u64 cycle_tstamp)
 
 // crosststamp needs a hardware-correlated clock pair we do not have; refuse
 // rather than invent a correlation. e1000e treats the error as "no PTP
-// crosststamp support" and continues. (satoru)
+// crosststamp support" and continues.
 int get_device_system_crosststamp(int (*get_time_fn)(ktime_t *, struct system_counterval_t *, void *),
                                   void *ctx, struct system_time_snapshot *history,
                                   struct system_device_crosststamp *xtstamp)
@@ -310,7 +342,7 @@ int get_device_system_crosststamp(int (*get_time_fn)(ktime_t *, struct system_co
 }
 
 // jiffies conversions (kernel/time/time.c)
-// HZ is 1000 in the pinned config, so these are exact. (satoru)
+// HZ is 1000 in the pinned config, so these are exact.
 unsigned int jiffies_to_msecs(const unsigned long j)
 {
     return (unsigned int)(j * (MSEC_PER_SEC / HZ));
@@ -331,4 +363,23 @@ unsigned long __msecs_to_jiffies(const unsigned int m)
     return (unsigned long)m * HZ / MSEC_PER_SEC;
 }
 
-// end (satoru)
+// set_normalized_timespec64 (kernel/time/time.c)
+// pure arithmetic; the empty asm() keeps gcc from turning each loop into a
+// division, exactly as upstream does.
+void set_normalized_timespec64(struct timespec64 *ts, time64_t sec, s64 nsec)
+{
+    while (nsec >= NSEC_PER_SEC) {
+        __asm__("" : "+rm"(nsec));
+        nsec -= NSEC_PER_SEC;
+        ++sec;
+    }
+    while (nsec < 0) {
+        __asm__("" : "+rm"(nsec));
+        nsec += NSEC_PER_SEC;
+        --sec;
+    }
+    ts->tv_sec = sec;
+    ts->tv_nsec = nsec;
+}
+
+// end of file.

@@ -7,9 +7,9 @@
 //   kld-hidparse.elf <report_descriptor.bin> <vendor> <product>
 //
 // Compiled in KERNEL context (like lx_emul/kimpl), so the hid structs are the
-// real layouts. (satoru)
+// real layouts.
 //
-// end (satoru)
+// end
 
 #include <linux/kernel.h>
 #include <linux/hid.h>
@@ -22,7 +22,7 @@
 long lx_os_read_file(const char *path, void *buf, unsigned long max);
 void lx_os_write_out(const void *buf, unsigned long n);
 
-// seq_file sink: everything hid-debug prints goes to stdout. (satoru)
+// seq_file sink: everything hid-debug prints goes to stdout.
 static char kld_seqbuf[1 << 16];
 
 void seq_printf(struct seq_file *m, const char *f, ...)
@@ -37,7 +37,7 @@ void seq_printf(struct seq_file *m, const char *f, ...)
         lx_os_write_out(kld_seqbuf, (unsigned long)(n < (int)sizeof(kld_seqbuf) ? n : (int)sizeof(kld_seqbuf) - 1));
 }
 
-// seq_puts is a header inline (forwards to __seq_puts). (satoru)
+// seq_puts is a header inline (forwards to __seq_puts).
 void __seq_puts(struct seq_file *m, const char *s)
 {
     (void)m;
@@ -52,7 +52,7 @@ void seq_putc(struct seq_file *m, char c)
 
 static struct hid_driver kld_hid_drv = { .name = "kld-hidparse" };
 // the harness stands in for the transport (i2c-hid on the laptop). no
-// max_buffer_size, i.e. upstream's default HID_MAX_BUFFER_SIZE. (satoru)
+// max_buffer_size, i.e. upstream's default HID_MAX_BUFFER_SIZE.
 static const struct hid_ll_driver kld_hid_ll = { 0 };
 
 int kld_test_main(int argc, char **argv)
@@ -86,7 +86,7 @@ int kld_test_main(int argc, char **argv)
         return 4;
     }
     memset(&sf, 0, sizeof(sf));
-    // exactly hid_debug_rdesc_show's first two sections. (satoru)
+    // exactly hid_debug_rdesc_show's first two sections.
     for (unsigned int i = 0; i < hid->rsize; i++)
         seq_printf(&sf, "%02x ", hid->rdesc[i]);
     seq_printf(&sf, "\n\n");
@@ -94,4 +94,4 @@ int kld_test_main(int argc, char **argv)
     seq_printf(&sf, "\n");
     return 0;
 }
-// end (satoru)
+// end of file.

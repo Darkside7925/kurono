@@ -1,23 +1,3 @@
-// kernel-core providers the i2chid driver stack references but no upstream
-// object in the container defines (C5.7b).
-//
-// gen_stubs refuses to emit a function stub for a symbol the objects use as
-// DATA: the code would read the stub's code bytes as a value. The rule here is
-// "real or loud":
-//   * functions whose ADDRESS the driver tables store (irq_chip /
-//     file_operations entries) are real function stubs (LX_STUB): calling one
-//     prints and aborts, it never returns garbage;
-//   * data objects get their REAL kernel type and the fields callers rely on
-//     filled in; fields left empty are named in a comment and are unreachable
-//     in a container (no sysfs, no module store, no class core);
-//   * nothing is a zero-filled char array: that hid NULL-pointer jumps behind
-//     a plausible-looking provider.
-//
-// This file is shim code, built into every family: these are generic kernel
-// symbols, not ACPICA state. A family that already provides one must drop it
-// here.
-//
-// end (satoru)
 
 #include <linux/kernel.h>
 #include <linux/types.h>
@@ -25,6 +5,7 @@
 #include <linux/mutex.h>
 #include <linux/irq.h>
 #include <linux/fwnode.h>
+#include <linux/jump_label.h>
 #include <linux/kobject_ns.h>
 #include <linux/moduleparam.h>
 #include <linux/static_call.h>
@@ -62,13 +43,28 @@ struct irq_chip dummy_irq_chip = {
     .irq_unmask  = aux_noop,
 };
 
-// eth.o only takes the address. the container's skb hash path uses the shim's
-// own flow keys; a zeroed dissector is the "no keys programmed" state.
-struct flow_dissector flow_keys_basic_dissector;
+// kernel/bpf/syscall.c DEFINE_STATIC_KEY_FALSE(bpf_stats_enabled_key): the BPF
+// program-statistics switch. No BPF program is ever attached in the container,
+// so disabled is the true state; net/core/flow_dissector.c's inlined
+// bpf_prog_run() reads it as data.
+struct static_key_false bpf_stats_enabled_key;
 
-// gpiolib stores this as an irqchip fwnode identity; the shim's irqdomain
-// never creates a fwnode of this type, so no callback is ever invoked. the
-// real type keeps the pointer arithmetic and comparisons honest.
+// net/core/filter.c DEFINE_STATIC_KEY_FALSE(bpf_master_redirect_enabled_key):
+// raised by bonding when an XDP program on a master device redirects to it.
+// include/net/xdp.h's xdp_do_redirect() inline tests it, which is how igb's
+// transmit path references it; no master device exists here, so disabled is
+// the true state.
+struct static_key_false bpf_master_redirect_enabled_key;
+
+// eth.o only takes the address. When net/core/flow_dissector.c is linked
+// (CORELIB_COMMON), its initialized dissector wins. Otherwise this zeroed "no keys
+// programmed" state is used. It is weak for that reason. It is a data symbol, so
+// it must never be a function stub.
+__attribute__((weak)) struct flow_dissector flow_keys_basic_dissector;
+
+// gpiolib stores this as the irqchip fwnode identity. The shim's irqdomain never
+// creates a fwnode of this type, so no callback is ever called. Using the real type
+// keeps the pointer arithmetic and comparisons correct.
 const struct fwnode_operations irqchip_fwnode_ops = { };
 
 // kernel/params.c owns the real get/set helpers, but the container has no
@@ -77,7 +73,6 @@ const struct fwnode_operations irqchip_fwnode_ops = { };
 // (never dereferenced); the alternative was reading stub code bytes.
 __attribute__((weak)) const struct kernel_param_ops param_ops_bool  = { };
 const struct kernel_param_ops param_ops_charp = { };
-
 // net/wireless/sysfs.c stores this pointer in class.ns_type (R_X86_64_64 in
 // the ieee80211_class data). class_register is the shim's no-op and no sysfs
 // class core exists, so the pointer is stored and never dereferenced. the real
@@ -92,4 +87,11 @@ const struct kobj_ns_type_operations net_ns_type_operations = {
 // non-NULL and dereference garbage.
 struct static_call_key __SCK__might_resched = { .func = NULL, .type = 1 };
 
-// end (satoru)
+// kernel/time/timer.c reaches preempt_schedule/cond_resched through static
+// calls. the call itself goes through lx_sc.c's __SCT__* no-ops; these keys
+// only have to exist as DATA (the inline static-call form takes their address).
+//
+struct static_call_key __SCK__preempt_schedule = { .func = NULL, .type = 1 };
+struct static_call_key __SCK__cond_resched = { .func = NULL, .type = 1 };
+
+// end of file.

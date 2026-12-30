@@ -1,21 +1,15 @@
 #pragma once
 #include "../kernel/types.h"
 
-// the kernel dev loop in one command: `vm kloop [clean] [boot secs] [guest MB] [guest cmdline]`
-// (satoru)
-//   0. the agent drops a source tarball at /home/user/vmshare/src.tar
-//   1. the Alpine vm starts (if it is not up)
-//   2. kxfer (tools/selfhost/kxfer.c, embedded) is pasted in, toolchain installed
-//   3. the guest pulls src.tar over the v9fs share, builds kurono_base.elf
-//      in its persistent tree (/root/kb, incremental unless a header changed
-//      or `clean`; tools/selfhost/kloop_build.sh), pushes back kguest.elf
-//      (debug stripped) and kmake.log
-//   4. the build vm stops, the new kernel boots as a Kurono guest for N s,
-//      its com1 streams into vmshare/kguest.log, the screen into kguest.png
-//   5. the guest is killed; a summary returns (also in vmshare/kloop.log)
-// runs in the caller's (shell) context and blocks it for the whole loop. (satoru)
+// the kernel dev loop in one shell command. it starts the alpine build vm, installs
+// the transfer tool, builds the kernel inside the guest, boots it as a guest and
+// records its log and screen, then returns a summary.
 namespace KLoop {
     int Run(uint32_t boot_secs, uint32_t ram_mb, bool clean, const char* guest_cmdline, char* out, int mx);
+    // ktest: boot a built kernel (a vfs path) as a guest for boot_secs, snap its
+    // screen, judge its log; returns the output length, sets the shell exit status
+    // (0 pass, 1 fail, 2 usage). the linux build guest is stopped first.
+    int Test(const char* elf, uint32_t boot_secs, uint32_t ram_mb, const char* guest_cmdline, char* out, int mx, int cpus = 1);
 }
 
-// end (satoru)
+// end of file.

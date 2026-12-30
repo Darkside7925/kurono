@@ -1,0 +1,102 @@
+#!/bin/sh
+# init for the kswitch qemu test initramfs
+#
+# boot flags: kstest=stub|kurono|shell (default shell), ksrounds=N (3)
+# a ticker process writes a counter every second; after every round trip
+# the test checks that it is still the same pid and that it kept counting,
+# which is the "linux processes survive the switch" proof
+
+/bin/busybox --install -s /bin
+export PATH=/bin:/sbin
+mount -t proc proc /proc
+mount -t sysfs sys /sys
+mount -t devtmpfs dev /dev
+mount -t tmpfs run /run
+mkdir -p /tmp && mount -t tmpfs tmp /tmp
+
+say() { echo "[init] $*"; }
+
+mode=shell
+rounds=3
+for o in $(cat /proc/cmdline); do
+	case $o in
+	kstest=*) mode=${o#kstest=} ;;
+	ksrounds=*) rounds=${o#ksrounds=} ;;
+	esac
+done
+
+say "linux $(uname -r) up, cpus online $(cat /sys/devices/system/cpu/online)"
+say "cmdline: $(cat /proc/cmdline)"
+
+# ticker: the long running process that must survive every jump
+(
+	i=0
+	while :; do
+		i=$((i + 1))
+		echo "$i" > /run/tick
+		sleep 1
+	done
+) &
+tpid=$!
+say "ticker pid $tpid started"
+
+say "reserved ranges in /proc/iomem:"
+grep -i reserved /proc/iomem | grep -v '^ ' | sed 's/^/[init]   /'
+say "firmware memmap (what kexec-tools sees as ram):"
+for d in /sys/firmware/memmap/*; do
+	echo "[init]   $(cat "$d/start")-$(cat "$d/end") $(cat "$d/type")"
+done
+
+case $mode in
+stub) image=/kjstub.elf ;;
+stubpanic)
+	# a panic return in the mailbox: kswitch must unload, then a fresh load must cold start the image again.
+	image=/kjstub.elf
+	rounds=2
+	export KS_CMDLINE="kjstub.panic=2"
+	;;
+kurono) image=/kurono_base.elf ;;
+*)
+	say "no kstest=, dropping to a shell"
+	exec setsid cttyhack sh
+	;;
+esac
+
+sleep 3
+kswitch check || { say "TEST-FAIL check"; poweroff -f; }
+KS_IMAGE=$image kswitch load "$image" || { say "TEST-FAIL load"; poweroff -f; }
+kswitch status
+
+r=1
+while [ "$r" -le "$rounds" ]; do
+	t0=$(cat /run/tick)
+	say "round $r: tick $t0, jumping"
+	kswitch go || { say "TEST-FAIL go round $r"; poweroff -f; }
+	t1=$(cat /run/tick)
+	sleep 3
+	t2=$(cat /run/tick)
+	if kill -0 "$tpid" 2>/dev/null && [ "$t2" -gt "$t1" ]; then
+		say "round $r: back; ticker pid $tpid alive, tick $t0 -> $t1 -> $t2 (+3 s), cpus online $(cat /sys/devices/system/cpu/online)"
+	else
+		say "TEST-FAIL round $r: ticker pid $tpid dead or stopped (tick $t0 -> $t1 -> $t2)"
+		poweroff -f
+	fi
+	r=$((r + 1))
+done
+kswitch status
+if [ "$mode" = stubpanic ]; then
+	if [ "$(cat /sys/kernel/kexec_loaded)" != 0 ]; then
+		say "TEST-FAIL panic return did not unload the image"
+		poweroff -f
+	fi
+	say "panic return handled: image unloaded; cold start again"
+	export KS_CMDLINE=
+	kswitch load "$image" || { say "TEST-FAIL reload"; poweroff -f; }
+	kswitch go || { say "TEST-FAIL go after reload"; poweroff -f; }
+	kill -0 "$tpid" 2>/dev/null || { say "TEST-FAIL ticker gone"; poweroff -f; }
+	say "cold start after panic ok; ticker pid $tpid alive, tick $(cat /run/tick)"
+fi
+say "TEST-PASS $rounds round trips"
+sync
+poweroff -f
+# end

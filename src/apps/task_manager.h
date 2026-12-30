@@ -1,5 +1,5 @@
 #pragma once
-//  kurono os - task manager application (professional)
+// kurono os - task manager application
 
 #if !defined(KUI_BACKEND_WAYLAND)
 #include "../kernel/types.h"
@@ -7,10 +7,11 @@
 #include <stdint.h>
 #include <stddef.h>
 #endif
-namespace kui { class Window; class Canvas; }   // src/kui/kui.h (satoru)
-class TMApp;   // the toolkit handler of the window, defined in task_manager.cpp (satoru)
+namespace kui { class Window; class Canvas; }   // src/kui/kui.h
+class TMApp;   // the toolkit handler of the window, defined in task_manager.cpp
 
-#define TM_MAX_PROCS 64
+#define TM_MAX_PROCS 256
+#define TM_MAX_THREADS 768
 #define TM_MAX_WINDOWS_ROWS 32
 
 enum TMTab {
@@ -32,15 +33,15 @@ enum TMSortCol {
 enum TMProcessSource {
     TM_PROC_SCHED = 0,
     TM_PROC_IDLE  = 1,
-    TM_PROC_SYNTH = 2,   // kurono.taskmem=1 rows with no task of their own: a built-in app, kernel (shared). never killable (satoru)
+    TM_PROC_SYNTH = 2,   // kurono.taskmem=1 rows with no task of their own: a built-in app, kernel (shared). never killable
 };
 
 struct TMProcess {
     int  pid;
     char name[32];
     int  cpu_pct;     // 0-100
-    int  mem_kb;      // resident set: user = present pages from the page tables, kernel task = kernel stack (satoru)
-    int  shared_kb;   // part of mem_kb that is MAP_SHARED / memfd memory (satoru)
+    int  mem_kb;      // resident set: user = present pages from the page tables, kernel task = kernel stack
+    int  shared_kb;   // part of mem_kb that is MAP_SHARED / memfd memory
     int  threads;
     char state[12];   // running, sleeping, stopped, zombie
     char user[16];
@@ -56,8 +57,8 @@ struct TMProcess {
     uint32_t stack_grow_count;
     uint8_t  prio_tier;       // PRIO_REALTIME..PRIO_LOW
     bool     is_kernel_proc;
-    uint8_t  group;           // 0 apps, 1 system services (satoru)
-    int      icon;            // AppIcons::Id for the row tile (satoru)
+    uint8_t  group;           // 0 apps, 1 system services
+    int      icon;            // AppIcons::Id for the row tile
 };
 
 struct TMWindowRow {
@@ -82,15 +83,15 @@ class TaskManagerApp {
 public:
     // kurono.tmkill=1 headless test: ends the first user process named
     // "claude" through the same path as the End task button, then reports
-    // whether it left the list and whether the shell runs a new command. (satoru)
+    // whether it left the list and whether the shell runs a new command.
     static void DebugKillTick();
     static void Init();
     static int  Open();
 
-    // window callbacks, called by TMApp (the kui handler). Input's key is ascii or a kui::Key, -4 = right click (satoru)
+    // window callbacks, called by TMApp (the kui handler). Input's key is ascii or a kui::Key, -4 = right click
     static void Render(kui::Window& win, kui::Canvas& c);
     static bool Input(kui::Window& win, int mx, int my, bool clicked, int key);
-    // scroll the active list by `delta` wheel notches (positive = down). (satoru)
+    // scroll the active list by `delta` wheel notches (positive = down).
     static void Scroll(int delta);
 
     static void RefreshProcesses();
@@ -98,12 +99,12 @@ public:
     // true while the Task Manager window is open. The damage-gated GUI loop
     // renders continuously while this holds so the live CPU/mem graphs and
     // the periodic process-list refresh (frame_counter-gated) keep advancing
-    // even when the user is not interacting. (satoru, review fix)
+    // even when the user is not interacting.
     static bool IsOpen();
 
 private:
     friend class TMApp;
-    static int win_id;        // 1 while a window is open, -1 when closed (the toolkit hides the wm window id) (satoru)
+    static int win_id;        // 1 while a window is open, -1 when closed (the toolkit hides the wm window id)
     static TMTab current_tab;
     static TMProcess procs[TM_MAX_PROCS];
     static int proc_count;
@@ -123,9 +124,9 @@ private:
     static int cpu_cores;
     static int mem_used_kb;
     static int mem_total_kb;
-    static int mem_free_kb;     // real free physical ram (pmm total - free) (satoru)
-    static int mem_heap_kb;     // kernel heap bytes in use (satoru)
-    static int mem_cached_kb;   // legacy name retained; unused by the honest model
+    static int mem_free_kb;     // real free physical ram (pmm total - free)
+    static int mem_heap_kb;     // kernel heap bytes in use
+    static int mem_cached_kb;   // kept under this name, nothing uses it
     static int uptime_sec;
     static int net_rx_kb;
     static int net_tx_kb;
@@ -136,8 +137,8 @@ private:
     static int mem_history[60];
     static int hist_idx;
     static int tick_counter;
-    // rows visible in the list viewport on the last render - used to clamp
-    // wheel scrolling so the offset can't run past the end of the list. (satoru)
+    // rows visible in the list viewport at the last render. wheel scrolling is clamped with it,
+    // so the offset cannot run past the end of the list.
     static int last_list_vis;
 
     static void RenderTabs(int x, int y, int w);

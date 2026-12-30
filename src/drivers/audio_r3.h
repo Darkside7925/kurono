@@ -1,16 +1,7 @@
 #pragma once
-//  kurono os - ring-3 audio daemon broker (phase 3 of "separate everything").
-//
-//  With kurono.r3audio=1 the pulseaudio-compatible server and the per-client
-//  mixing run in a ring-3 process (/usr/bin/audiod). The kernel keeps only the
-//  hardware: the HDA/AC97/USB backend, its DMA ring and the system mixer (for
-//  kernel clients and beeps). The daemon hands its mixed 48 kHz s16 stereo
-//  output to the kernel as ONE stream of that mixer through SYS_KAUD_CALL, so
-//  master volume / EQ / limiter / backend switching keep working unchanged.
-//
-//  Only the process the boot runner spawned (SetOwnerPid) may call it, and a
-//  daemon that stops talking to the broker has its stream closed after a
-//  timeout, so a crashed daemon cannot leave the hardware pumping forever.
+// kurono os - ring-3 audio daemon broker. With kurono.r3audio=1 the pulseaudio-compatible server and
+// the per-client mixing run in a ring-3 process (/usr/bin/audiod). The kernel keeps only the hardware:
+// the HDA, AC97 and USB backend, its DMA ring and the system mixer (for kernel clients and beeps).
 
 #include "../kernel/types.h"
 

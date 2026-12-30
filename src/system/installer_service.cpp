@@ -1,17 +1,16 @@
-// installer_service.cpp: unix socket service for the graphical installer. it
-// validates the request, asks the admin gate, then runs the disk job on a
-// launcher kernel process (sched=2). in the old single shell mode, where the
-// only detached slot already runs the app itself, the in-kernel app's job runs
-// on an installer-job kernel proc and a ring-3 client's job runs inline in its
-// request. (satoru)
+// the installer_service unix socket: validates the request, asks admin gate, then runs the disk
+// job on a launcher kernel process under sched=2. in old single-shell mode a ring-3 client's job
+// runs inline in its request.
 #include "installer_service.h"
 #include "installer_disk.h"
+#include "../linux/linux_syscall.h"   // LayerLock: the job runs under kls
 #include "../net/unix_socket.h"
 #include "../kernel/heap.h"
 #include "../proc/scheduler.h"
 #include "../proc/spinlock.h"
 #include "../security/admin.h"
 #include "../fs/kvfs.h"
+#include "../drivers/blockdev.h"
 #include "../drivers/serial.h"
 #include "../drivers/timer.h"
 #include "../proc/kernel_processes.h"
@@ -20,6 +19,7 @@
 namespace {
 
 bool g_auto = false;
+bool g_setup_boot = false;   // kurono.installer=1: the setup's own boot
 bool g_init = false;
 
 struct Job {
@@ -66,18 +66,14 @@ void job_progress(uint32_t pct, const char* stage, void*) {
     if (pct > 100) pct = 100;
     __atomic_store_n(&g_job.pct, pct, __ATOMIC_RELEASE);
     set_stage(stage, nullptr);
-    // let the gui, the log worker and the shell run between disk chunks. (satoru)
+    // let the gui, the log worker and the shell run between disk chunks.
     Scheduler::CondResched();
 }
 
 
-// old scheduler mode, in-kernel app: an inline job ran on the gui process and
-// froze it for the whole install, so the progress screen never moved. one small
-// kernel proc runs the job instead; the gates in front of it are unchanged. it
-// is spawned from the gui pass (pump) the first time it is needed. a ring-3
-// client keeps the inline job: in this mode no kernel proc gets the bsp while a
-// ring-3 app is in front (measured: the worker sat ready for the whole run).
-// sched=2 keeps its launcher path. (satoru)
+// one small kernel proc runs the install job, spawned from the gui pump, so the
+// gui process does not freeze. a ring-3 client keeps the inline job; sched=2 keeps
+// the launcher path.
 volatile uint32_t g_worker_kick = 0;
 volatile uint32_t g_worker_want = 0;
 bool g_worker_up = false;
@@ -86,20 +82,29 @@ bool g_worker_up = false;
     for (;;) {
         if (__atomic_exchange_n(&g_worker_kick, 0u, __ATOMIC_ACQ_REL)) {
             SerialLogger::Log("[installer] job worker: running the install\r\n");
+            // sched=2: a kernel proc's work runs under kls (kernel_processes.cpp
+            // KlsSection): ahci and usb storage count on it. the nvme loops let
+            // it go themselves (installer_disk.cpp IoRelax).
+            bool kls = Scheduler::SchedV2();
+            if (kls) LinuxSyscall::LayerLock();
             InstallerService::RunJob(nullptr, 0);
+            if (kls) LinuxSyscall::LayerUnlock();
         }
         Scheduler::SleepMs(100);
     }
 }
 
 bool job_worker_kick() {
-    if (Scheduler::SchedV2()) return false;
+    // sched=2: the worker is a service-cpu proc (Scheduler kp_is_service), so the
+    // job runs beside the gui instead of on its cpu (kurono.installer.bg=0: the
+    // launcher, as before)
+    if (Scheduler::SchedV2() && !InstallerDisk::Background()) return false;
     __atomic_store_n(&g_worker_kick, 1u, __ATOMIC_RELEASE);
     __atomic_store_n(&g_worker_want, 1u, __ATOMIC_RELEASE);
     return true;
 }
 
-// gui pass: bring the worker up when a job waits for it (satoru)
+// gui pass: bring the worker up when a job waits for it
 void job_worker_pump() {
     if (g_worker_up || !__atomic_load_n(&g_worker_want, __ATOMIC_ACQUIRE)) return;
     g_worker_up = true;
@@ -107,7 +112,7 @@ void job_worker_pump() {
         SerialLogger::Log("[installer] job worker up\r\n");
         return;
     }
-    // no worker: run the queued job here, blocking the gui until it is done (satoru)
+    // no worker: run the queued job here, blocking the gui until it is done
     SerialLogger::Log("[installer] job worker spawn failed, running inline\r\n");
     if (__atomic_exchange_n(&g_worker_kick, 0u, __ATOMIC_ACQ_REL)) InstallerService::RunJob(nullptr, 0);
 }
@@ -116,6 +121,9 @@ bool start_job(int disk, uint32_t kfs_mb, uint32_t convert_ack, uint32_t keep_ac
                uint32_t os_ack, const char* why, bool worker_ok) {
     {
         SpinLockGuard g(g_job_lock);
+        // the check in Start() and this claim were two steps: two start requests (a click and
+        // a tap on the same button) could both pass it and run two jobs over one disk
+        if (__atomic_load_n(&g_job.active, __ATOMIC_ACQUIRE)) return false;
         g_job.disk = disk;
         g_job.kfs_mb = kfs_mb;
         g_job.convert_ack = convert_ack;
@@ -132,8 +140,10 @@ bool start_job(int disk, uint32_t kfs_mb, uint32_t convert_ack, uint32_t keep_ac
     // painting. in the old single-shell mode the detached slot is already held
     // by the app's own `kapp`: the in-kernel app hands the job to the
     // installer-job worker, a ring-3 client (worker_ok false) runs it inline
-    // and blocks until the disk work is done. (satoru)
-    if (!Scheduler::DetachedLaunch() || !KernelProcesses::RunShellCommandDetached("installerjob")) {
+    // and blocks until the disk work is done.
+    if (Scheduler::SchedV2() && InstallerDisk::Background() && job_worker_kick()) {
+        // the installer-job worker picks it up (spawned from Pump)
+    } else if (!Scheduler::DetachedLaunch() || !KernelProcesses::RunShellCommandDetached("installerjob")) {
         if (!worker_ok || !job_worker_kick()) InstallerService::RunJob(nullptr, 0);
     }
     return true;
@@ -203,7 +213,8 @@ void handle(int sd, const KinReq& r) {
             return;
         }
         if (plan.need_os_ack && !r.os_ack) {
-            send_reply(sd, false, 10, plan.os_line[0] ? plan.os_line : "the other system on this disk was not confirmed");
+            send_reply(sd, false, 10, plan.mode == KIN_PLAN_REINSTALL ? "formatting the KURONO partition again was not confirmed"
+                                      : plan.os_line[0] ? plan.os_line : "the other system on this disk was not confirmed");
             return;
         }
         char detail[160];
@@ -261,7 +272,7 @@ int g_rx_len[UnixSocket::UNIX_SVC_SLOTS];
 
 // connections the service accepted, so Pump can close the ones whose client hung up:
 // nothing else ever closed them, one leaked socket (and its 64 kb ring) per request
-// connection until new sds passed UNIX_SVC_SLOTS and every request was dropped. (satoru)
+// connection until new sds passed UNIX_SVC_SLOTS and every request was dropped.
 volatile uint8_t g_live[UnixSocket::UNIX_SVC_SLOTS];
 
 void svc_on_connect(int, int new_sd, void*) {
@@ -313,6 +324,7 @@ void Pump() {
 }
 
 void SetAuto(bool on) { g_auto = on; }
+void SetSetupBoot(bool on) { g_setup_boot = on; InstallerDisk::AllowReinstall(on); }
 
 bool PayloadAvailable() { return InstallerDisk::PayloadAvailable(); }
 
@@ -322,6 +334,10 @@ int Plan(int disk, uint32_t kfs_mb, KinPlan* out) {
     int rc = InstallerDisk::Plan(disk, kfs_mb, out);
     if (out) out->auto_mode = g_auto ? 1u : 0u;
     return rc;
+}
+
+int MakeData(int disk, uint64_t want_mb, uint8_t guid_out[16], char* why, int cap) {
+    return InstallerDisk::MakeData(disk, want_mb, guid_out, why, cap);
 }
 
 int Start(const KinReq& req, uint32_t peer_pid, uint32_t peer_uid, KinReply* rep) {
@@ -367,13 +383,16 @@ int Start(const KinReq& req, uint32_t peer_pid, uint32_t peer_uid, KinReply* rep
     }
     if (plan.need_os_ack && !req.os_ack) {
         rep->code = 10;
-        s_cpy(rep->why, plan.os_line[0] ? plan.os_line : "the other system on this disk was not confirmed", sizeof(rep->why));
+        s_cpy(rep->why, plan.mode == KIN_PLAN_REINSTALL ? "formatting the KURONO partition again was not confirmed"
+                        : plan.os_line[0] ? plan.os_line : "the other system on this disk was not confirmed", sizeof(rep->why));
         return -1;
     }
     char detail[160];
     s_cpy(detail, "create a KURONO partition on ", sizeof(detail));
     s_cat(detail, plan.disk_name, sizeof(detail));
-    if (!AdminGate::AuthorizeForPid(peer_pid, peer_uid, "install Kurono OS", detail)) {
+    bool trusted = g_setup_boot && peer_pid == 0;
+    if (trusted) SerialLogger::Log("[installer] the setup boot: no administrator prompt\r\n");
+    if (!trusted && !AdminGate::AuthorizeForPid(peer_pid, peer_uid, "install Kurono OS", detail)) {
         rep->code = 9;
         s_cpy(rep->why, "administrator approval was denied", sizeof(rep->why));
         return -1;
@@ -388,6 +407,58 @@ int Start(const KinReq& req, uint32_t peer_pid, uint32_t peer_uid, KinReply* rep
     rep->code = 0;
     s_cpy(rep->why, "started", sizeof(rep->why));
     return 0;
+}
+
+int GptInspect(int disk, GptRepair::Info* out) { return InstallerDisk::GptInspect(disk, out); }
+
+[[noreturn]] void AdminSelfTestEntry() {
+    Scheduler::SleepMs(15000);
+    static GptRepair::Info in, cur, post;
+    memset(&in, 0, sizeof(in));
+    int disk = -1;
+    for (int d = 0; d < BlockDev::Count(); d++) {
+        memset(&cur, 0, sizeof(cur));
+        InstallerDisk::GptInspect(d, &cur);
+        if (cur.repairable) { disk = d; in = cur; break; }
+    }
+    if (disk < 0) {
+        SerialLogger::Log("[gptadmintest] FAIL no repairable disk\r\n");
+    } else {
+        BlockDevice* bd = BlockDev::Get(disk);
+        SerialLogger::Log("[gptadmintest] asking uid 1000 on ");
+        SerialLogger::Log(bd ? bd->name : "disk");
+        SerialLogger::Log("\r\n");
+        memset(&post, 0, sizeof(post));
+        char why[192]; why[0] = 0;
+        bool ok = GptRepairNow(disk, in.fp, &post, why, sizeof(why), 0, 1000);
+        if (ok) SerialLogger::Log("[gptadmintest] PASS approved\r\n");
+        else {
+            SerialLogger::Log("[gptadmintest] DENIED: ");
+            SerialLogger::Log(why[0] ? why : "refused");
+            SerialLogger::Log("\r\n");
+        }
+    }
+    for (;;) Scheduler::SleepMs(60000);
+}
+
+bool GptRepairNow(int disk, const GptRepair::Fingerprint& fp, GptRepair::Info* out, char* why, int cap,
+                  uint32_t peer_pid, uint32_t peer_uid) {
+    if (why && cap > 0) why[0] = 0;
+    if (!InstallerDisk::GptRepairEnabled()) {
+        s_cpy(why, "partition table repair is turned off (kurono.gptrepair=0)", cap);
+        return false;
+    }
+    BlockDevice* bd = BlockDev::Get(disk);
+    char detail[160];
+    s_cpy(detail, "repair the partition table on ", sizeof(detail));
+    s_cat(detail, bd ? (bd->model[0] ? bd->model : bd->name) : "the disk", sizeof(detail));
+    bool trusted = g_setup_boot && peer_pid == 0;
+    if (trusted) SerialLogger::Log("[installer] gpt repair: the setup boot: no administrator prompt\r\n");
+    if (!trusted && !AdminGate::AuthorizeForPid(peer_pid, peer_uid, "repair the partition table", detail)) {
+        s_cpy(why, "administrator approval was denied", cap);
+        return false;
+    }
+    return InstallerDisk::GptRepairNow(disk, fp, out, why, cap);
 }
 
 int Status(KinStatus* out) {
@@ -406,7 +477,7 @@ int Status(KinStatus* out) {
     return 0;
 }
 
-// the install body, run on a launcher kernel process through the shell. (satoru)
+// the install body, run on a launcher kernel process through the shell.
 namespace {
 int cmd_installer_job(void*, int, const char**, char* out, int mx) {
     return InstallerService::RunJob(out, mx);
@@ -435,7 +506,13 @@ int RunJob(char* out, int max_out) {
     p.ctx = nullptr;
     char why[128];
     why[0] = 0;
+    uint64_t t0 = Timer::GetRealMs64();
     int rc = InstallerDisk::Install(disk, kfs_mb, conv, keep, osack, &p, why, sizeof(why));
+    SerialLogger::Log(rc == 0 ? "[installer] job done in " : "[installer] job failed after ");
+    SerialLogger::LogDec((int)(Timer::GetRealMs64() - t0));
+    SerialLogger::Log(" ms");
+    if (rc != 0 && why[0]) { SerialLogger::Log(": "); SerialLogger::Log(why); }
+    SerialLogger::Log("\r\n");
     if (rc == 0) {
         set_stage("installation complete", "Kurono OS is ready.");
         __atomic_store_n(&g_job.pct, 100u, __ATOMIC_RELEASE);
@@ -456,4 +533,4 @@ int RunJob(char* out, int max_out) {
 
 }  // namespace InstallerService
 
-// end (satoru)
+// end of file.

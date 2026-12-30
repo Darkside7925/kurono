@@ -1,12 +1,5 @@
-// i915 register model: register behaviour, added one group at a time (d4.1).
-// group 2: gt bring-up (forcewake ack = request, masked registers, engine
-// reset ready, gdrst and pcode complete at once, mcr semaphore free).
-// group 3: display power (well state = any requester's request, aux power,
-// dbuf slice state, pmdemand done, de pll lock, iir empty).
-// group 1: registers read their table value (i915_model_tables.c) until the
-// driver writes them; a never-written register outside the table reads 0 and
-// its first read is logged once ("[i915m] r0 <off>"), so the probe log lists
-// every register the model had to answer without knowing it. (satoru)
+// the i915 register model adds behaviour in groups: gt bring-up, then display
+// power. registers read their table value until written, and an unknown read logs once.
 
 #include <linux/kernel.h>
 #include <linux/types.h>
@@ -15,16 +8,18 @@
 #include "drm/i915_model_tables.h"
 
 u32 i915m_peek(unsigned long off);
+int i915m_guc_read(unsigned long off, u32 *v);
+int i915m_guc_write(unsigned long off, u32 *v);
 void i915_model_aux_init(const char *variant);
 u32 i915_model_aux_xfer(unsigned long ctl, u32 v);
 void i915_model_phy_init(const char *variant);
 int i915_model_phy_read(unsigned long off, u32 *v);
 int i915_model_phy_write(unsigned long off, u32 *v);
 
-#define REGS_END 0x400000ul       // register half of bar0 (satoru)
+#define REGS_END 0x400000ul       // register half of bar0
 #define R0_LOG_MAX 3000
 
-static u8 *g_written;             // one bit per dword of the register half (satoru)
+static u8 *g_written;             // one bit per dword of the register half
 static u8 *g_read0;
 static unsigned int g_r0_logged;
 
@@ -90,9 +85,6 @@ static int gt_read(unsigned long off, u32 *v)
     if (off == 0x941c || off == 0x38941c) { *v = 0; return 1; }       // gdrst self-clears
     if (off == 0xfd0 || off == 0x380fd0) { *v = 1; return 1; }        // steer semaphore free
     if (off == 0x138124) { *v = i915m_peek(off) & ~0x800000ffu; return 1; }  // pcode done, ok
-    // guc_status: the guc never runs in the model, its mia core stays in reset
-    // (gs_mia_in_reset), which is what i915 checks after resetting it.
-    if (off == 0xc000 || off == 0x38c000) { *v = i915m_peek(off) | 0x1; return 1; }
     return 0;
 }
 
@@ -102,6 +94,14 @@ static int gt_write(unsigned long off, u32 *v)
 {
     if (disp_power_write(off, v))
         return 1;
+    if (off == 0xc050 || off == 0x38c050) {           // writing locks the size
+        *v = (*v & 0xfffff000u) | 1u;
+        return 1;
+    }
+    if (off == 0xc340 || off == 0x38c340) {           // writing marks the offset valid
+        *v = (*v & 0xffffc002u) | 1u;
+        return 1;
+    }
     if (in_list(fw_req, N(fw_req), off) || in_list(ring_reset, N(ring_reset), off)) {
         *v = masked(i915m_peek(off), *v);
         return 1;
@@ -115,7 +115,7 @@ static const unsigned long aux_ctl[] = {
 static const unsigned long dbuf_ctl[] = { 0x45008, 0x44fe8, 0x44300, 0x44304 };
 static const unsigned long iir[] = {
     0x44408, 0x44418, 0x44428, 0x44438, 0x44448, 0x44468, 0x444e8, 0x444f8,
-    0x16fe58, 0xc4008, 0x190018, 0x19001c,
+    0x16fe58, 0xc4008,
     0x60818, 0x61818, 0x62818, 0x63818 };
 
 static int disp_power_read(unsigned long off, u32 *v)
@@ -150,22 +150,11 @@ static int disp_power_read(unsigned long off, u32 *v)
         *v = s;
         return 1;
     }
-    if (off == 0x190010) {                             // gfx master: display bit
-        *v = (i915m_peek(0x44408) | i915m_peek(0x44418) | i915m_peek(0x44428) |
-              i915m_peek(0x44438)) ? (1u << 16) : 0;
-        return 1;
-    }
-    if (off == 0x190008) {                             // dg1 master tile: tile 0 pending
-        u32 any = i915m_peek(0x44408) | i915m_peek(0x44418) | i915m_peek(0x44428) |
-                  i915m_peek(0x44438);
-        *v = (i915m_peek(off) & (1u << 31)) | (any ? 1u : 0);
-        return 1;
-    }
     return 0;
 }
 
 // write-1-to-clear iir; master registers keep only their enable bit, the
-// pending bits are derived from the iirs. (satoru)
+// pending bits are derived from the iirs.
 static int disp_power_write(unsigned long off, u32 *v)
 {
     if (in_list(iir, N(iir), off)) {
@@ -188,8 +177,8 @@ int i915_model_reg_read(unsigned long off, u64 *val, int size)
     u32 v;
     if (off >= REGS_END || (off & 3))
         return 0;
-    if (size == 4 && (gt_read(off, &v) || disp_power_read(off, &v) ||
-                      i915_model_phy_read(off, &v))) {
+    if (size == 4 && (i915m_guc_read(off, &v) || gt_read(off, &v) ||
+                      disp_power_read(off, &v) || i915_model_phy_read(off, &v))) {
         *val = v;
         return 1;
     }
@@ -216,7 +205,9 @@ void i915_model_reg_write(unsigned long off, u64 *val, int size)
         return;
     if (size == 4) {
         v = (u32)*val;
-        if (gt_write(off, &v))
+        if (i915m_guc_write(off, &v))
+            *val = v;
+        else if (gt_write(off, &v))
             *val = v;
         else if (in_list(aux_ctl, N(aux_ctl), off) && (v & (1u << 31)))
             *val = i915_model_aux_xfer(off, v);   // group 4 (i915_model_aux.c)
@@ -228,4 +219,4 @@ void i915_model_reg_write(unsigned long off, u64 *val, int size)
         bit_set(g_written, (off & ~3ul) + 4);
 }
 
-// end (satoru)
+// end of file.

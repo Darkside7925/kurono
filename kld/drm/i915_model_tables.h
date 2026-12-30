@@ -1,4 +1,4 @@
-// i915 register model data tables (d4.1): see i915_model_tables.c. (satoru)
+// i915 register model data tables. See i915_model_tables.c.
 #ifndef KLD_I915_MODEL_TABLES_H
 #define KLD_I915_MODEL_TABLES_H
 
@@ -7,4 +7,4 @@ extern const struct i915m_init i915m_init_table[];
 extern const unsigned int i915m_init_count;
 
 #endif
-// end (satoru)
+// end of file.

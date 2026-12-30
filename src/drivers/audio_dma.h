@@ -1,30 +1,4 @@
 #pragma once
-//  kurono os - low-memory ISA DMA allocator
-//
-//  ISA DMA (used by Sound Blaster 16, AC97 BDL, floppy, etc.) requires
-//  buffers that:
-//    * live in physical memory below 16 MB
-//    * never cross a 64 KB physical page boundary
-//    * are 32-bit-addressable (so even AHCI/HDA on early machines work)
-//
-//  We carve out a fixed, page-aligned region of low conventional memory at
-//  boot and hand out aligned chunks.  All audio drivers (SB16, AC97, HDA
-//  optionally) share this allocator instead of fighting over hardcoded
-//  physical addresses.
-//
-//  Layout (statically partitioned for determinism - no fragmentation):
-//
-//    0x00060000 .. 0x00067FFF   32 KB   SB16 single 8-bit DMA buffer
-//    0x00068000 .. 0x0006FFFF   32 KB   SB16 spare / 16-bit channel
-//    0x00070000 .. 0x00077FFF   32 KB   AC97 buffer descriptor list region
-//                                       (BDL = first 256 B, rest is a
-//                                        small staging area for tones)
-//    0x00078000 .. 0x000BFFFF  288 KB   AC97 PCM ring (32 × 8 KB chunks)
-//    0x000C0000 .. 0x000FFFFF  256 KB   reserved for ROM / EBDA - DO NOT USE
-//
-//  Anything above 0x100000 belongs to the kernel image, the heap, etc.
-//  The reservation map is exposed via Mark*() helpers so the PMM can be
-//  told never to re-hand these pages out to the buddy allocator.
 
 #include "../kernel/types.h"
 
@@ -74,9 +48,9 @@ static inline bool     FitsInPage(uint32_t phys, uint32_t len) {
     return PageOf(phys) == PageOf(phys + len - 1);
 }
 
-// 16-bit DMA (channel 5/6/7) addresses memory in 16-bit *words* relative
-// to a 128 KB page.  This helper converts a byte address into the
-// (page, word_offset, word_count) triple expected by the DMA controller.
+// 16-bit DMA (channels 5, 6 and 7) addresses memory in 16-bit words, relative to a 128 KB page.
+// This helper turns a byte address into the (page, word offset, word count) triple that the DMA
+// controller expects.
 struct Dma16Layout {
     uint8_t  page;          // bits 17..23, must be 128 KB aligned
     uint16_t word_offset;   // bits 1..16

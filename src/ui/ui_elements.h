@@ -90,10 +90,10 @@ public:
         return y;
     }
 
-    // Underdamped spring response, normalised so spring(0)=0 and the
-    // value settles near 1.  Produces a bouncy "tap" feel.
-    //   stiffness ≈ 12 (default) → ~250 ms settle
-    //   damping   ≈ 0.55         → 1-2 visible overshoots
+    // underdamped spring response, normalised so spring(0)=0 and the value settles near 1.
+    // That gives a bouncy "tap" feel.
+    //   stiffness about 12 (default), settles in about 250 ms
+    //   damping about 0.55, gives 1 to 2 visible overshoots
     static float Spring(float t, float stiffness = 12.0f, float damping = 0.55f) {
         if (t <= 0.0f) return 0.0f;
         if (t >= 1.0f) return 1.0f;

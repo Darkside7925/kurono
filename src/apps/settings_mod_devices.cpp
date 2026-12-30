@@ -1,9 +1,6 @@
-//  kurono os - settings module: devices (satoru)
-//  a read-only inventory of the detected hardware, grouped by class: processor,
-//  graphics, audio, network, storage, usb and input. each device is one row:
-//  its name, the driver underneath, and a status on the right. detection is
-//  live (cpuid, gpu probe + vendor drivers, audio server, network stack,
-//  block devices, xhci) with real linux driver versions where bound. (satoru)
+// a read-only inventory of detected hardware, grouped by class. each row shows the
+// device, its driver and live status.
+#include <string.h>
 #include "system_settings.h"
 #include "../drivers/cpu_detect.h"
 #include "../drivers/gpu_probe.h"
@@ -16,6 +13,10 @@
 #include "../drivers/usb.h"
 #include "../net/network.h"
 #include "../linux/linux_drivers.h"
+#include "../system/hw_trial.h"
+#include "../drivers/graphics.h"
+#include "../drivers/timer.h"
+#include "settings_drivers.h"   // Restart button on each driver row
 
 using namespace SettingsUI;
 
@@ -47,9 +48,26 @@ static void dev(const char* name, const char* sub, const char* status, bool ok){
     Info(name && name[0] ? name : "Unknown device", status, sub, ok ? T().success : T().text3);
 }
 
+static void hw_words(const HwTrial::St& st, char* b, int mx){
+    StrCpy(b, "", mx);
+    if(st.guard_off) StrCpy(b, "", mx);
+    else if(st.safe_boot) StrCpy(b, "Not started: safe start, Recovery or setup", mx);
+    else if(st.flag_set && !st.flag_on) StrCpy(b, "Off: boot option kurono.hw is 0", mx);
+    else if(!st.enabled) StrCpy(b, "", mx);
+    else if(st.running) StrCpy(b, "Starting now", mx);
+    else if(st.watching) StrCpy(b, "On trial until you have used the desktop a little", mx);
+    else if(st.marked) StrCpy(b, "Left off: the last start did not finish", mx);
+    else if(st.waiting) StrCpy(b, "Tried on a later start", mx);
+    else if(st.failed){ StrCpy(b, "Failed: ", mx); StrApp(b, st.reason[0] ? st.reason : "no reason given", mx); }
+    else if(st.ok) StrCpy(b, "On: ran well", mx);
+    else if(!st.store_ok) StrCpy(b, "On: no mark store", mx);
+    else StrCpy(b, "On: starts at boot", mx);
+}
+
 static void devices_build(){
     char a[96], b[96];
     int seq = 0;
+    if(Drawing()) Graphics::RequestFrameAt(Timer::GetRealMs() + 1000);
 
     Group("Processor");
     {
@@ -68,7 +86,7 @@ static void devices_build(){
         if(CPUDetect::HasAES())    StrApp(a, "AES ", 96);
         if(CPUDetect::HasRDRAND()) StrApp(a, "RDRAND ", 96);
         if(!a[0]) StrCpy(a, "Baseline x86-64", 96);
-        Info("Instruction sets", nullptr, a);
+        Info("Can do", a);
     }
     EndGroup();
 
@@ -78,14 +96,14 @@ static void devices_build(){
         if(g.count <= 0) Info("Display adapter", "None found");
         for(int i = 0; i < g.count && i < GPU_PROBE_MAX; i++){
             const GpuInfo& gi = g.gpus[i];
-            const char* drv = "Framebuffer driver";
+            const char* drv = "Framebuffer";
             b[0] = 0;
             if(gi.vendor_id == GPU_VENDOR_NVIDIA && NvidiaGPU::IsDetected()){
-                drv = "Kurono NVIDIA driver"; StrCpy(b, NvidiaGPU::GetArchName(), 96);
+                drv = "Kurono NVIDIA"; StrCpy(b, NvidiaGPU::GetArchName(), 96);
             } else if(gi.vendor_id == GPU_VENDOR_AMD && AmdGPU::IsAvailable()){
-                drv = "Kurono AMD driver"; StrCpy(b, AmdGPU::GetArchName(), 96);
+                drv = "Kurono AMD"; StrCpy(b, AmdGPU::GetArchName(), 96);
             } else if(gi.vendor_id == GPU_VENDOR_INTEL && IntelGPU::IsDetected()){
-                drv = "Kurono Intel driver"; StrCpy(b, IntelGPU::GetGenName(), 96);
+                drv = "Kurono Intel"; StrCpy(b, IntelGPU::GetGenName(), 96);
             }
             StrCpy(a, drv, 96);
             StrApp(a, ", ", 96);
@@ -123,7 +141,8 @@ static void devices_build(){
         for(int i = 0; ifs && i < ifc && i < NET_MAX_INTERFACES; i++){
             NetworkInterface& ni = ifs[i];
             if(ni.type == NIC_LOOPBACK) continue;
-            // the stack keeps a wlan placeholder even without a radio; list it only with real hardware (satoru)
+            // the stack has a wlan entry even without a radio, so list it only when there is actual
+            // hardware.
             if(ni.type == NIC_WIFI && WiFi::DetectedLink() != WiFi::LINK_WIFI) continue;
             any = true;
             StrCpy(a, ni.type == NIC_WIFI ? "Wireless adapter (" : "Ethernet adapter (", 96);
@@ -185,9 +204,49 @@ static void devices_build(){
         dev("Pointer", "PS/2 mouse (i8042)", "Ready", true);
     }
     EndGroup();
+
+    Group("Drivers", "Restart a driver now. A new driver image or taking a device from another driver still goes through its own question.");
+    {
+        int dn = SettingsDrivers::Count();
+        for(int i = 0; i < dn; i++){
+            char pl[24], fam[24], dev[48], stt[24], rsn[128], label[64], sub[200];
+            bool can = false;
+            if(!SettingsDrivers::Info(i, pl, sizeof(pl), fam, sizeof(fam), dev, sizeof(dev),
+                                      stt, sizeof(stt), rsn, sizeof(rsn), &can)) continue;
+            StrCpy(label, pl, 64);
+            if(fam[0] && strcmp(fam, pl) != 0){ StrApp(label, " (", 64); StrApp(label, fam, 64); StrApp(label, ")", 64); }
+            StrCpy(sub, stt, sizeof(sub));
+            if(rsn[0]){ StrApp(sub, ": ", sizeof(sub)); StrApp(sub, rsn, sizeof(sub)); }
+            PushId(700 + i);
+            if(Button(label, "Restart", BTN_SECONDARY, sub)) SettingsDrivers::Restart(fam);
+            PopId();
+        }
+        if(SettingsDrivers::LastStatus() >= 0 && !SettingsDrivers::Busy()){
+            char m[256]; SettingsDrivers::LastMessage(m, sizeof(m));
+            if(m[0]) Note(m);
+        }
+    }
+    EndGroup();
+
+    Group("New drivers", "Linux drivers in a container of their own. One that does not finish its start is left off the next time.");
+    for(int i = 0; i < HwTrial::Count(); i++){
+        const char* nm = HwTrial::NameAt(i);
+        HwTrial::St st;
+        if(!HwTrial::GetState(nm, &st)) continue;
+        char human[64]; StrCpy(human, HwTrial::HumanName(i), 64);
+        if(human[0] >= 'a' && human[0] <= 'z') human[0] = (char)(human[0] - 32);
+        hw_words(st, b, 96);
+        bool left = st.marked && !st.running && !st.watching;   // the mark of an earlier start
+        bool sw = st.enabled && !left;
+        PushId(500 + i);
+        if(Toggle(human, &sw, b[0] ? b : nullptr)){ HwTrial::SetEnabled(nm, sw); Graphics::MarkUIDirty(); }
+        if((left || st.failed || st.waiting) && Button("Forget the failed start", "Try again")){ HwTrial::Reset(nm); Graphics::MarkUIDirty(); }
+        PopId();
+    }
+    EndGroup();
 }
 
 extern const SettingsModule g_devices_module = {
     "devices", "Devices", "", devices_on_show, nullptr, nullptr, nullptr, devices_build
 };
-// end (satoru)
+// end of file.

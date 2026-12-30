@@ -1,21 +1,10 @@
 #pragma once
 #include "types.h"
 
-//  kurono os - buddy physical-memory allocator
-//
-//  Sits on top of PMM.  Maintains per-order free lists for power-of-two
-//  page-count allocations (4 KB * 2^order).  ORDER_MAX = 11 gives a max
-//  contiguous block of 2048 pages = 8 MB (covers HugePage 2 MB and most
-//  DMA needs).  On allocation, the smallest available order >= request
-//  is split down recursively; on free, buddies are coalesced upward.
-//
-//  Memory itself is still owned by PMM; the buddy allocator borrows
-//  8 MB of contiguous frames at Init()
-//  and manages them privately.  Frees outside that pool fall back to
-//  PMM::FreeFrame().  This makes it side-by-side with the existing
-//  bitmap allocator instead of replacing it (safer migration path).
-//
-//  Statistics are exported via DumpInfo() and /proc/buddyinfo.
+// kurono os - buddy physical-memory allocator It sits on top of PMM and keeps one free list per order,
+// for allocations of 4 KB * 2^order pages. ORDER_MAX = 11 gives a largest contiguous block of 2048
+// pages, 8 MB, which covers 2 MB huge pages and most DMA needs. An allocation splits the smallest free
+// block that is big enough, and a free merges buddies upward. PMM still owns the memory.
 
 #define BUDDY_ORDER_MAX     11      // 2^11 pages = 2048 = 8 MB
 #define BUDDY_POOL_BYTES    (8ull * 1024ull * 1024ull)
@@ -34,6 +23,10 @@ struct BuddyBlock {
 class Buddy {
 public:
     static bool Init();                                    // borrow pool from PMM
+    // nothing allocates through slab/buddy on a normal boot, so by default no
+    // pool is reserved: every request takes the out-of-pool pmm path.
+    // kurono.buddy.pool=1 reserves the old 8 mb pool. call before Init.
+    static void SetPool(bool on);
     static bool IsReady() { return ready; }
 
     // power-of-two page allocations.  Returns identity-mapped pointer.

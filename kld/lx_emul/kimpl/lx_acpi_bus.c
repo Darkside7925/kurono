@@ -1,20 +1,7 @@
-// lx_acpi_bus: the minimal ACPI device model the upstream i2c/hid fronts use.
-//
-// Linux's acpi bus (drivers/acpi/bus.c, scan.c, glue.c, device_pm.c) is not
-// isolable: it owns the global ACPI bus, driver binding, power resources and
-// sysfs. What the touchpad path actually needs is a struct acpi_device per
-// namespace node with its _HID/_CID/_UID/_ADR/_STA, a parent/child walk, the
-// companion attached to the right struct device, and the handful of helpers
-// i2c-core-acpi / i2c-hid-acpi / mfd-core / gpiolib-acpi call. Those helpers
-// are written here against the ACPICA namespace; the big pure library parts
-// (resource parsing, _DSM evaluation, fwnode property ops) are the unmodified
-// drivers/acpi/{resource,utils,property}.c.
-//
-// nothing here reimplements an i2c or hid driver: the client is created by
-// i2c_acpi_register_devices() and probed by i2c-hid-acpi exactly as on Linux.
-// (satoru)
-//
-// end (satoru)
+// lx_acpi_bus: a minimal ACPI device model for the upstream i2c and hid front ends. Linux's ACPI bus
+// owns the global bus, driver binding, power resources and sysfs, so it cannot be isolated. This file
+// gives each namespace node a struct acpi_device with _HID, _CID, _UID, _ADR and _STA, plus the
+// helpers that i2c-core-acpi, i2c-hid-acpi, mfd-core and gpiolib-acpi call.
 
 #include <linux/kernel.h>
 #include <linux/slab.h>
@@ -100,6 +87,27 @@ static void lx_acpi_fill_pnp(struct acpi_device *adev, acpi_handle handle)
     ACPI_FREE(info);
 }
 
+// (linux: drivers/acpi/scan.c acpi_init_coherency) _CCA decides whether the
+// device does cache-coherent DMA; on x86 (CONFIG_ACPI_CCA_REQUIRED=n) a device
+// with no _CCA is coherent, which is what almost every laptop device gets.
+static void lx_acpi_init_coherency(struct acpi_device *adev)
+{
+    unsigned long long cca = 0;
+    struct acpi_device *parent = acpi_dev_parent(adev);
+
+    if (parent && parent->flags.cca_seen) {
+        // an ancestor's _CCA wins; a child's own _CCA is ignored.
+        adev->flags.cca_seen = 1;
+        cca = parent->flags.coherent_dma;
+    } else if (ACPI_SUCCESS(acpi_evaluate_integer(adev->handle, "_CCA", NULL,
+                                                 &cca))) {
+        adev->flags.cca_seen = 1;
+    } else if (!IS_ENABLED(CONFIG_ACPI_CCA_REQUIRED)) {
+        cca = 1;
+    }
+    adev->flags.coherent_dma = cca;
+}
+
 static struct acpi_device *lx_acpi_host_new(acpi_handle handle)
 {
     struct lx_acpi_host *h = kzalloc(sizeof(*h), GFP_KERNEL);
@@ -108,12 +116,27 @@ static struct acpi_device *lx_acpi_host_new(acpi_handle handle)
         return NULL;
     h->adev.handle = handle;
     fwnode_init(&h->adev.fwnode, &acpi_device_fwnode_ops);
+    // drivers/acpi/property.c acpi_init_properties(): child walks test these.
+    INIT_LIST_HEAD(&h->adev.data.properties);
+    INIT_LIST_HEAD(&h->adev.data.subnodes);
     device_initialize(&h->adev.dev);
     h->adev.dev.release = lx_acpi_host_release;
     h->adev.dev.fwnode = &h->adev.fwnode;
     lx_acpi_fill_pnp(&h->adev, handle);
     dev_set_name(&h->adev.dev, "%s", h->adev.pnp.bus_id);
+    // link to the parent companion when it already exists (the namespace walk
+    // reaches parents first): device links and _CCA inheritance both want it.
+    acpi_handle ph = NULL;
+    if (ACPI_SUCCESS(acpi_get_parent(handle, &ph)) && ph) {
+        struct lx_acpi_host *it;
+        list_for_each_entry(it, &lx_acpi_hosts, list)
+            if (it->adev.handle == ph) {
+                h->adev.dev.parent = &it->adev.dev;
+                break;
+            }
+    }
     acpi_bus_get_status(&h->adev);
+    lx_acpi_init_coherency(&h->adev);
     h->adev.flags.initialized = 1;
     list_add_tail(&h->list, &lx_acpi_hosts);
     return &h->adev;
@@ -121,7 +144,7 @@ static struct acpi_device *lx_acpi_host_new(acpi_handle handle)
 
 // every namespace device the path touches gets a companion on first use. the
 // alternative (a pre-scan of the whole namespace) would cost the same work
-// because i2c-core-acpi walks all devices anyway. (satoru)
+// because i2c-core-acpi walks all devices anyway.
 struct acpi_device *acpi_fetch_acpi_dev(acpi_handle handle)
 {
     struct lx_acpi_host *h;
@@ -178,7 +201,7 @@ acpi_status acpi_bus_get_status_handle(acpi_handle handle,
 }
 
 // no _STA override table, no battery dependency graph and no power-resource
-// state: this is the status bits the firmware returned. (satoru)
+// state: this is the status bits the firmware returned.
 int acpi_bus_get_status(struct acpi_device *device)
 {
     unsigned long long sta;
@@ -191,6 +214,46 @@ int acpi_bus_get_status(struct acpi_device *device)
         return -ENODEV;
     acpi_set_device_status(device, (u32)sta);
     return 0;
+}
+
+// DMA attributes (drivers/acpi/scan.c)
+bool acpi_dma_supported(const struct acpi_device *adev)
+{
+    if (!adev)
+        return false;
+    if (adev->flags.cca_seen)
+        return true;
+    // ACPI 6.0 sec 6.2.17: without a _CCA, devices on "Intel platforms" are
+    // assumed cache-coherent; only CONFIG_ACPI_CCA_REQUIRED changes that.
+    if (!IS_ENABLED(CONFIG_ACPI_CCA_REQUIRED))
+        return true;
+    return false;
+}
+
+enum dev_dma_attr acpi_get_dma_attr(struct acpi_device *adev)
+{
+    if (!acpi_dma_supported(adev))
+        return DEV_DMA_NOT_SUPPORTED;
+    return adev->flags.coherent_dma ? DEV_DMA_COHERENT : DEV_DMA_NON_COHERENT;
+}
+
+// platform quirks the property code calls
+// acpi_graph_ignore_port() ignores IPU/camera port nodes on certain Dell
+// systems. The decision needs DMI (dmi_name_in_vendors) and a CPU table; the
+// container has no DMI, so it takes upstream's "not one of those machines"
+// path.
+bool acpi_graph_ignore_port(acpi_handle handle)
+{
+    (void)handle;
+    return false;
+}
+
+// (linux: drivers/acpi/x86/apple.c) acpi_extract_apple_properties returns
+// immediately unless x86_apple_machine is set, and that is decided from DMI
+// ("Apple Inc."), which the container does not have.
+void acpi_extract_apple_properties(struct acpi_device *adev)
+{
+    (void)adev;
 }
 
 bool acpi_device_is_present(const struct acpi_device *adev)
@@ -268,7 +331,7 @@ static int lx_acpi_check_child(struct acpi_device *adev, void *data)
         return 0;
     if (f->check_children) {
         // a _ADR match without children is the backlight special case upstream
-        // answers with a lower score; the touchpad path has one match only. (satoru)
+        // answers with a lower score; the touchpad path has one match only.
     }
     if (f->check_sta && !adev->status.enabled)
         return 0;
@@ -336,7 +399,7 @@ static const char *lx_acpi_irq_desc(unsigned long flags)
 }
 
 // up to 16 resources on this path; the caller owns the returned device and
-// adds it AFTER pointing its register model at the memory ranges. (satoru)
+// adds it AFTER pointing its register model at the memory ranges.
 struct platform_device *lx_acpi_platform_device_alloc(const char *path)
 {
     struct acpi_device *adev;
@@ -399,7 +462,7 @@ struct platform_device *lx_acpi_platform_device_alloc(const char *path)
     pdev = platform_device_alloc(name, -1);
     if (!pdev)
         return ERR_PTR(-ENOMEM);
-    // the companion before probe, so gpiolib-acpi can attach the chip. (satoru)
+    // the companion before probe, so gpiolib-acpi can attach the chip.
     ACPI_COMPANION_SET(&pdev->dev, adev);
     if (n && platform_device_add_resources(pdev, res, (unsigned int)n)) {
         platform_device_put(pdev);
@@ -453,7 +516,7 @@ bool acpi_driver_match_device(struct device *dev,
 }
 
 // the platform/ACPI match data a driver's id table carries (pinctrl-meteorpoint
-// puts its SoC data there and reads it through device_get_match_data). (satoru)
+// puts its SoC data there and reads it through device_get_match_data).
 const void *device_get_match_data(const struct device *dev)
 {
     const struct acpi_device_id *match;
@@ -488,8 +551,13 @@ static int lx_acpi_build_modalias(const struct acpi_device *adev, char *buf,
     struct acpi_hardware_id *hwid;
     int len = 0;
 
+    /* both public callers go through acpi_companion_match(), which yields
+     * NULL with no companion AND with an empty id list, so upstream answers
+     * -ENODEV in both cases. i2c-core and spi test for exactly -ENODEV to
+     * fall back to their own "i2c:<name>" modalias, so a 0 here would swallow
+     * the fallback. */
     if (!adev || list_empty(&adev->pnp.ids))
-        return 0;
+        return -ENODEV;
     len = snprintf(buf, size, "acpi:");
     list_for_each_entry(hwid, &adev->pnp.ids, list) {
         int n = snprintf(buf + len, size - len, "%s:", hwid->id);
@@ -502,7 +570,7 @@ static int lx_acpi_build_modalias(const struct acpi_device *adev, char *buf,
 }
 
 // no "compatible" _DSD in the container model: the default id is the modalias
-// upstream would fall back to. (satoru)
+// upstream would fall back to.
 void acpi_set_modalias(struct acpi_device *adev, const char *default_id,
                        char *modalias, size_t len)
 {
@@ -528,7 +596,7 @@ int acpi_device_uevent_modalias(const struct device *dev,
 
 // the container has no ACPI power resources and no _PSC state machine. the
 // device-level _PSn method is the part the firmware actually implements here,
-// so it is executed (and its opregion writes land in the census). (satoru)
+// so it is executed (and its opregion writes land in the census).
 int acpi_device_set_power(struct acpi_device *device, int state)
 {
     static const char *const ps[] = {
@@ -555,7 +623,7 @@ int acpi_device_fix_up_power(struct acpi_device *device)
 
 void acpi_dev_clear_dependencies(struct acpi_device *supplier)
 {
-    // no _DEP graph in the container model; device links are not created. (satoru)
+    // no _DEP graph in the container model; device links are not created.
     (void)supplier;
 }
 
@@ -624,7 +692,7 @@ void acpi_bus_detach_private_data(acpi_handle handle)
 }
 
 // small kernel-side bindings the compiled upstream files expect
-// the container has no global iomem resource tree to test against. (satoru)
+// the container has no global iomem resource tree to test against.
 int acpi_check_resource_conflict(const struct resource *res)
 {
     (void)res;
@@ -632,7 +700,7 @@ int acpi_check_resource_conflict(const struct resource *res)
 }
 
 // there is one fwnode per device; the secondary-fwnode chain of the real
-// device core is not modelled. (satoru)
+// device core is not modelled.
 void set_primary_fwnode(struct device *dev, struct fwnode_handle *fwnode)
 {
     struct fwnode_handle *fn;
@@ -641,7 +709,7 @@ void set_primary_fwnode(struct device *dev, struct fwnode_handle *fwnode)
         return;
     fn = dev->fwnode;
     if (fwnode) {
-        // an existing primary becomes the new primary's secondary. (satoru)
+        // an existing primary becomes the new primary's secondary.
         if (fn && !IS_ERR(fn->secondary))
             fn = fn->secondary;
         if (fn)
@@ -656,7 +724,7 @@ void set_primary_fwnode(struct device *dev, struct fwnode_handle *fwnode)
 }
 
 // kernel/resource.c's list helpers, copied because linking the whole kernel
-// resource tree is not an option in a container. (satoru)
+// resource tree is not an option in a container.
 struct resource_entry *resource_list_create_entry(struct resource *res,
                                                   size_t extra_size)
 {
@@ -680,7 +748,7 @@ void resource_list_free(struct list_head *head)
 
 // GSI translation: the container's irq numbers are its software lines. a GSI
 // gets one line on first use, the way the kernel maps a GSI to a Linux virq;
-// level/interrupt routing on the real chip is the broker part. (satoru)
+// level/interrupt routing on the real chip is the broker part.
 #define LX_ACPI_GSI_MAX 8
 static struct {
     u32 gsi;
@@ -688,10 +756,20 @@ static struct {
 } lx_acpi_gsi_map[LX_ACPI_GSI_MAX];
 static int lx_acpi_ngsi;
 
+// set while the real gpio controller is described: its gsi then keeps its own number, and
+// request_irq attaches it through the broker like the pci line.
+int lx_acpi_real_gsi;
+
 int lx_acpi_gsi_to_irq(u32 gsi)
 {
     unsigned int irq;
 
+    if (lx_acpi_real_gsi) {
+        lx_log("[kld-acpi] GSI ");
+        lx_log_u(gsi);
+        lx_log(" is a real line\n");
+        return (int)gsi;
+    }
     for (int i = 0; i < lx_acpi_ngsi; i++)
         if (lx_acpi_gsi_map[i].gsi == gsi)
             return lx_acpi_gsi_map[i].irq;
@@ -709,7 +787,7 @@ int lx_acpi_gsi_to_irq(u32 gsi)
     return (int)irq;
 }
 
-// no IO-APIC source override table in the container. (satoru)
+// no IO-APIC source override table in the container.
 int acpi_get_override_irq(u32 gsi, int *triggering, int *polarity)
 {
     (void)gsi;
@@ -731,7 +809,7 @@ int acpi_register_gsi(struct device *dev, u32 gsi, int trigger, int polarity)
 bool acpi_int_src_ovr[16];
 
 // the ACPICA families attach real fwnodes, so the generic device matchers
-// must compare them; the pre-ACPI shim answered 0 for every device. (satoru)
+// must compare them; the pre-ACPI shim answered 0 for every device.
 int device_match_fwnode(struct device *dev, const void *fwnode)
 {
     return dev && dev_fwnode(dev) == fwnode;
@@ -742,39 +820,9 @@ int device_match_acpi_handle(struct device *dev, const void *handle)
     return dev && ACPI_HANDLE(dev) == (acpi_handle)handle;
 }
 
-// wakeup is bookkeeping in a container: there is no suspend, so a device can
-// be marked wake-capable but no wakeup source is created. (satoru)
-// device_init_wakeup() is an inline in pm_wakeup.h over these two. (satoru)
-void device_wakeup_disable(struct device *dev)
-{
-    (void)dev;
-}
-
-void device_set_wakeup_capable(struct device *dev, bool capable)
-{
-    if (dev)
-        dev->power.can_wakeup = capable;
-}
-
-// uevent buffer append (lib/kobject_uevent.c shape)
-int add_uevent_var(struct kobj_uevent_env *env, const char *format, ...)
-{
-    va_list args;
-    int len;
-
-    if (!env || env->envp_idx >= ARRAY_SIZE(env->envp))
-        return -ENOMEM;
-    va_start(args, format);
-    len = vsnprintf(&env->buf[env->buflen],
-                    sizeof(env->buf) - env->buflen, format, args);
-    va_end(args);
-    if (len >= (int)(sizeof(env->buf) - env->buflen))
-        return -ENOMEM;
-    env->envp[env->envp_idx++] = &env->buf[env->buflen];
-    env->buflen += len + 1;
-    return 0;
-}
-
+// device_set_wakeup_capable/device_wakeup_disable/add_uevent_var live in
+// lx_corehelpers.c: generic, and this file is compiled for the ACPI families
+// only.
 // the PCI function's companion, by _ADR under the _BBN/_SEG bridge
 struct lx_acpi_pci_find {
     u64 adr;
@@ -846,7 +894,7 @@ static struct acpi_device *lx_acpi_pci_companion(unsigned int bus,
 // pci_enable_device's D0, ACPI side: the companion's _PS0 method. this laptop's
 // I2C1 has no _PS0 (the firmware leaves it in D0), so the hook reports that and
 // does nothing; when a machine does define it, the method runs with the census
-// and the broker allowlist in force. (satoru)
+// and the broker allowlist in force.
 int lx_acpi_pci_power_on(struct pci_dev *pdev)
 {
     struct acpi_device *adev;
@@ -867,6 +915,30 @@ int lx_acpi_pci_power_on(struct pci_dev *pdev)
     lx_log(adev->pnp.bus_id);
     lx_log(" _PS0 through lx_acpi\n");
     return acpi_device_set_power(adev, ACPI_STATE_D0);
+}
+
+// this is the platform half of pci_set_power_state. it answers -ENODEV for
+// unmanaged devices and D3cold, because this model has no power resources.
+int lx_acpi_pci_set_power_state(struct pci_dev *pdev, pci_power_t state)
+{
+    static const u8 state_conv[] = {
+        [PCI_D0] = ACPI_STATE_D0,
+        [PCI_D1] = ACPI_STATE_D1,
+        [PCI_D2] = ACPI_STATE_D2,
+        [PCI_D3hot] = ACPI_STATE_D3_HOT,
+    };
+    struct acpi_device *adev;
+
+    if (!pdev)
+        return -ENODEV;
+    adev = ACPI_COMPANION(&pdev->dev);
+    if (!adev || acpi_has_method(adev->handle, "_EJ0"))
+        return -ENODEV;
+    if (state < PCI_D0 || state > PCI_D3cold)
+        return -EINVAL;
+    if (state == PCI_D3cold)
+        return -ENODEV;
+    return acpi_device_set_power(adev, state_conv[state]);
 }
 
 void lx_acpi_attach_pci_companion(struct pci_dev *pdev)
@@ -899,4 +971,4 @@ void lx_acpi_attach_pci_companion(struct pci_dev *pdev)
     lx_log("\n");
 }
 
-// end (satoru)
+// end of file.

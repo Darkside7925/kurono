@@ -1,7 +1,5 @@
-# ═══════════════════════════════════════════════════════════════════════════
 #  Kurono OS - Directory Cleanup & Organization Script
 #  Moves all loose files into organized folders, removes stale artifacts
-# ═══════════════════════════════════════════════════════════════════════════
 
 $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -19,9 +17,6 @@ Write-Host ""
 
 Push-Location $Root
 
-# ──────────────────────────────────────────────────────────────────────────
-#  1. Create organized folder structure
-# ──────────────────────────────────────────────────────────────────────────
 Write-Status "Creating organized folder structure..."
 
 $folders = @(
@@ -45,9 +40,7 @@ foreach ($f in $folders) {
     }
 }
 
-# ──────────────────────────────────────────────────────────────────────────
 #  2. Delete stale object files (.o) from root
-# ──────────────────────────────────────────────────────────────────────────
 Write-Status "Removing stale object files from root..."
 $oFiles = Get-ChildItem -Path $Root -Filter "*.o" -File
 foreach ($f in $oFiles) {
@@ -55,9 +48,7 @@ foreach ($f in $oFiles) {
     Write-Warn "  Deleted: $($f.Name)"
 }
 
-# ──────────────────────────────────────────────────────────────────────────
 #  3. Delete stale build directories (old partial builds)
-# ──────────────────────────────────────────────────────────────────────────
 Write-Status "Removing stale build directories..."
 $staleBuildDirs = @(
     "build_bootable", "build_clean", "build_enhanced", "build_final",
@@ -71,9 +62,7 @@ foreach ($d in $staleBuildDirs) {
     }
 }
 
-# ──────────────────────────────────────────────────────────────────────────
 #  4. Delete stale binary/image files from root
-# ──────────────────────────────────────────────────────────────────────────
 Write-Status "Removing stale binaries and disk images..."
 $staleBinaries = @(
     "kurono_kernel.bin", "kurono_kernel.elf", "kurono_kernel.o",
@@ -88,9 +77,7 @@ foreach ($f in $staleBinaries) {
     }
 }
 
-# ──────────────────────────────────────────────────────────────────────────
 #  5. Delete stale log files
-# ──────────────────────────────────────────────────────────────────────────
 Write-Status "Removing stale log files..."
 $staleLogs = @(
     "serial.log", "serial_final.log", "serial_out.log", "serial_out.txt",
@@ -104,9 +91,6 @@ foreach ($f in $staleLogs) {
     }
 }
 
-# ──────────────────────────────────────────────────────────────────────────
-#  6. Move old PowerShell/batch scripts → archive/old_scripts
-# ──────────────────────────────────────────────────────────────────────────
 Write-Status "Moving old scripts to archive/old_scripts..."
 $oldScripts = @(
     # Boot scripts
@@ -153,9 +137,6 @@ foreach ($f in $oldScripts) {
     }
 }
 
-# ──────────────────────────────────────────────────────────────────────────
-#  7. Move old C/C++/ASM source files → archive/old_sources
-# ──────────────────────────────────────────────────────────────────────────
 Write-Status "Moving old source files to archive/old_sources..."
 $oldSources = @(
     "conflict_resolver.c", "conflict_resolver.h",
@@ -183,9 +164,6 @@ foreach ($f in $oldSources) {
     }
 }
 
-# ──────────────────────────────────────────────────────────────────────────
-#  8. Move old Python files → archive/old_python
-# ──────────────────────────────────────────────────────────────────────────
 Write-Status "Moving old Python files to archive/old_python..."
 $oldPython = @(
     "kurono_filesystem.py", "kurono_kernel.py",
@@ -199,9 +177,6 @@ foreach ($f in $oldPython) {
     }
 }
 
-# ──────────────────────────────────────────────────────────────────────────
-#  9. Move old boot artifacts → archive/old_boot
-# ──────────────────────────────────────────────────────────────────────────
 Write-Status "Moving old boot artifacts to archive/old_boot..."
 $oldBootItems = @(
     "BootArtifacts", "BootDir", "KuronoUI", "linux_rootfs",
@@ -216,9 +191,6 @@ foreach ($f in $oldBootItems) {
     }
 }
 
-# ──────────────────────────────────────────────────────────────────────────
-#  10. Move old docs → archive/old_docs
-# ──────────────────────────────────────────────────────────────────────────
 Write-Status "Moving old documentation to archive/old_docs..."
 $oldDocs = @(
     "BOOT_FIX_COMPLETE.md", "BOOT_READY.md", "BOOT_SYSTEM_SUMMARY.md",
@@ -233,9 +205,6 @@ foreach ($f in $oldDocs) {
     }
 }
 
-# ──────────────────────────────────────────────────────────────────────────
-#  11. Move old configs → archive/old_configs
-# ──────────────────────────────────────────────────────────────────────────
 Write-Status "Moving old config files to archive/old_configs..."
 $oldConfigs = @(
     "CMakeLists.txt", "Makefile"
@@ -248,9 +217,6 @@ foreach ($f in $oldConfigs) {
     }
 }
 
-# ──────────────────────────────────────────────────────────────────────────
-#  12. Move misc files → archive/old_misc
-# ──────────────────────────────────────────────────────────────────────────
 Write-Status "Moving miscellaneous files to archive/old_misc..."
 $oldMisc = @(
     "hello.txt", "sample.kcl", "googlecc0128eec031c508.html",
@@ -272,18 +238,14 @@ if (Test-Path $srcMedia) {
     Write-Warn "  Moved: src/denji.mp4"
 }
 
-# ──────────────────────────────────────────────────────────────────────────
 #  13. Remove empty archive subdirectories
-# ──────────────────────────────────────────────────────────────────────────
 Get-ChildItem (Join-Path $Root "archive") -Directory | ForEach-Object {
     if ((Get-ChildItem $_.FullName -Force | Measure-Object).Count -eq 0) {
         Remove-Item $_.FullName -Force
     }
 }
 
-# ──────────────────────────────────────────────────────────────────────────
 #  Done - Show final structure
-# ──────────────────────────────────────────────────────────────────────────
 Write-Host ""
 Write-Ok "Cleanup complete! Final directory structure:"
 Write-Host ""

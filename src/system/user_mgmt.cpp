@@ -4,6 +4,8 @@
 #include "../drivers/serial.h"
 #include "../drivers/timer.h"
 #include "../security/kcrypto.h"
+#include "../kernel/heap.h"
+#include "../ui/avatar_art.h"
 
 User UserManager::users[UserManager::MAX_USERS];
 int  UserManager::user_count = 0;
@@ -102,7 +104,7 @@ static void um_hex(uint8_t* in, int n, char* out){
 // crypto wrappers
 // pbkdf2-hmac-sha256, 200000 iterations (about 80 ms under kvm): slow enough
 // that a stolen /etc/shadow is expensive to brute force, fast enough for the
-// autologin boot path. the count is stored with each hash, so it can grow. (satoru)
+// autologin boot path. the count is stored with each hash, so it can grow.
 static const uint32_t UM_PBKDF2_ITERS = 200000;
 
 static void um_legacy_hash(const char* salt, const char* plaintext, char* out_hex_64){
@@ -119,7 +121,7 @@ static void um_pbkdf2(const char* salt, const char* plaintext, uint32_t iters, u
                           (const uint8_t*)(salt ? salt : ""), (uint32_t)um_strlen(salt), iters, out, 32);
 }
 
-// parse "p2$<iters>$<hex>". (satoru)
+// parse "p2$<iters>$<hex>".
 static bool um_parse_p2(const char* stored, uint32_t* iters, uint8_t digest[32]){
     if (!stored || stored[0] != 'p' || stored[1] != '2' || stored[2] != '$') return false;
     int i = 3; uint32_t it = 0; int nd = 0;
@@ -133,7 +135,7 @@ static bool um_parse_p2(const char* stored, uint32_t* iters, uint8_t digest[32])
 }
 
 void UserManager::HashPassword(const char* salt, const char* plaintext, char* out_hex_64){
-    // out is a password_hash/pin_hash field (80 bytes): "p2$200000$" + 64 hex. (satoru)
+    // out is a password_hash/pin_hash field (80 bytes): "p2$200000$" + 64 hex.
     uint8_t d[32];
     um_pbkdf2(salt, plaintext, UM_PBKDF2_ITERS, d);
     int p = 0;
@@ -170,7 +172,7 @@ bool UserManager::VerifyPassword(const char* salt, const char* plaintext, const 
 
 // lockout table
 // failed sign-in bookkeeping lives beside the user table (the User struct is
-// persisted field by field and shared with the ring-3 settings build). (satoru)
+// persisted field by field and shared with the ring-3 settings build).
 static int      um_fail_count[UserManager::MAX_USERS];
 static uint32_t um_lock_until[UserManager::MAX_USERS];
 
@@ -218,6 +220,16 @@ void UserManager::GenerateSalt(char* out_hex_16){
     um_update(&c, (const uint8_t*)&mix, sizeof(mix));
     uint8_t d[32]; um_final(&c, d);
     um_hex(d, 8, out_hex_16);
+}
+
+// where a person's own picture is kept
+static void um_picture_path(const char* user, const char* dir, char out[96]){
+    int n = 0;
+    for (int i = 0; dir[i] && n < 90; i++) out[n++] = dir[i];
+    for (int i = 0; user[i] && n < 90; i++) out[n++] = user[i];
+    const char* e = ".kav";
+    for (int i = 0; e[i]; i++) out[n++] = e[i];
+    out[n] = 0;
 }
 
 // /etc/passwd persistence
@@ -269,7 +281,7 @@ void UserManager::PersistToDisk(){
         kp = um_puts(kc, kp, 2048, "display_name=");
         kp = um_puts(kc, kp, 2048, u.display_name);
         kp = um_puts(kc, kp, 2048, "\navatar_id=");
-        kp = um_putu(kc, kp, 2048, (uint32_t)(u.avatar_id<0?0:u.avatar_id));
+        kp = um_putu(kc, kp, 2048, (uint32_t)(u.avatar_id<0?255:u.avatar_id));   // 255: a picture of its own
         kp = um_puts(kc, kp, 2048, "\naccent_color=");
         kp = um_putu(kc, kp, 2048, u.accent_color);
         kp = um_puts(kc, kp, 2048, "\nauto_login=");
@@ -290,7 +302,7 @@ void UserManager::PersistToDisk(){
 }
 
 // /etc/kurono.conf: [user.<name>] sections with key=value lines. restores the
-// fields /etc/shadow does not carry (admin flag, display name, prefs). (satoru)
+// fields /etc/shadow does not carry (admin flag, display name, prefs).
 static void um_load_conf(){
     static char buf[4096];
     int n = KVFS::ReadFile("/etc/kurono.conf", buf, sizeof(buf) - 1);
@@ -325,12 +337,12 @@ static void um_load_conf(){
         if (um_eq(key, "display_name") && val[0]) um_cpy(cur->display_name, val, 48);
         else if (um_eq(key, "is_admin")) { cur->is_admin = (val[0] == '1'); any_admin_line = true; }
         else if (um_eq(key, "auto_login")) cur->auto_login = (val[0] == '1');
-        else if (um_eq(key, "timezone") && val[0]) um_cpy(cur->timezone, val, 32);
+        else if (um_eq(key, "timezone") && val[0]) um_cpy(cur->timezone, val, sizeof(cur->timezone));
         else if (um_eq(key, "language") && val[0]) um_cpy(cur->language, val, 16);
-        else if (um_eq(key, "avatar_id")) { int v = 0; for (int q = 0; val[q] >= '0' && val[q] <= '9'; q++) v = v * 10 + (val[q] - '0'); cur->avatar_id = v; }
+        else if (um_eq(key, "avatar_id")) { int v = 0; for (int q = 0; val[q] >= '0' && val[q] <= '9'; q++) v = v * 10 + (val[q] - '0'); cur->avatar_id = v; if (v == 255) { cur->avatar_id = -1; um_picture_path(cur->username, "/etc/kurono/avatars/", cur->avatar_path); } else if (v > 15) cur->avatar_id = 0; }
         else if (um_eq(key, "accent_color")) { uint32_t v = 0; for (int q = 0; val[q] >= '0' && val[q] <= '9'; q++) v = v * 10 + (uint32_t)(val[q] - '0'); if (v) cur->accent_color = v; }
     }
-    // never leave a machine without an administrator. (satoru)
+    // never leave a machine without an administrator.
     bool have_admin = false;
     for (int u = 0; u < UserManager::user_count; u++) if (UserManager::users[u].is_admin) have_admin = true;
     if (!have_admin && UserManager::user_count > 0) UserManager::users[0].is_admin = true;
@@ -341,9 +353,8 @@ static void um_load_conf(){
 void UserManager::Init(){
     user_count = 0;
     current_user = -1;
-    // Load /etc/shadow if present (real persistence path).  We don't try
-    // to recover plaintext passwords -- only the salt+hash pair, which is
-    // exactly what authentication needs.
+    // loads /etc/shadow if it exists, which is the saved account store. plaintext
+    // passwords are not recovered, only the salt and hash pair that authentication needs.
     char buf[4096];
     int n = KVFS::ReadFile("/etc/shadow", buf, sizeof(buf)-1);
     if (n <= 0) return;
@@ -360,10 +371,10 @@ void UserManager::Init(){
         char hash[80] = {0}; int hp = 0;
         if (buf[i] == '$') {
             i++;
-            // the hash itself may contain '$' (p2$iters$hex): read to the ':' (satoru)
+            // the hash itself may contain '$' (p2$iters$hex): read to the ':'
             while (buf[i] && buf[i] != ':' && buf[i] != '\n' && hp < 79) { hash[hp++] = buf[i++]; }
         }
-        // fields 3..8, then the reserved field carries the pin hash (satoru)
+        // fields 3..8, then the reserved field carries the pin hash
         char pin[80] = {0}; int pinp = 0;
         int colons = 1;
         while (buf[i] && buf[i] != '\n') {
@@ -384,7 +395,7 @@ void UserManager::Init(){
             u.avatar_id = user_count - 1;
             u.accent_color = 0xFF5C8AFF;
             u.is_admin = (user_count == 1);
-            um_cpy(u.timezone, "UTC", 32);
+            um_cpy(u.timezone, "UTC", sizeof(u.timezone));
             um_cpy(u.language, "en_US", 16);
         }
     }
@@ -394,6 +405,12 @@ void UserManager::Init(){
     SerialLogger::Log(" user(s) from /etc/shadow\r\n");
 }
 
+bool UserManager::ResumeUser(const char* username) {
+    User* u = FindByName(username);
+    if (!u) return false;
+    current_user = (int)(u - users);
+    return true;
+}
 bool UserManager::Login(const char* username, const char* password){
     User* u = FindByName(username);
     if (!u) return false;
@@ -401,7 +418,7 @@ bool UserManager::Login(const char* username, const char* password){
     if (LockoutRemainingMs(username)) return false;
     if (!VerifyPassword(u->salt, password, u->password_hash)) { um_note_fail(idx); return false; }
     um_note_ok(idx);
-    // an old sha-256 hash is replaced by the slow kdf now that we know the password. (satoru)
+    // an old sha-256 hash is replaced by the slow kdf now that we know the password.
     if (IsLegacyHash(u->password_hash)) {
         HashPassword(u->salt, password, u->password_hash);
         PersistToDisk();
@@ -441,6 +458,23 @@ bool UserManager::CredentialDigest(const char* username, const char* plaintext, 
     return true;
 }
 
+bool UserManager::DigestEquals(const char* username, const uint8_t digest[32]){
+    User* u = FindByName(username);
+    if (!u) return false;
+    uint32_t iters = 0; uint8_t want[32];
+    if (!um_parse_p2(u->password_hash, &iters, want)) return false;
+    bool ok = KCrypto::Equal(want, digest, 32);
+    KCrypto::Wipe(want, sizeof(want));
+    return ok;
+}
+
+bool UserManager::CheckValue(const char* username, uint32_t* rounds, char salt[24], uint8_t digest[32]){
+    User* u = FindByName(username);
+    if (!u || !um_parse_p2(u->password_hash, rounds, digest)) return false;
+    um_cpy(salt, u->salt, 24);
+    return true;
+}
+
 bool UserManager::DigestMatches(const char* username, const uint8_t digest[32]){
     User* u = FindByName(username);
     if (!u) return false;
@@ -467,7 +501,7 @@ bool UserManager::SetAdmin(const char* username, bool admin){
     if (!admin && u->is_admin) {
         int admins = 0;
         for (int i = 0; i < user_count; i++) if (users[i].is_admin) admins++;
-        if (admins <= 1) return false;   // keep at least one administrator (satoru)
+        if (admins <= 1) return false;   // keep at least one administrator
     }
     u->is_admin = admin;
     PersistToDisk();
@@ -483,9 +517,59 @@ bool UserManager::ChangePassword(const char* username, const char* old_pw, const
     um_note_ok(idx);
     GenerateSalt(u->salt);
     HashPassword(u->salt, new_pw, u->password_hash);
-    // the pin was hashed with the old salt: it has to be set again. (satoru)
+    // the pin was hashed with the old salt: it has to be set again.
     u->has_pin = false; u->pin_hash[0] = 0;
     PersistToDisk();
+    return true;
+}
+
+static void um_publish(const User& u){
+    char to[96]; um_picture_path(u.username, "/system/share/kurono/faces/", to);
+    if (u.avatar_id != -1) { if (KVFS::Exists(to)) KVFS::Unlink(to); return; }
+    uint8_t* b = (uint8_t*)KernelHeap::Alloc(AvatarArt::KAV_BYTES + 4);
+    if (!b) return;
+    int n = KVFS::ReadFile(u.avatar_path, b, AvatarArt::KAV_BYTES + 1);
+    if (AvatarArt::KavOk(b, n)) { KVFS::Mkdirs("/system/share/kurono/faces"); KVFS::WriteFile(to, b, (uint32_t)n); KVFS::Chmod(to, 0644); }
+    KernelHeap::Free(b);
+}
+void UserManager::PublishPictures(){ for (int i = 0; i < user_count; i++) um_publish(users[i]); }
+
+bool UserManager::SetDisplayName(const char* username, const char* name){
+    User* u = FindByName(username);
+    if (!u || !name) return false;
+    // it is written into /etc/passwd and an ini file: nothing that ends a field or a line there
+    int n = 0, ink = 0;
+    for (; name[n]; n++) { unsigned char c = (unsigned char)name[n]; if (c < 32 || c == 127 || c == ':' || c == '[' || c == ']' || c == '=') return false; if (c != ' ') ink++; }
+    if (n > 47 || !ink) return false;
+    um_cpy(u->display_name, name, 48);
+    PersistToDisk();
+    return true;
+}
+bool UserManager::SetPicture(const char* username, int id, const char* file){
+    User* u = FindByName(username);
+    if (!u || id < -1 || id > 15) return false;
+    if (id == -1) {
+        // only from the home folders, no way back up out of them
+        const char* h = "/home/"; int k = 0;
+        while (h[k] && file && file[k] == h[k]) k++;
+        if (h[k]) return false;
+        for (k = 0; file[k]; k++) if (file[k] == '.' && file[k + 1] == '.') return false;
+        uint8_t* b = (uint8_t*)KernelHeap::Alloc(AvatarArt::KAV_BYTES + 4);
+        if (!b) return false;
+        int n = KVFS::ReadFile(file, b, AvatarArt::KAV_BYTES + 1);
+        char to[96]; um_picture_path(u->username, "/etc/kurono/avatars/", to);
+        bool ok = AvatarArt::KavOk(b, n);
+        if (ok) { KVFS::Mkdirs("/etc/kurono/avatars"); ok = KVFS::WriteFile(to, b, (uint32_t)n) >= 0; }
+        KernelHeap::Free(b);
+        if (!ok) return false;
+        um_cpy(u->avatar_path, to, 96);
+    } else if (u->avatar_id == -1) {
+        if (u->avatar_path[0]) KVFS::Unlink(u->avatar_path);
+        u->avatar_path[0] = 0;
+    }
+    u->avatar_id = id;
+    PersistToDisk();
+    um_publish(*u);
     return true;
 }
 
@@ -503,7 +587,7 @@ bool UserManager::AddUser(const char* username, const char* password){
     u.avatar_id = user_count;
     u.accent_color = 0xFF5C8AFF;
     u.is_admin = (user_count == 0);
-    um_cpy(u.timezone, "UTC", 32);
+    um_cpy(u.timezone, "UTC", sizeof(u.timezone));
     um_cpy(u.language, "en_US", 16);
     return RegisterUser(u, password);
 }
@@ -515,11 +599,13 @@ bool UserManager::RegisterUser(const User& tmpl, const char* plaintext_password)
     User& u = users[user_count];
     u = tmpl;
     // a caller that hashed a pin already chose the salt for it: keep that salt,
-    // or the pin could never verify again. (satoru)
+    // or the pin could never verify again.
     if (!(tmpl.has_pin && tmpl.salt[0])) GenerateSalt(u.salt);
     HashPassword(u.salt, plaintext_password, u.password_hash);
+    um_fail_count[user_count] = 0;
+    um_lock_until[user_count] = 0;
     if (u.display_name[0] == 0) um_cpy(u.display_name, u.username, 48);
-    if (u.timezone[0] == 0)     um_cpy(u.timezone, "UTC", 32);
+    if (u.timezone[0] == 0)     um_cpy(u.timezone, "UTC", sizeof(u.timezone));
     if (u.language[0] == 0)     um_cpy(u.language, "en_US", 16);
     if (u.accent_color == 0)    u.accent_color = 0xFF5C8AFF;
     user_count++;
@@ -537,8 +623,15 @@ bool UserManager::RegisterUser(const User& tmpl, const char* plaintext_password)
 bool UserManager::RemoveUser(const char* username){
     for (int i=0;i<user_count;i++){
         if (um_eq(users[i].username, username)){
-            for (int j=i;j<user_count-1;j++) users[j] = users[j+1];
+            if (users[i].avatar_id == -1 && users[i].avatar_path[0]) { KVFS::Unlink(users[i].avatar_path); users[i].avatar_id = 0; um_publish(users[i]); }   // the next one of this name starts without it
+            for (int j=i;j<user_count-1;j++) {
+                users[j] = users[j+1];
+                um_fail_count[j] = um_fail_count[j + 1];
+                um_lock_until[j] = um_lock_until[j + 1];
+            }
             user_count--;
+            um_fail_count[user_count] = 0;
+            um_lock_until[user_count] = 0;
             if (current_user == i) current_user = -1;
             else if (current_user > i) current_user--;
             PersistToDisk();

@@ -1,12 +1,14 @@
 //  kurono os - linux driver compatibility framework - implementation
 //  full driver model with built-in drivers for all detected hardware
 
+#include "../kernel/pci.h"   // locked pci config pair
 #include "linux_drivers.h"
+#include "../shell/clistyle.h"
 #include "linux_devices.h"
 #include "../kernel/types.h"
 #include "../kernel/time.h"
 #include "../kernel/heap.h"
-#include "../kernel/memacct.h"   // real meminfo (satoru)
+#include "../kernel/memacct.h"   // real meminfo
 #include "../shell/shell.h"
 #include "../drivers/serial.h"
 #include "../drivers/graphics.h"
@@ -26,6 +28,17 @@
 #include "../virt/hypervisor.h"
 #include "../net/network.h"
 #include "../system/logging.h"
+#include "../drivers/blockdev.h"
+#include "../drivers/intel_gpu.h"
+#include "../proc/scheduler.h"   // load average
+#include "../proc/smp.h"         // cpu counts, acpi rsdp
+#include "linux_kernel.h"        // release string
+
+// live /proc text, the same ring-3 reads (ls_fs.cpp)
+namespace lsx {
+int proc_format_uptime(char* out, int mx);
+int proc_format_netdev(char* out, int mx);
+}
 
 LinuxDriver LinuxDriverFramework::drivers[LDRV_MAX_DRIVERS];
 int LinuxDriverFramework::driver_count = 0;
@@ -304,16 +317,40 @@ int LinuxDriverFramework::GetActiveCount() {
 static int probe_e1000(void* dev) { (void)dev; return E1000::IsDetected() ? 0 : -1; }
 static int probe_bga(void* dev) { (void)dev; return BGA::IsAvailable() ? 0 : -1; }
 static int probe_sb16(void* dev) { (void)dev; return Audio::IsAvailable() ? 0 : -1; }
-static int probe_ps2kbd(void* dev) { (void)dev; return 0; /* PS/2 always present */ }
-static int probe_ps2mouse(void* dev) { (void)dev; return 0; }
-static int probe_pit(void* dev) { (void)dev; return 0; /* PIT always present */ }
-static int probe_serial(void* dev) { (void)dev; return 0; }
-static int probe_vga(void* dev) { (void)dev; return BGA::IsAvailable() ? 0 : -1; }
-static int probe_kvfs(void* dev) { (void)dev; return 0; }
-static int probe_ext4(void* dev) { (void)dev; return 0; }
-static int probe_virtio(void* dev) { (void)dev; return -1; /* Not yet implemented */ }
+// software layers that are part of the kernel image, nothing to detect
+static int probe_builtin(void* dev) { (void)dev; return 0; }
+// an absent controller floats its status port high
+static int probe_i8042(void* dev) { (void)dev; return HAL::InByte(0x64) != 0xFF ? 0 : -1; }
+static int probe_pit(void* dev) {
+    (void)dev;
+    HAL::OutByte(0x43, 0x00);   // latch channel 0
+    uint8_t lo = HAL::InByte(0x40), hi = HAL::InByte(0x40);
+    return (lo == 0xFF && hi == 0xFF) ? -1 : 0;
+}
+static int probe_serial(void* dev) {
+    (void)dev;
+    HAL::OutByte(0x3FF, 0x5A);   // uart scratch register
+    return HAL::InByte(0x3FF) == 0x5A ? 0 : -1;
+}
+static int probe_sata_disk(void* dev) {
+    (void)dev;
+    for (int i = 0; i < BlockDev::Count(); i++) {
+        BlockDevice* d = BlockDev::Get(i);
+        if (d && d->name[0] == 's' && d->name[1] == 'd') return 0;
+    }
+    return -1;
+}
+static int probe_framebuffer(void* dev) { (void)dev; return Graphics::GetWidth() > 0 ? 0 : -1; }
+static int probe_i915(void* dev) { (void)dev; return IntelGPU::IsDetected() ? 0 : -1; }
+static int probe_pci(void* dev) {
+    (void)dev;
+    uint32_t id = PCI::Read32Raw(0x80000000u);
+    return (id & 0xFFFF) != 0xFFFF ? 0 : -1;
+}
 static int probe_kvm(void* dev) { (void)dev; return VMM::IsSupported() ? 0 : -1; }
-static int probe_acpi(void* dev) { (void)dev; return 0; }
+static int probe_kvm_amd(void* dev) { (void)dev; return VMM::GetType() == VIRT_AMD_SVM ? 0 : -1; }
+static int probe_kvm_intel(void* dev) { (void)dev; return VMM::GetType() == VIRT_INTEL_VTX ? 0 : -1; }
+static int probe_acpi(void* dev) { (void)dev; return BootAcpi::Rsdp() ? 0 : -1; }
 static int probe_nvidia(void* dev) { (void)dev; return NvidiaGPU::IsDetected() ? 0 : -1; }
 static int probe_amdgpu(void* dev) { (void)dev; return AmdGPU::IsAvailable() ? 0 : -1; }
 static int probe_hda(void* dev) { (void)dev; return HDAudio::IsDetected() ? 0 : -1; }
@@ -335,27 +372,12 @@ void LinuxDriverFramework::RegisterNetDrivers() {
     LinuxDriver drv = {};
     lf_scpy(drv.name, "e1000", LDRV_MAX_NAME);
     lf_scpy(drv.description, "Intel 82540EM Gigabit Ethernet", LDRV_MAX_DESC);
-    lf_scpy(drv.version, "1.0.0", 16);
-    lf_scpy(drv.author, "Kurono", 32);
-    lf_scpy(drv.license, "GPL", 16);
     drv.category = LDRV_CAT_NET;
     drv.pci_ids[0] = {0x8086, 0x100E, 0, 0, 0x020000, 0xFFFF00};
     drv.pci_ids[1] = {0x8086, 0x100F, 0, 0, 0x020000, 0xFFFF00};
     drv.pci_ids[2] = {0x8086, 0x10D3, 0, 0, 0x020000, 0xFFFF00};
     drv.pci_id_count = 3;
     drv.probe = probe_e1000;
-    RegisterDriver(&drv);
-    
-    // virtio-net
-    memset(&drv, 0, sizeof(drv));
-    lf_scpy(drv.name, "virtio_net", LDRV_MAX_NAME);
-    lf_scpy(drv.description, "Virtio network device", LDRV_MAX_DESC);
-    lf_scpy(drv.version, "1.0.0", 16);
-    lf_scpy(drv.license, "GPL", 16);
-    drv.category = LDRV_CAT_NET;
-    drv.pci_ids[0] = {0x1AF4, 0x1000, 0, 0, 0x020000, 0xFFFF00};
-    drv.pci_id_count = 1;
-    drv.probe = probe_virtio;
     RegisterDriver(&drv);
 }
 
@@ -364,8 +386,6 @@ void LinuxDriverFramework::RegisterCharDrivers() {
     LinuxDriver drv = {};
     lf_scpy(drv.name, "serial8250", LDRV_MAX_NAME);
     lf_scpy(drv.description, "8250/16550A UART serial driver", LDRV_MAX_DESC);
-    lf_scpy(drv.version, "1.0.0", 16);
-    lf_scpy(drv.license, "GPL", 16);
     drv.category = LDRV_CAT_CHAR;
     drv.major = 4;
     drv.minor_start = 64;
@@ -377,49 +397,32 @@ void LinuxDriverFramework::RegisterCharDrivers() {
     memset(&drv, 0, sizeof(drv));
     lf_scpy(drv.name, "tty", LDRV_MAX_NAME);
     lf_scpy(drv.description, "TTY subsystem", LDRV_MAX_DESC);
-    lf_scpy(drv.version, "1.0.0", 16);
-    lf_scpy(drv.license, "GPL", 16);
     drv.category = LDRV_CAT_CHAR;
     drv.major = 5;
     drv.minor_start = 0;
     drv.minor_count = 16;
-    drv.probe = probe_serial;
+    drv.probe = probe_builtin;
     RegisterDriver(&drv);
     
     // pit timer
     memset(&drv, 0, sizeof(drv));
     lf_scpy(drv.name, "i8253", LDRV_MAX_NAME);
     lf_scpy(drv.description, "Intel 8253/8254 PIT Timer", LDRV_MAX_DESC);
-    lf_scpy(drv.version, "1.0.0", 16);
-    lf_scpy(drv.license, "GPL", 16);
     drv.category = LDRV_CAT_CHAR;
     drv.probe = probe_pit;
     RegisterDriver(&drv);
 }
 
 void LinuxDriverFramework::RegisterBlockDrivers() {
-    // virtual disk
+    // sata and usb disks
     LinuxDriver drv = {};
     lf_scpy(drv.name, "sd_mod", LDRV_MAX_NAME);
     lf_scpy(drv.description, "SCSI disk driver", LDRV_MAX_DESC);
-    lf_scpy(drv.version, "1.0.0", 16);
-    lf_scpy(drv.license, "GPL", 16);
     drv.category = LDRV_CAT_BLOCK;
     drv.major = 8;
     drv.minor_start = 0;
     drv.minor_count = 16;
-    drv.probe = probe_kvfs;
-    RegisterDriver(&drv);
-    
-    // loop device
-    memset(&drv, 0, sizeof(drv));
-    lf_scpy(drv.name, "loop", LDRV_MAX_NAME);
-    lf_scpy(drv.description, "Loopback block device", LDRV_MAX_DESC);
-    lf_scpy(drv.version, "1.0.0", 16);
-    lf_scpy(drv.license, "GPL", 16);
-    drv.category = LDRV_CAT_BLOCK;
-    drv.major = 7;
-    drv.probe = probe_kvfs;
+    drv.probe = probe_sata_disk;
     RegisterDriver(&drv);
 }
 
@@ -427,9 +430,6 @@ void LinuxDriverFramework::RegisterGPUDrivers() {
     LinuxDriver drv = {};
     lf_scpy(drv.name, "nvidia", LDRV_MAX_NAME);
     lf_scpy(drv.description, "NVIDIA GPU driver (Blackwell/Ada/Ampere)", LDRV_MAX_DESC);
-    lf_scpy(drv.version, "560.35", 16);
-    lf_scpy(drv.author, "NVIDIA", 32);
-    lf_scpy(drv.license, "Proprietary", 16);
     drv.category = LDRV_CAT_GPU;
     drv.major = 195;
     // rtx 5090/5080/5070, rtx 4090/4080/4070, rtx 3090/3080
@@ -443,23 +443,9 @@ void LinuxDriverFramework::RegisterGPUDrivers() {
     drv.probe = probe_nvidia;
     RegisterDriver(&drv);
 
-    // nvidia nvenc/nvdec (video encode/decode engine)
-    memset(&drv, 0, sizeof(drv));
-    lf_scpy(drv.name, "nvidia_uvm", LDRV_MAX_NAME);
-    lf_scpy(drv.description, "NVIDIA Unified Virtual Memory + NVENC/NVDEC", LDRV_MAX_DESC);
-    lf_scpy(drv.version, "560.35", 16);
-    lf_scpy(drv.license, "Proprietary", 16);
-    drv.category = LDRV_CAT_GPU;
-    drv.major = 195;
-    drv.probe = probe_nvidia;
-    RegisterDriver(&drv);
-
     memset(&drv, 0, sizeof(drv));
     lf_scpy(drv.name, "amdgpu", LDRV_MAX_NAME);
     lf_scpy(drv.description, "AMD Radeon GPU driver (RDNA 3.5/3/2/1, GCN)", LDRV_MAX_DESC);
-    lf_scpy(drv.version, "6.7.0", 16);
-    lf_scpy(drv.author, "AMD", 32);
-    lf_scpy(drv.license, "GPL", 16);
     drv.category = LDRV_CAT_GPU;
     drv.major = 226;
     // rx 9070 xt, 7900 xtx, 7900 xt, 7800 xt, 6900 xt, 6800 xt
@@ -473,22 +459,9 @@ void LinuxDriverFramework::RegisterGPUDrivers() {
     drv.probe = probe_amdgpu;
     RegisterDriver(&drv);
 
-    // amd vcn (video core next - hardware encode/decode)
-    memset(&drv, 0, sizeof(drv));
-    lf_scpy(drv.name, "amdgpu_vcn", LDRV_MAX_NAME);
-    lf_scpy(drv.description, "AMD VCN video encode/decode (H.264/HEVC/AV1)", LDRV_MAX_DESC);
-    lf_scpy(drv.version, "6.7.0", 16);
-    lf_scpy(drv.license, "GPL", 16);
-    drv.category = LDRV_CAT_GPU;
-    drv.probe = probe_amdgpu;
-    RegisterDriver(&drv);
-
     memset(&drv, 0, sizeof(drv));
     lf_scpy(drv.name, "i915", LDRV_MAX_NAME);
     lf_scpy(drv.description, "Intel HD/UHD/Iris/Xe/Arc GPU driver", LDRV_MAX_DESC);
-    lf_scpy(drv.version, "6.7.0", 16);
-    lf_scpy(drv.author, "Intel", 32);
-    lf_scpy(drv.license, "GPL", 16);
     drv.category = LDRV_CAT_GPU;
     drv.major = 226;
     // intel igpus - detect by vendor + class since device ids vary per gen
@@ -499,25 +472,12 @@ void LinuxDriverFramework::RegisterGPUDrivers() {
     drv.pci_ids[4] = {0x8086, 0x9A49, 0, 0, 0x030000, 0xFFFF00}; // tgl xe
     drv.pci_ids[5] = {0x8086, 0x3E92, 0, 0, 0x030000, 0xFFFF00}; // cfl uhd 630
     drv.pci_id_count = 6;
-    // intel igpu probe: pci class 0x03 + vendor 0x8086
-    drv.probe = probe_bga; // reuse bga probe - real intel gpu uses same fb
-    RegisterDriver(&drv);
-
-    // intel qsv (quick sync video - hardware encode/decode)
-    memset(&drv, 0, sizeof(drv));
-    lf_scpy(drv.name, "i915_qsv", LDRV_MAX_NAME);
-    lf_scpy(drv.description, "Intel Quick Sync Video encode/decode", LDRV_MAX_DESC);
-    lf_scpy(drv.version, "6.7.0", 16);
-    lf_scpy(drv.license, "GPL", 16);
-    drv.category = LDRV_CAT_GPU;
-    drv.probe = probe_bga;
+    drv.probe = probe_i915;
     RegisterDriver(&drv);
 
     memset(&drv, 0, sizeof(drv));
     lf_scpy(drv.name, "bochs_drm", LDRV_MAX_NAME);
     lf_scpy(drv.description, "Bochs/BGA DRM framebuffer driver", LDRV_MAX_DESC);
-    lf_scpy(drv.version, "1.0.0", 16);
-    lf_scpy(drv.license, "GPL", 16);
     drv.category = LDRV_CAT_GPU;
     drv.major = 29;
     drv.pci_ids[0] = {0x1234, 0x1111, 0, 0, 0x030000, 0xFFFF00};
@@ -529,22 +489,18 @@ void LinuxDriverFramework::RegisterGPUDrivers() {
     memset(&drv, 0, sizeof(drv));
     lf_scpy(drv.name, "drm_kms", LDRV_MAX_NAME);
     lf_scpy(drv.description, "DRM Kernel Mode Setting (universal)", LDRV_MAX_DESC);
-    lf_scpy(drv.version, "1.0.0", 16);
-    lf_scpy(drv.license, "GPL", 16);
     drv.category = LDRV_CAT_GPU;
     drv.major = 226;
-    drv.probe = probe_bga;
+    drv.probe = probe_framebuffer;
     RegisterDriver(&drv);
 
     // framebuffer console
     memset(&drv, 0, sizeof(drv));
     lf_scpy(drv.name, "fbcon", LDRV_MAX_NAME);
     lf_scpy(drv.description, "Framebuffer console driver", LDRV_MAX_DESC);
-    lf_scpy(drv.version, "1.0.0", 16);
-    lf_scpy(drv.license, "GPL", 16);
     drv.category = LDRV_CAT_GPU;
     drv.major = 29;
-    drv.probe = probe_bga;
+    drv.probe = probe_framebuffer;
     RegisterDriver(&drv);
 }
 
@@ -552,8 +508,6 @@ void LinuxDriverFramework::RegisterSoundDrivers() {
     LinuxDriver drv = {};
     lf_scpy(drv.name, "snd_hda_intel", LDRV_MAX_NAME);
     lf_scpy(drv.description, "Intel HD Audio / HDA controller (all vendors)", LDRV_MAX_DESC);
-    lf_scpy(drv.version, "1.0.0", 16);
-    lf_scpy(drv.license, "GPL", 16);
     drv.category = LDRV_CAT_SOUND;
     // hda controllers from intel, amd/ati, nvidia
     drv.pci_ids[0] = {0x8086, 0xA171, 0, 0, 0x040300, 0xFFFF00}; // intel
@@ -567,8 +521,6 @@ void LinuxDriverFramework::RegisterSoundDrivers() {
     memset(&drv, 0, sizeof(drv));
     lf_scpy(drv.name, "snd_hda_codec", LDRV_MAX_NAME);
     lf_scpy(drv.description, "HDA codec driver (Realtek/Conexant/IDT)", LDRV_MAX_DESC);
-    lf_scpy(drv.version, "1.0.0", 16);
-    lf_scpy(drv.license, "GPL", 16);
     drv.category = LDRV_CAT_SOUND;
     drv.probe = probe_hda;
     RegisterDriver(&drv);
@@ -577,8 +529,6 @@ void LinuxDriverFramework::RegisterSoundDrivers() {
     memset(&drv, 0, sizeof(drv));
     lf_scpy(drv.name, "snd_sb16", LDRV_MAX_NAME);
     lf_scpy(drv.description, "Sound Blaster 16 (ALSA legacy)", LDRV_MAX_DESC);
-    lf_scpy(drv.version, "1.0.0", 16);
-    lf_scpy(drv.license, "GPL", 16);
     drv.category = LDRV_CAT_SOUND;
     drv.probe = probe_sb16;
     RegisterDriver(&drv);
@@ -587,8 +537,6 @@ void LinuxDriverFramework::RegisterSoundDrivers() {
     memset(&drv, 0, sizeof(drv));
     lf_scpy(drv.name, "snd_pcm", LDRV_MAX_NAME);
     lf_scpy(drv.description, "ALSA PCM core", LDRV_MAX_DESC);
-    lf_scpy(drv.version, "1.0.0", 16);
-    lf_scpy(drv.license, "GPL", 16);
     drv.category = LDRV_CAT_SOUND;
     drv.probe = probe_sb16;
     RegisterDriver(&drv);
@@ -597,8 +545,6 @@ void LinuxDriverFramework::RegisterSoundDrivers() {
     memset(&drv, 0, sizeof(drv));
     lf_scpy(drv.name, "snd_mixer", LDRV_MAX_NAME);
     lf_scpy(drv.description, "ALSA Mixer core", LDRV_MAX_DESC);
-    lf_scpy(drv.version, "1.0.0", 16);
-    lf_scpy(drv.license, "GPL", 16);
     drv.category = LDRV_CAT_SOUND;
     drv.probe = probe_sb16;
     RegisterDriver(&drv);
@@ -609,32 +555,26 @@ void LinuxDriverFramework::RegisterInputDrivers() {
     LinuxDriver drv = {};
     lf_scpy(drv.name, "atkbd", LDRV_MAX_NAME);
     lf_scpy(drv.description, "AT/PS2 keyboard driver", LDRV_MAX_DESC);
-    lf_scpy(drv.version, "1.0.0", 16);
-    lf_scpy(drv.license, "GPL", 16);
     drv.category = LDRV_CAT_INPUT;
     drv.major = 13;
-    drv.probe = probe_ps2kbd;
+    drv.probe = probe_i8042;
     RegisterDriver(&drv);
     
     // ps/2 mouse
     memset(&drv, 0, sizeof(drv));
     lf_scpy(drv.name, "psmouse", LDRV_MAX_NAME);
     lf_scpy(drv.description, "PS/2 mouse driver", LDRV_MAX_DESC);
-    lf_scpy(drv.version, "1.0.0", 16);
-    lf_scpy(drv.license, "GPL", 16);
     drv.category = LDRV_CAT_INPUT;
     drv.major = 13;
-    drv.probe = probe_ps2mouse;
+    drv.probe = probe_i8042;
     RegisterDriver(&drv);
     
     // evdev
     memset(&drv, 0, sizeof(drv));
     lf_scpy(drv.name, "evdev", LDRV_MAX_NAME);
     lf_scpy(drv.description, "Event device input driver", LDRV_MAX_DESC);
-    lf_scpy(drv.version, "1.0.0", 16);
-    lf_scpy(drv.license, "GPL", 16);
     drv.category = LDRV_CAT_INPUT;
-    drv.probe = probe_ps2kbd;
+    drv.probe = probe_builtin;
     RegisterDriver(&drv);
 }
 
@@ -643,20 +583,16 @@ void LinuxDriverFramework::RegisterBusDrivers() {
     LinuxDriver drv = {};
     lf_scpy(drv.name, "pci_bus", LDRV_MAX_NAME);
     lf_scpy(drv.description, "PCI bus driver", LDRV_MAX_DESC);
-    lf_scpy(drv.version, "1.0.0", 16);
-    lf_scpy(drv.license, "GPL", 16);
     drv.category = LDRV_CAT_BUS;
-    drv.probe = probe_acpi;
+    drv.probe = probe_pci;
     RegisterDriver(&drv);
     
     // i8042 (ps/2 controller)
     memset(&drv, 0, sizeof(drv));
     lf_scpy(drv.name, "i8042", LDRV_MAX_NAME);
     lf_scpy(drv.description, "i8042 PS/2 controller", LDRV_MAX_DESC);
-    lf_scpy(drv.version, "1.0.0", 16);
-    lf_scpy(drv.license, "GPL", 16);
     drv.category = LDRV_CAT_BUS;
-    drv.probe = probe_ps2kbd;
+    drv.probe = probe_i8042;
     RegisterDriver(&drv);
 }
 
@@ -665,50 +601,40 @@ void LinuxDriverFramework::RegisterFSDrivers() {
     LinuxDriver drv = {};
     lf_scpy(drv.name, "ext4", LDRV_MAX_NAME);
     lf_scpy(drv.description, "ext4 filesystem", LDRV_MAX_DESC);
-    lf_scpy(drv.version, "1.0.0", 16);
-    lf_scpy(drv.license, "GPL", 16);
     drv.category = LDRV_CAT_FS;
-    drv.probe = probe_ext4;
+    drv.probe = probe_builtin;
     RegisterDriver(&drv);
     
     // tmpfs
     memset(&drv, 0, sizeof(drv));
     lf_scpy(drv.name, "tmpfs", LDRV_MAX_NAME);
     lf_scpy(drv.description, "Temporary filesystem", LDRV_MAX_DESC);
-    lf_scpy(drv.version, "1.0.0", 16);
-    lf_scpy(drv.license, "GPL", 16);
     drv.category = LDRV_CAT_FS;
-    drv.probe = probe_kvfs;
+    drv.probe = probe_builtin;
     RegisterDriver(&drv);
     
     // procfs
     memset(&drv, 0, sizeof(drv));
     lf_scpy(drv.name, "proc", LDRV_MAX_NAME);
     lf_scpy(drv.description, "Process filesystem", LDRV_MAX_DESC);
-    lf_scpy(drv.version, "1.0.0", 16);
-    lf_scpy(drv.license, "GPL", 16);
     drv.category = LDRV_CAT_FS;
-    drv.probe = probe_kvfs;
+    drv.probe = probe_builtin;
     RegisterDriver(&drv);
     
     // sysfs
     memset(&drv, 0, sizeof(drv));
     lf_scpy(drv.name, "sysfs", LDRV_MAX_NAME);
     lf_scpy(drv.description, "System filesystem", LDRV_MAX_DESC);
-    lf_scpy(drv.version, "1.0.0", 16);
-    lf_scpy(drv.license, "GPL", 16);
     drv.category = LDRV_CAT_FS;
-    drv.probe = probe_kvfs;
+    drv.probe = probe_builtin;
     RegisterDriver(&drv);
     
     // devtmpfs
     memset(&drv, 0, sizeof(drv));
     lf_scpy(drv.name, "devtmpfs", LDRV_MAX_NAME);
     lf_scpy(drv.description, "Device temporary filesystem", LDRV_MAX_DESC);
-    lf_scpy(drv.version, "1.0.0", 16);
-    lf_scpy(drv.license, "GPL", 16);
     drv.category = LDRV_CAT_FS;
-    drv.probe = probe_kvfs;
+    drv.probe = probe_builtin;
     RegisterDriver(&drv);
 }
 
@@ -717,8 +643,6 @@ void LinuxDriverFramework::RegisterPowerDrivers() {
     LinuxDriver drv = {};
     lf_scpy(drv.name, "acpi", LDRV_MAX_NAME);
     lf_scpy(drv.description, "ACPI power management", LDRV_MAX_DESC);
-    lf_scpy(drv.version, "1.0.0", 16);
-    lf_scpy(drv.license, "GPL", 16);
     drv.category = LDRV_CAT_POWER;
     drv.probe = probe_acpi;
     RegisterDriver(&drv);
@@ -727,8 +651,6 @@ void LinuxDriverFramework::RegisterPowerDrivers() {
     memset(&drv, 0, sizeof(drv));
     lf_scpy(drv.name, "kvm", LDRV_MAX_NAME);
     lf_scpy(drv.description, "Kernel-based Virtual Machine", LDRV_MAX_DESC);
-    lf_scpy(drv.version, "1.0.0", 16);
-    lf_scpy(drv.license, "GPL", 16);
     drv.category = LDRV_CAT_OTHER;
     drv.probe = probe_kvm;
     RegisterDriver(&drv);
@@ -737,24 +659,20 @@ void LinuxDriverFramework::RegisterPowerDrivers() {
     memset(&drv, 0, sizeof(drv));
     lf_scpy(drv.name, "kvm_amd", LDRV_MAX_NAME);
     lf_scpy(drv.description, "KVM AMD SVM extension", LDRV_MAX_DESC);
-    lf_scpy(drv.version, "1.0.0", 16);
-    lf_scpy(drv.license, "GPL", 16);
     drv.category = LDRV_CAT_OTHER;
-    drv.probe = probe_kvm;
+    drv.probe = probe_kvm_amd;
     RegisterDriver(&drv);
     
     // kvm-intel
     memset(&drv, 0, sizeof(drv));
     lf_scpy(drv.name, "kvm_intel", LDRV_MAX_NAME);
     lf_scpy(drv.description, "KVM Intel VMX extension", LDRV_MAX_DESC);
-    lf_scpy(drv.version, "1.0.0", 16);
-    lf_scpy(drv.license, "GPL", 16);
     drv.category = LDRV_CAT_OTHER;
-    drv.probe = probe_kvm;
+    drv.probe = probe_kvm_intel;
     RegisterDriver(&drv);
 }
 
-//  shell commands (lsmod, modprobe, modinfo, lspci, lsblk, lsusb)
+//  shell commands (lsmod, modprobe, modinfo, lspci)
 
 void LinuxDriverFramework::RegisterShellCommands(void* shell_ptr) {
     KuronoShell* sh = (KuronoShell*)shell_ptr;
@@ -762,30 +680,21 @@ void LinuxDriverFramework::RegisterShellCommands(void* shell_ptr) {
     sh->RegisterCommand("modprobe", "Load/unload kernel module",      ENV_LINUX, "drivers", (ShellCmdHandler)cmd_modprobe);
     sh->RegisterCommand("modinfo",  "Show kernel module info",        ENV_LINUX, "drivers", (ShellCmdHandler)cmd_modinfo);
     sh->RegisterCommand("lspci",    "List PCI devices",               ENV_LINUX, "hardware", (ShellCmdHandler)cmd_lspci);
-    sh->RegisterCommand("lsblk",    "List block devices",             ENV_LINUX, "hardware", (ShellCmdHandler)cmd_lsblk);
-    sh->RegisterCommand("lsusb",    "List USB devices",               ENV_LINUX, "hardware", (ShellCmdHandler)cmd_lsusb);
 }
 
 int LinuxDriverFramework::cmd_lsmod(void* sh, int argc, const char** argv, char* out, int mx) {
     (void)sh; (void)argc; (void)argv;
     int p = 0;
-    p = lf_a(out, p, mx, "Module                  Size  Used by\n");
+    p = lf_a(out, p, mx, "Module                  Used by  State\n");
     for (int i = 0; i < driver_count; i++) {
         if (drivers[i].state < LDRV_LOADED) continue;
         p = lf_a(out, p, mx, drivers[i].name);
         int nl = lf_slen(drivers[i].name);
         for (int j = nl; j < 24; j++) p = lf_ac(out, p, mx, ' ');
         
-        // simulated size based on category
-        int sz = 16384;
-        if (drivers[i].category == LDRV_CAT_NET) sz = 131072;
-        else if (drivers[i].category == LDRV_CAT_GPU) sz = 262144;
-        else if (drivers[i].category == LDRV_CAT_SOUND) sz = 65536;
-        else if (drivers[i].category == LDRV_CAT_FS) sz = 524288;
-        p = lf_ai(out, p, mx, sz);
-        p = lf_a(out, p, mx, "  ");
         p = lf_ai(out, p, mx, drivers[i].ref_count);
-        if (drivers[i].state == LDRV_ACTIVE) p = lf_a(out, p, mx, "  [loaded]");
+        p = lf_a(out, p, mx, "        ");
+        p = lf_a(out, p, mx, lf_state_name(drivers[i].state));
         p = lf_ac(out, p, mx, '\n');
     }
     return p;
@@ -830,21 +739,18 @@ int LinuxDriverFramework::cmd_modinfo(void* sh, int argc, const char** argv, cha
     }
     
     int p = 0;
-    p = lf_a(out, p, mx, "filename:       /lib/modules/kurono/");
-    p = lf_a(out, p, mx, d->name);
-    p = lf_a(out, p, mx, ".ko\n");
+    p = lf_a(out, p, mx, "filename:       (built into the kernel)\n");
     p = lf_a(out, p, mx, "description:    ");
     p = lf_a(out, p, mx, d->description);
     p = lf_ac(out, p, mx, '\n');
-    p = lf_a(out, p, mx, "version:        ");
-    p = lf_a(out, p, mx, d->version[0] ? d->version : "1.0.0");
-    p = lf_ac(out, p, mx, '\n');
-    p = lf_a(out, p, mx, "author:         ");
-    p = lf_a(out, p, mx, d->author[0] ? d->author : "Kurono");
-    p = lf_ac(out, p, mx, '\n');
-    p = lf_a(out, p, mx, "license:        ");
-    p = lf_a(out, p, mx, d->license[0] ? d->license : "GPL");
-    p = lf_ac(out, p, mx, '\n');
+    const char* labels[3] = { "version:        ", "author:         ", "license:        " };
+    const char* values[3] = { d->version, d->author, d->license };
+    for (int i = 0; i < 3; i++) {
+        if (!values[i][0]) continue;
+        p = lf_a(out, p, mx, labels[i]);
+        p = lf_a(out, p, mx, values[i]);
+        p = lf_ac(out, p, mx, '\n');
+    }
     
     const char* cat_names[] = {"char", "block", "net", "platform", "fs", "gpu", "sound", "input", "bus", "power", "other"};
     p = lf_a(out, p, mx, "category:       ");
@@ -894,9 +800,7 @@ int LinuxDriverFramework::cmd_lspci(void* sh, int argc, const char** argv, char*
         for (uint8_t slot = 0; slot < 32; slot++) {
             // read vendor/device
             uint32_t addr = (1u << 31) | ((uint32_t)bus << 16) | ((uint32_t)slot << 11) | 0;
-            __asm__ __volatile__("outl %0, %1" : : "a"(addr), "Nd"((uint16_t)0xCF8));
-            uint32_t id;
-            __asm__ __volatile__("inl %1, %0" : "=a"(id) : "Nd"((uint16_t)0xCFC));
+            uint32_t id = PCI::Read32Raw(addr);
             
             uint16_t vendor = id & 0xFFFF;
             uint16_t device = (id >> 16) & 0xFFFF;
@@ -904,9 +808,7 @@ int LinuxDriverFramework::cmd_lspci(void* sh, int argc, const char** argv, char*
             
             // read class code
             addr = (1u << 31) | ((uint32_t)bus << 16) | ((uint32_t)slot << 11) | 0x08;
-            __asm__ __volatile__("outl %0, %1" : : "a"(addr), "Nd"((uint16_t)0xCF8));
-            uint32_t class_reg;
-            __asm__ __volatile__("inl %1, %0" : "=a"(class_reg) : "Nd"((uint16_t)0xCFC));
+            uint32_t class_reg = PCI::Read32Raw(addr);
             uint8_t class_code = (class_reg >> 24) & 0xFF;
             uint8_t subclass = (class_reg >> 16) & 0xFF;
             
@@ -974,48 +876,27 @@ int LinuxDriverFramework::cmd_lspci(void* sh, int argc, const char** argv, char*
     return p;
 }
 
-int LinuxDriverFramework::cmd_lsblk(void* sh, int argc, const char** argv, char* out, int mx) {
-    (void)sh; (void)argc; (void)argv;
-    int p = 0;
-    p = lf_a(out, p, mx, "NAME   MAJ:MIN RM   SIZE RO TYPE MOUNTPOINT\n");
-    p = lf_a(out, p, mx, "sda      8:0    0   352M  0 disk\n");
-    p = lf_a(out, p, mx, "├─sda1   8:1    0    64M  0 part /\n");
-    p = lf_a(out, p, mx, "├─sda2   8:2    0   192M  0 part /linux\n");
-    p = lf_a(out, p, mx, "├─sda3   8:3    0    64M  0 part /shared\n");
-    p = lf_a(out, p, mx, "└─sda4   8:4    0    32M  0 part [SWAP]\n");
-    return p;
-}
-
-int LinuxDriverFramework::cmd_lsusb(void* sh, int argc, const char** argv, char* out, int mx) {
-    (void)sh; (void)argc; (void)argv;
-    int p = 0;
-    p = lf_a(out, p, mx, "Bus 001 Device 001: ID 1d6b:0002 Linux Foundation 2.0 root hub\n");
-    p = lf_a(out, p, mx, "Bus 001 Device 002: ID 0627:0001 QEMU USB Tablet\n");
-    return p;
-}
-
 void LinuxDriverFramework::DumpDrivers(char* out, int max_out) {
-    int p = 0;
-    p = lf_a(out, p, max_out, "=== Linux Driver Framework ===\n");
-    p = lf_a(out, p, max_out, "Drivers: ");
-    p = lf_ai(out, p, max_out, driver_count);
-    p = lf_a(out, p, max_out, " loaded, ");
-    p = lf_ai(out, p, max_out, GetActiveCount());
-    p = lf_a(out, p, max_out, " active\n\n");
-    
-    const char* cat_names[] = {"CHAR", "BLOCK", "NET", "PLATFORM", "FS", "GPU", "SOUND", "INPUT", "BUS", "POWER", "OTHER"};
+    int p = 0, mx = max_out;
+    p = Cli::Title(out, p, mx, "Linux drivers");
+    const char* cat_names[] = {"char", "block", "net", "platform", "fs", "gpu", "sound", "input", "bus", "power", "other"};
     for (int i = 0; i < driver_count; i++) {
-        p = lf_a(out, p, max_out, "[");
-        p = lf_a(out, p, max_out, cat_names[drivers[i].category]);
-        p = lf_a(out, p, max_out, "] ");
-        p = lf_a(out, p, max_out, drivers[i].name);
-        p = lf_a(out, p, max_out, " - ");
-        p = lf_a(out, p, max_out, drivers[i].description);
-        p = lf_a(out, p, max_out, " [");
-        const char* state_names[] = {"unloaded", "loaded", "probing", "bound", "ACTIVE", "ERROR"};
-        p = lf_a(out, p, max_out, state_names[drivers[i].state]);
-        p = lf_a(out, p, max_out, "]\n");
+        const char* state_names[] = {"unloaded", "loaded", "probing", "bound", "active", "error"};
+        const Cli::Tone tones[] = {Cli::OFF, Cli::OFF, Cli::WARN, Cli::GOOD, Cli::GOOD, Cli::BAD};
+        p = Cli::Put(out, p, mx, "  ");
+        p = Cli::Dot(out, p, mx, tones[drivers[i].state]);
+        p = Cli::Put(out, p, mx, " ");
+        p = Cli::Col(out, p, mx, drivers[i].name, 18);
+        p = Cli::Col(out, p, mx, cat_names[drivers[i].category], 10);
+        p = Cli::Col(out, p, mx, state_names[drivers[i].state], 10);
+        p = Cli::Dim(out, p, mx, drivers[i].description);
+        p = Cli::Put(out, p, mx, "\n");
     }
+    p = Cli::Put(out, p, mx, "\n  ");
+    p = Cli::Num(out, p, mx, driver_count);
+    p = Cli::Put(out, p, mx, " loaded, ");
+    p = Cli::Num(out, p, mx, GetActiveCount());
+    p = Cli::Put(out, p, mx, " active\n\n");
 }
 
 //  procfs - virtual /proc filesystem
@@ -1036,26 +917,24 @@ void ProcFS::Populate() {
 }
 
 void ProcFS::UpdateVersion() {
-    KVFS::WriteString("/proc/version", "Linux version 6.8.0-kurono (kurono@kurono-os) "
-                      "(x86_64-elf-gcc 14.1) #1 SMP PREEMPT_DYNAMIC\n");
+    KVFS::WriteString("/proc/version",
+                      "Linux version " LINUX_KERNEL_RELEASE " (gcc " __VERSION__ ") #1 SMP\n");
 }
 
 void ProcFS::UpdateCPUInfo() {
     CpuInfo cpu = CPUDetect::GetInfo();
     const char* vendor = cpu.vendor_string[0] ? cpu.vendor_string : "unknown";
     const char* brand = cpu.brand_string[0] ? cpu.brand_string : vendor;
-    int cpu_mhz = cpu.frequency.base_mhz > 0 ? cpu.frequency.base_mhz : 3600;
+    int cpu_mhz = cpu.frequency.base_mhz;   // 0 = unknown, the line is left out
     int siblings = cpu.topology.logical_cores > 0 ? cpu.topology.logical_cores : 1;
     int cores = cpu.topology.physical_cores > 0 ? cpu.topology.physical_cores : siblings;
     int cache_kb = 0;
     for (int i = 0; i < cpu.num_caches; i++) {
         if (cpu.cache[i].size_kb > cache_kb) cache_kb = cpu.cache[i].size_kb;
     }
-    if (cache_kb <= 0) cache_kb = 8192;
 
-    // the flags used to be a fixed modern-intel list, so a core2 or k10 boot
-    // advertised sse4/avx to every app that parses procfs. derive them from the
-    // detected cpuid bits instead; the buffer grew to fit a modern list. (satoru)
+    // derive the flags from the detected cpuid bits rather than a fixed list, so a
+    // core2 or k10 does not advertise sse4/avx to apps that parse procfs.
     char buf[2048];
     const int mx = (int)sizeof(buf);
     int p = 0;
@@ -1064,12 +943,17 @@ void ProcFS::UpdateCPUInfo() {
     p = lf_a(buf, p, mx, vendor);
     p = lf_a(buf, p, mx, "\nmodel name\t: ");
     p = lf_a(buf, p, mx, brand);
-    p = lf_a(buf, p, mx, "\ncpu MHz\t\t: ");
-    p = lf_ai(buf, p, mx, cpu_mhz);
-    p = lf_a(buf, p, mx, ".000\n");
-    p = lf_a(buf, p, mx, "cache size\t: ");
-    p = lf_ai(buf, p, mx, cache_kb);
-    p = lf_a(buf, p, mx, " KB\n");
+    p = lf_a(buf, p, mx, "\n");
+    if (cpu_mhz > 0) {
+        p = lf_a(buf, p, mx, "cpu MHz\t\t: ");
+        p = lf_ai(buf, p, mx, cpu_mhz);
+        p = lf_a(buf, p, mx, ".000\n");
+    }
+    if (cache_kb > 0) {
+        p = lf_a(buf, p, mx, "cache size\t: ");
+        p = lf_ai(buf, p, mx, cache_kb);
+        p = lf_a(buf, p, mx, " KB\n");
+    }
     p = lf_a(buf, p, mx, "physical id\t: 0\n");
     p = lf_a(buf, p, mx, "siblings\t: ");
     p = lf_ai(buf, p, mx, siblings);
@@ -1083,74 +967,51 @@ void ProcFS::UpdateCPUInfo() {
     p = lf_a(buf, p, mx, "flags\t\t:");
     p += CPUDetect::FormatFeatureFlags(buf + p, mx - 1 - p);
     p = lf_a(buf, p, mx, "\n");
-    p = lf_a(buf, p, mx, "bogomips\t: ");
-    p = lf_ai(buf, p, mx, cpu_mhz * 2);
-    p = lf_a(buf, p, mx, ".00\n");
+    if (cpu_mhz > 0) {
+        p = lf_a(buf, p, mx, "bogomips\t: ");
+        p = lf_ai(buf, p, mx, cpu_mhz * 2);
+        p = lf_a(buf, p, mx, ".00\n");
+    }
 
     KVFS::WriteString("/proc/cpuinfo", buf);
 }
 
 void ProcFS::UpdateMemInfo() {
-    // real pmm numbers (was a fixed 10 gb literal); a boot snapshot, the linux abi path is live per read (satoru)
+    // pmm numbers from a boot snapshot; the linux abi path is live per read.
     static char buf[512];
     MemAcct::FormatMeminfo(buf, (int)sizeof(buf));
     KVFS::WriteString("/proc/meminfo", buf);
 }
 
 void ProcFS::UpdateUptime() {
-    uint32_t ms = Timer::GetRealMs();
-    uint32_t secs = ms / 1000;
     char buf[64];
-    int p = 0;
-    p = lf_ai(buf, p, 64, secs);
-    p = lf_a(buf, p, 64, ".");
-    p = lf_ai(buf, p, 64, (ms % 1000) / 10);
-    p = lf_a(buf, p, 64, " ");
-    p = lf_ai(buf, p, 64, secs);  // idle time ≈ uptime
-    p = lf_a(buf, p, 64, ".00\n");
+    int n = lsx::proc_format_uptime(buf, (int)sizeof(buf) - 1);
+    buf[n] = 0;
     KVFS::WriteString("/proc/uptime", buf);
 }
 
 void ProcFS::UpdateLoadAvg() {
-    KVFS::WriteString("/proc/loadavg", "0.12 0.08 0.05 1/42 128\n");
+    char buf[64];
+    buf[0] = 0;
+    Scheduler::GetLoadAverageStr(buf, (int)sizeof(buf));
+    KVFS::WriteString("/proc/loadavg", buf);
 }
 
 void ProcFS::UpdateNetDev() {
-    char buf[512];
-    int p = 0;
-    p = lf_a(buf, p, 512, "Inter-|   Receive                                                |  Transmit\n");
-    p = lf_a(buf, p, 512, " face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n");
-    
-    NetworkInterface* ifaces = Network::GetInterfaces();
-    int count = Network::GetInterfaceCount();
-    for (int i = 0; i < count; i++) {
-        p = lf_a(buf, p, 512, "    ");
-        p = lf_a(buf, p, 512, ifaces[i].name);
-        p = lf_a(buf, p, 512, ":");
-        int nl = lf_slen(ifaces[i].name);
-        for (int j = nl; j < 6; j++) p = lf_ac(buf, p, 512, ' ');
-        // rx
-        p = lf_ai(buf, p, 512, ifaces[i].rx_bytes);
-        p = lf_a(buf, p, 512, "    ");
-        p = lf_ai(buf, p, 512, ifaces[i].rx_packets);
-        p = lf_a(buf, p, 512, "    0    0    0     0          0         0 ");
-        // tx
-        p = lf_ai(buf, p, 512, ifaces[i].tx_bytes);
-        p = lf_a(buf, p, 512, "    ");
-        p = lf_ai(buf, p, 512, ifaces[i].tx_packets);
-        p = lf_a(buf, p, 512, "    0    0    0     0       0          0\n");
-    }
+    static char buf[1024];
+    int n = lsx::proc_format_netdev(buf, (int)sizeof(buf) - 1);
+    buf[n] = 0;
     KVFS::WriteString("/proc/net/dev", buf);
 }
 
 void ProcFS::UpdateMounts() {
     KVFS::WriteString("/proc/mounts",
         // no /dev/sd* lines: linux programs never have those mounted, and a
-        // repair tool that sees its target here refuses to touch it. (satoru)
+        // repair tool that sees its target here refuses to touch it.
         "kvfs / kvfs rw,relatime 0 0\n"
         "proc /proc proc rw,nosuid,nodev,noexec,relatime 0 0\n"
         "sysfs /sys sysfs rw,nosuid,nodev,noexec,relatime 0 0\n"
-        "devtmpfs /dev devtmpfs rw,nosuid,size=5242880k,nr_inodes=1310720,mode=755 0 0\n"
+        "devtmpfs /dev devtmpfs rw,nosuid,mode=755 0 0\n"
         "tmpfs /tmp tmpfs rw,nosuid,nodev 0 0\n"
         "tmpfs /run tmpfs rw,nosuid,nodev,mode=755 0 0\n");
 }
@@ -1171,22 +1032,42 @@ void SysFS::Populate() {
     KVFS::Mkdirs("/sys/class/sound");
     KVFS::Mkdirs("/sys/bus/pci/devices");
     KVFS::Mkdirs("/sys/bus/usb/devices");
-    KVFS::Mkdirs("/sys/devices/system/cpu/cpu0");
+    KVFS::Mkdirs("/sys/devices/system/cpu");
     KVFS::Mkdirs("/sys/kernel");
     
-    // cpu info
-    KVFS::WriteString("/sys/devices/system/cpu/cpu0/online", "1");
-    KVFS::WriteString("/sys/devices/system/cpu/present", "0-3");
-    KVFS::WriteString("/sys/devices/system/cpu/online", "0-3");
-    
+    uint32_t online = SMP::OnlineCount(), present = SMP::CpuCount();
+    if (online < 1) online = 1;
+    if (present < online) present = online;
+    auto write_range = [](const char* path, uint32_t n) {
+        char r[16];
+        int p = lf_a(r, 0, sizeof(r), "0");
+        if (n > 1) {
+            p = lf_ac(r, p, sizeof(r), '-');
+            p = lf_ai(r, p, sizeof(r), (int)n - 1);
+        }
+        KVFS::WriteString(path, r);
+    };
+    write_range("/sys/devices/system/cpu/present", present);
+    write_range("/sys/devices/system/cpu/online", online);
+    for (uint32_t c = 0; c < online; c++) {
+        char path[64];
+        int p = lf_a(path, 0, sizeof(path), "/sys/devices/system/cpu/cpu");
+        p = lf_ai(path, p, sizeof(path), (int)c);
+        KVFS::Mkdirs(path);
+        lf_a(path, p, sizeof(path), "/online");
+        KVFS::WriteString(path, "1");
+    }
+
     // network devices
-    RegisterNetDevice("lo");
-    RegisterNetDevice("eth0");
-    RegisterNetDevice("wlan0");
-    
+    for (int i = 0; i < Network::GetInterfaceCount(); i++)
+        RegisterNetDevice(Network::GetInterfaces()[i].name);
+
     // block devices
-    RegisterBlockDevice("sda");
-    
+    for (int i = 0; i < BlockDev::Count(); i++) {
+        BlockDevice* d = BlockDev::Get(i);
+        if (d) RegisterBlockDevice(d->name);
+    }
+
     // input devices
     RegisterInputDevice("keyboard");
     RegisterInputDevice("mouse");
@@ -1245,6 +1126,9 @@ void SysFS::RegisterPCIDevice(uint16_t vendor, uint16_t device,
 }
 
 void SysFS::RegisterNetDevice(const char* name) {
+    NetworkInterface* ni = Network::GetInterface(name);
+    if (!ni) return;
+    bool loop = ni->type == NIC_LOOPBACK;
     char path[128];
     int p = 0;
     p = lf_a(path, p, 128, "/sys/class/net/");
@@ -1255,16 +1139,18 @@ void SysFS::RegisterNetDevice(const char* name) {
     int fp;
     
     fp = 0; fp = lf_a(full, fp, 160, path); fp = lf_a(full, fp, 160, "/operstate");
-    KVFS::WriteString(full, "up");
+    KVFS::WriteString(full, loop ? "unknown" : ni->state == NIC_UP ? "up" : "down");
     
     fp = 0; fp = lf_a(full, fp, 160, path); fp = lf_a(full, fp, 160, "/mtu");
-    KVFS::WriteString(full, "1500");
+    KVFS::WriteString(full, loop ? "65536" : "1500");
     
     fp = 0; fp = lf_a(full, fp, 160, path); fp = lf_a(full, fp, 160, "/type");
-    KVFS::WriteString(full, "1");  // ethernet
+    KVFS::WriteString(full, loop ? "772" : "1");  // arphrd loopback / ethernet
 }
 
 void SysFS::RegisterBlockDevice(const char* name) {
+    BlockDevice* bd = BlockDev::FindByName(name);
+    if (!bd) return;
     char path[128];
     int p = 0;
     p = lf_a(path, p, 128, "/sys/class/block/");
@@ -1275,7 +1161,13 @@ void SysFS::RegisterBlockDevice(const char* name) {
     int fp;
     
     fp = 0; fp = lf_a(full, fp, 160, path); fp = lf_a(full, fp, 160, "/size");
-    KVFS::WriteString(full, "720896");  // 352mb in 512-byte sectors
+    // 512-byte sectors whatever the disk's own sector size is
+    uint64_t sectors = bd->capacity_lba * bd->sector_size / 512;
+    char num[24];
+    int t = (int)sizeof(num) - 1;
+    num[t] = 0;
+    do { num[--t] = (char)('0' + sectors % 10); sectors /= 10; } while (sectors && t > 0);
+    KVFS::WriteString(full, num + t);
 }
 
 void SysFS::RegisterInputDevice(const char* name) {

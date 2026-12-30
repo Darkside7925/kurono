@@ -1,8 +1,8 @@
 # KSA: Kurono Secure Authorization (Hypervisor-Backed Privilege Prompts)
 
-`src/security/ksa.cpp` / `ksa.h` implement KSA, Kurono's equivalent of Windows
-UAC to but backed by the hypervisor so that malware with ring-0 access in the
-main OS still cannot touch the prompt, read its memory, or auto-approve it.
+`src/security/ksa.cpp` / `ksa.h` implement KSA, Kurono's equivalent of Windows UAC, but
+backed by the hypervisor. That way malware with ring-0 access in the main OS still cannot
+touch the prompt, read its memory, or auto-approve it.
 
 KSA is an *auth factor* that plugs into the existing KEN privilege engine (see
 `KEN.md`). When a privilege escalation is requested, KEN runs an **escalation
@@ -11,9 +11,8 @@ active auth policy.
 
 ## Threat model
 
-The assumption is the strongest realistic one for a desktop OS: the main OS
-kernel itself is compromised (ring-0 malware). KSA's job is to keep the
-authorization decision *outside* that compromised domain:
+The assumption is that the main OS kernel itself is compromised (ring-0 malware). KSA keeps
+the authorization decision *outside* that compromised domain:
 
 - the prompt is rendered + arbitrated by hypervisor-side code operating on
   memory the main OS has **no page-table mapping into**;
@@ -24,37 +23,32 @@ authorization decision *outside* that compromised domain:
 
 ## Isolation model (how the guarantee is realized)
 
-1. **Spawn.** `KSA::SpawnContext()` carves an exactly-2 MB, 2 MB-aligned
-   physical region from the PMM (`AllocContiguous`, head/tail slack returned).
-   The region holds the prompt framebuffer, the in-context verdict struct, and
-   a credential scratch area.
-2. **Dedicated EPT.** A separate EPT root is built (`EPTManager::CreateEPT`) and
-   the region is mapped into KSA guest-physical space **only**. The main-OS
-   identity map never references it.
-3. **Unmap from the main OS, the key step.**
-   `KernelVMM::IsolateFrames(phys, 512)` removes the region from the main-OS
-   page tables. Because the low memory is identity-mapped with 2 MB huge pages,
-   this first *demotes* the covering huge page into 4 KB leaves, then zeroes the
-   target PTEs. After this, `KernelVMM::QueryMapping()` returns 0 for every
-   frame, ring-0 code in the main OS that dereferences the region faults.
-4. **Render + input (the interactive prompt).** KSA (the arbiter) is the only
-   code that briefly re-establishes an ephemeral mapping to draw the prompt and
-   read the verdict (`ksa_open_window` / `ksa_close_window`), re-isolating
-   between frames. The main-OS compositor never receives a pointer into the
-   region; only the composited frame is blitted to the screen. The prompt is a
- **real on-screen modal** (see ): it dims the desktop, shows the action +
-   requesting identity, a credential field when the policy needs one, and
-   clickable **Approve / Deny** buttons, and it blocks the escalation on live
-   keyboard + mouse input.
-5. **Result channel.** The verdict crosses back via **VMCALL `0x4B`** (`'K'`),
-   sub-function `KSA_SUB_GET_VERDICT`. The handler in `src/virt/vmexit.cpp`
-   returns a *copy* of the latched verdict (completed / approved / has-hash), 
-   never a pointer, and the credential hash itself is consumed only in-kernel by
-   KEN, never exposed over the channel.
-6. **Teardown.** The region is wiped (credential residue destroyed),
-   re-revealed, and freed.
+1. **Spawn.** `KSA::SpawnContext()` carves an exactly-2 MB, 2 MB-aligned physical region from
+   the PMM (`AllocContiguous`, head/tail slack returned). The region holds the prompt
+   framebuffer, the in-context verdict struct, and a credential scratch area.
+2. **Dedicated EPT.** A separate EPT root is built (`EPTManager::CreateEPT`) and the region
+   is mapped into KSA guest-physical space **only**. The main-OS identity map never
+   references it.
+3. **Unmap from the main OS, the key step.** `KernelVMM::IsolateFrames(phys, 512)` removes
+   the region from the main-OS page tables. Because the low memory is identity-mapped with
+   2 MB huge pages, this first *demotes* the covering huge page into 4 KB leaves, then zeroes
+   the target PTEs. After this, `KernelVMM::QueryMapping()` returns 0 for every frame, so
+   ring-0 code in the main OS that dereferences the region faults.
+4. **Render + input (the interactive prompt).** KSA (the arbiter) is the only code that briefly
+   re-establishes an ephemeral mapping to draw the prompt and read the verdict
+   (`ksa_open_window` / `ksa_close_window`), re-isolating between frames. The main-OS
+   compositor never receives a pointer into the region. Only the composited frame is blitted
+   to the screen. The prompt is a **real on-screen modal**: it dims the desktop, shows the
+   action and the requesting identity, a credential field when the policy needs one, and
+   clickable **Approve / Deny** buttons, and it blocks the escalation on live keyboard and
+   mouse input.
+5. **Result channel.** The verdict crosses back via **VMCALL `0x4B`** (`'K'`), sub-function
+   `KSA_SUB_GET_VERDICT`. The handler in `src/virt/vmexit.cpp` returns a *copy* of the latched
+   verdict (completed / approved / has-hash), never a pointer. The credential hash itself is
+   consumed only in-kernel by KEN and is never exposed over the channel.
+6. **Teardown.** The region is wiped (credential residue destroyed), re-revealed, and freed.
 
-## Nested-virtualization note (honest fallback)
+## Nested-virtualization fallback
 
 KSA wants the prompt to run inside a *true nested VM* (its own `VMLAUNCH`).
 That requires the host to expose nested VMX to Kurono. In the common dev
@@ -66,28 +60,11 @@ for an *inner* VM is not available to Kurono, so KSA runs the prompt as an
 `prompt path=ept-isolated-context` or `prompt path=nested-vm`. This is reported,
 not hidden.
 
-**What still holds in the fallback:** the memory-isolation invariant (no main-OS
-page-table mapping into the region) and the read-only result channel, both are
-exercised and proven by the self-test below. **What real hardware adds:** a true
-inner `VMLAUNCH` would also put a CPU privilege boundary between the main OS and
-the prompt's *execution*, not just its memory. On bare metal with nested VMX (or
-on the host hypervisor), KSA takes the `nested-vm` path automatically.
-
-## The KSA switch
-
-Settings > Users & Security > Approval has a KSA toggle. It turns the whole KSA prompt off
-and on, on top of the per-factor policy below. KSA is meant to stay on.
-
-- Turning it on needs nothing.
-- Turning it off needs proof. Either the session is already root (an amdo approval), or the
-  account password is given. Five wrong passwords lock the off path for 30 seconds.
-- The password factor has to be on. The switch refuses to turn KSA off while it is not.
-- While KSA is off, amdo asks for the password only. The security log records
-  `ksa switched off (password-only)`.
-- The choice is saved as `security.ksa` in the UI config and read again at boot. It is on by
-  default.
-- The shell does the same with `ken policy ksa on|off`. Turning it off from the shell is
-  `amdo ken policy ksa off`.
+**What still holds in the fallback:** the memory-isolation invariant (no main-OS page-table
+mapping into the region) and the read-only result channel are both exercised by the self-test
+below. **What real hardware adds:** a true inner `VMLAUNCH` would also put a CPU privilege
+boundary between the main OS and the prompt's *execution*, not just its memory. On bare metal
+with nested VMX (or on the host hypervisor), KSA takes the `nested-vm` path automatically.
 
 ## Auth policy (`ken policy`)
 
@@ -104,7 +81,7 @@ and `kvault_enabled`. The effective mode is derived from them.
 | `ken passwd` | change password, **no KSA involved**, normal flow |
 | `ken selftest` | run the KSA isolation self-test (logs to serial) |
 
-Disabling the KSA factor (the `kvault` part of the policy, not the switch above):
+Disabling KSA:
 ```
 ken policy kvault disable --force --acknowledge-risk
 ```
@@ -122,36 +99,34 @@ ken policy --auth=kvault --disable-passwd --acknowledge-risk
 
 ## Loophole prevention
 
-- **Neither factor can be silently fully disabled.** Landing in "both off"
-  always requires `--sovereign-override`.
-- **`--sovereign-override` is gated to the Sovereign role** (`KEN_SOVEREIGN`,
-  the root-equivalent owner added for this) and is itself audited.
-- If both factors are somehow off, **every** escalation calls
-  `RunEscalationGate` which logs a risk warning (`ACT_RISK_WARNING` +
-  `RISK: ...` to the security log) before proceeding.
-- **Unavailable factor is never silently satisfied.** If policy requires
-  `kvault` but the hypervisor isn't present, the gate downgrades to the
-  password factor and audits it; if password is also off, it refuses.
-- **EPT isolation**, the main OS has no mapping to KSA VM memory (proven at
-  runtime, below).
-- **Read-only channel**, no VMCALL sub-function writes an approval into KSA
-  memory, so a forged approval cannot be injected from the main OS.
-- **Tamper-evident audit**, all policy changes, prompts, approvals, denials,
-  overrides and risk warnings are written to `/kurono/var/log/security.log`
-  (`RuntimeLog::LogSecurity`) **even when KSA is disabled**.
-- The KSA region has **no network, no disk, no shared memory** with the main OS
-  (it is a standalone, unmapped, separately-EPT'd region).
+- **Neither factor can be silently fully disabled.** Landing in "both off" always requires
+  `--sovereign-override`.
+- **`--sovereign-override` is gated to the Sovereign role** (`KEN_SOVEREIGN`, the
+  root-equivalent owner added for this) and is itself audited.
+- If both factors are somehow off, **every** escalation calls `RunEscalationGate`, which logs
+  a risk warning (`ACT_RISK_WARNING` + `RISK: ...` to the security log) before proceeding.
+- **Unavailable factor is never silently satisfied.** If policy requires `kvault` but the
+  hypervisor isn't present, the gate downgrades to the password factor and audits it. If
+  password is also off, it refuses.
+- **EPT isolation**, the main OS has no mapping to KSA VM memory (checked at runtime, below).
+- **Read-only channel**, no VMCALL sub-function writes an approval into KSA memory, so a
+  forged approval cannot be injected from the main OS.
+- **Tamper-evident audit**, all policy changes, prompts, approvals, denials, overrides and
+  risk warnings are written to `/kurono/var/log/security.log` (`RuntimeLog::LogSecurity`)
+  **even when KSA is disabled**.
+- The KSA region has **no network, no disk, no shared memory** with the main OS. It is a
+  standalone, unmapped, separately-EPT'd region.
 
 ## Escalation gate
 
 `KEN::Escalate()` (ken/sudo and the GUI funnel here) calls
 `KEN::RunEscalationGate(session, password, reason)`, the single chokepoint:
 
-1. if both factors off → log risk warning, proceed;
-2. else require the password factor and/or the KSA factor per policy;
-3. the KSA factor calls `KSA::Prompt()` and checks `verdict.approved` (and, when
-   KSA is the sole credential collector, verifies its hash against root);
-4. returns true only if every *required* factor passed.
+1. If both factors are off, log a risk warning and proceed.
+2. Otherwise, require the password factor and/or the KSA factor, as the policy says.
+3. The KSA factor calls `KSA::Prompt()` and checks `verdict.approved`. When KSA is the sole
+   credential collector, it also checks the hash against root.
+4. The function returns true only if every *required* factor passed.
 
 ## Verification (runtime self-test)
 

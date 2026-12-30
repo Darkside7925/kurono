@@ -1,20 +1,18 @@
 //  kurono os - virtio gpu driver implementation
 //  virtio pci modern device with 2d resource management
 #include "virtio_gpu.h"
-#include "../kernel/kimage.h"   // command buffers may be high-linked kernel bss (satoru)
+#include "../kernel/kimage.h"   // command buffers may be high-linked kernel bss
 #include "../kernel/heap.h"
 #include "../kernel/io.h"
-#include "../kernel/vmm.h"   // map the high 64-bit bar before dereferencing it (satoru)
-#include "serial.h"          // [vgtime] present-phase instrument (satoru)
+#include "../kernel/pci.h"   // locked pci config access
+#include "../kernel/vmm.h"   // map the high 64-bit bar before dereferencing it
+#include "../kernel/kld_auto.h"  // KldAuto::TakesDevice: a device taken for a kld container is left alone
+#include "serial.h"          // [vgtime] present-phase instrument
+#include <string.h>
 
-// present-phase timing instrument. the present costs ~4.2ms/frame (measured:
-// caps virtio at ~236fps vs ~2030fps on the plain framebuffer) but we do not
-// know WHERE that goes - submit cost, the host's transfer, or the flush. a
-// naive async restructure was already tried and made things WORSE, so measure
-// the phases before restructuring again. split reported: build+submit, then
-// the wait for the FIRST completion (the transfer - once that retires the host
-// owns a copy and the guest backing is free to overwrite), then the extra wait
-// for the SECOND (the flush/display). (satoru)
+// present-phase timing instrument. the present costs about 4.2ms per frame (about 236fps, against
+// 2030fps on the plain framebuffer), mostly waiting for the host. split the time into build and
+// submit, the transfer, and the flush.
 static inline uint64_t vg_rdtsc() {
     uint32_t lo, hi;
     __asm__ __volatile__("rdtsc" : "=a"(lo), "=d"(hi));
@@ -25,28 +23,15 @@ static inline uint64_t vg_rdtsc() {
 // the present submits and returns; DrainPresent() retires the frame just
 // before the compositor next writes the framebuffer. exactly one frame may be
 // outstanding, so the ring can never grow and the descriptors are always
-// reclaimed. (satoru)
+// reclaimed.
 static bool     s_present_inflight = false;
 static uint16_t s_present_expected = 0;
 static uint16_t s_present_head_a   = 0;
 static uint16_t s_present_head_b   = 0;
 static uint64_t s_present_submit_cycles = 0;
-// ASYNC BY DEFAULT (kurono.vgsync=1 restores the blocking present).
-// the present submits and returns; DrainPresent() collects it at the top of
-// Graphics::SwapBuffers, immediately before the first write to fb_addr.
-//
-// MEASURED, and the useful metric was NOT throughput. present cost drops
-// 1169us -> 52us (22x), but fps is unchanged at the 60fps cap, unchanged with
-// full-screen transfers, and unchanged with host headroom - because the 1.17ms
-// is not idle latency the guest could reclaim, it is qemu doing real work on
-// the same physical cpus (composite measured 2.58ms -> 3.7ms, cancelling it).
-//
-// the win is LATENCY. a 1.17ms non-yielding busy-poll blocks every other
-// cooperative kernel process. probing with the kmemx worker's 10ms sleep, the
-// gap it actually gets: sync 10.69ms vs async 10.52ms mean over ~3000 samples,
-// two runs per arm, no overlap between arms. that is a 24% cut in scheduling
-// overshoot (685us -> 522us), and worst-case gaps trend lower too. on a
-// cooperative scheduler that is the property that matters. (satoru)
+// async present is the default. kurono.vgsync=1 restores the blocking present. the present is
+// submitted and returns, and DrainPresent() collects it at the top of Graphics::SwapBuffers, right
+// before the first write to fb_addr. the blocking present cost 1169 us per frame, the async one 52 us.
 static bool     s_present_sync = false;
 
 bool VirtIOGPU::detected = false;
@@ -76,19 +61,40 @@ static bool s_indirect_supported = false;
 // scratch indirect descriptor table (single in-flight cmd at a time on the
 // control queue keeps this safe). aligned for the device.
 static VirtQueueDesc* s_indirect_table = nullptr;
+// per-head persistent control command/response buffers: a timed out command
+// may still be read/written by the device after SendControlCommand returns.
+static uint8_t s_ctl_cmd[VIRTQ_SIZE][512] __attribute__((aligned(64)));
+static uint8_t s_ctl_resp[VIRTQ_SIZE][512] __attribute__((aligned(64)));
+static VirtQueueDesc s_ctl_ind[VIRTQ_SIZE][2] __attribute__((aligned(64)));
+
+static void virtio_ctrl_reclaim(VirtQueue* vq, uint16_t id)
+{
+    if (id >= vq->size) return;
+    if (vq->desc[id].flags & VIRTQ_DESC_F_INDIRECT) {
+        vq->desc[id].next = vq->free_head;
+        vq->free_head = id;
+        vq->num_free++;
+    } else {
+        uint16_t r = vq->desc[id].next;
+        if (r >= vq->size || r == id) return;
+        vq->desc[r].next = vq->free_head;
+        vq->free_head = r;
+        vq->desc[id].next = vq->free_head;
+        vq->free_head = id;
+        vq->num_free += 2;
+    }
+}
 
 #define VIRTIO_F_INDIRECT_DESC_BIT 28
 
 uint32_t VirtIOGPU::PciRead32(uint8_t offset) {
     uint32_t addr = (1u << 31) | ((uint32_t)pci_bus << 16) | ((uint32_t)pci_dev << 11) | ((uint32_t)pci_func << 8) | (offset & 0xFC);
-    outl(0xCF8, addr);
-    return inl(0xCFC);
+    return PCI::Read32Raw(addr);
 }
 
 void VirtIOGPU::PciWrite32(uint8_t offset, uint32_t val) {
     uint32_t addr = (1u << 31) | ((uint32_t)pci_bus << 16) | ((uint32_t)pci_dev << 11) | ((uint32_t)pci_func << 8) | (offset & 0xFC);
-    outl(0xCF8, addr);
-    outl(0xCFC, val);
+    PCI::Write32Raw(addr, val);
 }
 
 uint16_t VirtIOGPU::PciRead16(uint8_t offset) {
@@ -101,17 +107,16 @@ uint8_t VirtIOGPU::PciRead8(uint8_t offset) {
     return (val >> ((offset & 3) * 8)) & 0xFF;
 }
 
-// resolve a PCI BAR index to a base pointer, properly handling 64-bit and I/O
-// BARs. previous version treated I/O BARs as memory and stripped the wrong
-// alignment bits - this caused garbage MMIO mappings on real hardware.
+// resolve a PCI BAR index to a base pointer, handling 64-bit and I/O BARs. I/O BARs must
+// not be read as memory BARs, and the flag bits must be stripped for the BAR type. a wrong
+// mask gives garbage MMIO mappings on real hardware.
 static volatile uint8_t* resolve_bar(uint8_t bus, uint8_t dev, uint8_t func, uint8_t bar_idx) {
     if (bar_idx > 5) return nullptr;
     uint8_t off = 0x10 + bar_idx * 4;
     uint32_t addr_lo;
     {
         uint32_t cfg = (1u << 31) | ((uint32_t)bus << 16) | ((uint32_t)dev << 11) | ((uint32_t)func << 8) | (off & 0xFC);
-        outl(0xCF8, cfg);
-        addr_lo = inl(0xCFC);
+        addr_lo = PCI::Read32Raw(cfg);
     }
     if (addr_lo & 1) return nullptr; // I/O BAR - not usable for virtio modern config
     uint64_t base = (uint64_t)(addr_lo & 0xFFFFFFF0);
@@ -119,8 +124,7 @@ static volatile uint8_t* resolve_bar(uint8_t bus, uint8_t dev, uint8_t func, uin
     if (type == 0x02 && bar_idx < 5) {
         uint8_t off_hi = off + 4;
         uint32_t cfg = (1u << 31) | ((uint32_t)bus << 16) | ((uint32_t)dev << 11) | ((uint32_t)func << 8) | (off_hi & 0xFC);
-        outl(0xCF8, cfg);
-        uint32_t hi = inl(0xCFC);
+        uint32_t hi = PCI::Read32Raw(cfg);
         base |= ((uint64_t)hi << 32);
     }
     if (base == 0) return nullptr;
@@ -129,7 +133,7 @@ static volatile uint8_t* resolve_bar(uint8_t bus, uint8_t dev, uint8_t func, uin
     // virtio modern config bars around 0x3_8000_0000), so dereferencing the
     // base would #pf. identity-map ~4mb of it as uncached mmio first -- that
     // covers the common/notify/isr/device config regions. cheap + idempotent
-    // (MapPage just rewrites the pte if already mapped). (satoru)
+    // (MapPage just rewrites the pte if already mapped).
     for (uint64_t p = base & ~0xFFFULL; p < (base & ~0xFFFULL) + 0x400000ULL; p += 0x1000ULL) {
         KernelVMM::MapPage(p, p, PTE_PRESENT | PTE_WRITABLE | PTE_PCD);
     }
@@ -222,103 +226,76 @@ bool VirtIOGPU::SendControlCommand(void* cmd, uint32_t cmd_size,
                                    void* resp, uint32_t resp_size) {
     VirtQueue* vq = &controlq;
     if (!vq->desc || !vq->avail || !vq->used) return false;
+    if (!cmd || !resp || !cmd_size || !resp_size || cmd_size > 512 || resp_size > 512) return false;
+    DrainPresent();   // no present may be in flight on the same queue/table
 
-    // try the indirect-descriptor fast path when the device negotiated it.
-    // this collapses every command into a single direct ring slot.
-    if (s_indirect_supported && s_indirect_table && vq->num_free >= 1) {
-        uint16_t head = vq->free_head;
+    bool indirect = s_indirect_supported && s_indirect_table && vq->num_free >= 1;
+    uint16_t head;
+    if (indirect) {
+        head = vq->free_head;
         vq->free_head = vq->desc[head].next;
         vq->num_free--;
-
-        s_indirect_table[0].addr = KernelPhysOf(cmd);
-        s_indirect_table[0].len  = cmd_size;
-        s_indirect_table[0].flags = VIRTQ_DESC_F_NEXT;
-        s_indirect_table[0].next = 1;
-        s_indirect_table[1].addr = KernelPhysOf(resp);
-        s_indirect_table[1].len  = resp_size;
-        s_indirect_table[1].flags = VIRTQ_DESC_F_WRITE;
-        s_indirect_table[1].next = 0;
-
-        vq->desc[head].addr = KernelPhysOf(s_indirect_table);
+        memcpy(s_ctl_cmd[head], cmd, cmd_size);
+        for (uint32_t i = 0; i < resp_size; i++) s_ctl_resp[head][i] = 0;
+        VirtQueueDesc* it = s_ctl_ind[head];
+        it[0].addr = KernelPhysOf(s_ctl_cmd[head]);
+        it[0].len  = cmd_size;
+        it[0].flags = VIRTQ_DESC_F_NEXT;
+        it[0].next = 1;
+        it[1].addr = KernelPhysOf(s_ctl_resp[head]);
+        it[1].len  = resp_size;
+        it[1].flags = VIRTQ_DESC_F_WRITE;
+        it[1].next = 0;
+        vq->desc[head].addr = KernelPhysOf(it);
         vq->desc[head].len  = sizeof(VirtQueueDesc) * 2;
         vq->desc[head].flags = VIRTQ_DESC_F_INDIRECT;
         vq->desc[head].next = 0;
-
-        __asm__ volatile("mfence" ::: "memory");
-        uint16_t avail_slot = vq->avail->idx % vq->size;
-        vq->avail->ring[avail_slot] = head;
-        __asm__ volatile("mfence" ::: "memory");
-        vq->avail->idx++;
-        __asm__ volatile("mfence" ::: "memory");
-        NotifyQueue(0);
-
-        for (int i = 0; i < 2000000; i++) {
-            __asm__ volatile("mfence" ::: "memory");
-            uint16_t cur = vq->used->idx;
-            if (cur != vq->last_used_idx) {
-                vq->last_used_idx = cur;
-                vq->desc[head].next = vq->free_head;
-                vq->free_head = head;
-                vq->num_free++;
-                return true;
-            }
-            for (volatile int d = 0; d < 16; d++);
-        }
-        // submission timeout: reclaim slot so the queue does not leak
-        vq->desc[head].next = vq->free_head;
-        vq->free_head = head;
-        vq->num_free++;
-        return false;
+    } else {
+        if (vq->num_free < 2) return false;
+        uint16_t cmd_idx = vq->free_head;
+        vq->free_head = vq->desc[cmd_idx].next;
+        vq->num_free--;
+        uint16_t resp_idx = vq->free_head;
+        vq->free_head = vq->desc[resp_idx].next;
+        vq->num_free--;
+        head = cmd_idx;
+        memcpy(s_ctl_cmd[head], cmd, cmd_size);
+        for (uint32_t i = 0; i < resp_size; i++) s_ctl_resp[head][i] = 0;
+        vq->desc[cmd_idx].addr  = KernelPhysOf(s_ctl_cmd[head]);
+        vq->desc[cmd_idx].len   = cmd_size;
+        vq->desc[cmd_idx].flags = VIRTQ_DESC_F_NEXT;
+        vq->desc[cmd_idx].next  = resp_idx;
+        vq->desc[resp_idx].addr  = KernelPhysOf(s_ctl_resp[head]);
+        vq->desc[resp_idx].len   = resp_size;
+        vq->desc[resp_idx].flags = VIRTQ_DESC_F_WRITE;
+        vq->desc[resp_idx].next  = 0;
     }
-
-    if (vq->num_free < 2) return false;
-
-    uint16_t cmd_idx = vq->free_head;
-    vq->free_head = vq->desc[cmd_idx].next;
-    vq->num_free--;
-
-    uint16_t resp_idx = vq->free_head;
-    vq->free_head = vq->desc[resp_idx].next;
-    vq->num_free--;
-
-    vq->desc[cmd_idx].addr  = KernelPhysOf(cmd);
-    vq->desc[cmd_idx].len   = cmd_size;
-    vq->desc[cmd_idx].flags = VIRTQ_DESC_F_NEXT;
-    vq->desc[cmd_idx].next  = resp_idx;
-
-    vq->desc[resp_idx].addr  = KernelPhysOf(resp);
-    vq->desc[resp_idx].len   = resp_size;
-    vq->desc[resp_idx].flags = VIRTQ_DESC_F_WRITE;
-    vq->desc[resp_idx].next  = 0;
 
     __asm__ volatile("mfence" ::: "memory");
     uint16_t avail_slot = vq->avail->idx % vq->size;
-    vq->avail->ring[avail_slot] = cmd_idx;
+    vq->avail->ring[avail_slot] = head;
     __asm__ volatile("mfence" ::: "memory");
     vq->avail->idx++;
     __asm__ volatile("mfence" ::: "memory");
-
     NotifyQueue(0);
 
     for (int i = 0; i < 2000000; i++) {
         __asm__ volatile("mfence" ::: "memory");
         uint16_t cur = vq->used->idx;
-        if (cur != vq->last_used_idx) {
-            vq->last_used_idx = cur;
-            vq->desc[resp_idx].next = vq->free_head;
-            vq->free_head = cmd_idx;
-            vq->desc[cmd_idx].next = resp_idx;
-            vq->num_free += 2;
-            return true;
+        while (vq->last_used_idx != cur) {
+            uint16_t id = vq->used->ring[vq->last_used_idx % vq->size].id;
+            vq->last_used_idx++;
+            if (id == head) {
+                memcpy(resp, s_ctl_resp[head], resp_size);
+                virtio_ctrl_reclaim(vq, head);
+                return true;
+            }
+            virtio_ctrl_reclaim(vq, id);   // a timed-out command completed late
         }
         for (volatile int d = 0; d < 16; d++);
     }
-
-    // reclaim both descriptors on timeout so the ring keeps moving
-    vq->desc[resp_idx].next = vq->free_head;
-    vq->free_head = cmd_idx;
-    vq->desc[cmd_idx].next = resp_idx;
-    vq->num_free += 2;
+    // leave the descriptors and their persistent buffers alone: the device may
+    // still complete this command; it is reclaimed when its used entry arrives.
     return false;
 }
 
@@ -338,19 +315,16 @@ bool VirtIOGPU::Init() {
         for (int dev = 0; dev < 32 && !found; dev++) {
             // probe func 0 first to check vendor + multi-function
             uint32_t addr0 = (1u << 31) | ((uint32_t)bus << 16) | ((uint32_t)dev << 11);
-            outl(0xCF8, addr0);
-            uint32_t vd0 = inl(0xCFC);
+            uint32_t vd0 = PCI::Read32Raw(addr0);
             if ((vd0 & 0xFFFF) == 0xFFFF) continue;
-            outl(0xCF8, addr0 | 0x0C);
-            uint32_t hdr0 = inl(0xCFC);
+            uint32_t hdr0 = PCI::Read32Raw(addr0 | 0x0C);
             bool multi = ((hdr0 >> 16) & 0x80) != 0;
             int max_func = multi ? 8 : 1;
 
             for (int func = 0; func < max_func && !found; func++) {
                 uint32_t addr = (1u << 31) | ((uint32_t)bus << 16) | ((uint32_t)dev << 11) | ((uint32_t)func << 8);
 
-                outl(0xCF8, addr | 0x00);
-                uint32_t vendor_device = inl(0xCFC);
+                uint32_t vendor_device = PCI::Read32Raw(addr | 0x00);
                 uint16_t vendor = vendor_device & 0xFFFF;
                 uint16_t device = (vendor_device >> 16) & 0xFFFF;
 
@@ -360,12 +334,24 @@ bool VirtIOGPU::Init() {
                 if (device == VIRTIO_GPU_DEVICE_ID) {
                     is_gpu = true;
                 } else if (device >= 0x1000 && device <= 0x103F) {
-                    outl(0xCF8, addr | 0x2C);
-                    uint32_t subsys = inl(0xCFC);
+                    uint32_t subsys = PCI::Read32Raw(addr | 0x2C);
                     uint16_t subsys_id = (subsys >> 16) & 0xFFFF;
                     if (subsys_id == 16) is_gpu = true;
                 }
                 if (!is_gpu) continue;
+
+                // A kld container that was handed this device (kurono.kld.take
+                // / kurono.kldtest) owns it: its unmodified Linux driver resets
+                // the device, negotiates the queues and sets its own scanout.
+                // Two drivers on one virtio device corrupt each other's queue
+                // state, so the native backend steps aside exactly as the
+                // native Intel path does (intel_gpu.cpp) and the display
+                // manager falls back to the VGA framebuffer.
+                if (KldAuto::TakesDevice((uint8_t)bus, (uint8_t)dev,
+                                         (uint8_t)func, vendor, device)) {
+                    SerialLogger::Log("[VirtIOGPU] device taken by kld, skipped\r\n");
+                    continue;
+                }
 
                 pci_bus = (uint8_t)bus;
                 pci_dev = (uint8_t)dev;
@@ -683,6 +669,29 @@ bool VirtIOGPU::MoveCursor(uint32_t scanout, uint32_t x, uint32_t y) {
     return SendControlCommand(&cmd, sizeof(cmd), &resp, sizeof(resp));
 }
 
+bool VirtIOGPU::SetFramebuffer(void* pixels, uint32_t width, uint32_t height) {
+    if (!detected || !pixels || !width || !height) return false;
+    DrainPresent();                 // no present may still read the old resource or table
+    uint32_t old = fb_resource_id;
+    fb_resource_id = 0;
+    uint32_t res = CreateResource2D(width, height, VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM);
+    if (!res) { fb_resource_id = old; return false; }
+    uint32_t size = width * height * 4u;
+    if (!AttachBacking(res, pixels, size)) {
+        DestroyResource(res);
+        fb_resource_id = old;
+        return false;
+    }
+    if (!SetScanout(0, res, 0, 0, width, height)) {
+        DestroyResource(res);
+        fb_resource_id = old;
+        return false;
+    }
+    if (old) DestroyResource(old);
+    fb_resource_id = res;
+    return true;
+}
+
 bool VirtIOGPU::PresentFramebuffer(void* pixels, uint32_t width, uint32_t height) {
     return PresentFramebufferRect(pixels, width, height, 0, 0, width, height);
 }
@@ -703,7 +712,7 @@ void VirtIOGPU::DrainPresent() {
     }
     uint64_t waited = vg_rdtsc() - t0;
     // reclaim regardless of timeout - a leaked descriptor pair would wedge the
-    // ring, which is worse than a dropped frame. (satoru)
+    // ring, which is worse than a dropped frame.
     vq->desc[s_present_head_a].next = vq->free_head;
     vq->free_head = s_present_head_a;
     vq->num_free++;
@@ -712,9 +721,8 @@ void VirtIOGPU::DrainPresent() {
     vq->num_free++;
     s_present_inflight = false;
 
-    // prove the overlap actually works: `waitdrain` is what is LEFT of the
-    // transfer wait after the compositor's work overlapped it. it was 1127us
-    // synchronously; if async is doing its job this is ~0. (satoru)
+    // waitdrain is what is left of the transfer wait after the compositor's work
+    // overlapped it; if async is doing its job this is ~0 (1127us synchronously).
     static uint32_t s_n = 0;
     static uint64_t s_sub = 0, s_wait = 0;
     s_sub  += s_present_submit_cycles;
@@ -731,22 +739,16 @@ void VirtIOGPU::DrainPresent() {
     }
 }
 
-// PERF NOTE (measured 2026-07-27): the virtio present's synchronous wait below
-// is ~4.2ms/frame and caps this backend at ~236fps, while the plain framebuffer
-// path does ~2030fps - the "accelerated" backend is 8.6x SLOWER, and the cost
-// is the host ROUND-TRIP, not the pixels. an async restructure (submit here,
-// retire at the top of the next present) was implemented and measured: it made
-// things slightly WORSE (~210fps), because one frame of overlap only hides the
-// composite. the real fix needs multiple frames genuinely in flight, i.e. more
-// than one scanout resource to write into, plus an interrupt/fence instead of a
-// busy-poll. see the memory note framerate-virtio-is-the-bottleneck. (satoru)
+// the virtio host round-trip costs about 4.2ms per frame, not the pixels. one
+// overlapping frame only hides the composite; several frames in flight and more
+// scanout buffers are needed to do better.
 
 bool VirtIOGPU::PresentFramebufferRect(void* pixels, uint32_t width, uint32_t height,
                                        uint32_t dx, uint32_t dy,
                                        uint32_t dw, uint32_t dh) {
     if (!detected || !pixels) return false;
-    uint64_t t_present_start = vg_rdtsc();   // [vgtime] phase instrument (satoru)
-    // clamp the damage box; a degenerate one means "everything". (satoru)
+    uint64_t t_present_start = vg_rdtsc();   // [vgtime] phase instrument
+    // clamp the damage box; a degenerate one means "everything".
     if (dw == 0 || dh == 0 || dx >= width || dy >= height) {
         dx = 0; dy = 0; dw = width; dh = height;
     }
@@ -774,12 +776,9 @@ bool VirtIOGPU::PresentFramebufferRect(void* pixels, uint32_t width, uint32_t he
     // and only poll for the final used-idx update. saves one notify-and-wait
     // round trip per frame, which is the dominant cost at 60+ Hz.
     if (s_indirect_supported && s_indirect_table && controlq.num_free >= 2) {
-        // MUST be persistent: the present is async, so the host reads these
-        // command buffers AFTER we return. as stack locals they would be a
-        // use-after-scope and the host would build the frame from whatever
-        // reused that stack. safe as file-scope because exactly one frame is
-        // ever in flight and the only caller is the gui loop under g_fb_lock.
-        // (satoru)
+        // these command buffers must persist because the present is async and the host reads them after
+        // we return. stack locals would dangle. file scope is safe because only one frame is in flight,
+        // under g_fb_lock.
         static VirtGPU_TransferToHost2D xfer;
         static VirtGPU_ResourceFlush    flush;
         static VirtGPU_CtrlHdr          resp_xfer;
@@ -792,7 +791,7 @@ bool VirtIOGPU::PresentFramebufferRect(void* pixels, uint32_t width, uint32_t he
         xfer.rect.height = dh;
         // offset is where THIS rect's pixels start inside the attached backing,
         // not the rect origin - the backing is one linear width-strided buffer.
-        // a sub-rect transfer with offset 0 would upload the wrong rows. (satoru)
+        // a sub-rect transfer with offset 0 would upload the wrong rows.
         xfer.offset = ((uint64_t)dy * (uint64_t)width + (uint64_t)dx) * 4ull;
         xfer.resource_id = fb_resource_id;
 
@@ -816,13 +815,9 @@ bool VirtIOGPU::PresentFramebufferRect(void* pixels, uint32_t width, uint32_t he
         vq->free_head = vq->desc[head_b].next;
         vq->num_free--;
 
-        // two separate indirect tables: [0],[1] = xfer pair (based at &[0]);
-        // [4],[5] = flush pair (based at &[4]). the `next` field of an indirect
-        // descriptor is an index RELATIVE to its own table base, so the flush
-        // head's next must be 1 (-> [5]), NOT the absolute 5 - pointing at 5 in a
-        // 2-entry table is out of range and makes qemu reject the chain
-        // ("Desc next is 5"), which breaks the virtqueue and freezes the desktop
-        // once a real display drains the queue. (satoru)
+        // two indirect tables: [0],[1] for the transfer and [4],[5] for the flush. an indirect
+        // descriptor's next index is relative to its own table base, so the flush head's next must be 1,
+        // not 5. qemu rejects a 2-entry table pointing at 5 and freezes the display.
         s_indirect_table[0] = { KernelPhysOf(&xfer),       sizeof(xfer),       VIRTQ_DESC_F_NEXT, 1 };
         s_indirect_table[1] = { KernelPhysOf(&resp_xfer),  sizeof(resp_xfer),  VIRTQ_DESC_F_WRITE, 0 };
         s_indirect_table[4] = { KernelPhysOf(&flush),      sizeof(flush),      VIRTQ_DESC_F_NEXT, 1 };
@@ -849,33 +844,15 @@ bool VirtIOGPU::PresentFramebufferRect(void* pixels, uint32_t width, uint32_t he
         __asm__ volatile("mfence" ::: "memory");
         NotifyQueue(0);
 
-        // MEASURED: making this async (submit here, retire at the top of the
-        // next present) did NOT help - virtio went ~236fps -> ~210fps. one
-        // frame of overlap only hides the COMPOSITE (~0.5ms at fpsbench
-        // rates) while the host round-trip is ~4.2ms, so there is nothing to
-        // overlap with and the bookkeeping costs a little. the win needs
-        // several frames genuinely in flight, which needs more than one
-        // scanout resource to write into - a real change, not a reordering.
-        // keeping the simple synchronous wait until that exists. (satoru)
-        // ASYNC: do not wait here. MEASURED phase split (2883MHz, fpsbench):
-        // submit 38us, wait-for-transfer 1127us, wait-for-flush 4.5us. the
-        // whole cost is the transfer wait, and the compositor spends ~1.9ms
-        // building the NEXT frame before it touches this buffer again - which
-        // is longer than the 1.13ms wait. so hand the frame to the host and
-        // let DrainPresent() collect it at the top of the next SwapBuffers,
-        // by which point it is already done and the wait costs ~0.
-        //
-        // an earlier attempt put the drain at the top of the next PRESENT,
-        // which does NOT work: that is after the composite AND after the copy
-        // into this buffer, i.e. too late to be safe and too early to be free.
-        // the drain has to sit immediately before the first write to the
-        // framebuffer. (satoru)
+        // the present submits, does not wait, and DrainPresent() collects it before the
+        // next write to the framebuffer. the transfer wait is 1127us while the compositor
+        // spends ~1.9ms building the next frame, so it is free.
         s_present_inflight = true;
         s_present_expected = (uint16_t)(vq->last_used_idx + 2);
         s_present_head_a   = head_a;
         s_present_head_b   = head_b;
         s_present_submit_cycles = vg_rdtsc() - t_present_start;
-        // a/b arm: drain right here to reproduce the old blocking behaviour. (satoru)
+        // debug: drain right here to reproduce the blocking behaviour.
         if (s_present_sync) DrainPresent();
         return true;
     }

@@ -109,6 +109,6 @@ controller commands, polling order, or focused-surface routing.
 
 ## Mental model
 
-A cascade. Drivers observe hardware, the input manager stabilises polling, the desktop environment
-decides which surface has first claim, the WM owns frame interactions, and the focused window owns
-the final behaviour. That's the whole route.
+Input moves through a chain. Drivers observe the hardware, the input manager stabilises polling,
+the desktop environment decides which surface has first claim, the WM owns frame interactions, and
+the focused window owns the final behaviour.

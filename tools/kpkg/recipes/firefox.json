@@ -1,0 +1,5 @@
+{"name":"firefox","version":"140.11.0esr","description":"Firefox 140 ESR for Kurono (musl, Wayland), full runtime","category":"apps",
+ "license":"MPL-2.0","source":"https://ftp.mozilla.org/pub/firefox/releases/140.11.0esr/source/",
+ "existing":{"url":"/packages/firefox/firefox-140.11.0esr-full2.tar","local":"${FF_TAR}",
+             "sha256":"2cb67f7c17c37676a5b485c74e3dc1f367c8e00b32a5662f565ab85ed7fabec4"},
+ "root":"/apps/firefox","strip":1,"installs":["/apps/firefox"],"post":"firefox","unpacked":274565120}

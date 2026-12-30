@@ -1,25 +1,8 @@
 #!/bin/bash
-# i915 against the register model (d4.1/d4.2): no hardware. boots the
-# kld-i915 container on the kurono.kld.model=i915 test device and keeps the
-# probe log, the model's write log and the symbolized writer list.
-#
-#   regress_drm_i915_model.sh [variant] [extra kernel args]
-#   variant: edp (default) | tc | none
-#   env: KLD_NOBUILD=1 (reuse the container), KLD_DMC=1 (embed
-#        i915/mtl_dmc.bin from the host /lib/firmware, never committed),
-#        KLD_REG_TIMEOUT (default 180), KLD_MEM_MB (default 4096),
-#        KLD_DISPLAY (e.g. kurono.kld.display=mirror; default none: the
-#        family runs the translator test pattern and the model crc test)
-#
-# outputs in $KLD_SCRATCH/regress_i915_model_<stamp>/: serial.log,
-# writes.log ([i915m] w lines), writers.txt (return address -> function),
-# result.txt (the stop line). prints
-#   REGRESS i915_model: STOP <reason>
-# the stop reason is the result: this rig measures how far probe gets. (satoru)
 set -u
 
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
-SCRATCH_ROOT=${KLD_SCRATCH:-/mnt/windows/Users/ibrah/kw/scratch/kld}
+SCRATCH_ROOT=${KLD_SCRATCH:-$HOME/kw/scratch/kld}
 STAMP=$(date -u +%Y%m%d_%H%M%S)_$$
 VARIANT=${1:-edp}
 EXTRA=${2:-}
@@ -30,7 +13,7 @@ MON="$SCRATCH/mon.sock"
 TIMEOUT=${KLD_REG_TIMEOUT:-180}
 GUEST_RAM_MB=${KLD_MEM_MB:-4096}
 NEED_MEM_KB=$((GUEST_RAM_MB * 1024 + 6 * 1024 * 1024))
-LINUX=${LINUX:-/mnt/windows/Users/ibrah/kw/scratch/kld/linux-6.12.99}
+LINUX=${LINUX:-$HOME/kw/scratch/kld/linux-6.12.99}
 ELF="$ROOT/kld/build/i915/kld-i915.elf"
 FWDIR="$ROOT/kld/firmware/i915"
 QP=
@@ -64,8 +47,12 @@ fi
 
 CMD="kurono.kld=auto kurono.kld.take=8086:7d67@fe:0.0 kurono.kld.model=i915:$VARIANT ${KLD_DISPLAY:-} kurono.ptaudit=1 $EXTRA"
 echo "$CMD" > "$SCRATCH/cmdline.txt"
-make -C "$ROOT/src" iso -j"$(nproc)" KURONO_KERNEL_BASE=0x14000000 KURONO_KLD_EMBED=1 $FWFLAG \
-    KURONO_EXTRA_CMDLINE="$CMD" >"$SCRATCH/iso.log" 2>&1 || stop "iso build failed (see $SCRATCH/iso.log)"
+# KURONO_ISO_FILE_KERNELS=0: this rig boots with SeaBIOS (-machine pc, no OVMF)
+# and the merged default (=1) ISO is EFI-only, so SeaBIOS cannot read it
+# ("could not read from CDROM"). =0 builds the old El Torito BIOS image.
+make -C "$ROOT/src" iso -j"$(nproc)" KURONO_KERNEL_BASE=0x14000000 KURONO_KLD_EMBED=1 \
+    KURONO_ISO_FILE_KERNELS=0 $FWFLAG \
+    KURONO_EXTRA_CMDLINE="kurono.kld.iommu=0 $CMD" >"$SCRATCH/iso.log" 2>&1 || stop "iso build failed (see $SCRATCH/iso.log)"
 cp "$ROOT/build/kurono.iso" "$ISO" || stop "copy iso"
 
 while :; do
@@ -86,7 +73,7 @@ deadline=$((SECONDS + TIMEOUT))
 while [ "$SECONDS" -lt "$deadline" ]; do
     kill -0 "$QP" 2>/dev/null || { why="qemu exited"; break; }
     if [ -f "$LOG" ]; then
-        l=$(grep -a -m1 -E 'LX_UNIMPL: |\[kld-stub\]|container exited rc=|\[kld-i915\] no drm device|\[kld-i915\] (crc test pipe|crc test: no active|no output to drive)|bartest: (inside|FAIL)|write to broker mapping refused' "$LOG")
+        l=$(grep -a -m1 -E 'LX_UNIMPL: |\[kld-stub\]|container exited rc=|\[kld-i915\] no drm device|\[kld-i915\] (crc test pipe|crc test: no active|no output to drive)|\[d44\] dump done|bartest: (inside|FAIL)|write to broker mapping refused' "$LOG")
         if [ -n "$l" ]; then why="$l"; sleep 8; break; fi
     fi
     sleep 1
@@ -100,4 +87,4 @@ if [ -s "$SCRATCH/ret.txt" ]; then
 fi
 echo "[i915m] writes: $(wc -l < "$SCRATCH/writes.log") (outside display: $(grep -c ' X$' "$SCRATCH/writes.log")), log $LOG" >&2
 stop "$(echo "$why" | tr -d '\r' | cut -c1-200)"
-# end (satoru)
+# end

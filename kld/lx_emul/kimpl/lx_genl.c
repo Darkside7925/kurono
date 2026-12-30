@@ -1,11 +1,7 @@
-// lx_emul: in-container generic netlink dispatcher.
-//
-// There is no netlink socket and no ring-3 caller in M3: the caller is a thread
-// inside the container. This file mirrors the kernel's genl family/op lookup,
-// attribute validation, doit/dump callbacks and multicast fan-out for that one
-// in-process caller. Replies go to a callback instead of a socket. (satoru)
-//
-// end (satoru)
+// lx_emul: the in-container generic netlink dispatcher. There is no netlink socket and no ring-3
+// caller. The only caller is a thread inside the container. This file mirrors the kernel's genl family
+// and op lookup, attribute validation, doit and dump callbacks, and multicast fan-out, for that one
+// in-process caller. Replies go to a callback instead of a socket.
 
 #include <linux/kernel.h>
 #include <linux/errno.h>
@@ -14,6 +10,7 @@
 #include <linux/netlink.h>
 #include <net/netlink.h>
 #include <net/genetlink.h>
+#include <net/page_pool/types.h>
 #include <net/sock.h>
 
 #include "lx_kshim.h"
@@ -67,7 +64,7 @@ static int lx_genl_get_op(const struct genl_family *f, u8 cmd, bool dump,
         const struct genl_ops *o = &f->ops[i];
         if (o->cmd != cmd)
             continue;
-        // doit and dumpit share storage in genl_split_ops' union. (satoru)
+        // doit and dumpit share storage in genl_split_ops' union.
         if (dump) {
             out->start = o->start;
             out->dumpit = o->dumpit;
@@ -114,7 +111,7 @@ static int lx_genl_get_op(const struct genl_family *f, u8 cmd, bool dump,
 }
 
 // Dump handlers read sock_net(cb->skb->sk); the shim has no netlink socket,
-// so give them a bare sock bound to init_net. (satoru)
+// so give them a bare sock bound to init_net.
 static struct sock lx_genl_dump_sock;
 static bool lx_genl_dump_sock_ready;
 
@@ -128,7 +125,7 @@ static void lx_genl_dump_sock_init(void)
 
 // replies / multicast to the in-process caller
 // A dump reply skb can hold many netlink messages. Deliver one callback per
-// nlmsghdr, then free the skb exactly once. (satoru)
+// nlmsghdr, then free the skb exactly once.
 typedef void (*lx_genl_msg_cb)(struct sk_buff *skb, struct nlmsghdr *nlh);
 
 static void lx_genl_walk_skb(struct sk_buff *skb, lx_genl_msg_cb cb)
@@ -145,7 +142,7 @@ static void lx_genl_walk_skb(struct sk_buff *skb, lx_genl_msg_cb cb)
 
 // A doit reply is synchronous on the doit's own task. Record that owner with
 // the callback so an unsolicited control-port unicast arriving on the RX thread
-// cannot be consumed by a doit running on the main thread. (satoru)
+// cannot be consumed by a doit running on the main thread.
 struct lx_genl_reply_ctx {
     struct lx_task *owner;
     lx_genl_msg_cb cb;
@@ -246,7 +243,7 @@ int netlink_unicast(struct sock *ssk, struct sk_buff *skb, u32 portid, int nonbl
     if (!skb)
         return -EINVAL;
     // only the task that installed the reply callback may consume a doit
-    // reply; any other task's unicast goes to its port-id listener. (satoru)
+    // reply; any other task's unicast goes to its port-id listener.
     lx_flock(&g_reply_lock);
     lx_genl_msg_cb reply = g_reply_ctx.cb;
     struct lx_task *owner = g_reply_ctx.owner;
@@ -273,7 +270,7 @@ int netlink_broadcast_filtered(struct sock *ssk, struct sk_buff *skb,
     if (!skb)
         return -EINVAL;
     // nl80211's genlmsg_multicast_netns is inline and lands here with the
-    // global group id. Map it back to a family/name listener. (satoru)
+    // global group id. Map it back to a family/name listener.
     for (int i = 0; i < g_listener_n; i++) {
         for (int f = 0; f < g_genl_n; f++) {
             const struct genl_family *fam = g_genl[f];
@@ -320,7 +317,7 @@ void *genlmsg_put(struct sk_buff *skb, u32 portid, u32 seq,
     ghdr->version = family->version;
     ghdr->reserved = 0;
     // genlmsg_end() subtracts GENL_HDRLEN + NLMSG_HDRLEN, so the returned
-    // pointer is the user header AFTER the genlmsghdr, as upstream. (satoru)
+    // pointer is the user header AFTER the genlmsghdr, as upstream.
     return (void *)((char *)ghdr + GENL_HDRLEN);
 }
 
@@ -390,16 +387,21 @@ int lx_genl_doit(const char *family_name, struct sk_buff *skb)
     genl_info_net_set(&info, &init_net);
     memset(info.user_ptr, 0, sizeof(info.user_ptr));
 
+    // a pre_doit that failed has dropped its references and locks itself. post_doit after it
+    // dropped them again: one reference of wlan0 for every scan while it was closed.
     if (f->pre_doit)
         err = f->pre_doit(&op, skb, &info);
     if (!err && op.pre_doit)
         err = op.pre_doit(&op, skb, &info);
-    if (!err)
+    if (!err) {
         err = op.doit(skb, &info);
-    if (op.post_doit)
-        op.post_doit(&op, skb, &info);
-    if (f->post_doit)
-        f->post_doit(&op, skb, &info);
+        // upstream skips post_doit when pre_doit failed: pre_doit has already
+        // released the netdev/wiphy/rtnl it took.
+        if (op.post_doit)
+            op.post_doit(&op, skb, &info);
+        if (f->post_doit)
+            f->post_doit(&op, skb, &info);
+    }
     lx_genl_print_extack(&extack);
     kfree(tb);
     return err;
@@ -512,7 +514,13 @@ int netlink_unregister_notifier(struct notifier_block *nb)
 
 int lx_genl_notify_release(u32 portid)
 {
+    // .net is the socket's namespace, which is init_net for every caller here
+    // (af_netlink's netlink_release passes sock_net(sk)). it was left NULL:
+    // cfg80211's notifier only compares portids, but mac80211_hwsim's reads
+    // net_generic(notify->net, ...) and faulted the first time a container
+    // that links hwsim released a port.
     struct netlink_notify n = {
+        .net = &init_net,
         .protocol = NETLINK_GENERIC,
         .portid = portid,
     };
@@ -522,4 +530,30 @@ int lx_genl_notify_release(u32 portid)
     return 0;
 }
 
-// end (satoru)
+// page pool visibility (net/core/page_pool_user.c)
+// A page pool is made reachable from ring 3 only through the netdev generic
+// netlink family: page_pool_list() allocates the pool's user.id and links it to
+// the netdevice's page_pools list, page_pool_detached() and page_pool_unlist()
+// update and remove that. net/core/page_pool.c calls all three from create and
+// destroy and expects 0/-err. Nothing in a container opens that netlink family
+// (no socket, no listener), so the entire job is keeping the bookkeeping
+// consistent, which the pool itself does not read back: no xa id needed, no
+// multicast event. Real bodies, not aborts, because they run on the normal rx
+// ring setup path.
+int page_pool_list(struct page_pool *pool)
+{
+    (void)pool;
+    return 0;
+}
+
+void page_pool_detached(struct page_pool *pool)
+{
+    (void)pool;
+}
+
+void page_pool_unlist(struct page_pool *pool)
+{
+    (void)pool;
+}
+
+// end of file.

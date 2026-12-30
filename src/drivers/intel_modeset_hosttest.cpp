@@ -1,10 +1,4 @@
-// host unit test for the stage 2 maths and the dp link training state
-// machine. not part of the kernel build. run from src/drivers:
-//   g++ -std=c++17 -O1 -Wall -o /tmp/igpu2_test intel_modeset_hosttest.cpp
-//       intel_modeset_calc.cpp intel_dp_lt.cpp dp_edid_decode.cpp && /tmp/igpu2_test
-// expected values are recomputed here straight from the linux formulas
-// (or worked by hand in the comments), not copied from the code under
-// test. (satoru)
+// a host unit test for the display maths and link training; not in the kernel build.
 #include <cstdio>
 #include <cstring>
 #include <cstdint>
@@ -20,7 +14,7 @@ using namespace IgpuCalc;
 
 static void test_c20() {
     // intel_c20pll_calc_port_clock on each mtl_c20_dp table must give the
-    // table's own rate (linux warns in intel_c20_pll_find_table otherwise) (satoru)
+    // table's own rate (linux warns in intel_c20_pll_find_table otherwise)
     const uint32_t rates[] = { 162000, 270000, 540000, 810000 };
     for (uint32_t r : rates) {
         const C20Pll* p = C20DpTable(r);
@@ -31,22 +25,22 @@ static void test_c20() {
         CHECK(C20UsesMpllb(*p), "dp1.4 uses mpllb");
     }
     // hbr1 by hand: mult 0x08c = 140, tx_clk_div 1, frac 0x5000, ref 76800:
-    // ((140 << 15) + 20480) * 76800 >> 17 = 2700000, /10 = 270000, << 1 >> 1 (satoru)
+    // ((140 << 15) + 20480) * 76800 >> 17 = 2700000, /10 = 270000, << 1 >> 1
     CHECK(C20DpTable(300000) == nullptr, "no table for a non dp1.4 rate");
     CHECK(C20DpRate(270000) == 1 && C20DpRate(540000) == 2 && C20DpRate(810000) == 3 && C20DpRate(162000) == 0, "dp rate codes");
     CHECK(LinkSymbolClock(270000) == 270000 && LinkSymbolClock(810000) == 810000, "symbol clock");
 }
 
 static void test_mode_and_link() {
-    // the aoc edid 60 hz timing: 262430 khz, h 2560 48 32 80 (2720), v 1440 3 5 160 (1608) (satoru)
+    // the aoc edid 60 hz timing: 262430 khz, h 2560 48 32 80 (2720), v 1440 3 5 160 (1608)
     Mode m;
     CHECK(ModeFromDtd(262430, 2560, 160, 48, 32, 1440, 168, 3, 5, true, true, false, &m), "dtd ok");
     CHECK(m.htotal == 2720 && m.vtotal == 1608 && m.hsync_start == 2608 && m.hsync_end == 2640, "h timings %u %u %u", m.htotal, m.hsync_start, m.hsync_end);
     CHECK(m.vsync_start == 1443 && m.vsync_end == 1448, "v sync");
     CHECK(m.refresh_mhz == 60001, "refresh %u", m.refresh_mhz);
-    // data rate: 262430 * 24 / 8 = 787290 kB/s (satoru)
+    // data rate: 262430 * 24 / 8 = 787290 kB/s
     CHECK(ModeDataRate(262430, 24) == 787290, "data rate %u", ModeDataRate(262430, 24));
-    // 2560 px * 24 bpp / (8 * 4 lanes) = 1920 symbol cycles exactly -> no overhead (satoru)
+    // 2560 px * 24 bpp / (8 * 4 lanes) = 1920 symbol cycles exactly -> no overhead
     CHECK(LinkRequired(4, 2560, 262430, 24) == 787290, "link required %u", LinkRequired(4, 2560, 262430, 24));
     CHECK(LinkDataRate(270000, 4) == 1080000 && LinkDataRate(162000, 4) == 648000, "link data rates");
     LinkCfg c[12];
@@ -54,7 +48,7 @@ static void test_mode_and_link() {
     CHECK(n >= 1 && c[0].rate_khz == 270000 && c[0].lanes == 4, "first config hbr x4, got %u x%d", n ? c[0].rate_khz : 0, n ? c[0].lanes : 0);
     n = LinkConfigs(810000, 2, 262430, 2560, 24, c, 12);
     CHECK(n >= 1 && c[0].rate_khz == 540000 && c[0].lanes == 2, "pin d: hbr2 x2");
-    // 144 hz: 592370 khz needs 1777110 kB/s: hbr3 x2 (1620000) is short (satoru)
+    // 144 hz: 592370 khz needs 1777110 kB/s: hbr3 x2 (1620000) is short
     n = LinkConfigs(810000, 4, 592370, 2560, 24, c, 12);
     CHECK(n >= 1 && c[0].rate_khz == 540000 && c[0].lanes == 4, "144 hz first config hbr2 x4");
     bool has_hbr3x2 = false;
@@ -62,7 +56,7 @@ static void test_mode_and_link() {
     CHECK(!has_hbr3x2, "hbr3 x2 cannot carry 144 hz");
     CHECK(RateToBwCode(270000) == 0x0A && RateToBwCode(810000) == 0x1E && BwCodeToRate(0x14) == 540000, "bw codes");
 
-    // m/n, recomputed from intel_link_compute_m_n / compute_m_n (satoru)
+    // m/n, recomputed from intel_link_compute_m_n / compute_m_n
     MN mn;
     ComputeMN(24, 4, 262430, 270000, &mn);
     uint64_t dm = (uint64_t)787290 * 0x8000000ull / 1080000ull;
@@ -96,13 +90,13 @@ static void test_levels_ggtt_misc() {
     CHECK(s.vswing == 48 && s.pre_cursor == 0 && s.post_cursor == 0, "preset 9");
     s = C20Dp14Level(3);
     CHECK(s.vswing == 34 && s.post_cursor == 14, "preset 3");
-    // mtl_ggtt_pte_encode(addr, pat 2): present bit 0, pat1 bit 53 (satoru)
+    // mtl_ggtt_pte_encode(addr, pat 2): present bit 0, pat1 bit 53
     CHECK(MtlGgttPte(0x123456000ull, 2) == 0x0020000123456001ull, "pte %llx", (unsigned long long)MtlGgttPte(0x123456000ull, 2));
     CHECK(MtlGgttPte(0x1000ull, 3) == ((1ull << 52) | (1ull << 53) | 0x1001ull), "pte pat 3");
     CHECK(MtlGgttPte(0x123456789ull, 0) == 0x123456001ull, "pte drops low bits");
     // the zero-copy window live-pte rule: present + address inside ram, with
     // only lm/pat allowed on top. an absent pte, a stale non-pte value and an
-    // address above the managed top are not live mappings. (satoru)
+    // address above the managed top are not live mappings.
     const uint64_t top = 0x100000000ull;
     CHECK(GgttPteLive(MtlGgttPte(0x800000ull, MTL_PAT_UC), top), "lm scanout pte is live");
     CHECK(GgttPteLive(MtlGgttPte(0x1000ull, 0), top), "pte without pat is live");
@@ -130,16 +124,16 @@ static void test_wm() {
     WmParams wp;
     WmParamsLinear(262430, 2720, 2560, 4, &wp);
     // 2560 * 4 = 10240 bytes / 512 = 20, + 1 = 21 blocks per line; linetime
-    // ceil(2720000 / 262430) = 11 us (satoru)
+    // ceil(2720000 / 262430) = 11 us
     CHECK((wp.blocks_per_line_fx >> 16) == 21 && (wp.blocks_per_line_fx & 0xFFFF) == 0, "blocks per line");
     CHECK(wp.linetime_us == 11, "linetime us %u", wp.linetime_us);
     WmLevel z = { false, 0, 0, 0 }, l0, l3;
     // latency 2 < 11: method1 = 2 * 262430 * 4 / 512000 = 2.05 (+1) -> 4 + 1 = 5,
-    // raised to 21 blocks; lines ceil(3.05 / 21) = 1; min_ddb max(21 + 3, 21) + 1 = 25 (satoru)
+    // raised to 21 blocks; lines ceil(3.05 / 21) = 1; min_ddb max(21 + 3, 21) + 1 = 25
     PlaneWm(wp, 2, z, &l0);
     CHECK(l0.enable && l0.blocks == 21 && l0.lines == 1 && l0.min_ddb == 25, "wm0 %u/%u/%u", l0.blocks, l0.lines, l0.min_ddb);
     // latency 16 >= 11: method2 = ceil(16 * 262430 / 2720000) = 2 lines * 21 = 42;
-    // blocks 43, lines 2, min_ddb 43 + 5 + 1 = 49 (satoru)
+    // blocks 43, lines 2, min_ddb 43 + 5 + 1 = 49
     PlaneWm(wp, 16, l0, &l3);
     CHECK(l3.enable && l3.blocks == 43 && l3.lines == 2 && l3.min_ddb == 49, "wm16 %u/%u/%u", l3.blocks, l3.lines, l3.min_ddb);
     WmLevel r;
@@ -157,12 +151,12 @@ static void test_wm() {
     CHECK(lat2[0] == 2 && lat2[1] == 2 && lat2[2] == 8 && lat2[5] == 40, "latency monotonic");
 }
 
-// mocked dp sink for the link training state machine (satoru)
+// mocked dp sink for the link training state machine
 struct Sink {
     uint8_t dpcd[0x3000];
-    uint8_t lttpr[0x400];         // 0xf0000.. (satoru)
-    int lanes_ok_vswing;          // cr done once train_set vswing >= this (satoru)
-    int eq_preemph;               // eq done once pre-emphasis >= this (satoru)
+    uint8_t lttpr[0x400];         // 0xf0000..
+    int lanes_ok_vswing;          // cr done once train_set vswing >= this
+    int eq_preemph;               // eq done once pre-emphasis >= this
     bool never_cr, never_eq;
     int writes;
     uint8_t src_pattern;
@@ -181,7 +175,7 @@ static uint8_t* sink_at(uint32_t a) {
 }
 
 static void sink_update_status() {
-    // dprx: lane status from the lane set and the pattern (satoru)
+    // dprx: lane status from the lane set and the pattern
     uint8_t pat = g_k.dpcd[0x102] & 0xF;
     int lanes = g_k.dpcd[0x101] & 0x1F;
     uint8_t st[4] = {};
@@ -204,7 +198,7 @@ static void sink_update_status() {
     g_k.dpcd[0x205] = 1;
     g_k.dpcd[0x206] = (uint8_t)(adj[0] | (adj[1] << 4));
     g_k.dpcd[0x207] = (uint8_t)(adj[2] | (adj[3] << 4));
-    // lttpr 1: trained straight away when its pattern is set (satoru)
+    // lttpr 1: trained straight away when its pattern is set
     uint8_t lp = g_k.lttpr[0x10] & 0xF;
     uint8_t ls = lp == 1 ? 0x11 : (lp == 7 ? 0x77 : 0);
     g_k.lttpr[0x30] = ls; g_k.lttpr[0x31] = ls; g_k.lttpr[0x32] = lp == 7 ? 1 : 0;
@@ -234,7 +228,7 @@ static void m_log(void*, const char* s) { g_k.log_lines++; if (getenv("LT_VERBOS
 
 static void sink_reset() {
     memset(&g_k, 0, sizeof(g_k));
-    // dp 1.4, hbr3, 4 lanes, tps3 + enhanced, tps4, aux rd interval 0 (satoru)
+    // dp 1.4, hbr3, 4 lanes, tps3 + enhanced, tps4, aux rd interval 0
     g_k.dpcd[0] = 0x14; g_k.dpcd[1] = 0x1E; g_k.dpcd[2] = 0xC4; g_k.dpcd[3] = 0x81;
     g_k.lanes_ok_vswing = 1;
     g_k.eq_preemph = 1;
@@ -272,7 +266,7 @@ static void test_lt() {
     CHECK(strstr(g_k.trace, "w 00102: 07 09 09 09 09") != nullptr, "tps4 (scrambled) with the cr lane sets");
     CHECK(strstr(g_k.trace, "src pattern 21") != nullptr && strstr(g_k.trace, "src pattern 07") != nullptr, "source patterns");
 
-    // tps3 sink (no tps4): pattern 3 | scrambling disable (satoru)
+    // tps3 sink (no tps4): pattern 3 | scrambling disable
     sink_reset();
     g_k.dpcd[3] = 0x01;
     p = params(0);
@@ -281,7 +275,7 @@ static void test_lt() {
     CHECK(ok && r.pattern == DpLt::TP3, "tps3 path");
     CHECK(strstr(g_k.trace, "w 00102: 23") != nullptr, "tps3 sent with scrambling disabled");
 
-    // a sink that never locks: bounded, fails cleanly (satoru)
+    // a sink that never locks: bounded, fails cleanly
     sink_reset();
     g_k.never_cr = true;
     p = params(0);
@@ -292,7 +286,7 @@ static void test_lt() {
     CHECK(g_k.dpcd[0x102] == 0 && g_k.idle_calls == 1, "pattern disabled + idle even on failure");
     printf("info: never-cr sink: %d cr loops, reason \"%s\"\n", r.cr_loops, r.reason);
 
-    // eq that never completes: 5 tries (satoru)
+    // eq that never completes: 5 tries
     sink_reset();
     g_k.never_eq = true;
     p = params(0);
@@ -300,7 +294,7 @@ static void test_lt() {
     ok = DpLt::TrainAllPhys(o, p, &r);
     CHECK(!ok && r.eq_loops == 5, "eq bounded by 5 tries: %d", r.eq_loops);
 
-    // one lttpr in non-transparent mode: phy 1 first via 0xf0010, then dprx (satoru)
+    // one lttpr in non-transparent mode: phy 1 first via 0xf0010, then dprx
     sink_reset();
     p = params(1);
     p.lttpr_phy_caps[0][0] = 0; p.lttpr_phy_caps[0][1] = 3;
@@ -313,7 +307,7 @@ static void test_lt() {
     CHECK(g_k.lttpr[0x10] == 0, "lttpr pattern disabled after its training");
     CHECK(g_k.lttpr_phy_trained[1] == 3, "lttpr saw tps1 and tps4");
 
-    // two lanes (pin assignment d) (satoru)
+    // two lanes (pin assignment d)
     sink_reset();
     p = params(0);
     p.lanes = 2; p.rate_khz = 540000;
@@ -335,7 +329,7 @@ static void timing(uint32_t hz_milli, uint32_t pixclk, uint16_t h, uint16_t v, D
 
 static void test_timing_pick() {
     // a 2560x1440 monitor whose edid offers 60, 143.912 and 165 hz, plus a
-    // 1080p 240 hz entry that must never be picked at the native size. (satoru)
+    // 1080p 240 hz entry that must never be picked at the native size.
     DpEdid::Edid e;
     e.preferred = 0;
     e.nt = 4;
@@ -367,7 +361,7 @@ static void test_timing_pick() {
     n = DpEdid::RatesAtPreferred(f, rates, 8);
     CHECK(n == 1 && rates[0] == 60, "only the native rate is offered, got %d", n);
 
-    // a 59.94 hz edn rate rounds to 60 in the human list. (satoru)
+    // a 59.94 hz edn rate rounds to 60 in the human list.
     DpEdid::Edid g;
     g.preferred = 0;
     g.nt = 1;
@@ -378,7 +372,7 @@ static void test_timing_pick() {
 
 // PickFittingTiming: the preferred 4k60 does not fit a 300 mhz pixel clock
 // cap, so the largest fitting timing wins, refresh nearest 60 among equal
-// sizes, lower clock on a tie; nothing fits -> -1. (satoru)
+// sizes, lower clock on a tie; nothing fits -> -1.
 static bool fits_300mhz(const DpEdid::Timing& t, void* ctx) { return t.pixclk_khz <= *(uint32_t*)ctx; }
 
 static void test_fitting_pick() {
@@ -421,4 +415,4 @@ int main() {
     return g_fail ? 1 : 0;
 }
 
-// end (satoru)
+// end of file.

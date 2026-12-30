@@ -1,7 +1,7 @@
 #include "timer.h"
 #include "../proc/scheduler.h"
 #include "../proc/smp.h"
-#include "cpu_detect.h"   // TSC frequency for a VMware-robust ms clock (satoru)
+#include "cpu_detect.h"   // tsc frequency for the ms clock.
 
 uint16_t Timer::pit_div;
 uint32_t Timer::pit_freq;
@@ -19,7 +19,6 @@ void Timer::Init(uint32_t hz) {
     outb_io(0x40, (uint8_t)(pit_div & 0xFF));
     outb_io(0x40, (uint8_t)((pit_div >> 8) & 0xFF));
 
-    // initialize polling state
     ticks = 0;
     last_counter = ReadCounter();
     accum_ticks = 0;
@@ -55,50 +54,45 @@ void Timer::PollUpdate() {
 // the damage oracle holds the ui clock while it renders its reference frame: on the one
 // cpu that renders, GetRealMs returns the held value, so animations step by the same
 // dt as in the frame being checked. every other cpu and GetRealMs64 (the scheduler
-// timebase) are untouched. (satoru)
+// timebase) are untouched.
 static volatile uint32_t g_ui_hold_cpu = 0xFFFFFFFFu;
 static volatile uint32_t g_ui_hold_ms = 0;
 void Timer::HoldUiMs(bool on, uint32_t ms) {
     if (on) { g_ui_hold_ms = ms; g_ui_hold_cpu = SMP::CpuIndex(); }
     else g_ui_hold_cpu = 0xFFFFFFFFu;
 }
+bool Timer::UiHeld() { return g_ui_hold_cpu != 0xFFFFFFFFu; }
 uint32_t Timer::GetRealMs() {
     if (__builtin_expect(g_ui_hold_cpu != 0xFFFFFFFFu, 0) && SMP::CpuIndex() == g_ui_hold_cpu) return g_ui_hold_ms;
     return (uint32_t)GetRealMs64();
 }
 
+static bool g_tsc_clock = false;
+bool Timer::TscClock() { return g_tsc_clock; }
+
+static uint64_t g_tsc_base = 0;
+void Timer::StartAt(uint64_t ms) { GetRealMs64(); if (g_tsc_clock) g_tsc_base -= ms * TscPerMs(); }
+
 uint64_t Timer::GetRealMs64() {
-    // once the preemptive scheduler is running, source the millisecond clock
-    // from the PIT-IRQ-advanced g_sched_now_ms (via Scheduler::NowMs). the
-    // polled PollUpdate() clock loses whole PIT reload periods between calls,
-    // so sampling it at ~1ms cadence (e.g. a SleepMs(1) frame pacer) makes it
-    // crawl far behind wall-clock - which froze the gui at "FPS 0". the IRQ
-    // clock is monotonic and cadence-independent. before Start() (early boot)
-    // we still use the polled clock since IRQs/scheduler aren't up yet. (satoru)
-    // TSC-based monotonic ms clock. the PIT-IRQ-advanced g_sched_now_ms
-    // (OnTimerTick(1) per IRQ) UNDERCOUNTS badly on VMware, which COALESCES
-    // timer interrupts - fewer IRQs delivered means the clock crawls, so the
-    // gui's 60fps pace + 250ms damage-gate fallback rarely fire and you get a
-    // 5-10 minute black screen before the desktop crawls up. the polled PIT
-    // counter instead loses whole reload periods between infrequent samples.
-    // the TSC is immune to both: VMware exposes a constant-rate virtual TSC
-    // independent of interrupt delivery, calibrated once at boot (CPUDetect,
-    // via the precise PIT ch2 one-shot). read it directly. (satoru)
+    // the kernel millisecond clock. before Start() the polled clock is all there is; after that,
+    // the PIT-IRQ tick undercounts when VMware coalesces interrupts, and the polled clock loses whole
+    // periods between samples. use the TSC, calibrated once at boot, which is immune to both.
     static uint64_t tsc_per_ms = 0;
-    static uint64_t tsc_base   = 0;
+    uint64_t& tsc_base = g_tsc_base;
     static bool     tsc_ready  = false;
     if (!tsc_ready) {
         uint64_t f = CPUDetect::GetInfo().frequency.tsc_frequency;
         // a tsc that changes rate with the p-state (core 2, k8/k10 and other
         // pre-invariant parts) cannot be a wall clock: boot calibration would
         // go wrong on the first downclock. hypervisors present a constant-rate
-        // virtual tsc even when they hide cpuid.80000007. (satoru)
+        // virtual tsc even when they hide cpuid.80000007.
         bool steady = CPUDetect::HasInvariantTSC() || CPUDetect::IsHypervisor();
         if (steady && f >= 1000000ull) {            // sane (>= 1 MHz)
             tsc_per_ms = f / 1000ull;
             uint32_t lo, hi; __asm__ __volatile__("rdtsc" : "=a"(lo), "=d"(hi));
             tsc_base = ((uint64_t)hi << 32) | lo;
             tsc_ready = true;
+            g_tsc_clock = true;
         }
     }
     if (tsc_ready) {
@@ -113,19 +107,24 @@ uint64_t Timer::GetRealMs64() {
     return total_real_ms;
 }
 
+uint64_t Timer::TscPerMs() {
+    uint64_t f = CPUDetect::GetInfo().frequency.tsc_frequency;
+    return f >= 1000000ull ? f / 1000ull : 2000000ull;
+}
+
 uint32_t Timer::ElapsedSinceLast() {
     uint32_t now = GetRealMs();
     uint32_t elapsed = now - last_elapsed_ms;
     // clamp impossible deltas: the clock source switches once at boot
     // (polled -> TSC), which can produce a one-time backward/huge jump, and a
-    // single call never legitimately spans >60s of real time. (satoru)
+    // single call never legitimately spans >60s of real time.
     if (elapsed > 60000u) elapsed = 0;
     last_elapsed_ms = now;
     return elapsed;
 }
 
 uint32_t Timer::GetTicks() {
-    return GetRealMs();  // real ms (compatible with old code expecting ms)
+    return GetRealMs();  // real ms, kept for callers that expect ms.
 }
 
 void Timer::WaitMs(uint32_t ms) {

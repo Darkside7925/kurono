@@ -4,7 +4,7 @@
 // this is glue, not a second crypto implementation: hmac and cmac come from
 // the unmodified crypto/shash.c and its templates, aes key unwrap uses the
 // unmodified lib/crypto/aes.c block functions as 802.11-2020 12.7.2 requires.
-// (satoru)
+//
 
 #include <linux/types.h>
 #include <linux/string.h>
@@ -120,7 +120,7 @@ int wpa_crypto_cmac_aes(const u8 *key, unsigned int key_len,
 }
 
 // RFC 3394 aes key unwrap, 128 bit kek. 802.11-2020 12.7.2 uses it to carry
-// the key data of message 3/4 and of the group key handshake. (satoru)
+// the key data of message 3/4 and of the group key handshake.
 int wpa_crypto_aes_unwrap(const u8 kek[16], const u8 *in, unsigned int in_len,
                           u8 *out)
 {
@@ -164,4 +164,42 @@ void wpa_crypto_random_bytes(void *buf, unsigned int len)
     get_random_bytes(buf, len);
 }
 
-// end (satoru)
+// RFC 3394 aes key wrap, 128 bit kek. the inverse of wpa_crypto_aes_unwrap and
+// the authenticator's side of 802.11-2020 12.7.2.
+int wpa_crypto_aes_wrap(const u8 kek[16], const u8 *in, unsigned int in_len,
+                        u8 *out)
+{
+    struct crypto_aes_ctx ctx;
+    u8 a[8], b[16];
+    unsigned int n, i, t;
+    int j;
+
+    if (!kek || !in || !out || in_len < 8 || (in_len & 7))
+        return -EINVAL;
+    if (aes_expandkey(&ctx, kek, 16))
+        return -EINVAL;
+    n = in_len / 8;
+    memcpy(a, "\xa6\xa6\xa6\xa6\xa6\xa6\xa6\xa6", 8);
+    memcpy(out + 8, in, in_len);
+    for (j = 0; j <= 5; j++) {
+        for (i = 1; i <= n; i++) {
+            t = n * j + i;
+            memcpy(b, a, 8);
+            memcpy(b + 8, out + 8 * i, 8);
+            aes_encrypt(&ctx, b, b);
+            memcpy(a, b, 8);
+            a[4] ^= (u8)(t >> 24);
+            a[5] ^= (u8)(t >> 16);
+            a[6] ^= (u8)(t >> 8);
+            a[7] ^= (u8)t;
+            memcpy(out + 8 * i, b + 8, 8);
+        }
+    }
+    memcpy(out, a, 8);
+    memzero_explicit(&ctx, sizeof(ctx));
+    memzero_explicit(a, sizeof(a));
+    memzero_explicit(b, sizeof(b));
+    return 0;
+}
+
+// end of file.

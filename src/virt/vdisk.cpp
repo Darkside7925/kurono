@@ -223,7 +223,7 @@ void VirtualDisk::Reset() {
     xfer_lba      = 0;
 
     irq_pending   = false;
-    irq_enabled   = true; // nien = 0 → interrupts enabled
+    irq_enabled   = true; // nien = 0 means interrupts are enabled
 
     memset(xfer_buf, 0, ATA_XFER_BUF_SIZE);
 }
@@ -685,7 +685,7 @@ void VirtualDisk::AbortCommand(uint8_t err_bits) {
 //  debug
 
 void VirtualDisk::DumpState() {
-    SerialLogger::Log("=== VDisk State ===\r\n");
+    SerialLogger::Log("VDisk State\r\n");
 
     SerialLogger::Log("  Storage: ");
     if (storage) {

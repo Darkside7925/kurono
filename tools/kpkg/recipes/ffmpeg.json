@@ -1,0 +1,4 @@
+{"name":"ffmpeg","version":"5.1.11","description":"FFmpeg command line (decoders and demuxers Kurono media uses)","category":"media",
+ "license":"LGPL-2.1-or-later","source":"https://ffmpeg.org/releases/ffmpeg-5.1.11.tar.xz",
+ "files":[{"src":"${REPO}/src/userprogs/ffmpeg.elf","dest":"usr/bin/ffmpeg","mode":"0755"}],
+ "installs":["/usr/bin/ffmpeg"],"notice":true}

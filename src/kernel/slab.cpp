@@ -117,7 +117,7 @@ bool Slab::Init(){
         if (!generic[i]) {
             // a generic kmalloc cache failed to initialize. the slab allocator
             // is critical infrastructure (kmalloc depends on it), so a partially
-            // built cache table is fatal rather than something to limp on. (satoru)
+            // built cache table is fatal rather than something to limp on.
             KERNEL_PANIC("slab: failed to create a generic kmalloc cache (satoru)");
         }
     }
@@ -127,7 +127,6 @@ bool Slab::Init(){
     return true;
 }
 
-// cache creation
 
 kmem_cache* Slab::CacheCreate(const char* name, uint32_t object_size, uint32_t align){
     if (!Buddy::IsReady())              return nullptr;
@@ -393,7 +392,7 @@ int Slab::DumpProcInfo(char* out, int max_len){
 }
 
 // live object bytes across every cache: in_use_objs * object_size. the slab
-// pages themselves are in the buddy pool; this is the part handed to callers. (satoru)
+// pages themselves are in the buddy pool; this is the part handed to callers.
 uint64_t Slab::InUseBytes(){
     uint64_t n = 0;
     for (int i = 0; i < cache_count; i++)

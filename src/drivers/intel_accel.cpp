@@ -1,34 +1,37 @@
 // intel display acceleration, stage 3a: hardware cursor plane on display
 // version 14 (meteor lake / arrow lake). see intel_accel.h for the contract
-// and scratchpad/oc_gpuaccel_design.md for the analysis and the later stages.
+//
 //
 // linux sources (torvalds/linux v6.12, drivers/gpu/drm/i915/display/ unless
-// noted), cited next to the steps below: (satoru)
+// noted), cited next to the steps below:
 //  - intel_cursor_regs.h: CURCNTR 0x70080, CURBASE 0x70084, CURPOS 0x70088,
 //    CUR_FBC_CTL 0x700a0, CUR_SURFLIVE 0x700ac, CUR_WM 0x70140 + 4n,
 //    CUR_WM_TRANS 0x70168, CUR_WM_SAGV 0x70158, CUR_WM_SAGV_TRANS 0x7015c,
-//    CUR_BUF_CFG 0x7017c, MCURSOR_MODE_64_ARGB_AX 0x27. (satoru)
+//    CUR_BUF_CFG 0x7017c, MCURSOR_MODE_64_ARGB_AX 0x27.
 //  - intel_cursor.c: i9xx_cursor_update_arm (write fbc_ctl, cntr, pos, base;
 //    base arms), skl_write_cursor_wm, i9xx_cursor_size_ok (64/128/256 argb,
-//    square unless CUR_FBC_CTL), intel_cursor_position. (satoru)
+//    square unless CUR_FBC_CTL), intel_cursor_position.
 //  - skl_watermark.c: skl_cursor_allocation (max(32, min_ddb) for one active
 //    pipe), skl_compute_plane_wm, skl_crtc_allocate_plane_ddb (a level that
-//    does not fit is disabled), skl_write_plane_wm. (satoru)
+//    does not fit is disabled), skl_write_plane_wm.
 //  - skl_universal_plane_regs.h: PLANE_CTL 0x70180, PLANE_STRIDE 0x70188,
 //    PLANE_POS 0x7018c, PLANE_SIZE 0x70190, PLANE_SURF 0x7019c,
 //    PLANE_SURFLIVE 0x701ac, PLANE_WM 0x70240, PLANE_WM_TRANS 0x70268,
 //    PLANE_WM_SAGV 0x70258, PLANE_WM_SAGV_TRANS 0x7025c,
-//    PLANE_BUF_CFG 0x7027c. (satoru)
+//    PLANE_BUF_CFG 0x7027c.
 //  - skl_universal_plane.c: icl_plane_update_arm (plane_surf write arms a
-//    double buffered plane update). (satoru)
+//    double buffered plane update).
 //  - gt/intel_ggtt.c / intel_gtt.h: GEN6_GSMBASE 0x108100, GEN11_BDSM_MASK
 //    63:20, MTL_PCODE_STOLEN_ACCESS 0x138914, mtl_ggtt_pte_encode (present
-//    bit 0, lm bit 1, addr 45:12, pat 52:53). (satoru)
-//  - i915_reg.h: GEN6_GSMBASE, MTL_PCODE_STOLEN_ACCESS. (satoru)
+//    bit 0, lm bit 1, addr 45:12, pat 52:53).
+//  - i915_reg.h: GEN6_GSMBASE, MTL_PCODE_STOLEN_ACCESS.
 //  - intel_psr_regs.h: EDP_PSR_ENABLE 0x60800 bit 31, EDP_PSR2_ENABLE
-//    0x60900 bit 31 (a hardware cursor update can be swallowed by psr). (satoru)
+//    0x60900 bit 31 (a hardware cursor update can be swallowed by psr).
+#include "../kernel/kld_igpu.h"
 #include "intel_accel.h"
-#include "../kernel/kimage.h"   // scanout target may be a direct-map buffer (satoru)
+#include "intel_flip.h"          // the direct page flip (kurono.igpu.flip=1)
+#include "flip_chain.h"
+#include "../kernel/kimage.h"   // scanout target may be a direct-map buffer
 #include "intel_display_probe.h"
 #include "intel_modeset.h"
 #include "intel_gt.h"
@@ -43,28 +46,29 @@
 #include "../kernel/vmm.h"
 #include "../kernel/pmm.h"
 #include "../proc/spinlock.h"
+#include "../ui/frame_pacer.h"   // vblank/flip-latch phase source for kurono.pace.vsync
 #include "../proc/smp.h"
 
 namespace {
 
 using DpEdid::Txt;
 
-// shared registers (satoru)
-constexpr uint32_t R_PWR_WELL_CTL2 = 0x45404;   // state bit 2*idx, PW_1 idx 0, PW_2 idx 1 (satoru)
+// shared registers
+constexpr uint32_t R_PWR_WELL_CTL2 = 0x45404;   // state bit 2*idx, PW_1 idx 0, PW_2 idx 1
 constexpr uint32_t R_DC_STATE_EN = 0x45504;
-constexpr uint32_t R_DISP_ARB_CTL2 = 0x45004;   // disp_ipc_enable bit 3 (satoru)
+constexpr uint32_t R_DISP_ARB_CTL2 = 0x45004;   // disp_ipc_enable bit 3
 constexpr uint32_t R_MTL_LATENCY[3] = { 0x45780, 0x45784, 0x45788 };
 constexpr uint32_t R_MTL_LATENCY_SAGV = 0x4578c;
-constexpr uint32_t R_STOLEN_ACCESS = 0x138914;  // == 1: direct gsm access allowed (satoru)
-constexpr uint32_t R_GSMBASE = 0x108100;        // 64 bit, gen11_bdsm_mask 63:20 (satoru)
+constexpr uint32_t R_STOLEN_ACCESS = 0x138914;  // == 1: direct gsm access allowed
+constexpr uint32_t R_GSMBASE = 0x108100;        // 64 bit, gen11_bdsm_mask 63:20
 constexpr uint32_t R_SRD_CTL_A = 0x60800, R_PSR2_CTL_A = 0x60900;
 constexpr uint32_t R_PP_STATUS0 = 0xc7200;
 
-// per pipe (pipe offset 0x1000, transcoder offset 0x1000) (satoru)
-constexpr uint32_t P_DCY = 0x70000;              // pipedsl: scanline in bits 19:0 (satoru)
-constexpr uint32_t P_FRMCNT = 0x70040;           // PIPE_FRMCNT_G4X: frames since the pipe came up (satoru)
-constexpr uint32_t P_FLIPCNT = 0x70044;          // PIPE_FLIPCOUNT_G4X: primary plane flips latched (satoru)
-constexpr uint32_t R_TIMESTAMP_CTR = 0x44070;    // IVB_TIMESTAMP_CTR: free running microsecond counter (satoru)
+// per pipe (pipe offset 0x1000, transcoder offset 0x1000)
+constexpr uint32_t P_DCY = 0x70000;              // pipedsl: scanline in bits 19:0
+constexpr uint32_t P_FRMCNT = 0x70040;           // PIPE_FRMCNT_G4X: frames since the pipe came up
+constexpr uint32_t P_FLIPCNT = 0x70044;          // PIPE_FLIPCOUNT_G4X: primary plane flips latched
+constexpr uint32_t R_TIMESTAMP_CTR = 0x44070;    // IVB_TIMESTAMP_CTR: free running microsecond counter
 constexpr uint32_t P_TRANSCONF = 0x70008;
 constexpr uint32_t P_CUR_CTL = 0x70080, P_CUR_BASE = 0x70084, P_CUR_POS = 0x70088;
 constexpr uint32_t P_CUR_FBC = 0x700a0, P_CUR_SURFLIVE = 0x700ac;
@@ -75,16 +79,16 @@ constexpr uint32_t P_PL_SIZE = 0x70190, P_PL_SURF = 0x7019c, P_PL_OFFSET = 0x701
 constexpr uint32_t P_PL_SURFLIVE = 0x701ac;
 constexpr uint32_t P_PL_WM0 = 0x70240, P_PL_WM_SAGV = 0x70258, P_PL_WM_SAGV_TRANS = 0x7025c;
 constexpr uint32_t P_PL_WM_TRANS = 0x70268, P_PL_BUF_CFG = 0x7027c;
-constexpr uint32_t P_PL_BUF_CFG_STRIDE = 0x100;  // plane 2..5 buf cfg + 0x100 each (satoru)
+constexpr uint32_t P_PL_BUF_CFG_STRIDE = 0x100;  // plane 2..5 buf cfg + 0x100 each
 constexpr uint32_t T_HTOTAL = 0x60000, T_LINK_M1 = 0x60040, T_LINK_N1 = 0x60044;
 constexpr uint32_t T_DDI_FUNC = 0x60400;
-constexpr uint32_t R_DDI_CLK_VALFREQ = 0x64030;  // + port * 0x100 (satoru)
+constexpr uint32_t R_DDI_CLK_VALFREQ = 0x64030;  // + port * 0x100
 
 constexpr uint32_t TRANSCONF_ENABLE = 1u << 31;
 constexpr uint32_t PLANE_CTL_ENABLE = 1u << 31;
 constexpr uint32_t PLANE_CTL_FORMAT_MASK = 0xFu << 24;
 constexpr uint32_t PLANE_CTL_TILING_MASK = 7u << 10;
-constexpr uint32_t MCURSOR_MODE_64_ARGB = 0x27;   // argb 64x64 (satoru)
+constexpr uint32_t MCURSOR_MODE_64_ARGB = 0x27;   // argb 64x64
 constexpr uint32_t CURSOR_POS_Y_MASK = 0x7FFFu << 16;
 constexpr uint32_t PLANE_WM_EN = 1u << 31;
 constexpr uint32_t PLANE_WM_LINES_MASK = 0x1FFFu << 14;
@@ -95,13 +99,13 @@ constexpr uint32_t PIPE_N = 2;
 constexpr uint32_t CURSOR_W = 64, CURSOR_H = 64;
 constexpr uint32_t CURSOR_BYTES = CURSOR_W * CURSOR_H * 4;
 constexpr uint32_t CURSOR_PAGES = (CURSOR_BYTES + 0xFFFu) / 0x1000u;
-constexpr uint32_t SLOT_SLACK = 0x1000;          // leave the page after the fb untouched (satoru)
-constexpr uint32_t DDB_BANK = 2048;              // blocks per pipe bank on mtl (satoru)
-constexpr uint32_t CURSOR_MIN_BLOCKS = 32;       // skl_cursor_allocation, one active pipe (satoru)
+constexpr uint32_t SLOT_SLACK = 0x1000;          // leave the page after the fb untouched
+constexpr uint32_t DDB_BANK = 2048;              // blocks per pipe bank on mtl
+constexpr uint32_t CURSOR_MIN_BLOCKS = 32;       // skl_cursor_allocation, one active pipe
 constexpr uint64_t PTE_ADDR = 0x00003FFFFFFFF000ull;
-constexpr uint64_t GSM_MASK = 0xFFFFFFFFFFFFF000ull & ~0xFFFFFull;  // bits 63:20 (satoru)
+constexpr uint64_t GSM_MASK = 0xFFFFFFFFFFFFF000ull & ~0xFFFFFull;  // bits 63:20
 
-// logging (satoru)
+// where the log output goes.
 char* g_out = nullptr;
 int g_out_max = 0, g_out_pos = 0;
 
@@ -109,6 +113,15 @@ void begin_out(char* out, int maxo) {
     g_out = out; g_out_max = maxo; g_out_pos = 0;
     if (out && maxo > 0) out[0] = 0;
 }
+
+struct OutScope {
+    bool clear;
+    explicit OutScope(bool c) : clear(c) {}
+    ~OutScope() {
+        if (!clear) return;
+        g_out = nullptr; g_out_max = 0; g_out_pos = 0;
+    }
+};
 
 void emit(const char* line) {
     SerialLogger::Log("[igpu-accel] ");
@@ -130,7 +143,7 @@ struct Ln {
     void go() { emit(b); }
 };
 
-// tsc clock, same shape as stage 1/2 (satoru)
+// tsc clock, same shape as stage 1/2
 uint64_t g_tpu = 0;
 bool g_clock_init = false;
 
@@ -160,25 +173,13 @@ void udelay(uint32_t us) {
     }
 }
 
-// cpu-safe elapsed time (satoru)
-// rdtsc values are only comparable on the cpu that took them. the laptop's
-// firmware hands over with a different IA32_TSC_ADJUST per cpu (linux logs
-// "[Firmware Bug]: TSC ADJUST: CPU0: -1797404919 force to 0" there on every
-// boot), so the bsp's rdtsc was 0.6 to 0.9 s behind the aps'. the page flip
-// latch timeout did tsc() - pending_tsc with the arm taken on the boot
-// animation's ap and the check made by the gui on the bsp: the difference
-// wrapped, and a flip a few ms old was declared "not latched within 250 ms".
-// the kernel now zeroes the msr at boot (SMP::TscAdjustBoot), but nothing
-// below depends on that. a Lapse measures one interval and only ever adds the
-// difference of two rdtsc values taken on the same cpu by consecutive looks;
-// a look from another cpu adds nothing and becomes the new reference. the
-// result is a lower bound of the real time, exact while one cpu does the
-// looking (the gui loop), and it can never run ahead. (satoru)
+// rdtsc values only compare on the cpu that took them, and firmware can set a
+// different TSC_ADJUST per cpu. a Lapse adds only looks on the same cpu.
 struct Lapse { uint32_t cpu; uint64_t tsc; uint64_t us; };
 
 inline void cpu_tsc_now(uint32_t* cpu, uint64_t* t) {
     uint64_t fl;
-    __asm__ __volatile__("pushfq; pop %0; cli" : "=r"(fl) :: "memory");   // the index and the count belong together (satoru)
+    __asm__ __volatile__("pushfq; pop %0; cli" : "=r"(fl) :: "memory");   // the index and the count belong together
     *cpu = SMP::CpuIndex();
     *t = tsc();
     if (fl & 0x200ull) __asm__ __volatile__("sti" ::: "memory");
@@ -196,7 +197,7 @@ uint64_t lapse_us(Lapse& l, uint32_t* cpu_out = nullptr) {
     if (c == l.cpu && t >= l.tsc) {
         uint64_t adv = (t - l.tsc) / tpu;
         l.us += adv;
-        l.tsc += adv * tpu;          // keeps the sub-microsecond remainder (satoru)
+        l.tsc += adv * tpu;          // keeps the sub-microsecond remainder
     } else {
         l.cpu = c;
         l.tsc = t;
@@ -205,23 +206,22 @@ uint64_t lapse_us(Lapse& l, uint32_t* cpu_out = nullptr) {
     return l.us;
 }
 
-// mmio with the write allowlist (satoru)
+// mmio with the write allowlist
 volatile uint8_t* g_mmio = nullptr;
 struct Range { uint32_t lo, hi; };
 Range g_allow[32];
 int g_nallow = 0;
 int g_blocked = 0;
-// register writes are logged only inside the self-test, enable and off paths
-// (WrLog below). it used to be always on, so every runtime cursor move logged
-// two lines: at a 1000 hz mouse that is thousands of log lines a second on
-// the input path with the cursor lock held. (satoru)
+// register writes are logged only inside the self-test, enable and off paths (WrLog
+// below), so a runtime cursor move does not add log lines on the input path with the
+// cursor lock held.
 bool g_log_writes = false;
 struct WrLog {
     bool s;
     WrLog() : s(g_log_writes) { g_log_writes = true; }
     ~WrLog() { g_log_writes = s; }
 };
-uint32_t g_rt_writes = 0;       // silent runtime writes, for the status line (satoru)
+uint32_t g_rt_writes = 0;       // silent runtime writes, for the status line
 
 void allow_reset() { g_nallow = 0; }
 void allow_add(uint32_t lo, uint32_t hi) { if (g_nallow < 32) g_allow[g_nallow++] = Range{ lo, hi }; }
@@ -264,14 +264,14 @@ bool wait_reg(uint32_t off, uint32_t mask, uint32_t want, uint32_t timeout_us, u
     return (v & mask) == want;
 }
 
-// gsm / ggtt pte access, read and validate only (satoru)
+// gsm / ggtt pte access, read and validate only
 struct Gsm {
     bool ok;
     bool direct;
     uint64_t base;
 };
 Gsm g_gsm = {};
-bool g_gsm_pages[2048] = {};   // ggtt pte pages we mapped uncached (satoru)
+bool g_gsm_pages[2048] = {};   // ggtt pte pages we mapped uncached
 
 bool gsm_open() {
     if (g_gsm.ok) return true;
@@ -279,7 +279,7 @@ bool gsm_open() {
     uint64_t lo = (uint64_t)rd(R_GSMBASE), hi = (uint64_t)rd(R_GSMBASE + 4);
     uint64_t base = ((hi << 32) | lo) & GSM_MASK;
     g_gsm.direct = (acc == 1) && base != 0;
-    // i915 direct_stolen_access else bar0 + 8 mb (gen6_gttadr_offset) (satoru)
+    // i915 direct_stolen_access else bar0 + 8 mb (gen6_gttadr_offset)
     g_gsm.base = g_gsm.direct ? base : (uint64_t)(uintptr_t)g_mmio + (8ull << 20);
     g_gsm.ok = g_gsm.base != 0;
     {
@@ -306,34 +306,34 @@ uint64_t gsm_pte(uint32_t idx) {
     return *(volatile uint64_t*)(uintptr_t)(g_gsm.base + (uint64_t)idx * 8);
 }
 
-// state (satoru)
+// this holds the state for one render pipe.
 struct Pipe {
     uint32_t id;
     bool lit;
-    bool probed;            // surface and tail ptes validated (satoru)
+    bool probed;            // surface and tail ptes validated
     bool ready;             // the self-test passed and the pipe can be used
-    bool verified;          // surflive latched during the self-test (satoru)
-    bool failed;            // runtime failure, never try this pipe again (satoru)
-    bool live;              // cur_ctl currently enabled (satoru)
-    bool saved;             // cursor/ddb registers saved for restore (satoru)
-    bool pl_saved;          // primary plane regs saved because we carved (satoru)
-    uint32_t ggtt;          // plane surface ggtt offset (satoru)
-    uint64_t phys;          // cpu alias of that surface (satoru)
+    bool verified;          // surflive latched during the self-test
+    bool failed;            // runtime failure, never try this pipe again
+    bool live;              // cur_ctl currently enabled
+    bool saved;             // cursor/ddb registers saved for restore
+    bool pl_saved;          // primary plane regs saved because we carved
+    uint32_t ggtt;          // plane surface ggtt offset
+    uint64_t phys;          // cpu alias of that surface
     uint32_t stride, w, h;
     uint64_t vis_bytes;
-    uint32_t slot_ggtt;     // cursor image ggtt offset (satoru)
-    uint64_t slot_phys;     // cpu alias of the cursor image (satoru)
-    bool own_ptes;          // slot backed by a pte window we wrote (satoru)
-    uint64_t own_phys;      // pmm pages behind that window (satoru)
+    uint32_t slot_ggtt;     // cursor image ggtt offset
+    uint64_t slot_phys;     // cpu alias of the cursor image
+    bool own_ptes;          // slot backed by a pte window we wrote
+    uint64_t own_phys;      // pmm pages behind that window
     uint32_t own_frames;
     uint64_t saved_pte[CURSOR_PAGES + 1];
-    uint32_t pte_idx;       // first pte index of that window (satoru)
+    uint32_t pte_idx;       // first pte index of that window
     uint32_t cur_ddb_start, cur_ddb_end;
     uint32_t pixclk_khz, htotal;
-    // saved cursor registers (satoru)
+    // saved cursor registers
     uint32_t s_ctl, s_base, s_pos, s_fbc;
     uint32_t s_wm[6], s_wm_trans, s_wm_sagv, s_wm_sagv_trans, s_buf;
-    // saved primary plane registers when carved (satoru)
+    // saved primary plane registers when carved
     uint32_t s_pl_wm[6], s_pl_wm_trans, s_pl_wm_sagv, s_pl_wm_sagv_trans, s_pl_buf, s_pl_surf;
     int cur_x, cur_y;
 };
@@ -344,7 +344,7 @@ bool g_boot_once = false;
 uint64_t g_fb_phys = 0;
 uint32_t g_fb_w = 0, g_fb_h = 0, g_fb_pitch = 0;
 bool g_pte_fallback = false;
-bool g_wm_calc = false;          // kurono.igpu.accel.wmcalc=1: old computed primary wm (satoru)
+bool g_wm_calc = false;          // kurono.igpu.accel.wmcalc=1: old computed primary wm
 Spinlock g_lock;
 char g_last_err[96];
 void set_last_error(const char* s) {
@@ -357,7 +357,7 @@ uint32_t g_hw_updates = 0, g_sw_fallbacks = 0, g_failures = 0;
 uint64_t g_gui_cycles = 0;
 bool g_visible = true;
 
-// pipe a registers we never write, diffed to prove that (satoru)
+// pipe a registers we never write, diffed to prove that
 struct ARef { const char* name; uint32_t off; };
 const ARef PIPE_A_REGS[] = {
     { "transconf_a", 0x70008 }, { "plane_ctl_a1", 0x70180 }, { "plane_surf_a1", 0x7019c },
@@ -380,7 +380,7 @@ void diff_pipe_a(const char* when, bool allow_ddb, int* out_of_spec) {
         if (now[i] == g_pipe_a_before[i]) continue;
         // the cursor ddb/wm carve deliberately rewrites pipe a's primary ddb
         // and watermarks; they are logged but are not an out-of-spec change.
-        // cur_buf_cfg is the cursor's own ddb, always ours to set. (satoru)
+        // cur_buf_cfg is the cursor's own ddb, always ours to set.
         bool expected = allow_ddb &&
                         (PIPE_A_REGS[i].off == 0x7027c || PIPE_A_REGS[i].off == 0x70240 ||
                          PIPE_A_REGS[i].off == 0x7017c);
@@ -398,19 +398,20 @@ void diff_pipe_a(const char* when, bool allow_ddb, int* out_of_spec) {
 
 void allow_pipe(uint32_t p) {
     uint32_t b = 0x70000 + p * 0x1000;
-    allow_add(b + 0x080, b + 0x088);            // cur ctl/base/pos (satoru)
-    allow_add(b + 0x0a0, b + 0x0a4);            // cur fbc, chicken (satoru)
-    allow_add(b + 0x0ac, b + 0x0ac);            // cur surflive (satoru)
-    allow_add(b + 0x140, b + 0x17c);            // cur wm0..5/trans/sagv/buf_cfg (satoru)
-    allow_add(b + 0x180, b + 0x19c);            // primary plane, ddb carve + zero-copy (satoru)
-    allow_add(b + 0x1a0, b + 0x1a4);            // keymax + plane_offset, zero-copy slice (satoru)
-    allow_add(b + 0x1ac, b + 0x1ac);            // plane surflive (satoru)
-    allow_add(b + 0x240, b + 0x27c);            // plane wm0..5/trans/sagv/buf_cfg (satoru)
+    allow_add(b + 0x080, b + 0x088);            // cur ctl/base/pos
+    allow_add(b + 0x0a0, b + 0x0a4);            // cur fbc, chicken
+    allow_add(b + 0x0ac, b + 0x0ac);            // cur surflive
+    allow_add(b + 0x140, b + 0x17c);            // cur wm0..5/trans/sagv/buf_cfg
+    allow_add(b + 0x180, b + 0x19c);            // primary plane, ddb carve + zero-copy
+    allow_add(b + 0x1a0, b + 0x1a4);            // keymax + plane_offset, zero-copy slice
+    allow_add(b + 0x1ac, b + 0x1ac);            // plane surflive
+    allow_add(b + 0x240, b + 0x27c);            // plane wm0..5/trans/sagv/buf_cfg
 }
 
-// cursor image (satoru)
+// cursor image
 uint32_t g_cursor_img[CURSOR_W * CURSOR_H];
 
+uint32_t g_cursor_line = 0xFF000000u, g_cursor_fill = 0xFFFFFFFFu;
 void build_cursor_image(bool checker) {
     static const uint8_t bitmap[16][12] = {
         {1,1,0,0,0,0,0,0,0,0,0,0},
@@ -434,12 +435,12 @@ void build_cursor_image(bool checker) {
     for (int y = 0; y < 16; y++)
         for (int x = 0; x < 12; x++) {
             uint8_t p = bitmap[y][x];
-            if (p == 1) g_cursor_img[y * CURSOR_W + x] = 0xFF000000u;
-            else if (p == 2) g_cursor_img[y * CURSOR_W + x] = 0xFFFFFFFFu;
+            if (p == 1) g_cursor_img[y * CURSOR_W + x] = g_cursor_line;
+            else if (p == 2) g_cursor_img[y * CURSOR_W + x] = g_cursor_fill;
         }
     if (checker) {
         // visible self-test pattern in the top right of the fetched square,
-        // so a user can confirm the plane really is scanning our buffer (satoru)
+        // so a user can confirm the plane really is scanning our buffer
         for (int y = 0; y < 16; y++)
             for (int x = 0; x < 16; x++)
                 g_cursor_img[y * CURSOR_W + 32 + x] =
@@ -450,7 +451,7 @@ void build_cursor_image(bool checker) {
 bool write_cursor_image(Pipe* p, bool checker) {
     build_cursor_image(checker);
     // map the slot pages uncached before writing: the fb tail may be wc
-    // mapped by graphics or not mapped at all (satoru)
+    // mapped by graphics or not mapped at all
     for (uint32_t i = 0; i < CURSOR_PAGES + 1; i++) {
         uint64_t a = p->slot_phys + (uint64_t)i * 4096;
         if (!KernelVMM::MapPage(a, a, PTE_PRESENT | PTE_WRITABLE | PTE_PCD)) {
@@ -464,14 +465,14 @@ bool write_cursor_image(Pipe* p, bool checker) {
     for (uint32_t o = 0; o < CURSOR_BYTES; o += 64)
         __asm__ __volatile__("clflush (%0)" : : "r"((uint8_t*)(uintptr_t)p->slot_phys + o) : "memory");
     __asm__ __volatile__("mfence" ::: "memory");
-    // read back a few words through the same alias (satoru)
+    // read back a few words through the same alias
     bool ok = dst[0] == g_cursor_img[0] && dst[CURSOR_W * CURSOR_H - 1] == g_cursor_img[CURSOR_W * CURSOR_H - 1];
     Ln l; l.t.s("cursor image: 0x"); l.t.x((uint32_t)(p->slot_phys >> 32), 8); l.t.x((uint32_t)p->slot_phys, 8);
     l.t.s(" ggtt 0x"); l.t.x(p->slot_ggtt, 8); l.t.s(ok ? " written" : " READ BACK MISMATCH"); l.go();
     return ok;
 }
 
-// watermarks (satoru)
+// watermarks
 void read_latencies(uint16_t lat[6], uint16_t* sagv_block, bool* ipc) {
     uint16_t raw[6];
     for (int i = 0; i < 3; i++) {
@@ -500,7 +501,7 @@ bool compute_wms(uint32_t pixclk_khz, uint32_t htotal, uint32_t width, uint32_t 
         prev = out->wm[lv];
         if (out->wm[lv].min_ddb > ddb_size) {
             // skl_crtc_allocate_plane_ddb: a level that does not fit is off,
-            // and its regs copy the level below (skl_need_wm_copy_wa) (satoru)
+            // and its regs copy the level below (skl_need_wm_copy_wa)
             IgpuCalc::WmLevel off = { false, 0, 0, 0 };
             if (lv > 0) { off.blocks = out->wm[lv - 1].blocks; off.lines = out->wm[lv - 1].lines; }
             out->wm[lv] = off;
@@ -537,7 +538,7 @@ void write_plane_wms(uint32_t b, const WmSet& w) {
     wr(b + P_PL_WM_SAGV_TRANS - 0x70000, IgpuCalc::WmRegVal(w.sagv_trans));
 }
 
-// pipe discovery and validation (satoru)
+// pipe discovery and validation
 bool pipe_lit(uint32_t id) {
     uint32_t b = 0x70000 + id * 0x1000;
     if (!(rd(b + 0x008) & TRANSCONF_ENABLE)) return false;
@@ -545,14 +546,14 @@ bool pipe_lit(uint32_t id) {
 }
 
 bool pte_ok(uint64_t pte) {
-    return (pte & 1) != 0;   // present (satoru)
+    return (pte & 1) != 0;   // present
 }
 
-void restore_ptes(Pipe* p);   // forward, probe_surface rolls back its own window (satoru)
+void restore_ptes(Pipe* p);   // forward, probe_surface rolls back its own window
 
 // validate the surface pte against the known cpu framebuffer address, then
 // walk the tail ptes and prove they are present, contiguous and the same kind
-// of mapping. fills slot_ggtt/slot_phys on success. (satoru)
+// of mapping. fills slot_ggtt/slot_phys on success.
 bool probe_surface(Pipe* p, uint64_t hint_phys) {
     if (!p->ggtt) return false;
     uint32_t idx = p->ggtt >> 12;
@@ -581,7 +582,7 @@ bool probe_surface(Pipe* p, uint64_t hint_phys) {
         return false;
     }
     // the cursor image goes after the visible bytes, one page of slack, and
-    // needs CURSOR_PAGES + 1 contiguous ptes (one extra for prefetch) (satoru)
+    // needs CURSOR_PAGES + 1 contiguous ptes (one extra for prefetch)
     uint64_t tail = (p->vis_bytes + 0xFFFu) & ~0xFFFull;
     uint64_t slot_off = tail + SLOT_SLACK;
     uint32_t first = (uint32_t)(slot_off >> 12);
@@ -598,23 +599,18 @@ bool probe_surface(Pipe* p, uint64_t hint_phys) {
     }
     p->slot_ggtt = p->ggtt + (uint32_t)slot_off;
     if (tail_ok) {
-        // contiguous ptes prove the cpu alias continues at the same offset (satoru)
+        // contiguous ptes prove the cpu alias continues at the same offset
         p->slot_phys = hint_phys + slot_off;
     } else {
-        // safe fallback: back the cursor slot with our own pmm pages and a 5
-        // entry pte window in the padding of the same ggtt window. it lives
-        // past the visible framebuffer, inside the window the pipe already
-        // scans, and every old pte is saved and restored on off. enabled by
-        // default: a gop framebuffer frequently maps only its visible bytes,
-        // which used to reject the whole pipe and leave the software cursor
-        // in charge. kurono.igpu.accel.noptefb=1 turns it off. (satoru)
+        // the cursor slot is backed by pmm pages and a 5 entry pte window in the same ggtt
+        // window, with old ptes restored. kurono.igpu.accel.noptefb=1 turns it off.
         if (!g_pte_fallback) {
             Ln l; l.t.s("pipe "); l.t.c((char)('A' + p->id));
             l.t.s(": firmware did not map the fb tail and the pte fallback is off (kurono.igpu.accel.noptefb=1)"); l.go();
             return false;
         }
         uint32_t frames = CURSOR_PAGES + 1;
-        uint64_t own = PMM::AllocContiguous(frames);
+        uint64_t own = PMM::AllocContiguousIdentity(frames);
         if (!own) {
             Ln l; l.t.s("pipe "); l.t.c((char)('A' + p->id)); l.t.s(": no contiguous memory for the cursor pte window, refusing"); l.go();
             return false;
@@ -636,6 +632,7 @@ bool probe_surface(Pipe* p, uint64_t hint_phys) {
             if (*slot != IgpuCalc::MtlGgttPte(own + (uint64_t)i * 4096, IgpuCalc::MTL_PAT_UC)) rb = false;
         }
         p->own_ptes = true;
+        KldIgpu::ScanoutAdd(own, frames);   // stays for the boot
         p->slot_phys = own;
         Ln l; l.t.s("pipe "); l.t.c((char)('A' + p->id)); l.t.s(": cursor pte window "); l.t.d((uint64_t)(CURSOR_PAGES + 1));
         l.t.s(" entries at ggtt 0x"); l.t.x(p->slot_ggtt, 8); l.t.s(" pmm 0x");
@@ -659,7 +656,10 @@ void restore_ptes(Pipe* p) {
         *slot = p->saved_pte[i];
     }
     __asm__ __volatile__("mfence" ::: "memory");
-    if (p->own_phys && p->own_frames) PMM::FreeContiguous(p->own_phys, p->own_frames);
+    if (p->own_phys && p->own_frames) {
+        KldIgpu::ScanoutDrop(p->own_phys, p->own_frames);   // stop the container mapping them
+        PMM::FreeContiguous(p->own_phys, p->own_frames);
+    }
     p->own_phys = 0; p->own_frames = 0; p->own_ptes = false;
     Ln l; l.t.s("pipe "); l.t.c((char)('A' + p->id)); l.t.s(": cursor pte window restored"); l.go();
 }
@@ -686,14 +686,14 @@ bool probe_pipe(uint32_t id, uint64_t hint_phys) {
         Ln l; l.t.s("pipe "); l.t.c((char)('A' + id)); l.t.s(": plane offset is not 0, refusing"); l.go();
         return false;
     }
-    uint32_t st = rd(b + 0x188) & 0xFFF;   // plane_stride mask 11:0 (satoru)
+    uint32_t st = rd(b + 0x188) & 0xFFF;   // plane_stride mask 11:0
     p->stride = st * 64;
     uint32_t sz = rd(b + 0x190);
     p->w = (sz & 0xFFFF) + 1;
     p->h = ((sz >> 16) & 0xFFFF) + 1;
     // plane_surf is armed from a 4k-aligned ggtt offset, so check the raw
     // register for the low bits before masking it: masking first made the
-    // probe_surface alignment test impossible to pass (it always saw zero). (satoru)
+    // probe_surface alignment test impossible to pass (it always saw zero).
     uint32_t surf = rd(b + 0x19c);
     if (surf & 0xFFFu) {
         Ln l; l.t.s("pipe "); l.t.c((char)('A' + id)); l.t.s(": plane surf 0x");
@@ -706,9 +706,10 @@ bool probe_pipe(uint32_t id, uint64_t hint_phys) {
         return false;
     }
     p->vis_bytes = (uint64_t)p->stride * p->h;
+    KldIgpu::NoteSurface(p->ggtt, p->vis_bytes + 0x40000);   // and the cursor slot in its tail
     // the cursor slot lives in the tail of the surface's 16 mb ggtt window,
     // so the surface must start on a 16 mb boundary and the visible bytes plus
-    // the slot must fit inside that window. (satoru)
+    // the slot must fit inside that window.
     if (p->ggtt & 0xFFFFFF) {
         Ln l; l.t.s("pipe "); l.t.c((char)('A' + id)); l.t.s(": plane ggtt is not 16 mb aligned, refusing"); l.go();
         return false;
@@ -718,7 +719,7 @@ bool probe_pipe(uint32_t id, uint64_t hint_phys) {
         return false;
     }
     // pixel clock from the transcoder m/n and the ddi valfreq, the same
-    // intel_dotclock_calculate the stage 0 probe decodes (satoru)
+    // intel_dotclock_calculate the stage 0 probe decodes
     uint32_t func = rd(tb + 0x400);
     uint32_t psel = (func >> 27) & 0xF;
     uint32_t lm = rd(tb + 0x40) & 0xFFFFFF;
@@ -737,10 +738,10 @@ bool probe_pipe(uint32_t id, uint64_t hint_phys) {
     return true;
 }
 
-// cursor ddb (satoru)
+// cursor ddb
 // pick a cursor ddb range: an existing sane CUR_BUF_CFG, a free tail of the
 // pipe bank, or (pipe a) 32 blocks carved off the end of the primary plane.
-// returns true and fills start/end, or false. (satoru)
+// returns true and fills start/end, or false.
 bool find_cursor_ddb(Pipe* p, uint32_t need, uint32_t* start, uint32_t* end, bool* carve) {
     uint32_t b = 0x70000 + p->id * 0x1000;
     uint32_t pcfg = rd(b + P_PL_BUF_CFG - 0x70000);
@@ -756,12 +757,12 @@ bool find_cursor_ddb(Pipe* p, uint32_t need, uint32_t* start, uint32_t* end, boo
     // an enabled primary with no buf_cfg has not had a ddb range assigned at
     // all (some firmware leaves it zero and relies on the hardware default).
     // assume it owns the whole pipe bank so the carve below can still reserve
-    // the cursor range and program both ranges consistently. (satoru)
+    // the cursor range and program both ranges consistently.
     if (!pcfg) { pstart = 0; pend = DDB_BANK; }
-    // planes 2..4, i.e. everything except the primary and the cursor (satoru)
+    // planes 2..4, i.e. everything except the primary and the cursor
     uint32_t used[4][2]; int nu = 0;
     auto add_used = [&](uint32_t s, uint32_t e) { if (e > s && nu < 4) { used[nu][0] = s; used[nu][1] = e; nu++; } };
-    for (int pl = 1; pl < 4; pl++) {   // planes 2..4, plane 1 is the primary (satoru)
+    for (int pl = 1; pl < 4; pl++) {   // planes 2..4, plane 1 is the primary
         uint32_t v = rd(b + P_PL_BUF_CFG - 0x70000 + (uint32_t)pl * P_PL_BUF_CFG_STRIDE);
         if (v) add_used(v & 0xFFF, ((v >> 16) & 0x1FFF) + 1);
     }
@@ -787,7 +788,7 @@ bool find_cursor_ddb(Pipe* p, uint32_t need, uint32_t* start, uint32_t* end, boo
         return true;
     }
     // carve off the primary's end. the carved range is inside the primary, so
-    // only the other planes and the existing cursor range can conflict. (satoru)
+    // only the other planes and the existing cursor range can conflict.
     if (!pend || pend <= pstart + 64 || pend < need ||
         overlaps_other(pend - need, pend) || overlaps_cursor(pend - need, pend)) {
         Ln l; l.t.s("pipe "); l.t.c((char)('A' + p->id)); l.t.s(": no room for a cursor ddb, refusing"); l.go();
@@ -818,7 +819,7 @@ void restore_plane_regs(Pipe* p) {
     wr(b + P_PL_WM_SAGV - 0x70000, p->s_pl_wm_sagv);
     wr(b + P_PL_WM_SAGV_TRANS - 0x70000, p->s_pl_wm_sagv_trans);
     wr(b + P_PL_BUF_CFG - 0x70000, p->s_pl_buf);
-    wr(b + P_PL_SURF - 0x70000, p->s_pl_surf);   // arms the restore (satoru)
+    wr(b + P_PL_SURF - 0x70000, p->s_pl_surf);   // arms the restore
     p->pl_saved = false;
     Ln l; l.t.s("pipe "); l.t.c((char)('A' + p->id)); l.t.s(": primary plane ddb/wm restored"); l.go();
 }
@@ -846,22 +847,22 @@ void restore_cursor_regs(Pipe* p) {
     wr(b + P_CUR_WM_SAGV_TRANS - 0x70000, p->s_wm_sagv_trans);
     wr(b + P_CUR_BUF_CFG - 0x70000, p->s_buf);
     wr(b + 0x0a0, p->s_fbc);
-    wr(b + 0x080, p->s_ctl);    // off or whatever the firmware had (satoru)
+    wr(b + 0x080, p->s_ctl);    // off or whatever the firmware had
     wr(b + 0x088, p->s_pos);
     wr(b + 0x084, p->s_base);
     p->saved = false;
     p->live = false;
 }
 
-uint32_t cursor_pos_val(int x, int y) { return IgpuCalc::CursorPosVal(x, y); }   // tested on the host (satoru)
+uint32_t cursor_pos_val(int x, int y) { return IgpuCalc::CursorPosVal(x, y); }   // tested on the host
 
 bool cursor_enable_pipe(Pipe* p, int x, int y) {
     uint32_t b = 0x70000 + p->id * 0x1000;
     uint32_t pos = cursor_pos_val(x, y);
-    wr(b + 0x0a0, 0);                                   // fbc off, 64x64 is square (satoru)
-    wr(b + 0x080, MCURSOR_MODE_64_ARGB);                // cntl arms an enable (satoru)
+    wr(b + 0x0a0, 0);                                   // fbc off, 64x64 is square
+    wr(b + 0x080, MCURSOR_MODE_64_ARGB);                // cntl arms an enable
     wr(b + 0x088, pos);
-    wr(b + 0x084, p->slot_ggtt);                        // base arms the update (satoru)
+    wr(b + 0x084, p->slot_ggtt);                        // base arms the update
     p->live = true;
     p->cur_x = x; p->cur_y = y;
     g_hw_updates++;
@@ -872,17 +873,17 @@ bool cursor_enable_pipe(Pipe* p, int x, int y) {
 // takes effect once CUR_BASE is written (i9xx_cursor_update_arm writes base
 // last for the disable too). writing the control word alone left the plane
 // scanning its last image: the frozen second cursor on the monitor the pointer
-// left, and the arrow the boot self-test left in the middle of each screen. (satoru)
+// left, and the arrow the boot self-test left in the middle of each screen.
 void cursor_disable_pipe(Pipe* p) {
     if (!p->live) return;
     uint32_t b = 0x70000 + p->id * 0x1000;
     wr(b + 0x080, 0);
-    wr(b + 0x084, p->slot_ggtt);                        // base arms the disable (satoru)
+    wr(b + 0x084, p->slot_ggtt);                        // base arms the disable
     p->live = false;
 }
 
 // every probed pipe's cursor plane off, whatever this driver thinks is live:
-// raw mmio only, for the boot hand-off, reset, shutdown and panic paths. (satoru)
+// raw mmio only, for the boot hand-off, reset, shutdown and panic paths.
 void cursor_hide_all_raw() {
     if (!g_mmio) return;
     for (uint32_t i = 0; i < PIPE_N; i++) {
@@ -901,7 +902,7 @@ bool cursor_move_pipe(Pipe* p, int x, int y) {
     uint32_t b = 0x70000 + p->id * 0x1000;
     uint32_t pos = cursor_pos_val(x, y);
     wr(b + 0x088, pos);
-    wr(b + 0x084, p->slot_ggtt);                        // base arms the pos (satoru)
+    wr(b + 0x084, p->slot_ggtt);                        // base arms the pos
     uint32_t rb = rd(b + 0x088);
     if (rb != pos) {
         p->failed = true;
@@ -916,21 +917,14 @@ bool cursor_move_pipe(Pipe* p, int x, int y) {
     return true;
 }
 
-// firmware watermark keep (satoru)
-// the default for the cursor ddb carve: keep the levels the firmware enabled
-// (the laptop's gop enables level 0 only, wm1..5 off) and only switch off a
-// level whose blocks no longer fit the smaller primary ddb. the old code wrote
-// freshly computed wm1..5 and turned them on. an enabled level lets the
-// display ride out a deeper memory power state on its fifo; if our computed
-// budget is short of the real latency, the pipe underruns, which on a panel
-// looks like torn or broken horizontal lines. kurono.igpu.accel.wmcalc=1 keeps
-// the computed values for comparison. (satoru)
+// the cursor ddb carve keeps the watermark levels the firmware enabled, and turns off only a level
+// that does not fit. kurono.igpu.accel.wmcalc=1 keeps the computed levels instead.
 uint32_t wm_blocks(uint32_t v) { return v & 0x1FFF; }
 
 uint32_t wm_fit(uint32_t v, uint32_t ddb, uint32_t below) {
     if (!(v & PLANE_WM_EN)) return v;
     if (wm_blocks(v) < ddb) return v;
-    return below & ~PLANE_WM_EN;   // skl_need_wm_copy_wa: copy the level below, disabled (satoru)
+    return below & ~PLANE_WM_EN;   // skl_need_wm_copy_wa: copy the level below, disabled
 }
 
 bool keep_fw_plane_wms(Pipe* p, uint32_t b, uint32_t newsize, uint32_t pstart, uint32_t pend, uint32_t cstart) {
@@ -971,12 +965,12 @@ bool keep_fw_plane_wms(Pipe* p, uint32_t b, uint32_t newsize, uint32_t pstart, u
 // a cursor level the primary plane of the same pipe does not have enabled
 // buys nothing (the pipe can only use a level every enabled plane meets) and
 // is one more value to get wrong: keep the cursor's enabled set inside the
-// primary's. skipped with kurono.igpu.accel.wmcalc=1. (satoru)
+// primary's. skipped with kurono.igpu.accel.wmcalc=1.
 void cap_cursor_to_primary(uint32_t b, WmSet* cur) {
     for (int lv = 0; lv < 6; lv++) {
         uint32_t pv = rd(b + P_PL_WM0 - 0x70000 + 4u * (uint32_t)lv);
         if (!(pv & PLANE_WM_EN) && cur->wm[lv].enable) {
-            if (lv == 0) continue;   // level 0 is required, never dropped (satoru)
+            if (lv == 0) continue;   // level 0 is required, never dropped
             cur->wm[lv].enable = false;
             cur->wm[lv].blocks = cur->wm[lv - 1].blocks;
             cur->wm[lv].lines = cur->wm[lv - 1].lines;
@@ -987,12 +981,12 @@ void cap_cursor_to_primary(uint32_t b, WmSet* cur) {
     if (!(rd(b + P_PL_WM_SAGV_TRANS - 0x70000) & PLANE_WM_EN)) cur->sagv_trans.enable = false;
 }
 
-// one pipe enable + self-test (satoru)
+// one pipe enable + self-test
 bool enable_pipe(Pipe* p, bool visible_test) {
     uint32_t b = 0x70000 + p->id * 0x1000;
     if (!p->lit || !g_gsm.ok) return false;
     // cursor ddb size this pipe needs: a 64 wide argb cursor, level 0 must
-    // fit. linux uses max(32, min_ddb) for one active pipe. (satoru)
+    // fit. linux uses max(32, min_ddb) for one active pipe.
     WmSet cur;
     if (!compute_wms(p->pixclk_khz, p->htotal, CURSOR_W, 0xFFFF, &cur) || !cur.wm[0].enable) {
         Ln l; l.t.s("pipe "); l.t.c((char)('A' + p->id)); l.t.s(": cursor wm0 does not compute, refusing"); l.go();
@@ -1016,7 +1010,7 @@ bool enable_pipe(Pipe* p, bool visible_test) {
         uint32_t pcfg = rd(b + P_PL_BUF_CFG - 0x70000);
         uint32_t pstart = pcfg & 0xFFF;
         uint32_t pend = pcfg ? ((pcfg >> 16) & 0x1FFF) + 1 : 0;
-        if (!pcfg) { pstart = 0; pend = DDB_BANK; }   // see find_cursor_ddb (satoru)
+        if (!pcfg) { pstart = 0; pend = DDB_BANK; }   // see find_cursor_ddb
         uint32_t newsize = (pend > cstart) ? (cstart - pstart) : 0;
         if (g_wm_calc) {
             WmSet pl;
@@ -1036,9 +1030,9 @@ bool enable_pipe(Pipe* p, bool visible_test) {
             return false;
         }
         wr(b + P_PL_BUF_CFG - 0x70000, IgpuCalc::DdbRegVal((uint16_t)pstart, (uint16_t)cstart));
-        wr(b + P_PL_SURF - 0x70000, rd(b + P_PL_SURF - 0x70000));   // arm the plane update (satoru)
+        wr(b + P_PL_SURF - 0x70000, rd(b + P_PL_SURF - 0x70000));   // arm the plane update
     }
-    // cursor watermarks sized to the reserved range (satoru)
+    // cursor watermarks sized to the reserved range
     uint32_t ddb_size = cend - cstart;
     for (int lv = 0; lv < 6; lv++) if (cur.wm[lv].min_ddb > ddb_size) {
         IgpuCalc::WmLevel off = { false, 0, 0, 0 };
@@ -1061,7 +1055,7 @@ bool enable_pipe(Pipe* p, bool visible_test) {
         if (carve) restore_plane_regs(p);
         return false;
     }
-    // program and verify: base arms, surflive follows (intel_cursor.c) (satoru)
+    // program and verify: base arms, surflive follows (intel_cursor.c)
     int tx = (int)p->w / 2, ty = (int)p->h / 2;
     cursor_enable_pipe(p, tx, ty);
     uint32_t last = 0;
@@ -1086,7 +1080,7 @@ bool enable_pipe(Pipe* p, bool visible_test) {
         if (carve) restore_plane_regs(p);
         return false;
     }
-    // hidden until the first real pointer update, ddb/wm stay programmed (satoru)
+    // hidden until the first real pointer update, ddb/wm stay programmed
     cursor_disable_pipe(p);
     p->ready = true;
     Ln l; l.t.s("pipe "); l.t.c((char)('A' + p->id)); l.t.s(": PASS hardware cursor ready"); l.go();
@@ -1095,19 +1089,21 @@ bool enable_pipe(Pipe* p, bool visible_test) {
 
 void disable_pipe(Pipe* p) {
     if (!p->ready && !p->saved && !p->own_ptes) return;
+    bool owned = p->own_ptes;
     cursor_disable_pipe(p);
+    if (owned) udelay(20000);   // let the next vblank stop the cursor before its pages go
     restore_cursor_regs(p);
     if (p->pl_saved) restore_plane_regs(p);
     restore_ptes(p);
     p->ready = false;
 }
 
-// output mapping (satoru)
+// output mapping
 int pipe_for_output(int oi, int x, int y) {
     const Output* o = Outputs::Get(oi);
     if (!o || !o->connected) return -1;
     // ui scale or a logical/physical size mismatch: the cursor plane works in
-    // physical pixels, so refuse rather than put it at a wrong place (satoru)
+    // physical pixels, so refuse rather than put it at a wrong place
     if (o->w != o->pw || o->h != o->ph) return -1;
     for (uint32_t i = 0; i < PIPE_N; i++) {
         Pipe& p = g_pipes[i];
@@ -1124,7 +1120,7 @@ int pipe_for_point(int x, int y, int* lx, int* ly) {
     // ui scale on a single output: SetUIScale shrinks the logical framebuffer but leaves
     // the output at its physical size, so pipe_for_output saw 1:1 and the cursor plane got
     // logical coordinates as physical pixels (the arrow sat at 2/3 of the pointer at 150%).
-    // the software cursor is drawn in logical space and scaled with the frame. (satoru)
+    // the software cursor is drawn in logical space and scaled with the frame.
     if (Graphics::GetUIScale() != 100 && !Graphics::MultiActive()) return -1;
     if (Outputs::Total() > 0) {
         int oi = Outputs::At(x, y);
@@ -1135,7 +1131,7 @@ int pipe_for_point(int x, int y, int* lx, int* ly) {
         if (!IgpuCalc::CursorLocal(Graphics::GetUIScale(), Graphics::MultiActive(), o->x, o->y, o->w, o->h, o->pw, o->ph, x, y, lx, ly)) return -1;
         return pi;
     }
-    // before outputs exist (early boot): pipe a covers the boot framebuffer (satoru)
+    // before outputs exist (early boot): pipe a covers the boot framebuffer
     Pipe& p = g_pipes[0];
     if (p.ready && !p.failed && x >= 0 && y >= 0 && x < (int)p.w && y < (int)p.h) {
         *lx = x; *ly = y;
@@ -1163,21 +1159,15 @@ bool cursor_update_locked(int x, int y) {
     return false;
 }
 
-// stage 2: zero-copy present (satoru)
-// the compositor renders into a write-back ram buffer that the display engine
-// scans through a validated ggtt window. every damaged rect is clflushed
-// before the display can fetch it, and there is no present copy. the wc-mapped
-// gop framebuffer is never a render target: blending reads it, and uncached
-// reads were what made the first attempt look frozen. single output allocates
-// its own ram buffer; multi output scans slices of the compositor virtual
-// desktop (see skl_plane_update_noarm: PLANE_STRIDE/POS/SIZE/OFFSET/SURF). (satoru)
-constexpr uint32_t ZC_MAX_PTES = 32768;           // 128 mb window cap (satoru)
+// zero-copy present renders into a write-back ram buffer the display scans through
+// a validated ggtt window. damaged rects are clflushed before the display fetches them.
+constexpr uint32_t ZC_MAX_PTES = 32768;           // 128 mb window cap
 
 struct ZcPipe {
     int id;
     bool used;
     uint64_t phys;
-    int ox, oy, ow, oh;                           // slice in the shared buffer (satoru)
+    int ox, oy, ow, oh;                           // slice in the shared buffer
     uint32_t s_ctl, s_stride, s_pos, s_size, s_offset, s_surf;
 };
 
@@ -1187,7 +1177,7 @@ struct ZcState {
     bool multi;
     uint32_t win_ggtt, win_npte;
     uint64_t win_bytes;
-    uint64_t saved_phys;                          // pmm copy of the old ptes (satoru)
+    uint64_t saved_phys;                          // pmm copy of the old ptes
     uint32_t saved_frames;
     uint64_t target_phys;
     uint32_t pitch, w, h;
@@ -1209,7 +1199,7 @@ void zc_panic_restore();
 // right now: an enabled primary/overlay plane, its latched surface, or a
 // cursor image. gated register reads return all ones and are ignored. stale
 // ggtt entries left by the firmware are not referenced by any enabled plane,
-// so a window that passes this test is safe to repoint. (satoru)
+// so a window that passes this test is safe to repoint.
 bool window_used_by_display(uint64_t lo, uint64_t hi) {
     if (!g_mmio) return true;
     auto span_hits = [&](uint32_t surf, uint64_t span) {
@@ -1236,17 +1226,12 @@ bool window_used_by_display(uint64_t lo, uint64_t hi) {
     return false;
 }
 
-// find a free window below the firmware surface, save its old ptes, map the
-// contiguous write-back buffer into it and verify every entry read back. the
-// unused ggtt is stale stolen-memory contents, so IgpuCalc::GgttPteLive is the
-// only safe test (the same rule ggtt_setup uses). stale entries that no
-// enabled display plane references (window_used_by_display) are older firmware
-// leftovers, not scanout mappings, so the window is still usable and every
-// overwritten pte is saved for the restore. (satoru)
+// this finds a free window below the firmware surface, saves its old ptes and maps
+// the buffer. unused ggtt is stale stolen memory, so GgttPteLive is the only safe test.
 bool zc_map_window(uint64_t phys, uint64_t bytes) {
     if (!g_gsm.ok || !bytes || !phys) return false;
-    uint64_t win = (bytes + 0xFFFFFFull) & ~0xFFFFFFull;   // 16 mb search step (satoru)
-    uint32_t npte = (uint32_t)((bytes + 0xFFFull) >> 12);  // only the pages we own (satoru)
+    uint64_t win = (bytes + 0xFFFFFFull) & ~0xFFFFFFull;   // 16 mb search step
+    uint32_t npte = (uint32_t)((bytes + 0xFFFull) >> 12);  // only the pages we own
     if (!npte || npte > ZC_MAX_PTES) {
         Ln l; l.t.s("zerocopy: buffer "); l.t.d(bytes); l.t.s(" bytes needs "); l.t.d((uint64_t)npte);
         l.t.s(" ptes, too large for one window, refusing"); l.go();
@@ -1255,7 +1240,7 @@ bool zc_map_window(uint64_t phys, uint64_t bytes) {
     uint32_t surf_a = rd(P_PL_SURF) & 0xFFFFF000u;
     if (!surf_a) { emit("zerocopy: pipe A surface is not programmed, refusing"); return false; }
     uint32_t frames = (npte * 8u + 4095u) / 4096u;
-    uint64_t saved = PMM::AllocContiguous(frames);
+    uint64_t saved = PMM::AllocContiguousIdentity(frames);
     if (!saved) { emit("zerocopy: no memory to save the old ptes, refusing"); return false; }
     uint64_t phys_top = PMM::GetPhysTop();
     for (uint32_t tries = 0; tries < 64; tries++) {
@@ -1287,7 +1272,7 @@ bool zc_map_window(uint64_t phys, uint64_t bytes) {
             *slot = IgpuCalc::MtlGgttPte(phys + (uint64_t)i * 4096, IgpuCalc::MTL_PAT_UC);
         }
         __asm__ __volatile__("mfence" ::: "memory");
-        for (uint32_t i = 0; i < npte; i++) {   // every pte we touched reads back (satoru)
+        for (uint32_t i = 0; i < npte; i++) {   // every pte we touched reads back
             volatile uint64_t* slot = (volatile uint64_t*)(uintptr_t)(g_gsm.base + (uint64_t)(idx + i) * 8);
             if (*slot != IgpuCalc::MtlGgttPte(phys + (uint64_t)i * 4096, IgpuCalc::MTL_PAT_UC)) { ok = false; break; }
         }
@@ -1345,7 +1330,7 @@ void zc_save_planes() {
 
 // put the primary plane of every used pipe back on its original surface. raw
 // skips the allowlist so the panic path stays independent of module state; the
-// write order is i915's: geometry, control, then surf last to arm it. (satoru)
+// write order is i915's: geometry, control, then surf last to arm it.
 void zc_restore_planes(bool raw) {
     for (uint32_t i = 0; i < PIPE_N; i++) {
         ZcPipe& z = g_zc.pipe[i];
@@ -1373,7 +1358,7 @@ void zc_restore_planes(bool raw) {
 
 // first complete zero-copy frame: point the planes at the shared buffer. runs
 // from the compositor's swap after the damage was flushed, so the frame the
-// display starts fetching is already in memory. (satoru)
+// display starts fetching is already in memory.
 void zc_commit_planes() {
     WrLog wl;
     bool ok = true;
@@ -1385,7 +1370,7 @@ void zc_commit_planes() {
         wr(b + P_PL_POS - 0x70000, 0);
         wr(b + P_PL_SIZE - 0x70000, ((uint32_t)(z.oh - 1) << 16) | (uint32_t)(z.ow - 1));
         wr(b + P_PL_OFFSET - 0x70000, ((uint32_t)z.oy << 16) | (uint32_t)z.ox);
-        wr(b + P_PL_SURF - 0x70000, g_zc.win_ggtt);    // arms the update (satoru)
+        wr(b + P_PL_SURF - 0x70000, g_zc.win_ggtt);    // arms the update
     }
     for (uint32_t i = 0; i < PIPE_N; i++) {
         ZcPipe& z = g_zc.pipe[i];
@@ -1430,7 +1415,7 @@ void zc_present_hook() {
 
 // the compositor is about to reallocate or repoint its buffer: restore the
 // scanned surfaces and release the window before that memory goes away. a
-// re-arm needs a fresh map, so the request stays off until `gpuaccel on`. (satoru)
+// re-arm needs a fresh map, so the request stays off until `gpuaccel on`.
 void zc_suspend_hook() {
     WrLog wl;
     if (!g_zc.active && !g_zc.committed) return;
@@ -1442,7 +1427,8 @@ void zc_suspend_hook() {
     emit("zerocopy: suspended (compositor buffer change), surfaces restored");
 }
 
-// panic: no logging, no allocation, only the saved scanout registers. (satoru)
+// called from the panic path. It does no logging and no allocation, and only restores the saved
+// scanout registers.
 void zc_panic_restore() {
     if (!g_zc.active && !g_zc.committed) return;
     if (g_mmio) zc_restore_planes(true);
@@ -1489,7 +1475,7 @@ int zc_enable_impl() {
     }
     // without damage-only wallpaper every frame re-blits the whole cache and
     // marks full damage, so zero-copy would flush the whole buffer every frame
-    // (slower than the copy it removes). require the damage path. (satoru)
+    // (slower than the copy it removes). require the damage path.
     if (!Graphics::WallpaperDamageOnly()) {
         emit("FAIL zerocopy: needs kurono.wpdamage=1 (full-frame damage would be flushed every frame)");
         return g_out_pos;
@@ -1524,9 +1510,9 @@ int zc_enable_impl() {
         used++;
     }
     if (!used) { emit("FAIL zerocopy: no connected output"); return g_out_pos; }
-    // the render target must be owned write-back ram, never a wc-mapped gop
-    // framebuffer: blending does read-modify-write and uncached reads are the
-    // reason the first attempt was unusable. graphics allocates it. (satoru)
+    // the render target must be owned write-back ram, never a wc-mapped gop framebuffer:
+    // blending does read-modify-write, and uncached reads make that unusable. graphics
+    // allocates it.
     char why[64];
     if (!Graphics::ZeroCopyEnter(why, sizeof(why))) {
         Ln l; l.t.s("FAIL zerocopy: compositor refused: "); l.t.s(why); l.go();
@@ -1570,70 +1556,54 @@ int zc_enable_impl() {
     return g_out_pos;
 }
 
-// stage 2b: double-buffered page flip (kurono.igpu.flip=1) (satoru)
-// zero-copy (direct) renders straight into the buffer the display scans. the
-// compositor paints the wallpaper under a damaged rect and then the windows
-// over it, and the cache writes those lines back in whatever order it evicts
-// them, so the panel fetches half-drawn frames (wallpaper bands through the
-// taskbar and apps) until the end-of-frame flush. the flip path never touches
-// scanned memory: the compositor keeps its own back buffer, the damage is
-// copied with non-temporal stores (no dirty cache line is left behind) into
-// the idle one of two buffers per pipe, and PLANE_SURF is rewritten, which the
-// hardware latches at the next vblank. the old buffer is reused only after
-// PLANE_SURFLIVE shows the latch, so a slower pipe (the 60 hz monitor) defers
-// its update instead of tearing or stalling the faster one. (satoru)
-//
-// each buffer has exactly the layout of the surface the firmware or stage 2
-// programmed (same stride and size, offset 0), so PLANE_SURF is the only
-// register a flip writes. the ggtt windows come from a fixed region (1 gb up to
-// 3 gb, far below the firmware's top-of-ggtt surfaces); a window is refused if
-// an enabled plane or cursor references it or another kurono user owns it, and
-// every pte it overwrites is saved and put back on off. (satoru)
+// double-buffered page flip (kurono.igpu.flip=1): the compositor keeps a back buffer
+// and copies damage into the idle one of two buffers per pipe. the old buffer is
+// reused only after SURFLIVE shows the latch.
 constexpr int FL_RECTS = 32;
 constexpr uint32_t FL_REGION_LO = 0x40000000u;
 constexpr uint32_t FL_REGION_HI = 0xC0000000u;
-constexpr uint32_t FL_WIN = 0x1000000u;               // one 16 mb window per buffer (satoru)
-constexpr uint64_t FL_LATCH_TIMEOUT_US = 250000;      // never latched: flip goes off (satoru)
-constexpr int FL_CHECKS = 6;                          // crc checks per pipe (satoru)
+constexpr uint32_t FL_WIN = 0x1000000u;               // one 16 mb window per buffer
+constexpr uint64_t FL_LATCH_TIMEOUT_US = 250000;      // never latched: flip goes off
+constexpr int FL_CHECKS = 6;                          // crc checks per pipe
 
 struct FlRect { int x, y, w, h; };
 struct FlList { FlRect r[FL_RECTS]; int n; bool full; };
 
 struct FlPipe {
     bool used;
-    int id;                       // pipe (hardware) or output slot (qemu test) (satoru)
-    int out;                      // the Outputs slot, for its tone (dim, night light) (satoru)
-    int ox, oy, ow, oh;           // slice of the compositor frame (satoru)
+    int id;                       // pipe (hardware) or output slot (qemu test)
+    int out;                      // the Outputs slot, for its tone (dim, night light)
+    int ox, oy, ow, oh;           // slice of the compositor frame
     uint32_t pitch;
     uint64_t bytes;
     uint32_t frames;
     uint64_t phys[2];
     uint32_t ggtt[2];
     uint32_t npte;
-    uint64_t saved[2];            // pmm pages holding each window's old ptes (satoru)
+    uint64_t saved[2];            // pmm pages holding each window's old ptes
     uint32_t saved_frames;
     bool mapped[2];
-    uint32_t s_surf;              // the firmware / stage 2 surface, restored on off (satoru)
-    uint8_t* test_fb;             // qemu: stand-in scanout (satoru)
+    uint32_t s_surf;              // the firmware / stage 2 surface, restored on off
+    uint8_t* test_fb;             // qemu: stand-in scanout
     uint32_t test_pitch;
     uint32_t test_lat_us;
     int test_req, test_live;
     Lapse test_req_lapse;
-    uint64_t test_req_tsc;        // qemu stand-in: raw tsc of the request, vm tscs agree (satoru)
+    uint64_t test_req_tsc;        // qemu stand-in: raw tsc of the request, vm tscs agree
     int front;
     bool pending;
-    Lapse pend;                   // cpu-safe time since the pending flip was armed (satoru)
+    Lapse pend;                   // cpu-safe time since the pending flip was armed
     // the pipe as it was at that arm, for the failure line. the frame and flip
     // counters and the display clock are hardware, so they say how long the
-    // flip really waited no matter which cpu asks. (satoru)
+    // flip really waited no matter which cpu asks.
     uint32_t arm_cpu, arm_hw_us, arm_frm, arm_flipcnt, arm_dsl, arm_live;
-    uint64_t arm_tsc;             // raw rdtsc at the arm: only to show a cross-cpu offset (satoru)
-    FlList acc;                   // damage the front still misses (satoru)
-    FlList prev;                  // damage the back misses: what the last flip wrote (satoru)
+    uint64_t arm_tsc;             // raw rdtsc at the arm: only to show a cross-cpu offset
+    FlList acc;                   // damage the front still misses
+    FlList prev;                  // damage the back misses: what the last flip wrote
     uint32_t flips, defers;
     uint32_t latch_us_max;
     int checks_left, checks_ok, mismatches;
-    Lapse check_lapse;            // spacing of the selfchecks (satoru)
+    Lapse check_lapse;            // spacing of the selfchecks
     bool check_spaced;
 };
 
@@ -1648,25 +1618,21 @@ struct FlState {
     bool rearm_pending;
     Lapse rearm_lapse;
     uint32_t rearms;
-    bool hw_clock_ok;             // the display microsecond counter advances at the tsc's rate (satoru)
+    bool hw_clock_ok;             // the display microsecond counter advances at the tsc's rate
     bool skew_logged;
-    uint32_t tone_sig;            // Graphics::ToneSignature() the buffers were filled with (satoru)
+    uint32_t tone_sig;            // Graphics::ToneSignature() the buffers were filled with
 };
 
 FlState g_fl;
 bool g_fl_flag = false;
 int g_fl_test_flag = 0;
 Spinlock g_fl_lock;
-// ggtt entries other drivers took out of the flip region (IntelAccel::GgttReserve) (satoru)
+// ggtt entries other drivers took out of the flip region (IntelAccel::GgttReserve)
 struct XOwn { uint32_t ggtt, npte; };
-XOwn g_xown[4] = {};
+XOwn g_xown[8] = {};
 
-// how long f's pending flip has really been waiting. the old code subtracted
-// two raw rdtsc values that could come from different cpus (see Lapse). on
-// hardware the answer is the display engine's own microsecond counter, read
-// at the arm and now: it is the same register for every cpu. the cpu-safe
-// lapse is a lower bound of the real time, so it can only raise the answer,
-// which covers a display counter that stopped. qemu has the lapse alone. (satoru)
+// this measures how long a pending flip has waited. on hardware it reads the
+// display engine's microsecond counter at arm and now, and the cpu-safe lapse is a lower bound.
 uint64_t fl_waited_us(FlPipe& f, uint32_t* hw_us = nullptr, uint32_t* cpu = nullptr, uint64_t* sw_us = nullptr) {
     uint64_t sw = lapse_us(f.pend, cpu);
     uint64_t w = sw;
@@ -1687,7 +1653,7 @@ void fl_log_signed(Txt& t, int64_t v) {
 // everything the next laptop log needs to tell a display problem from a
 // bookkeeping one: the plane registers, the pipe's frame and flip counters and
 // scanline at the arm and now, who armed and who checks, and what each clock
-// says. (satoru)
+// says.
 void fl_fail_detail(FlPipe& f) {
     uint32_t cpu = 0, hw = 0;
     uint64_t sw = 0;
@@ -1726,7 +1692,7 @@ void fl_fail_detail(FlPipe& f) {
 // copy n bytes with non-temporal stores. dst and the length are 64 byte
 // multiples on the fast path (16 pixel aligned columns in a 64 byte aligned
 // pitch); anything else is written normally and its lines clflushed, so
-// nothing the display reads is left only in a cpu cache. (satoru)
+// nothing the display reads is left only in a cpu cache.
 void fl_nt_copy(uint8_t* d, const uint8_t* s, size_t n) {
     while (n >= 64 && !((uintptr_t)d & 63)) {
         __asm__ __volatile__(
@@ -1745,11 +1711,11 @@ void fl_nt_copy(uint8_t* d, const uint8_t* s, size_t n) {
 }
 
 // one row of the output's tone (filter, dim, night light), converted before
-// the non-temporal copy. 8192 px covers any single output. (satoru)
+// the non-temporal copy. 8192 px covers any single output.
 alignas(64) uint32_t g_fl_row[8192];
 
 // the source pixels of a slice row exactly as the cpu present would show
-// them on this output: the back buffer itself, or a toned copy of it. (satoru)
+// them on this output: the back buffer itself, or a toned copy of it.
 const uint8_t* fl_src_row(FlPipe& f, const uint8_t* src, uint32_t spitch, int x0, int y, int n, bool tone) {
     const uint8_t* s = src + (size_t)(f.oy + y) * spitch + (size_t)(f.ox + x0) * 4u;
     if (!tone) return s;
@@ -1758,8 +1724,9 @@ const uint8_t* fl_src_row(FlPipe& f, const uint8_t* src, uint32_t spitch, int x0
     return (const uint8_t*)g_fl_row;
 }
 
-// cumulative flip counters for the gfx oracle, never reset (satoru)
+// cumulative flip counters for the gfx oracle, never reset
 IntelAccel::FlipTotals g_fl_tot = {};
+int g_fl_fanout = 1;   // kurono.igpu.fliptest.fanout=N
 
 void fl_copy_rect(FlPipe& f, int k, const uint8_t* src, uint32_t spitch, int x, int y, int w, int h) {
     int x0 = x & ~15;
@@ -1769,7 +1736,7 @@ void fl_copy_rect(FlPipe& f, int k, const uint8_t* src, uint32_t spitch, int x, 
     uint8_t* dbase = (uint8_t*)(uintptr_t)f.phys[k];
     size_t n = (size_t)(x1 - x0) * 4u;
     bool tone = Graphics::ToneActive(f.out);
-    if (tone && x1 - x0 > 8192) { x1 = x0 + 8192; n = (size_t)(x1 - x0) * 4u; }   // g_fl_row (satoru)
+    if (tone && x1 - x0 > 8192) { x1 = x0 + 8192; n = (size_t)(x1 - x0) * 4u; }   // g_fl_row
     for (int row = 0; row < h; row++) {
         uint8_t* d = dbase + (size_t)(y + row) * f.pitch + (size_t)x0 * 4u;
         fl_nt_copy(d, fl_src_row(f, src, spitch, x0, y + row, x1 - x0, tone), n);
@@ -1780,12 +1747,12 @@ void fl_copy_rect(FlPipe& f, int k, const uint8_t* src, uint32_t spitch, int x, 
 
 void fl_list_clear(FlList& l) { l.n = 0; l.full = false; }
 
-// [flipwhy]: why flips copied the whole slice, once a second while any did. (satoru)
+// [flipwhy]: why flips copied the whole slice, once a second while any did.
 uint32_t g_flw_part = 0, g_flw_null = 0, g_flw_retone = 0, g_flw_area = 0, g_flw_prev = 0, g_flw_merge = 0;
 Lapse g_flw_lapse; bool g_flw_started = false;
 
 // add a compositor-frame rect to a pipe's list in slice coordinates. the
-// list collapses to "the whole slice" when it overflows or covers most of it. (satoru)
+// list collapses to "the whole slice" when it overflows or covers most of it.
 void fl_list_add(FlPipe& f, FlList& l, int x, int y, int w, int h) {
     if (l.full) return;
     int x0 = x - f.ox, y0 = y - f.oy, x1 = x0 + w, y1 = y0 + h;
@@ -1796,25 +1763,25 @@ void fl_list_add(FlPipe& f, FlList& l, int x, int y, int w, int h) {
     if (x1 <= x0 || y1 <= y0) return;
     for (int i = 0; i < l.n; i++) {
         FlRect& r = l.r[i];
-        if (x0 >= r.x && y0 >= r.y && x1 <= r.x + r.w && y1 <= r.y + r.h) return;   // already covered (satoru)
+        if (x0 >= r.x && y0 >= r.y && x1 <= r.x + r.w && y1 <= r.y + r.h) return;   // already covered
     }
     // damage scissor: overlapping rects fold into their union, so the area rule
     // below measures pixels and not the same pixels several times (a drag frame
-    // listed ~30 overlapping rects and went to the full slice 59 times of 182). (satoru)
+    // listed ~30 overlapping rects and went to the full slice 59 times of 182).
     if (Graphics::ScissorEnabled()) {
         for (int i = 0; i < l.n; i++) {
             FlRect& r = l.r[i];
             if (x0 >= r.x + r.w || r.x >= x1 || y0 >= r.y + r.h || r.y >= y1) continue;
             int ux0 = r.x < x0 ? r.x : x0, uy0 = r.y < y0 ? r.y : y0;
             int ux1 = r.x + r.w > x1 ? r.x + r.w : x1, uy1 = r.y + r.h > y1 ? r.y + r.h : y1;
-            l.r[i] = l.r[--l.n];     // take it out, add the union again (satoru)
+            l.r[i] = l.r[--l.n];     // take it out, add the union again
             fl_list_add(f, l, ux0 + f.ox, uy0 + f.oy, ux1 - ux0, uy1 - uy0);
             return;
         }
     }
     if (l.n >= FL_RECTS) {
         // fold into the rect whose box grows least instead of copying the whole
-        // slice (16 mb at 2560x1600); the area rule below still goes full. (satoru)
+        // slice (16 mb at 2560x1600); the area rule below still goes full.
         int best = 0; uint64_t bg = ~0ull;
         for (int i = 0; i < l.n; i++) {
             FlRect& r = l.r[i];
@@ -1832,6 +1799,7 @@ void fl_list_add(FlPipe& f, FlList& l, int x, int y, int w, int h) {
     } else {
         l.r[l.n++] = FlRect{ x0, y0, x1 - x0, y1 - y0 };
     }
+    if ((uint64_t)l.n > g_fl_tot.max_list) g_fl_tot.max_list = (uint64_t)l.n;
     uint64_t area = 0;
     for (int i = 0; i < l.n; i++) area += (uint64_t)l.r[i].w * (uint64_t)l.r[i].h;
     if (area * 5 >= (uint64_t)f.ow * (uint64_t)f.oh * 3) l.full = true;
@@ -1847,7 +1815,7 @@ void fl_copy_full(FlPipe& f, int k, const uint8_t* src, uint32_t spitch) {
 
 // what the pipe is scanning now (hardware), or the qemu stand-in: a request
 // latches after its simulated vblank delay, and the latch copies the chosen
-// buffer onto the real framebuffer like a scanout would show it. (satoru)
+// buffer onto the real framebuffer like a scanout would show it.
 uint32_t fl_live(FlPipe& f) {
     if (!g_fl.test) {
         uint32_t b = 0x70000 + (uint32_t)f.id * 0x1000;
@@ -1855,7 +1823,7 @@ uint32_t fl_live(FlPipe& f) {
     }
     // the stand-in "vblank" times on the raw tsc: a vm's tscs agree, and the
     // same-cpu lapse never advanced while the gui loop hopped cpus, which
-    // held stand-in flips for seconds. hardware never takes this path. (satoru)
+    // held stand-in flips for seconds. hardware never takes this path.
     if (f.test_req >= 0 && (tsc() - f.test_req_tsc) / (g_tpu ? g_tpu : 3000) >= f.test_lat_us) {
         int k = f.test_req;
         f.test_req = -1;
@@ -1877,7 +1845,7 @@ void fl_arm(FlPipe& f, int k) {
         f.arm_dsl = rd(b + P_DCY - 0x70000) & 0xFFFFFu;
         f.arm_live = rd(b + P_PL_SURFLIVE - 0x70000);
         f.arm_hw_us = rd(R_TIMESTAMP_CTR);
-        wr(b + P_PL_SURF - 0x70000, f.ggtt[k]);   // armed at the next vblank (satoru)
+        wr(b + P_PL_SURF - 0x70000, f.ggtt[k]);   // armed at the next vblank
     } else {
         f.test_req = k;
         lapse_start(f.test_req_lapse);
@@ -1908,9 +1876,9 @@ bool fl_window_owned(uint32_t lo, uint32_t hi) {
     return false;
 }
 
-// pick and map one 16 mb window for buffer k of pipe f. (satoru)
+// pick and map one 16 mb window for buffer k of pipe f.
 bool fl_map_window(FlPipe& f, int k) {
-    for (uint32_t cand = FL_REGION_LO; cand < FL_REGION_HI; cand += FL_WIN) {
+    for (uint32_t cand = FL_REGION_LO; cand < FL_REGION_HI && cand < KldIgpu::NativeGgttTop(); cand += FL_WIN) {
         if (fl_window_owned(cand, cand + FL_WIN)) continue;
         if (window_used_by_display(cand, cand + FL_WIN)) {
             Ln l; l.t.s("flip: ggtt window 0x"); l.t.x(cand, 8); l.t.s(" is referenced by an enabled plane, skipping"); l.go();
@@ -1945,6 +1913,7 @@ bool fl_map_window(FlPipe& f, int k) {
         }
         f.ggtt[k] = cand;
         f.mapped[k] = true;
+        KldIgpu::ScanoutAdd(f.phys[k], f.npte);
         Ln l; l.t.s("flip: pipe "); l.t.c((char)('A' + f.id)); l.t.s(" buffer "); l.t.d((uint64_t)k);
         l.t.s(": ggtt 0x"); l.t.x(cand, 8); l.t.s(" -> phys 0x"); l.t.x((uint32_t)(f.phys[k] >> 32), 8);
         l.t.x((uint32_t)f.phys[k], 8); l.t.s(", "); l.t.d((uint64_t)f.npte); l.t.s(" ptes written and read back (");
@@ -1963,6 +1932,7 @@ void fl_unmap_window(FlPipe& f, int k) {
         *(volatile uint64_t*)(uintptr_t)(g_gsm.base + (uint64_t)(idx + i) * 8) = save[i];
     __asm__ __volatile__("mfence" ::: "memory");
     f.mapped[k] = false;
+    KldIgpu::ScanoutDrop(f.phys[k], f.npte);
 }
 
 void fl_release_pipe(FlPipe& f) {
@@ -1976,8 +1946,8 @@ void fl_release_pipe(FlPipe& f) {
     f.used = false;
 }
 
-// put every pipe back on its original surface, wait (bounded) for the latch
-// so the buffers are no longer fetched, then release ptes and memory. (satoru)
+// puts every pipe back on its original surface, then waits, bounded, for the latch, so the buffers
+// are not fetched any more. After that it releases the ptes and the memory.
 void fl_stop_locked(const char* why) {
     if (!g_fl.active) return;
     WrLog wl;
@@ -2004,7 +1974,7 @@ void fl_stop_locked(const char* why) {
     Ln l; l.t.s("flip: off ("); l.t.s(why); l.t.s("), original surfaces and ptes restored, cpu present back"); l.go();
 }
 
-// panic: raw mmio only, the surfaces the panic screen draws into. (satoru)
+// panic: raw mmio only, the surfaces the panic screen draws into.
 void fl_panic_restore() {
     if (!g_fl.active || !g_fl.seeded || g_fl.test || !g_mmio) return;
     for (uint32_t i = 0; i < PIPE_N; i++) {
@@ -2018,6 +1988,7 @@ void fl_panic_restore() {
 }
 
 void accel_panic_restore() {
+    IntelFlip::PanicRestore();
     cursor_hide_all_raw();
     zc_panic_restore();
     fl_panic_restore();
@@ -2033,7 +2004,7 @@ uint64_t fl_hash_slice(const uint8_t* base, uint32_t pitch, int w, int h) {
 }
 
 // the same hash over what the slice should show: the back buffer through the
-// output's tone. (satoru)
+// output's tone.
 uint64_t fl_hash_src(FlPipe& f, const uint8_t* src, uint32_t spitch) {
     bool tone = Graphics::ToneActive(f.out);
     uint64_t v = 0xcbf29ce484222325ull;
@@ -2045,7 +2016,7 @@ uint64_t fl_hash_src(FlPipe& f, const uint8_t* src, uint32_t spitch) {
 }
 
 // where the front buffer and the frame disagree: pixel count and bounding
-// box in slice coordinates, for the mismatch line. (satoru)
+// box in slice coordinates, for the mismatch line.
 uint32_t fl_diff_box(FlPipe& f, const uint8_t* src, uint32_t spitch, int* bx0, int* by0, int* bx1, int* by1) {
     bool tone = Graphics::ToneActive(f.out);
     const uint8_t* fb = (const uint8_t*)(uintptr_t)f.phys[f.front];
@@ -2070,7 +2041,7 @@ uint32_t fl_diff_box(FlPipe& f, const uint8_t* src, uint32_t spitch, int* bx0, i
 // the front buffer just latched and nothing is queued for it: it must hold
 // exactly the compositor frame. a mismatch means the damage bookkeeping lost
 // a rect, so the flip path turns itself off. the read lines are flushed again
-// so later non-temporal stores never meet a cached copy. (satoru)
+// so later non-temporal stores never meet a cached copy.
 bool fl_check(FlPipe& f, const uint8_t* src, uint32_t spitch) {
     if (f.checks_left <= 0 || (f.check_spaced && lapse_us(f.check_lapse) < 1000000ull)) return true;
     const uint8_t* fb = (const uint8_t*)(uintptr_t)f.phys[f.front];
@@ -2087,7 +2058,7 @@ bool fl_check(FlPipe& f, const uint8_t* src, uint32_t spitch) {
     if (a != c) {
         // one mismatch can be a draw that never marked damage (the cpu path
         // would hide it just the same); repaint the whole slice on the next
-        // flip and only give up when it keeps happening. (satoru)
+        // flip and only give up when it keeps happening.
         f.mismatches++;
         Ln l; l.t.s(f.mismatches >= 3 ? "FAIL flip: pipe " : "flip: pipe "); l.t.c((char)('A' + f.id));
         l.t.s(" selfcheck MISMATCH "); l.t.d((uint64_t)f.mismatches); l.t.s("/3 after ");
@@ -2100,10 +2071,10 @@ bool fl_check(FlPipe& f, const uint8_t* src, uint32_t spitch) {
         l.go();
         if (f.mismatches >= 3) return false;
         // repair from a full re-render, not a copy of a back buffer that may
-        // itself hold the stale pixels. (satoru)
+        // itself hold the stale pixels.
         Graphics::RequestFullRepaint();
         f.acc.full = true;
-        f.checks_left++;   // the repaired frame gets checked too (satoru)
+        f.checks_left++;   // the repaired frame gets checked too
         return true;
     }
     f.checks_ok++;
@@ -2116,7 +2087,7 @@ bool fl_check(FlPipe& f, const uint8_t* src, uint32_t spitch) {
 }
 
 // one pass over the pipes: notice latches, then copy and flip every pipe
-// whose previous flip has landed. false when the path had to turn off. (satoru)
+// whose previous flip has landed. false when the path had to turn off.
 bool fl_service_locked(const uint8_t* src, uint32_t spitch) {
     for (uint32_t i = 0; i < PIPE_N; i++) {
         FlPipe& f = g_fl.pipe[i];
@@ -2124,10 +2095,9 @@ bool fl_service_locked(const uint8_t* src, uint32_t spitch) {
         if (f.pending) {
             uint32_t hw = 0, cpu = 0;
             uint64_t waited = fl_waited_us(f, &hw, &cpu);
-            // one line of evidence, once: a flip armed on one cpu and looked at
-            // on another, where the raw rdtsc difference disagrees with the
-            // cpu-independent clocks. that is the firmware tsc_adjust offset
-            // that used to turn this path off. (satoru)
+            // logged once, as evidence: a flip armed on one cpu and checked on another, where the raw rdtsc
+            // difference disagrees with the cpu-independent clocks. That is the firmware tsc_adjust offset that
+            // turns this path off.
             if (!g_fl.skew_logged && cpu != f.arm_cpu) {
                 int64_t raw = (int64_t)(tsc() - f.arm_tsc) / (int64_t)(g_tpu ? g_tpu : 3000);
                 int64_t off = raw - (int64_t)hw;
@@ -2143,6 +2113,11 @@ bool fl_service_locked(const uint8_t* src, uint32_t spitch) {
             }
             if (fl_live(f) == f.ggtt[f.front]) {
                 f.pending = false;
+                // SURFLIVE took the flip: a vblank just happened. this is the
+                // only vblank timestamp the compositor can get without a
+                // display interrupt, so feed it to the pacer's optional phase
+                // lock (kurono.pace.vsync=1; inert otherwise).
+                FramePacer::NoteVblank(FramePacer::NowNs());
                 uint32_t us = (uint32_t)waited;
                 if (us > f.latch_us_max) f.latch_us_max = us;
                 if (us > g_fl.latch_us_max) g_fl.latch_us_max = us;
@@ -2186,7 +2161,7 @@ bool fl_service_locked(const uint8_t* src, uint32_t spitch) {
 }
 
 // first complete frame: both buffers get the whole slice, buffer 0 is armed
-// and the latch is awaited (bounded) before anything is reported enabled. (satoru)
+// and the latch is awaited (bounded) before anything is reported enabled.
 bool fl_seed_locked(const uint8_t* src, uint32_t spitch) {
     WrLog wl;
     for (uint32_t i = 0; i < PIPE_N; i++) {
@@ -2196,7 +2171,7 @@ bool fl_seed_locked(const uint8_t* src, uint32_t spitch) {
         fl_copy_full(f, 1, src, spitch);
     }
     __asm__ __volatile__("sfence" ::: "memory");
-    g_fl.seeded = true;   // from here a stop restores the original surfaces (satoru)
+    g_fl.seeded = true;   // from here a stop restores the original surfaces
     for (uint32_t i = 0; i < PIPE_N; i++) {
         FlPipe& f = g_fl.pipe[i];
         if (!f.used) continue;
@@ -2241,7 +2216,7 @@ bool fl_present_hook(const Graphics::Rect* rects, int count) {
     if (!src || !spitch) { fl_stop_locked("no back buffer"); return false; }
     if (!g_fl.seeded) { g_fl.tone_sig = Graphics::ToneSignature(); return fl_seed_locked(src, spitch); }
     // a filter, dim or night light change repaints every slice through the
-    // new tone. (satoru)
+    // new tone.
     uint32_t tsig = Graphics::ToneSignature();
     bool retone = tsig != g_fl.tone_sig;
     g_fl.tone_sig = tsig;
@@ -2253,7 +2228,18 @@ bool fl_present_hook(const Graphics::Rect* rects, int count) {
             f.acc.full = true; continue;
         }
         bool was_full = f.acc.full;
-        for (int r = 0; r < count; r++) fl_list_add(f, f.acc, rects[r].x, rects[r].y, rects[r].w, rects[r].h);
+        for (int r = 0; r < count; r++) {
+            if (g_fl_fanout <= 1 || rects[r].w < g_fl_fanout) { fl_list_add(f, f.acc, rects[r].x, rects[r].y, rects[r].w, rects[r].h); continue; }
+            // test hook (kurono.igpu.fliptest.fanout=N): hand the flip the same pixels as N vertical
+            // strips, so one frame brings more rects than its 32 entry list holds and the
+            // overflow fold has to run; the union is unchanged, so a correct fold shows no diff.
+            int sw0 = rects[r].w / g_fl_fanout, xx = rects[r].x;
+            for (int k = 0; k < g_fl_fanout; k++) {
+                int ww = (k == g_fl_fanout - 1) ? rects[r].x + rects[r].w - xx : sw0;
+                fl_list_add(f, f.acc, xx, rects[r].y, ww, rects[r].h);
+                xx += ww;
+            }
+        }
         if (f.acc.full && !was_full) g_flw_area++;
         else if (!f.acc.full && f.prev.full) g_flw_prev++;
         else if (!f.acc.full) g_flw_part++;
@@ -2280,7 +2266,7 @@ bool fl_present_hook(const Graphics::Rect* rects, int count) {
 }
 
 // relayout / scale / mode change: everything goes back and is released; the
-// gui loop re-arms the flip once the new layout has settled. (satoru)
+// gui loop re-arms the flip once the new layout has settled.
 void fl_suspend_hook() {
     SpinLockCpuGuard g(g_fl_lock);
     if (!g_fl.active) return;
@@ -2313,15 +2299,15 @@ bool fl_alloc_pipe(FlPipe& f) {
     }
     f.saved_frames = (f.npte * 8u + 4095u) / 4096u;
     for (int k = 0; k < 2; k++) {
-        f.phys[k] = PMM::AllocContiguous(f.frames);
-        f.saved[k] = PMM::AllocContiguous(f.saved_frames);
+        f.phys[k] = PMM::AllocContiguousIdentity(f.frames);
+        f.saved[k] = PMM::AllocContiguousIdentity(f.saved_frames);
         if (!f.phys[k] || !f.saved[k] || f.phys[k] + f.bytes > PMM::GetPhysTop()) {
             emit("FAIL flip: no contiguous memory for the flip buffers");
             return false;
         }
         // the allocator zeroed the pages through the cache. write those lines
         // back now so no dirty zero line can land on top of a later
-        // non-temporal store. (satoru)
+        // non-temporal store.
         const uint8_t* b = (const uint8_t*)(uintptr_t)f.phys[k];
         for (uint64_t o = 0; o < (uint64_t)f.frames * 4096u; o += 64)
             __asm__ __volatile__("clflush (%0)" : : "r"(b + o) : "memory");
@@ -2357,7 +2343,7 @@ int fl_enable_impl() {
     g_fl.skew_logged = false;
     if (!test) {
         // the display engine's microsecond counter is the second clock of the
-        // latch timeout. it only counts when it moves at the tsc's rate. (satoru)
+        // latch timeout. it only counts when it moves at the tsc's rate.
         uint32_t a = rd(R_TIMESTAMP_CTR);
         udelay(400);
         uint32_t d = rd(R_TIMESTAMP_CTR) - a;
@@ -2395,7 +2381,7 @@ int fl_enable_impl() {
                 setup(f, used, ox, oy, o->w, o->h, ((uint32_t)o->w * 4u + 63u) & ~63u);
                 f.test_fb = multi ? o->fb : Graphics::GetFrontBuffer();
                 f.test_pitch = multi ? o->pitch : Graphics::GetPitch();
-                f.test_lat_us = used == 0 ? 4000 : 16700;   // a 240 hz and a 60 hz pipe (satoru)
+                f.test_lat_us = used == 0 ? 4000 : 16700;   // a 240 hz and a 60 hz pipe
                 f.ggtt[0] = 0x1000u * (uint32_t)(used * 2 + 1);
                 f.ggtt[1] = 0x1000u * (uint32_t)(used * 2 + 2);
                 used++;
@@ -2462,13 +2448,13 @@ int fl_enable_impl() {
 
 } // namespace
 
-// public api (satoru)
+// public api
 
 int IntelAccel::Boot(bool enabled, bool pte_fallback, uint64_t fb_phys, uint32_t fb_w, uint32_t fb_h, uint32_t fb_pitch) {
     begin_out(nullptr, 0);
     g_fb_phys = fb_phys; g_fb_w = fb_w; g_fb_h = fb_h; g_fb_pitch = fb_pitch;
     g_pte_fallback = pte_fallback;
-    if (!enabled) return 0;                       // default: no output, no write (satoru)
+    if (!enabled) return 0;                       // default: no output, no write
     if (g_boot_once) return 0;
     g_boot_once = true;
     clock_init();
@@ -2478,7 +2464,7 @@ int IntelAccel::Boot(bool enabled, bool pte_fallback, uint64_t fb_phys, uint32_t
         g_mmio = IntelDisplayProbe::Mmio();
     }
     if (!g_mmio) { emit("no usable intel display engine, skipped"); return 0; }
-    // fixed command line kill switch: KUROACC.OFF in the KURONO fat root (satoru)
+    // fixed command line kill switch: KUROACC.OFF in the KURONO fat root
     if (DiskLog::Ready()) {
         uint64_t sz = 0;
         if (DiskLog::StatRootFile("KUROACCOFF", &sz) == 0) { emit("skipped (KUROACC.OFF found on the KURONO partition)"); return 0; }
@@ -2488,7 +2474,8 @@ int IntelAccel::Boot(bool enabled, bool pte_fallback, uint64_t fb_phys, uint32_t
 
 int IntelAccel::Enable(char* out, int maxo) {
     begin_out(out, maxo);
-    g_zc_runtime_off = false;   // `on` re-arms the zero-copy boot request (satoru)
+    OutScope out_scope(out != nullptr);
+    g_zc_runtime_off = false;   // `on` re-arms the zero-copy boot request
     g_mmio = IntelDisplayProbe::Mmio();
     if (!g_mmio) { IntelDisplayProbe::Run(nullptr, 0); g_mmio = IntelDisplayProbe::Mmio(); }
     if (!g_mmio) { emit("no usable intel display engine"); return g_out_pos; }
@@ -2499,15 +2486,16 @@ int IntelAccel::SelfTest(char* out, int maxo) {
     WrLog wl;
     bool had_out = (out != nullptr);
     if (!had_out) begin_out(nullptr, 0); else begin_out(out, maxo);
+    OutScope out_scope(had_out);
     if (!g_mmio) { emit("no usable intel display engine"); return g_out_pos; }
     clock_init();
     // zero-copy redirected the primary planes: restore them before probing the
-    // original scanout ptes again (this is not a permanent off). (satoru)
+    // original scanout ptes again (this is not a permanent off).
     zc_stop(false);
     FlipDisable("self-test re-probes the surfaces");
     // park the runtime updater while registers are reprogrammed; the long
     // waits below must not run with interrupts disabled, so the lock is only
-    // taken around this flag flip and around the final enable. (satoru)
+    // taken around this flag flip and around the final enable.
     { SpinLockCpuGuard g(g_lock); g_enabled = false; }
     g_blocked = 0;
     emit("---- intel display acceleration stage 3a: hardware cursor self-test ----");
@@ -2532,7 +2520,7 @@ int IntelAccel::SelfTest(char* out, int maxo) {
     for (uint32_t i = 0; i < PIPE_N; i++) allow_pipe(i);
     snapshot_pipe_a(g_pipe_a_before);
 
-    // pipe a: the gop framebuffer passed at boot. pipe b: stage 2, if lit. (satoru)
+    // pipe a: the gop framebuffer passed at boot. pipe b: stage 2, if lit.
     bool any = false;
     uint64_t b_phys = 0; int bw = 0, bh = 0; uint32_t bpitch = 0;
     for (uint32_t i = 0; i < PIPE_N; i++) {
@@ -2581,7 +2569,7 @@ int IntelAccel::SelfTest(char* out, int maxo) {
     }
     { SpinLockCpuGuard g(g_lock); g_enabled = true; g_visible = true; }
     emit("ENABLED hardware cursor (hidden until the pointer moves)");
-    // re-arm the stage 2 request that `on` (or the boot flag) asked for. (satoru)
+    // re-arm the stage 2 request that `on` (or the boot flag) asked for.
     if (g_zc_flag && !g_zc_runtime_off) ZeroCopyEnable(nullptr, 0);
     if (g_fl_flag && !g_zc.active) fl_enable_impl();
     return g_out_pos;
@@ -2590,13 +2578,14 @@ int IntelAccel::SelfTest(char* out, int maxo) {
 int IntelAccel::Off(char* out, int maxo) {
     WrLog wl;
     begin_out(out, maxo);
+    OutScope out_scope(out != nullptr);
     if (!g_mmio) { emit("no usable intel display engine"); return g_out_pos; }
     clock_init();
     // restore the scanned surfaces before the cursor registers: zero-copy owns
-    // its own saved plane state and must run outside the cursor lock. (satoru)
+    // its own saved plane state and must run outside the cursor lock.
     ZeroCopyDisable();
     FlipDisable("gpuaccel off");
-    IntelGt::Off("gpuaccel off");   // gives its ggtt entries and forcewake back (satoru)
+    IntelGt::Off("gpuaccel off");   // gives its ggtt entries and forcewake back
     SpinLockCpuGuard guard(g_lock);
     g_enabled = false;
     for (uint32_t i = 0; i < PIPE_N; i++) {
@@ -2613,6 +2602,7 @@ int IntelAccel::Off(char* out, int maxo) {
 
 int IntelAccel::Status(char* out, int maxo) {
     begin_out(out, maxo);
+    OutScope out_scope(out != nullptr);
     if (!g_mmio) { emit("no usable intel display engine"); return g_out_pos; }
     {
         Ln l; l.t.s("status: "); l.t.s(g_enabled ? "enabled" : "off");
@@ -2649,6 +2639,7 @@ int IntelAccel::Status(char* out, int maxo) {
         l.t.s(" | runtime mmio writes "); l.t.d((uint64_t)g_rt_writes);
         l.go();
     }
+    { char fb[256]; if (IntelFlip::StatusLine(fb, sizeof(fb))) emit(fb); }
     for (uint32_t i = 0; i < PIPE_N; i++) {
         Pipe& p = g_pipes[i];
         Ln l; l.t.s("pipe "); l.t.c((char)('A' + i));
@@ -2668,10 +2659,10 @@ int IntelAccel::Status(char* out, int maxo) {
 
 bool IntelAccel::Enabled() { return g_enabled; }
 
-// stage 2 zero-copy public api (satoru)
+// stage 2 zero-copy public api
 int IntelAccel::ZeroCopyBoot(bool requested) {
     g_zc_flag = requested;
-    if (!requested) return 0;                 // default: nothing runs, nothing logs (satoru)
+    if (!requested) return 0;                 // default: nothing runs, nothing logs
     if (!g_enabled) {
         SerialLogger::Log("[igpu-zc] skipped: intel display acceleration is not active (kurono.igpu.accel=1 must pass its self-test)\r\n");
         return 0;
@@ -2681,9 +2672,10 @@ int IntelAccel::ZeroCopyBoot(bool requested) {
 
 int IntelAccel::ZeroCopyEnable(char* out, int maxo) {
     // append to a running command's output buffer (gpuaccel on -> self-test ->
-    // zero-copy) instead of resetting it. (satoru)
+    // zero-copy) instead of resetting it.
     if (out) begin_out(out, maxo);
     else if (!g_out) begin_out(nullptr, 0);
+    OutScope out_scope(out != nullptr);
     return zc_enable_impl();
 }
 
@@ -2701,13 +2693,13 @@ void IntelAccel::TakeZeroCopyStats(uint32_t* commits, uint32_t* fails) {
     g_zc.fails = 0;
 }
 
-// stage 2b page flip public api (satoru)
+// stage 2b page flip public api
 void IntelAccel::SetWmCalc(bool on) { g_wm_calc = on; }
 
 int IntelAccel::FlipBoot(bool requested, bool qemu_test) {
     g_fl_flag = requested;
     g_fl_test_flag = qemu_test ? 1 : 0;
-    if (!requested && !qemu_test) return 0;   // default: nothing runs, nothing logs (satoru)
+    if (!requested && !qemu_test) return 0;   // default: nothing runs, nothing logs
     clock_init();
     if (!qemu_test && !g_gsm.ok) {
         SerialLogger::Log("[igpu-accel] flip: skipped, the intel pipe probe did not run or failed (needs kurono.igpu.accel=1)\r\n");
@@ -2718,30 +2710,112 @@ int IntelAccel::FlipBoot(bool requested, bool qemu_test) {
 }
 
 int IntelAccel::FlipEnable(char* out, int maxo) {
+    if (IntelFlip::Wanted()) return IntelFlip::On(out, maxo);
     if (out) begin_out(out, maxo);
     else if (!g_out) begin_out(nullptr, 0);
+    OutScope out_scope(out != nullptr);
     return fl_enable_impl();
 }
 
 void IntelAccel::FlipDisable(const char* why) {
+    IntelFlip::Off(why ? why : "requested");
     SpinLockCpuGuard g(g_fl_lock);
     g_fl.rearm_pending = false;
     fl_stop_locked(why ? why : "requested");
 }
 
-bool IntelAccel::FlipActive() { return g_fl.active; }
+bool IntelAccel::FlipActive() { return g_fl.active || IntelFlip::Active(); }
 
-// ggtt entries for the gt driver, out of the flip region (satoru)
+// the plane the direct flip (intel_flip.cpp) wants to use, read only: the one lit
+// pipe, its first plane, linear xrgb8888 at offset 0, nothing enabled that would
+// make a bare PLANE_SURF write mean something else.
+bool IntelAccel::FlipProbePlane(FlipPlane* o, char* why, int whylen) {
+    Txt w(why, whylen);
+    if (!g_mmio) g_mmio = IntelDisplayProbe::Mmio();
+    if (!g_mmio) { w.s("no usable intel display engine (version 14)"); return false; }
+    clock_init();
+    FlipChain::PlaneRegs r{};
+    r.pwr_state = rd(R_PWR_WELL_CTL2); r.dc_state = rd(R_DC_STATE_EN);
+    r.srd_ctl = rd(R_SRD_CTL_A); r.psr2_ctl = rd(R_PSR2_CTL_A);
+    r.fbc_a = rd(0x43208); r.fbc_b = rd(0x43248);   // ILK_DPFC_CONTROL
+    for (uint32_t i = 0; i < 4; i++) r.transconf[i] = rd(P_TRANSCONF + i * 0x1000);
+    for (uint32_t i = 0; i < 5; i++) r.ctl[i] = rd(P_PL_CTL + i * 0x100);
+    r.stride = rd(P_PL_STRIDE); r.pos = rd(P_PL_POS); r.size = rd(P_PL_SIZE); r.offset = rd(P_PL_OFFSET);
+    r.surf = rd(P_PL_SURF); r.surflive = rd(P_PL_SURFLIVE);
+    if (!gsm_open()) { w.s("the ggtt is not reachable"); return false; }
+    r.first_pte = gsm_pte((r.surf & 0xFFFFF000u) >> 12); r.gsm_base = g_gsm.base; r.fb_phys = g_fb_phys;
+    const char* no = FlipChain::PlaneRefusal(r);
+    Ln l; l.t.s("direct flip probe: "); l.t.s(no ? no : "ok");
+    l.t.s(" | ctl 0x"); l.t.x(r.ctl[0], 8); l.t.s(" stride "); l.t.d((uint64_t)(r.stride & 0xFFF)); l.t.s(" size 0x"); l.t.x(r.size, 8);
+    l.t.s(" surf 0x"); l.t.x(r.surf, 8); l.t.s(" live 0x"); l.t.x(r.surflive, 8); l.t.s(" pte 0x"); l.t.x((uint32_t)(r.first_pte >> 32), 8); l.t.x((uint32_t)r.first_pte, 8);
+    l.t.s(" fb 0x"); l.t.x((uint32_t)r.fb_phys, 8); l.t.s(" pipes 0x"); l.t.x(r.transconf[0], 8); l.t.c(' '); l.t.x(r.transconf[1], 8); l.t.c(' '); l.t.x(r.transconf[2], 8); l.t.c(' '); l.t.x(r.transconf[3], 8);
+    l.go();
+    if (no) { w.s(no); return false; }
+    o->pipe = 0; o->ctl = r.ctl[0]; o->surf = r.surf;
+    o->stride = (r.stride & 0xFFF) * 64;
+    o->w = (r.size & 0xFFFF) + 1; o->h = ((r.size >> 16) & 0xFFFF) + 1;
+    KldIgpu::NoteSurface(o->surf, (uint64_t)o->stride * o->h);
+    return true;
+}
+
+// ggtt entries for one scanout buffer, for the rest of the boot: a 32 mb window of the
+// flip region nobody uses, the buffer 1 mb into it, and a scratch page behind every
+// entry for 1 mb before and after it (linux pads a scanout the same way, 168 entries,
+// because vt-d fetches past the ends). never taken back, so no stale translation can
+// be left over from an earlier use of the same address.
+bool IntelAccel::GgttMapScanout(uint64_t phys, uint32_t npte, uint64_t scratch, uint32_t* ggtt_out) {
+    constexpr uint32_t PAD = 256;
+    if (!g_mmio || !g_gsm.ok || !npte || npte > 0x1E00 || !ggtt_out || (phys & 0xFFF) || (scratch & 0xFFF)) return false;
+    int slot = -1;
+    for (int i = 0; i + 1 < 8; i++) if (!g_xown[i].npte && !g_xown[i + 1].npte) { slot = i; break; }
+    if (slot < 0) return false;
+    const uint64_t top = PMM::GetPhysTop();
+    for (uint32_t cand = FL_REGION_LO; cand < FL_REGION_HI && (uint64_t)cand + 2 * FL_WIN <= KldIgpu::NativeGgttTop(); cand += 2 * FL_WIN) {
+        if (fl_window_owned(cand, cand + 2 * FL_WIN) || window_used_by_display(cand, cand + 2 * FL_WIN)) continue;
+        const uint32_t idx = cand >> 12, total = npte + 2 * PAD;
+        for (uint32_t pi = idx; pi < idx + total; pi += 512) if (!gsm_map(pi)) return false;
+        if (!gsm_map(idx + total - 1)) return false;
+        uint32_t live = 0, bad = 0;
+        auto want = [&](uint32_t i) {
+            return IgpuCalc::MtlGgttPte(i < PAD || i >= PAD + npte ? scratch : phys + (uint64_t)(i - PAD) * 4096, IgpuCalc::MTL_PAT_UC);
+        };
+        auto at = [&](uint32_t i) { return (volatile uint64_t*)(uintptr_t)(g_gsm.base + (uint64_t)(idx + i) * 8); };
+        for (uint32_t i = 0; i < total; i++) {
+            if (IgpuCalc::GgttPteLive(*at(i), top)) live++;
+            *at(i) = want(i);
+        }
+        __asm__ __volatile__("mfence" ::: "memory");
+        for (uint32_t i = 0; i < total; i++) if (*at(i) != want(i)) bad++;
+        if (bad) { Ln l; l.t.s("FAIL scanout window 0x"); l.t.x(cand, 8); l.t.s(": "); l.t.d((uint64_t)bad); l.t.s(" entries read back wrong"); l.go(); return false; }
+        g_xown[slot] = XOwn{ cand, total };
+        g_xown[slot + 1] = XOwn{ cand + FL_WIN, 1 };   // the second half of the window
+        *ggtt_out = cand + PAD * 4096;
+        KldIgpu::ScanoutAdd(phys, npte);
+        KldIgpu::ScanoutAdd(scratch, 1);
+        Ln l; l.t.s("scanout window: ggtt 0x"); l.t.x(*ggtt_out, 8); l.t.s(" -> phys 0x"); l.t.x((uint32_t)(phys >> 32), 8); l.t.x((uint32_t)phys, 8);
+        l.t.s(", "); l.t.d((uint64_t)npte); l.t.s(" uncached entries read back, "); l.t.d((uint64_t)PAD);
+        l.t.s(" padding entries each side, "); l.t.d((uint64_t)live); l.t.s(" old entries replaced"); l.go();
+        return true;
+    }
+    return false;
+}
+
+volatile uint8_t* IntelAccel::Mmio() { return g_mmio; }
+bool IntelAccel::OtherFlipActive() { return g_fl.active || g_zc.active; }
+void IntelAccel::ArmPanicHook() { KernelPanic::SetDisplayRestoreHook(accel_panic_restore); }
+
+// ggtt entries for the gt driver, out of the flip region
 // the same rules as a flip window: a 16 mb window nobody owns and no enabled
 // plane or cursor references, every overwritten pte saved, every new pte read
 // back. searched from the top of the region down, so the flip buffers keep the
-// addresses they always had. (satoru)
+// addresses they always had.
 bool IntelAccel::GgttReserve(uint64_t phys, uint32_t npte, int pat_index, uint32_t* ggtt_out, uint64_t* saved) {
     if (!g_mmio || !g_gsm.ok || !npte || npte > 64 || !ggtt_out || !saved) return false;
     int slot = -1;
-    for (int i = 0; i < 4; i++) if (!g_xown[i].npte) { slot = i; break; }
+    for (int i = 0; i < 8; i++) if (!g_xown[i].npte) { slot = i; break; }
     if (slot < 0) return false;
     for (uint32_t cand = FL_REGION_HI - FL_WIN; cand >= FL_REGION_LO; cand -= FL_WIN) {
+        if (cand >= KldIgpu::NativeGgttTop()) continue;   // a container has that part
         if (fl_window_owned(cand, cand + FL_WIN)) continue;
         if (window_used_by_display(cand, cand + FL_WIN)) continue;
         uint32_t idx = cand >> 12;
@@ -2780,7 +2854,7 @@ bool IntelAccel::GgttReserve(uint64_t phys, uint32_t npte, int pat_index, uint32
 
 void IntelAccel::GgttRelease(uint32_t ggtt, uint32_t npte, const uint64_t* saved) {
     if (!g_gsm.ok || !saved) return;
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < 8; i++) {
         if (g_xown[i].npte != npte || g_xown[i].ggtt != ggtt) continue;
         uint32_t idx = ggtt >> 12;
         for (uint32_t k = 0; k < npte; k++)
@@ -2792,6 +2866,7 @@ void IntelAccel::GgttRelease(uint32_t ggtt, uint32_t npte, const uint64_t* saved
 }
 
 bool IntelAccel::FlipBusy() {
+    if (IntelFlip::Busy()) return true;
     if (g_fl.rearm_pending) return true;
     if (!g_fl.active || !g_fl.seeded) return false;
     for (uint32_t i = 0; i < PIPE_N; i++) {
@@ -2803,8 +2878,9 @@ bool IntelAccel::FlipBusy() {
 
 // gui loop, between frames, with the framebuffer lock held: finish deferred
 // flips (a pipe whose last flip had not latched yet) and re-arm after a
-// relayout once the layout has been stable for a moment. (satoru)
-void IntelAccel::FlipService() {
+// relayout once the layout has been stable for a moment.
+void IntelAccel::FlipService(bool gui) {
+    IntelFlip::Service(gui);
     if (g_fl.rearm_pending) {
         if (lapse_us(g_fl.rearm_lapse) < 1500000ull) return;
         if (g_fl.rearms >= 4) {
@@ -2825,10 +2901,34 @@ void IntelAccel::FlipService() {
     fl_service_locked(src, spitch);
 }
 
-void IntelAccel::GetFlipTotals(FlipTotals* out) { if (out) *out = g_fl_tot; }
+void IntelAccel::SetFlipFanout(int n) { g_fl_fanout = n < 1 ? 1 : n > 64 ? 64 : n; }
+
+void IntelAccel::GetFlipTotals(FlipTotals* out) {
+    if (!out) return;
+    *out = g_fl_tot;
+    IntelFlip::AddTotals(&out->bytes, &out->flips, &out->full_flips, &out->defers);
+}
+
+bool IntelAccel::FlipFrontBuffer(const uint8_t** p, uint32_t* pitch, int* w, int* h, bool* standin) {
+    if (IntelFlip::Active()) return IntelFlip::FrontBuffer(p, pitch, w, h, standin);
+    SpinLockCpuGuard g(g_fl_lock);
+    if (!g_fl.active || !g_fl.seeded) return false;
+    for (uint32_t i = 0; i < PIPE_N; i++) {
+        const FlPipe& f = g_fl.pipe[i];
+        if (!f.used || f.ox != 0 || f.oy != 0 || f.ow != Graphics::GetWidth() || f.oh != Graphics::GetHeight()) continue;
+        if (p) *p = (const uint8_t*)(uintptr_t)f.phys[f.front];
+        if (pitch) *pitch = f.pitch;
+        if (w) *w = f.ow;
+        if (h) *h = f.oh;
+        if (standin) *standin = g_fl.test != 0;
+        return true;
+    }
+    return false;
+}
 
 void IntelAccel::TakeFlipStats(uint32_t* flips, uint32_t* defers, uint32_t* fails, uint64_t* copy_kb,
                                uint64_t* copy_cycles, uint32_t* latch_max_us) {
+    if (IntelFlip::Active()) { IntelFlip::TakeStats(flips, defers, fails, copy_kb, copy_cycles, latch_max_us); return; }
     SpinLockCpuGuard g(g_fl_lock);
     if (flips) *flips = g_fl.flips;
     if (defers) *defers = g_fl.defers;
@@ -2856,10 +2956,26 @@ bool IntelAccel::CursorUpdate(int x, int y) {
 
 void IntelAccel::CursorHideAll() {
     // never spin here: a reset or shutdown path may run while the lock is
-    // held (or on a wedged cpu). the raw writes are idempotent. (satoru)
+    // held (or on a wedged cpu). the raw writes are idempotent.
     bool locked = g_lock.TryLock();
     cursor_hide_all_raw();
     if (locked) g_lock.Unlock();
+}
+
+void IntelAccel::CursorColors(uint32_t line, uint32_t fill) {
+    SpinLockCpuGuard guard(g_lock);
+    g_cursor_line = line; g_cursor_fill = fill;
+    if (!g_enabled) return;
+    build_cursor_image(false);
+    for (uint32_t i = 0; i < PIPE_N; i++) {
+        Pipe& p = g_pipes[i];
+        if (!p.ready || p.failed || !p.slot_phys) continue;
+        volatile uint32_t* dst = (volatile uint32_t*)(uintptr_t)p.slot_phys;
+        for (uint32_t k = 0; k < CURSOR_W * CURSOR_H; k++) dst[k] = g_cursor_img[k];
+        for (uint32_t o = 0; o < CURSOR_BYTES; o += 64)
+            __asm__ __volatile__("clflush (%0)" : : "r"((uint8_t*)(uintptr_t)p.slot_phys + o) : "memory");
+    }
+    __asm__ __volatile__("mfence" ::: "memory");
 }
 
 void IntelAccel::CursorVisible(bool on) {
@@ -2882,4 +2998,14 @@ uint64_t IntelAccel::TakeGuiStats(uint32_t* hw, uint32_t* sw, uint32_t* fail) {
 
 const char* IntelAccel::LastError() { return g_last_err; }
 
-// end (satoru)
+bool IntelAccel::DevSelfTest() {
+    char out[96];
+    g_out = nullptr; g_out_max = 0; g_out_pos = 0;
+    IntelAccel::Status(out, (int)sizeof(out));
+    bool ok = (g_out == nullptr && g_out_max == 0 && g_out_pos == 0);
+    SerialLogger::Log(ok ? "[devself] intel accel output buffer cleared: ok\r\n"
+                         : "[devself] intel accel output buffer cleared: FAIL\r\n");
+    return ok;
+}
+
+// end of file.

@@ -1,0 +1,23 @@
+#!/bin/sh
+# kurono guest agent: one command per line from the host on /dev/hvc1.
+dev=/dev/hvc1
+i=0; while [ ! -c $dev ] && [ $i -lt 50 ]; do sleep 0.2; i=$((i+1)); done
+[ -c $dev ] || { echo "kurono-agent: no $dev" >&2; exit 1; }
+exec 3<>$dev
+stty -F $dev raw -echo 2>/dev/null
+echo "hello $(uname -r)" >&3
+while read -r cmd arg <&3; do
+  case "$cmd" in
+    ping) echo "pong $arg" >&3 ;;
+    poweroff) echo "bye" >&3; sync; poweroff ;;
+    reboot) echo "bye" >&3; sync; reboot ;;
+    sync) sync; echo "synced" >&3 ;;
+    exec) id=${arg%% *}; c=${arg#* }
+          ( out=$(sh -lc "$c" 2>&1); rc=$?
+            printf '%s\n' "$out" | head -c 60000 | sed "s/^/o$id /" >&3
+            echo "done $id $rc" >&3 ) & ;;
+    run) [ -n "$arg" ] && setsid sh -lc "exec $arg" </dev/null >>/var/log/kurono-run.log 2>&1 & echo "started" >&3 ;;
+    winsize) set -- $arg; [ -n "$2" ] && stty -F /dev/hvc0 rows "$1" cols "$2" 2>/dev/null; echo "ok" >&3 ;;
+    *) echo "unknown $cmd" >&3 ;;
+  esac
+done

@@ -3,9 +3,9 @@
 // cfg80211 and mac80211 first, then the mt7921 pci driver (the only
 // module_init in this family's source list). LINK-ONLY family: there is no
 // mt7921 hardware or emulation here, so nothing in this job runs it on a
-// device. (satoru)
+// device.
 //
-// end (satoru)
+// end
 
 #include <linux/kernel.h>
 
@@ -26,4 +26,4 @@ int kld_family_init(void)
     return kld_init_pci();
 }
 
-// end (satoru)
+// end of file.

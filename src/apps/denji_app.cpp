@@ -1,19 +1,23 @@
 // kurono os - media / video player app (window glue around VideoPlayer)
-// =====================================================================
 // layout: the whole content area is the picture; a floating control bar fades
 // in on mouse move and out after a couple of idle seconds while playing.
 // every animation is a function of the real clock (kui::NowMs), never
-// of how many frames the compositor happened to draw. (satoru)
+// of how many frames the compositor happened to draw.
+#include "../drivers/click_rules.h"
 #include "denji_app.h"
+#if defined(KUI_BACKEND_WAYLAND)
+#include <time.h>
+#include <stdio.h>
+#endif
 #include "../media/video_player.h"
-#include "../kui/kui.h"   // window, canvas, events, files and time come from kui (satoru)
+#include "../kui/kui.h"   // window, canvas, events, files and time come from kui
 #include "media_text.h"
 #include "../media/mplat.h"
-// the demo clips and the page allocator are kernel side; ring 3 plays files from the vfs. (satoru)
+// the demo clips and the page allocator are kernel side; ring 3 plays files from the vfs.
 #ifndef KUI_BACKEND_WAYLAND
 #include "../media/embedded_media.h"
-#include "../drivers/mouse.h"      // kernel only: drag safety net in HandleEvent (satoru)
-#include "../ui/window_manager.h"   // kernel only: the usable desktop rectangle for FitWindowToVideo (satoru)
+#include "../drivers/mouse.h"      // kernel only: drag safety net in HandleEvent
+#include "../ui/window_manager.h"   // kernel only: the usable desktop rectangle for FitWindowToVideo
 #include "../system/logging.h"
 #include "../system/kasset.h"
 #include "../kernel/pmm.h"
@@ -38,7 +42,7 @@ const uint32_t kHideAfterMs  = 2600;   // controls fade out after this much idle
 const uint32_t kFadeMs       = 170;    // full fade in or out
 const uint32_t kFlashMs      = 460;    // centre play / pause pulse
 const uint32_t kToastMs      = 1100;
-const uint32_t kDoubleClickMs = 350;
+const uint32_t kDoubleClickMs = CLICK_DOUBLE_MS;
 const int32_t  kSeekStepMs   = 5000;
 const int32_t  kSeekBigMs    = 10000;
 
@@ -59,8 +63,8 @@ const int kMaxEntries = 24;
 // state (single instance app)
 VideoPlayer::State g_st;
 Mode  g_mode      = M_NONE;
-kui::Window* g_w  = nullptr;    // the open window, null when closed (satoru)
-kui::Canvas* g_c  = nullptr;    // the canvas of the frame being drawn (satoru)
+kui::Window* g_w  = nullptr;    // the open window, null when closed
+kui::Canvas* g_c  = nullptr;    // the canvas of the frame being drawn
 bool  g_loaded    = false;      // g_st holds an opened video
 char  g_title[64];
 char  g_error[96];
@@ -92,10 +96,10 @@ uint64_t g_toast_t0   = 0;
 uint64_t g_click_t0   = 0;
 int      g_click_x = -100, g_click_y = -100;
 int      g_volume = 100;        // survives reopen
-uint64_t g_last_key_ms = 0;     // when kui last delivered a key press, so held-arrow repeat does not double up (satoru)
+uint64_t g_last_key_ms = 0;     // when kui last delivered a key press, so held-arrow repeat does not double up
 bool     g_muted  = false;
 
-// what the draw functions need to know about the content area (origin is always 0,0 with a canvas) (satoru)
+// what the draw functions need to know about the content area (origin is always 0,0 with a canvas)
 struct View { int content_x, content_y, content_w, content_h; };
 inline kui::Canvas& C() { return *g_c; }
 inline bool IsFull() { return g_w && g_w->Fullscreen(); }
@@ -129,7 +133,7 @@ const char* Basename(const char* path) {
     return b;
 }
 int Clampi(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
-uint64_t Now() {   // kui::NowMs widened so it does not wrap (satoru)
+uint64_t Now() {   // kui::NowMs widened so it does not wrap
     static uint32_t last = 0;
     static uint64_t hi = 0;
     uint32_t n = kui::NowMs();
@@ -169,7 +173,7 @@ void FmtSize(char* out, int max, uint32_t bytes) {
 }
 
 // text goes through media_text (float font sizes can't cross from this
-// no-sse unit). y is the top of the line. (satoru)
+// no-sse unit). y is the top of the line.
 int TextW(const char* s, int px) { return MediaText::Width(s, px); }
 void Text(int x, int y, const char* s, uint32_t c, int px = 14, bool bold = false) {
     MediaText::Draw(C(), x, y, s, c, px, bold);
@@ -177,7 +181,7 @@ void Text(int x, int y, const char* s, uint32_t c, int px = 14, bool bold = fals
 int TextH(int px) { return MediaText::Height(px); }
 
 // right-pointing triangle, 4x4 supersampled so the slanted edges are smooth.
-// bounding box x,y,w,h; alpha 0..255. (satoru)
+// bounding box x,y,w,h; alpha 0..255.
 void PlayTri(int x, int y, int w, int h, uint32_t col, int a) {
     if (a <= 0 || w <= 0 || h <= 0) return;
     for (int j = 0; j < h; j++) {
@@ -217,7 +221,7 @@ void FreeFileBuffer() {
 }
 
 // stop playback and give back everything the current video holds: the audio
-// stream, decode buffers, the vfs copy, and the on-demand asset payload. (satoru)
+// stream, decode buffers, the vfs copy, and the on-demand asset payload.
 void StopMedia() {
     VideoPlayer::Close(g_st);
     g_loaded = false;
@@ -235,7 +239,7 @@ void StopMedia() {
 }
 
 // fullscreen
-// a request: the window manager animates the change (and gives the title bar back on the way out). (satoru)
+// a request: the window manager animates the change (and gives the title bar back on the way out).
 void SetFullscreen(bool on) {
     if (!g_w || g_w->Fullscreen() == on) return;
     g_w->SetFullscreen(on);
@@ -332,8 +336,8 @@ void ScanLibrary() {
     if (EmbeddedMedia::HasDenjiKVID())  AddEntry("Denji.kvid", "", 0, EmbeddedMedia::DenjiKVIDSize());
     if (EmbeddedMedia::HasSsstikKVID()) AddEntry("ssstik.kvid", "", 1, EmbeddedMedia::SsstikKVIDSize());
 #endif
-    static const char* dirs[] = { "/home/user/Videos", "/home/user/Documents", "/home/user/Downloads" };
-    for (int d = 0; d < 3; d++) {
+    static const char* dirs[] = { "/home/user/Videos", "/home/user/Pictures", "/home/user/Documents", "/home/user/Downloads" };
+    for (int d = 0; d < 4; d++) {
         static kui::DirEntry kids[48];
         int n = kui::Fs::ListDir(dirs[d], kids, 48);
         for (int i = 0; i < n; i++) {
@@ -353,7 +357,7 @@ void ScanLibrary() {
 
 // window plumbing
 // the window is a kui handler: frames and events go to the functions below, and when the window goes away
-// however it was closed (title bar, task manager, resolution change) the player is torn down. (satoru)
+// however it was closed (title bar, task manager, resolution change) the player is torn down.
 bool OnFrameImpl(kui::Window& w, kui::Canvas& c, uint32_t now_ms);
 bool HandleEvent(kui::Window& w, const kui::Event& e);
 void WindowGone(kui::Window* who);
@@ -364,13 +368,13 @@ struct DenjiWindow : kui::AppHandler {
     void OnFrame(kui::Window& w, kui::Canvas& c, uint32_t now) override { OnFrameImpl(w, c, now); }
     bool OnEvent(kui::Window& w, const kui::Event& e) override { return HandleEvent(w, e); }
 #if defined(KUI_BACKEND_WAYLAND)
-    // the kernel gui loop calls BackgroundTick once per pass; ring 3 has no such loop. (satoru)
+    // the kernel gui loop calls BackgroundTick once per pass; ring 3 has no such loop.
     void OnTick(kui::Window& w, uint32_t now) override { (void)w; (void)now; BackgroundTick(); }
 #endif
     ~DenjiWindow() override { WindowGone(self); }
 };
 
-// w and h are the old total window size; kui wants the content size (no 1 px borders, no 36 px title bar) (satoru)
+// w and h are the old total window size; kui wants the content size (no 1 px borders, no 36 px title bar)
 bool EnsureWindow(int w, int h, const char* title) {
     if (g_w) return true;
     kui::WindowSpec spec = { title, "media", w - 2, h - 37, 138, 63, -1, -1, true, true, 0, -1 };
@@ -403,14 +407,14 @@ void BeginLoad(PendKind kind, const char* title) {
     Dirty();
 }
 
-// fit the window to the picture (once, when a video is first shown). the old code kept the window's
-// centre; kui has no position query, so it is centred on the screen (it opens centred anyway). (satoru)
+// fit the window to the picture, once, when a video is first shown. kui has no position
+// query, so the window is centred on the screen.
 void FitWindowToVideo() {
     if (!g_w || IsFull()) return;
     int vw = VideoPlayer::FrameWidth(g_st), vh = VideoPlayer::FrameHeight(g_st);
     if (vw <= 0 || vh <= 0) return;
     // the usable desktop (below the menu bar, above the dock): the sizing and centring maths want it, kui
-    // only knows the screen. kernel side asks the window manager, ring 3 will fall back to the screen. (satoru)
+    // only knows the screen. kernel side asks the window manager, ring 3 will fall back to the screen.
     kui::Size sc = kui::ScreenSize(g_w);
     int top = 0, desk_h = sc.h;
 #ifndef KUI_BACKEND_WAYLAND
@@ -427,7 +431,7 @@ void FitWindowToVideo() {
     if (cw < 420) cw = 420;           // keep room for the control bar
     if (chh < 240) chh = 240;
     g_w->Resize(cw, chh);
-    // the old window (640x460, opened centred) kept its centre when it resized: same integer maths (satoru)
+    // the old window (640x460, opened centred) kept its centre when it resized: same integer maths
     int ox = (sc.w - 640) / 2, oy = top + (desk_h - 460) / 2;
     int nx = ox + 320 - (cw + 2) / 2, ny = oy + 230 - (chh + 37) / 2;
     if (nx < 0) nx = 0;
@@ -436,7 +440,7 @@ void FitWindowToVideo() {
 }
 
 // finish the deferred load: runs on the second painted frame so the window
-// (with its loading card) is on screen while the payload is read. (satoru)
+// (with its loading card) is on screen while the payload is read.
 void FinishLoad() {
     const uint8_t* data = nullptr;
     uint32_t size = 0;
@@ -531,7 +535,7 @@ void FinishLoad() {
     MPlat::Log("\r\n");
 }
 
-// full teardown. window_gone: the wm already retired / is retiring the window. (satoru)
+// full teardown. window_gone: the wm already retired / is retiring the window.
 void Teardown(bool window_gone) {
     if (g_w && !window_gone) { kui::Window* w = g_w; g_w = nullptr; w->Close(); }
     g_w = nullptr;
@@ -543,7 +547,7 @@ void Teardown(bool window_gone) {
 }
 
 void WindowGone(kui::Window* who) {
-    if (g_w != who && g_w != nullptr) return;     // an older window must not tear down a newer one (satoru)
+    if (g_w != who && g_w != nullptr) return;     // an older window must not tear down a newer one
     g_w = nullptr;
     Teardown(true);
 }
@@ -690,7 +694,7 @@ void DrawVolumeIcon(int x, int cy, int a, bool muted, int vol) {
 void DrawFullscreenIcon(int x, int cy, bool full, int a) {
     int s = 14, y = cy - s / 2, t = 5;
     // top-left, top-right, bottom-left, bottom-right brackets, pointing out
-    // when entering fullscreen and in when leaving it. (satoru)
+    // when entering fullscreen and in when leaving it.
     int o = full ? 3 : 0;
     C().FillRectAlpha(x + o,         y + o,         t, 2, (uint8_t)a, C_TEXT);
     C().FillRectAlpha(x + o,         y + o,         2, t, (uint8_t)a, C_TEXT);
@@ -716,7 +720,7 @@ void DrawControls(const View* w, int a) {
     Lay l = MakeLay(w->content_w, w->content_h);
     int by = oy + l.by;
 
-    // soft scrim behind the bar keeps white text readable on bright frames (satoru)
+    // soft scrim behind the bar keeps white text readable on bright frames
     int scrim_h = l.bh + 56;
     int scrim_y = w->content_y + w->content_h - scrim_h;
     for (int k = 0; k < 8; k++) {
@@ -788,14 +792,14 @@ void DrawCenterCard(const View* w, const char* l1, const char* l2, bool spinner)
     Text(px + 22, py + 22, l1, C_TEXT, 15, true);
     if (l2) Text(px + 22, py + 50, l2, C_DIM, 13);
     if (spinner) {
-        // three dots chasing each other, driven by the clock (satoru)
+        // three dots chasing each other, driven by the clock
         int ph3 = (int)((Now() / 180) % 3);
         for (int i = 0; i < 3; i++)
             C().Circle(px + 26 + i * 16, py + ph - 18, 4, i == ph3 ? C_ACCENT : 0xFF55555C, 255);
     }
 }
 
-// target opacity of the control bar right now (satoru)
+// target opacity of the control bar right now
 int ControlsTarget() {
     if (!g_loaded) return 255;
     if (!VideoPlayer::IsPlaying(g_st)) return 255;
@@ -823,10 +827,34 @@ void DrawPlayer(const View* w) {
         return;
     }
 
+// [vdraw]: where a draw pass goes (decode vs scale+blit), one line per 10 s, plus any pass over 100 ms
+// (at most 20). the laptop logged one 430 ms pass with no way to tell which half it was.
+#if defined(KUI_BACKEND_WAYLAND)
+    static uint64_t tp_dec = 0, tp_draw = 0, tp_n = 0, tp_max = 0, tp_t0 = 0;
+    struct timespec ts0, ts1, ts2;
+    clock_gettime(CLOCK_MONOTONIC, &ts0);
+    VideoPlayer::PumpDecode(g_st);
+    clock_gettime(CLOCK_MONOTONIC, &ts1);
+    VideoPlayer::DrawVideo(g_st, C(), x, y, cw, ch);
+    clock_gettime(CLOCK_MONOTONIC, &ts2);
+    uint64_t d1 = (uint64_t)((ts1.tv_sec - ts0.tv_sec) * 1000000LL + (ts1.tv_nsec - ts0.tv_nsec) / 1000);
+    uint64_t d2 = (uint64_t)((ts2.tv_sec - ts1.tv_sec) * 1000000LL + (ts2.tv_nsec - ts1.tv_nsec) / 1000);
+    static int tp_slow_budget = 20;
+    if (d1 + d2 > 100000 && tp_slow_budget > 0 && tp_slow_budget--) fprintf(stderr, "[vdraw] slow pass dec_us=%u draw_us=%u frame=%u\n", (unsigned)d1, (unsigned)d2, (unsigned)g_st.kvid_cur_frame);
+    tp_dec += d1; tp_draw += d2; tp_n++; if (d1 + d2 > tp_max) tp_max = d1 + d2;
+    if (!tp_t0) tp_t0 = (uint64_t)ts2.tv_sec;
+    if ((uint64_t)ts2.tv_sec - tp_t0 >= 10) {
+        fprintf(stderr, "[vdraw] n=%u decode_avg_us=%u draw_avg_us=%u max_us=%u frame=%dx%d win=%dx%d\n", (unsigned)tp_n,
+                (unsigned)(tp_dec / (tp_n ? tp_n : 1)), (unsigned)(tp_draw / (tp_n ? tp_n : 1)), (unsigned)tp_max,
+                g_st.rgba_w, g_st.rgba_h, cw, ch);
+        tp_dec = tp_draw = tp_n = tp_max = 0; tp_t0 = (uint64_t)ts2.tv_sec;
+    }
+#else
     VideoPlayer::PumpDecode(g_st);
     VideoPlayer::DrawVideo(g_st, C(), x, y, cw, ch);
+#endif
 
-    // fade the control bar toward its target at a fixed speed per real ms (satoru)
+    // fade the control bar toward its target at a fixed speed per real ms
     int target = ControlsTarget();
     int step = (int)(dt * 255 / kFadeMs);
     if (step < 1) step = 1;
@@ -954,7 +982,7 @@ void PlayerClick(const View* w, int lx, int ly) {
 }
 
 // one key. arrows, home and end come through kui as the same 0x90.. codes the old char queue never
-// carried, so the key-state polling in the tick is gone. (satoru)
+// carried, so the key-state polling in the tick is gone.
 void KeyPressed(const View* w, int k) {
     if (g_mode == M_LIBRARY) {
         if (k == 0x90 && g_lib_sel > 0) { g_lib_sel--; if (g_lib_sel < g_lib_scroll) g_lib_scroll = g_lib_sel; }
@@ -975,7 +1003,7 @@ void KeyPressed(const View* w, int k) {
     Touch();
     if (!g_loaded) {
         if (k == 27 && IsFull()) SetFullscreen(false);
-        if (k == 'b' || k == 'B' || k == 8 || k == 127) GoLibrary();   // leave the error card (satoru)
+        if (k == 'b' || k == 'B' || k == 8 || k == 127) GoLibrary();   // leave the error card
         return;
     }
     if (k == ' ' || k == 'k' || k == 'K') TogglePlay();
@@ -1012,7 +1040,7 @@ bool HandleEvent(kui::Window& win, const kui::Event& e) {
             if (moved) Touch();
             if (g_drag != D_NONE) {
 #ifndef KUI_BACKEND_WAYLAND
-                // release-before-Click ordering of a very fast click: trust the button state (satoru)
+                // release-before-Click ordering of a very fast click: trust the button state
                 if (!Mouse::IsLeftDown()) EndDrag(w);
                 else
 #endif
@@ -1034,16 +1062,16 @@ bool HandleEvent(kui::Window& win, const kui::Event& e) {
         PlayerClick(w, a, b);
         return true;
     case kui::EventType::Scroll: {
-        int st = e.scroll_steps;       // whole notches, so this file never reads a float (satoru)
+        int st = e.scroll_steps;       // whole notches, so this file never reads a float
         if (g_mode == M_LIBRARY) { g_lib_scroll -= st; if (g_lib_scroll < 0) g_lib_scroll = 0; Dirty(); return true; }
-        if (g_mode != M_PLAYER) return false;
+        if (g_mode != M_PLAYER || !st) return false;     // the pad: a notch is not full yet
         if (g_loaded) ChangeVolume(st > 0 ? 5 : -5);
         Touch();
         return true;
     }
     case kui::EventType::KeyDown: {
         int k = e.key;
-        if (k >= 0xB0 && k <= 0xB3) return false;     // modifier presses on their own do nothing (satoru)
+        if (k >= 0xB0 && k <= 0xB3) return false;     // modifier presses on their own do nothing
         g_last_key_ms = Now();
         KeyPressed(w, k & 0xFF);
         return true;
@@ -1056,9 +1084,7 @@ bool HandleEvent(kui::Window& win, const kui::Event& e) {
 
 } // namespace
 
-// ---------------------------------------------------------------------
 // public api
-// ---------------------------------------------------------------------
 void Open() { OpenSample(0); }
 
 void OpenSample(int which) {
@@ -1117,6 +1143,14 @@ bool IsOpen() {
     return g_w != nullptr;
 }
 
+bool IsUsingPath(const char* path) {
+    if (!path || !g_w) return false;
+    if (!(g_src == S_FILE || g_pend_kind == P_FILE)) return false;
+    int i = 0;
+    for (; path[i] && g_pend_path[i] && path[i] == g_pend_path[i]; i++) {}
+    return path[i] == 0 && g_pend_path[i] == 0;
+}
+
 bool NeedsFrames() {
     if (!g_w) return false;
     if (g_pend_kind != P_NONE) return true;
@@ -1134,7 +1168,7 @@ void BackgroundTick() {
     uint64_t now = Now();
     {
         // arrows repeat while held: the first press arrives as a kui key event, and a held arrow repeats
-        // after 380 ms, then every 90 ms, unless the backend already sends its own repeats. (satoru)
+        // after 380 ms, then every 90 ms, unless the backend already sends its own repeats.
         static const int kCodes[4] = { kui::K_UP, kui::K_DOWN, kui::K_LEFT, kui::K_RIGHT };
         static bool was[4];
         static uint64_t rep[4];
@@ -1155,7 +1189,7 @@ void BackgroundTick() {
 
     VideoPlayer::PumpAudio(g_st);
 
-    // reached the end while nobody was painting (minimized): settle the state (satoru)
+    // reached the end while nobody was painting (minimized): settle the state
     if (VideoPlayer::IsPlaying(g_st) &&
         VideoPlayer::PositionMs(g_st) >= VideoPlayer::DurationMs(g_st)) {
         VideoPlayer::PumpDecode(g_st);
@@ -1164,13 +1198,13 @@ void BackgroundTick() {
 
     // ask for a frame exactly when the next video frame is due, and when the
     // controls should start fading. the gui loop's clock is Timer::GetRealMs
-    // so convert the distance, not the absolute time. (satoru)
+    // so convert the distance, not the absolute time.
     if (VideoPlayer::IsPlaying(g_st)) {
         uint32_t pos = VideoPlayer::PositionMs(g_st);
         // the frame the picture follows NOW, not the one last drawn: once the clock passes a frame's
         // time the next draw (already asked for) shows it, and aiming at the drawn frame's successor
         // asked for a second, identical draw 1 ms later every frame (about 60 commits a second for
-        // a 24 fps clip; every one is a window composite). (satoru)
+        // a 24 fps clip; every one is a window composite).
         uint32_t cur = g_st.kvid_cur_frame;
         if (g_st.kind == VideoPlayer::SRC_KVID && g_st.kvid.hdr.frame_count > 0) {
             uint32_t tgt = KVID::FrameAtMs(g_st.kvid, pos);
@@ -1196,15 +1230,15 @@ void BackgroundTick() {
 } // namespace DenjiApp
 
 #if defined(KUI_BACKEND_WAYLAND)
-// ring 3: open the library (or a file named on the command line) and run the kui loop. (satoru)
+// ring 3: open the library (or a file named on the command line) and run the kui loop.
 int main(int argc, char** argv) {
     if (argc > 1 && argv[1] && argv[1][0]) DenjiApp::OpenFile(argv[1]);
     else DenjiApp::OpenLibrary();
     return kui::RunLoop();
 }
 #else
-// in-kernel fallback used by the app registry (kui_launch.cpp). (satoru)
+// in-kernel fallback used by the app registry (kui_launch.cpp).
 int kui_launch_denji() { DenjiApp::OpenLibrary(); return 0; }
 #endif
 
-// end (satoru)
+// end of file.

@@ -1,11 +1,12 @@
-// see dbgwatch.h (satoru)
+// see dbgwatch.h
 #include "dbgwatch.h"
 #include "../drivers/serial.h"
 #include "../proc/scheduler.h"
 #include "../proc/smp.h"
 #include "../drivers/timer.h"
+#include "../linux/uaccess.h"   // SMAP: the watched user value is read inside an AC window
 
-void UbDump(const Process* p);   // hal.cpp [ubchk] (satoru)
+void UbDump(const Process* p);   // hal.cpp [ubchk]
 
 namespace {
     volatile uint64_t g_va[2] = { 0, 0 };
@@ -30,7 +31,7 @@ void DbgWatch::ApplyThisCpu() {
     for (int i = 0; i < 2; i++) {
         if (!g_va[i]) continue;
         put_dr(i, g_va[i] & ~3ull);
-        // L/G enable, RW = 01 (write), LEN = 11 (4 bytes) (satoru)
+        // L/G enable, RW = 01 (write), LEN = 11 (4 bytes)
         dr7 |= (3ull << (i * 2)) | (1ull << (16 + i * 4)) | (3ull << (18 + i * 4));
     }
     __asm__ volatile("mov %0, %%dr7" :: "r"(dr7));
@@ -39,7 +40,7 @@ void DbgWatch::ApplyThisCpu() {
 void DbgWatch::Arm(uint64_t va0, uint64_t va1) {
     g_va[0] = va0; g_va[1] = va1;
     ApplyThisCpu();
-    SMP::BroadcastTlbFlush();   // the ipi receiver loads the debug registers too (satoru)
+    SMP::BroadcastTlbFlush();   // the ipi receiver loads the debug registers too
     SerialLogger::Log("[dbgw] armed write watch va0=");
     SerialLogger::LogHex64(va0);
     SerialLogger::Log(" va1=");
@@ -55,7 +56,10 @@ bool DbgWatch::OnDebugTrap(InterruptFrame* f) {
     int slot = (dr6 & 1) ? 0 : 1;
     uint64_t va = g_va[slot] & ~3ull;
     uint32_t val = 0;
-    if (va) val = *(volatile uint32_t*)(uintptr_t)va;   // trap is after the store; smap is off (satoru)
+    if (va) {   // trap is after the store; the watched word is usually a user page, so SMAP needs AC
+        UAccess::AcScope ac;
+        val = *(volatile uint32_t*)(uintptr_t)va;
+    }
     Process* p = Scheduler::GetCurrentProcess();
     uint64_t as;
     __asm__ volatile("mov %%cr3, %0" : "=r"(as));
@@ -70,7 +74,7 @@ bool DbgWatch::OnDebugTrap(InterruptFrame* f) {
     // a KERNEL store into the watched word (corruptor hunt, kurono.envwatch):
     // name the copy - dst/src/count registers and the first stack words (a
     // leaf memcpy has its return address at [rsp]) - plus the task's recent
-    // syscalls from the [ubchk] trace. first 6 only. (satoru)
+    // syscalls from the [ubchk] trace. first 6 only.
     if (!(f->cs & 3)) {
         static volatile uint32_t s_kh = 0;
         if (__atomic_add_fetch(&s_kh, 1u, __ATOMIC_RELAXED) <= 6) {
@@ -95,7 +99,7 @@ bool DbgWatch::OnDebugTrap(InterruptFrame* f) {
             if (p) ::UbDump(p);
         }
     }
-    // a suspicious value right away: bit 31 set, or a small non-zero integer (satoru)
+    // a suspicious value right away: bit 31 set, or a small non-zero integer
     bool odd = (val & 0x80000000u) || (val != 0 && val < 0x400 && val != 1 && val != 2);
     if (odd && __atomic_add_fetch(&g_said, 1u, __ATOMIC_RELAXED) <= 64) {
         SerialLogger::Log("[dbgw] write va="); SerialLogger::LogHex64(va);
@@ -113,7 +117,7 @@ bool DbgWatch::OnDebugTrap(InterruptFrame* f) {
 void DbgWatch::Dump(const char* why) {
     if (!Armed()) return;
     uint32_t h = __atomic_load_n(&g_head, __ATOMIC_ACQUIRE);
-    uint32_t n = h < 24 ? h : 24;   // the newest 24 (satoru)
+    uint32_t n = h < 24 ? h : 24;   // the newest 24
     SerialLogger::Log("[dbgw] "); SerialLogger::Log(why ? why : "");
     SerialLogger::Log(" hits="); SerialLogger::LogDec((int)g_hits);
     SerialLogger::Log("\r\n");
@@ -130,4 +134,4 @@ void DbgWatch::Dump(const char* why) {
     }
 }
 
-// end (satoru)
+// end of file.

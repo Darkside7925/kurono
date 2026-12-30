@@ -1,4 +1,5 @@
 #include "memboot.h"
+#include "../fs/pathbuf.h"
 #include "pmm.h"
 #include "heap.h"
 #include "buddy.h"
@@ -19,13 +20,9 @@
 #include "../drivers/serial.h"
 #include "../drivers/timer.h"
 
-// see memboot.h. everything here is a read-only snapshot for the boot ram
-// census: no allocation, no struct Process field, and every number comes from
-// the owning subsystem's own accounting. (satoru)
-// linker symbols at global scope: gcc 15 gives an extern "C" name declared
-// inside an unnamed namespace internal linkage, and the link then fails with
-// "undefined reference to MemBoot::(anonymous namespace)::kernel_end" (the
-// alpine guest's gcc 15.2; debian's 14.2 accepted it). (satoru)
+// this is a read-only boot ram census with no allocation and no Process field. the
+// linker symbols stay at global scope because gcc 15 makes an extern C name in an
+// unnamed namespace internal.
 extern "C" uint8_t kernel_start;
 extern "C" uint8_t kernel_end;
 
@@ -76,13 +73,13 @@ struct Sink {
 };
 
 void path_of(const KVFSNode* n, char* out, int mx) {
-    char tmp[KVFS_MAX_PATH];
+    PathBuf tmp;
     int p = 0;
     int guard = 0;
     while (n && n->parent && guard++ < 32) {
         int nl = 0;
         while (n->name[nl] && nl < KVFS_MAX_NAME) nl++;
-        if (p + nl + 1 >= (int)sizeof(tmp)) break;
+        if (p + nl + 1 >= KVFS_MAX_PATH) break;
         for (int i = nl - 1; i >= 0; i--) tmp[p++] = n->name[i];
         tmp[p++] = '/';
         n = n->parent;
@@ -109,14 +106,16 @@ void consider_file(const KVFSNode* n) {
 
 // resident bytes in one subtree: a file's owned heap content capacity (a
 // borrowed/static blob lives in the kernel image or in a kasset pmm block and
-// is counted elsewhere). (satoru)
+// is counted elsewhere).
 uint64_t tree_bytes(const KVFSNode* n, int depth) {
     if (!n || depth > 40) return 0;
     g_node_count++;
     uint64_t b = 0;
     if (n->type == KVFS_FILE) {
-        if (n->content && n->content_capacity) b += n->content_capacity;
-        consider_file(n);
+        if (n->content && n->content_capacity) {
+            b += n->content_capacity;
+            consider_file(n);   // the big list explains files_ram_kb: owned copies only
+        }
     }
     for (int i = 0; i < n->child_count; i++)
         b += tree_bytes(n->children[i], depth + 1);
@@ -128,7 +127,7 @@ void kvfs_report(Sink& s) {
     if (!root) return;
     g_node_count = 0; g_big_n = 0;
     const int TOP = 12;
-    uint64_t bytes[TOP]; char names[TOP][KVFS_MAX_NAME]; int used = 0;
+    uint64_t bytes[TOP]; static char names[TOP][KVFS_MAX_NAME]; int used = 0;
     uint64_t total = 0;
     for (int i = 0; i < root->child_count; i++) {
         KVFSNode* c = root->children[i];
@@ -190,7 +189,7 @@ void user_report(Sink& s, uint64_t* pss_kb, uint64_t* pt_kb, uint64_t* kstack_kb
         ks += ss[i].stack_kb;
     }
     // the linux records cover tasks blocked on an ap or waiting in a syscall,
-    // which the ready-queue snapshot does not list. (satoru)
+    // which the ready-queue snapshot does not list.
     uint64_t pss = 0, pt = 0;
     uint64_t roots[128]; int nroots = 0; int procs = 0;
     for (int i = 0; i < LINUX_MAX_PROCS; i++) {
@@ -314,11 +313,9 @@ int Report(char* out, int max, bool to_serial) {
     return s.p;
 }
 
-// the full report on the desktop-idle tick is a diagnostic: printed through the
-// uart busy-wait inside the gui's kls section it held kls 95-200 ms once per
-// boot, and every syscall and kernel proc waited behind it. off by default now;
-// kurono.memboot=1 brings it back (the shell `memboot` command still prints it
-// on demand). the kfs cache release below always runs. (satoru)
+// the desktop-idle report is a diagnostic: printing through the uart busy-wait in
+// the gui's kls section holds kls 95-200 ms and blocks syscalls. off by default;
+// kurono.memboot=1 turns it on (shell `memboot` prints it); kfs release below always runs.
 static bool g_boot_report = false;
 void SetBootReport(bool on) { g_boot_report = on; }
 
@@ -330,7 +327,7 @@ void OnDesktopIdle() {
     // the boot restore leaves the KFS bitmap+inode caches (tens of mb on a
     // large volume) mounted for the whole session. drop them once the desktop
     // is idle; any later persist op remounts on demand. skip when an app
-    // autorun is going to read /apps, or a restore is already walking it. (satoru)
+    // autorun is going to read /apps, or a restore is already walking it.
     const char* ac = KernelProcesses::GuiAutorun();
     bool appish = false;
     if (ac) {
@@ -350,12 +347,11 @@ void OnDesktopIdle() {
             }
         }
     }
-    if (!appish && !PersistStore::IsRestoring() && KFS::IsMounted()) {
-        KFS::Unmount();
+    if (!appish && PersistStore::DropCaches()) {
         SerialLogger::Log("[memboot] kfs metadata caches released\r\n");
     }
 }
 
 }  // namespace MemBoot
 
-// end (satoru)
+// end of file.

@@ -8,10 +8,10 @@
 #
 # env: KLD_SCRATCH, KLD_REG_TIMEOUT (120), KLD_SMP (4), KLD_MEM_MB (2048),
 #      KLD_EXTRA (more kernel args, e.g. kurono.directmap=1).
-# end (satoru)
+# end
 set -u
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
-SCRATCH_ROOT=${KLD_SCRATCH:-/mnt/windows/Users/ibrah/kw/scratch/kld}
+SCRATCH_ROOT=${KLD_SCRATCH:-$HOME/kw/scratch/kld}
 STAMP=$(date -u +%Y%m%d_%H%M%S)_$$
 SCRATCH="$SCRATCH_ROOT/regress_drm_bochs_desktop_$STAMP"
 mkdir -p "$SCRATCH"
@@ -31,7 +31,7 @@ trap cleanup EXIT
 
 echo "[regress] scratch $SCRATCH"
 echo "[regress] building the bochs container"
-make -C "$ROOT/kld" driver=bochs LINUX="${LINUX:-/mnt/windows/Users/ibrah/kw/scratch/kld/linux-6.12.99}" -j"$(nproc)" > "$SCRATCH/build_kld.log" 2>&1 || { echo "REGRESS drm_bochs_desktop: FAIL container build"; exit 1; }
+make -C "$ROOT/kld" driver=bochs LINUX="${LINUX:-$HOME/kw/scratch/kld/linux-6.12.99}" -j"$(nproc)" > "$SCRATCH/build_kld.log" 2>&1 || { echo "REGRESS drm_bochs_desktop: FAIL container build"; exit 1; }
 cp "$ROOT/kld/build/bochs/kld-bochs.elf" "$ROOT/src/userprogs/kld_bochs.elf"
 
 for mode in mirror extend primary; do
@@ -41,7 +41,7 @@ for mode in mirror extend primary; do
     SHOT="$SCRATCH/$mode.ppm"
     echo "[regress] building/booting $mode"
     make -C "$ROOT/src" iso -j"$(nproc)" KURONO_KERNEL_BASE=0x14000000 KURONO_KLD_EMBED=1 \
-        KURONO_EXTRA_CMDLINE="kurono.kld=auto kurono.kld.take=1234:1111@0:4.0 kurono.kld.display=$mode kurono.kld.display.windowtest=1 kurono.autologin=1 kurono.gfxstats=1 ${KLD_EXTRA:-}" \
+        KURONO_EXTRA_CMDLINE="kurono.kld.iommu=0 kurono.kld=auto kurono.kld.take=1234:1111@0:4.0 kurono.kld.display=$mode kurono.kld.display.windowtest=1 kurono.autologin=1 kurono.gfxstats=1 ${KLD_EXTRA:-}" \
         > "$SCRATCH/build_$mode.log" 2>&1 || { echo "[regress] $mode build FAIL"; continue; }
     cp "$ROOT/build/kurono.iso" "$ISO"
     rm -f "$LOG" "$MON" "$SHOT"

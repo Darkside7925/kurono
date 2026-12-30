@@ -1,0 +1,61 @@
+--- a/kexec/arch/i386/kexec-mb2-x86.c	2023-08-01 00:52:18.000000000 -0600
++++ b/kexec/arch/i386/kexec-mb2-x86.c	2026-11-15 21:48:08.573790391 -0700
+@@ -69,6 +69,15 @@
+ 	struct multiboot_header_tag_relocatable *rel_tag;
+ } mhi;
+ 
++/*
++ * kexec jump (--load-preserve-context): the purgatory appends
++ * " kexec_jump_back_entry=0x%lx" at cmdline_end, as it does for bzImage.
++ * Reserve room for it inside the mb2 cmdline tag and remember where the
++ * string sits in the mbi.
++ */
++#define KJUMP_CMDLINE_SLACK 48
++static unsigned long mbi_cmdline_off;
++
+ #define ALIGN_UP(addr, align) \
+ 	((addr + (typeof (addr)) align - 1) & ~((typeof (addr)) align - 1))
+ 
+@@ -287,6 +296,7 @@
+ 		tag->type = MULTIBOOT_TAG_TYPE_CMDLINE;
+ 		tag->size = sizeof (struct multiboot_tag_string) + cmdline_len;
+ 		memcpy(tag->string, cmdline, cmdline_len);
++		mbi_cmdline_off = (unsigned long)((char *) tag->string - (char *) mbi_buf);
+ 		ptrorig += ALIGN_UP (tag->size, MULTIBOOT_TAG_ALIGN) / sizeof (*ptrorig);
+ 	}
+ 
+@@ -436,6 +446,7 @@
+ 	};
+ 	static const char short_options[] = KEXEC_ARCH_OPT_STR "";
+ 	uint64_t rel_min, rel_max;
++	unsigned long cmdline_str_len = 0;
+ 
+ 	/* Probe for the MB header if it's not already found */
+ 	if (mbh == NULL && multiboot_x86_probe(buf, len) != 1)
+@@ -493,6 +504,12 @@
+ 	}
+ 
+ 	command_line_len = strlen(command_line) + 1;
++	cmdline_str_len = command_line_len - 1;
++	if (info->kexec_flags & KEXEC_PRESERVE_CONTEXT) {
++		command_line = xrealloc(command_line, command_line_len + KJUMP_CMDLINE_SLACK);
++		memset(command_line + command_line_len, 0, KJUMP_CMDLINE_SLACK);
++		command_line_len += KJUMP_CMDLINE_SLACK;
++	}
+ 
+ 	/* Load the ELF executable */
+ 	if (mhi.rel_tag) {
+@@ -606,6 +623,13 @@
+ 	addr = add_buffer(info, mbi_buf, mbi_bytes, mbi_bytes, 4,
+ 			  rel_min, rel_max, 1);
+ 
++	if (info->kexec_flags & KEXEC_PRESERVE_CONTEXT) {
++		unsigned long cmdline_end = addr + mbi_cmdline_off + cmdline_str_len;
++
++		elf_rel_set_symbol(&info->rhdr, "cmdline_end", &cmdline_end,
++				   sizeof(cmdline_end));
++	}
++
+ 	elf_rel_get_symbol(&info->rhdr, "entry32_regs", &regs, sizeof(regs));
+ 	regs.eax = MULTIBOOT2_BOOTLOADER_MAGIC;
+ 	regs.ebx = addr;

@@ -1,8 +1,10 @@
 //  kurono os - virtual 9p filesystem implementation
 //  maps 9p operations to kvfs (kurono virtual file system)
+#include "../fs/pathbuf.h"
 #include "v9fs.h"
 #include "guest_mem.h"
 #include "../fs/kvfs.h"
+#include "../fs/vfs_walk.h"   // mount-aware directory walk
 #include "../drivers/serial.h"
 #include "../kernel/types.h"
 
@@ -29,15 +31,29 @@ static bool kstreq(const char* a, const char* b) {
     return *a == *b;
 }
 
-static void kpathcat(char* dst, int max, const char* parent, const char* child) {
+// a name of up to 127 characters from the guest, not a byte from behind its memory
+static void guest_name_in(uint64_t gpa, char* out) {
+    out[0] = '\0';
+    for (int i = 0; i < 127; i++) {
+        if (!GuestMemoryManager::ReadGuestPhys(gpa + (uint64_t)i, &out[i], 1)) { out[0] = '\0'; return; }
+        if (out[i] == '\0') return;
+    }
+    out[127] = '\0';
+}
+
+// false when it does not fit: a path cut in the middle of a name is another path, "..x" became ".." and
+// led out of the shared folder
+static bool kpathcat(char* dst, int max, const char* parent, const char* child) {
     int plen = kstrlen(parent);
     int clen = kstrlen(child);
     int i = 0;
     for (; i < max - 1 && i < plen; i++) dst[i] = parent[i];
     // add separator if needed
     if (i > 0 && dst[i - 1] != '/' && i < max - 1) dst[i++] = '/';
-    for (int j = 0; j < clen && i < max - 1; j++) dst[i++] = child[j];
+    int j = 0;
+    for (; j < clen && i < max - 1; j++) dst[i++] = child[j];
     dst[i] = '\0';
+    return j == clen && plen < max - 1;
 }
 
 //  init - reset all fids
@@ -143,7 +159,7 @@ int V9FS::DoAttach(uint64_t* regs) {
     fids[0].dir_offset = 0;
     // the guest sees ONE host directory, not all of kvfs: a guest that could
     // walk "/" could rewrite /system/bin. it is also the drop box of the self-
-    // hosting loop (source in, kernel out). (satoru)
+    // hosting loop (source in, kernel out).
     KVFS::Mkdirs(V9FS_ROOT);
     kstrcpy(fids[0].path, V9FS_ROOT, V9FS_MAX_PATH);
 
@@ -169,17 +185,9 @@ int V9FS::DoWalk(uint64_t* regs) {
     char element[128];
     element[0] = '\0';
     uint64_t guest_addr = regs[7];
-    uint8_t* host_ptr = GuestMemoryManager::GuestPhysToHost(guest_addr);
-    if (host_ptr) {
-        // copy up to 127 chars
-        for (int i = 0; i < 127; i++) {
-            element[i] = (char)host_ptr[i];
-            if (element[i] == '\0') break;
-            if (i == 126) element[127] = '\0';
-        }
-    }
+    guest_name_in(guest_addr, element);
 
-    // one plain name per walk, never above the share root (satoru)
+    // one plain name per walk, never above the share root
     for (int i = 0; element[i]; i++) if (element[i] == '/') return V9FS_EINVAL;
     if (kstreq(element, "..") && kstreq(fids[src_fid].path, V9FS_ROOT)) return V9FS_EINVAL;
 
@@ -202,7 +210,7 @@ int V9FS::DoWalk(uint64_t* regs) {
         // empty walk = clone fid
         kstrcpy(new_path, fids[src_fid].path, V9FS_MAX_PATH);
     } else {
-        kpathcat(new_path, V9FS_MAX_PATH, fids[src_fid].path, element);
+        if (!kpathcat(new_path, V9FS_MAX_PATH, fids[src_fid].path, element)) return V9FS_EINVAL;
     }
 
     // verify the path exists in kvfs
@@ -263,9 +271,8 @@ int V9FS::DoRead(uint64_t* regs) {
     if (fids[fid].is_dir) return V9FS_EISDIR;
     if (count > V9FS_MAX_IOSIZE) count = V9FS_MAX_IOSIZE;
 
-    // any size: read just [offset, offset+count) of the file. the old path
-    // read the WHOLE file into an 8 KB scratch buffer, so nothing bigger than
-    // 8 KB could cross. (satoru)
+    // reads just [offset, offset+count) of the file, so any size can cross, not only files
+    // that fit an 8 kb scratch buffer.
     int rd = KVFS::ReadFileAt(fids[fid].path, offset, v9fs_iobuf, count);
     if (rd < 0) return V9FS_EIO;
     if (rd == 0) { regs[1] = 0; return V9FS_OK; }
@@ -273,7 +280,7 @@ int V9FS::DoRead(uint64_t* regs) {
     // only translates the start address; copying `count` bytes past it would
     // overrun into adjacent host heap when guest_buf sits near a region
     // boundary (a guest vm-escape). WriteGuestPhys re-translates every chunk and
-    // fails the moment any byte leaves a single backing region. (satoru)
+    // fails the moment any byte leaves a single backing region.
     if (!GuestMemoryManager::WriteGuestPhys(guest_buf, v9fs_iobuf, (uint32_t)rd))
         return V9FS_EIO;
 
@@ -300,12 +307,11 @@ int V9FS::DoWrite(uint64_t* regs) {
     if (fids[fid].mode == V9FS_OREAD) return V9FS_EINVAL;
     if (count > V9FS_MAX_IOSIZE) count = V9FS_MAX_IOSIZE;
 
-    // pulled from the guest via the region-clipped helper (see DoRead). (satoru)
+    // pulled from the guest via the region-clipped helper (see DoRead).
     if (!GuestMemoryManager::ReadGuestPhys(guest_buf, v9fs_iobuf, count))
         return V9FS_EIO;
-    // any size: an append at the end (the streaming case) or an in-place
-    // overwrite; the old read-modify-write of the whole file capped files at
-    // 8 KB. a hole past the end is refused. (satoru)
+    // an append at the end or an in-place overwrite, at any size; a hole past the end
+    // is refused.
     int existing = KVFS::GetFileSize(fids[fid].path);
     if (existing < 0) existing = 0;
     int r;
@@ -363,7 +369,7 @@ int V9FS::DoStat(uint64_t* regs) {
     // write the stat struct to guest memory via the region-clipped helper.
     // GuestPhysToHost only translates the start; writing sizeof(stat) bytes past
     // it would overrun adjacent host heap when guest_buf sits near a region
-    // boundary (a guest vm-escape). WriteGuestPhys rejects cross-region. (satoru)
+    // boundary (a guest vm-escape). WriteGuestPhys rejects cross-region.
     if (!GuestMemoryManager::WriteGuestPhys(guest_buf, &st, sizeof(V9FS_Stat)))
         return V9FS_EIO;
 
@@ -389,29 +395,40 @@ int V9FS::DoReadDir(uint64_t* regs) {
     // clamp max_entries so we don't overflow the guest buffer
     if (max_entries > 16) max_entries = 16;
 
-    // list directory contents via kvfs
-    KVFSNode* entries[32];
-    int total = KVFS::Listdir(fids[fid].path, entries, 32);
+    // list directory contents through the forwarded ListNode: works for a KVFS
+    // dir and for a mounted volume's entries.
+    KVFSEntry ents[4];
+    int next = 0, total = 0;
+    // its start is a count of entries: walk there
+    for (uint32_t gone = 0; ; ) {
+        const uint32_t left = start - gone;
+        total = KVFS::ListNode(fids[fid].path, next, ents, left && left < 4 ? (int)left : 4, &next, nullptr, nullptr);
+        if (!left || total <= 0) break;
+        gone += (uint32_t)total;
+    }
     if (total < 0) total = 0;
 
     uint32_t returned = 0;
-    for (int i = (int)start; i < total && returned < max_entries; i++) {
-        KVFSNode* node = entries[i];
-        if (!node) continue;
+    for (int i = 0; i < total && returned < max_entries; i++) {
+        bool isdir = (ents[i].type == KVFS_DIR || ents[i].type == KVFS_MOUNTPOINT);
 
         V9FS_Stat st;
-        st.type = node->is_dir() ? V9FS_TYPE_DIR : V9FS_TYPE_FILE;
-        st.mode = node->perms.mode;
+        st.type = isdir ? V9FS_TYPE_DIR : V9FS_TYPE_FILE;
+        st.mode = 0;
         st.mtime = 0;
-        st.size = node->is_dir() ? 0 : node->size;
-        kstrcpy(st.name, node->name, sizeof(st.name));
+        st.size = 0;
+        PathBuf cp;
+        VfsWalk::JoinPath(cp, KVFS_MAX_PATH, fids[fid].path, ents[i].name);
+        KVFSStatInfo si;
+        if (KVFS::StatInfo(cp, &si, true) == KVFS_OK) {
+            st.mode = (uint32_t)si.mode;
+            st.size = isdir ? 0 : (uint32_t)si.size;
+        }
+        kstrcpy(st.name, ents[i].name, sizeof(st.name));
 
-        // write each entry through the region-clipped helper. the old code
-        // translated only the base of the guest array then copied
-        // returned*sizeof(stat) bytes sequentially, overrunning adjacent host
-        // heap once the array crossed a region boundary (a guest vm-escape).
-        // WriteGuestPhys re-translates per chunk; if an entry would leave a
-        // single backing region it fails and we stop returning further. (satoru)
+        // write each stat entry through the region-clipped helper. translating only the array
+        // base and copying all entries at once would overrun host memory when the array crosses
+        // a region; WriteGuestPhys re-translates each chunk and fails at the boundary.
         uint64_t entry_addr = guest_buf + (uint64_t)returned * sizeof(V9FS_Stat);
         if (!GuestMemoryManager::WriteGuestPhys(entry_addr, &st, sizeof(V9FS_Stat))) {
             if (returned == 0) return V9FS_EIO;
@@ -443,21 +460,14 @@ int V9FS::DoCreate(uint64_t* regs) {
     // read name from guest memory
     char name[128];
     name[0] = '\0';
-    uint8_t* host_ptr = GuestMemoryManager::GuestPhysToHost(guest_name);
-    if (host_ptr) {
-        for (int i = 0; i < 127; i++) {
-            name[i] = (char)host_ptr[i];
-            if (name[i] == '\0') break;
-            if (i == 126) name[127] = '\0';
-        }
-    }
+    guest_name_in(guest_name, name);
     if (name[0] == '\0') return V9FS_EINVAL;
-    if (kstreq(name, "..") || kstreq(name, ".")) return V9FS_EINVAL;   // (satoru)
+    if (kstreq(name, "..") || kstreq(name, ".")) return V9FS_EINVAL;
     for (int i = 0; name[i]; i++) if (name[i] == '/') return V9FS_EINVAL;
 
     // build full path
     char path[V9FS_MAX_PATH];
-    kpathcat(path, V9FS_MAX_PATH, fids[parent_fid].path, name);
+    if (!kpathcat(path, V9FS_MAX_PATH, fids[parent_fid].path, name)) return V9FS_EINVAL;
 
     bool is_dir = (flags & 1);
     if (is_dir) {

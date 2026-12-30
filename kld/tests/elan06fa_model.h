@@ -1,6 +1,6 @@
 // elan06fa_model: a software HID-over-I2C device that speaks the register
 // protocol of the real ELAN06FA touchpad (i2c 0x15). it only models the
-// device; the i2c adapter is in hidsim.c and the drivers are upstream. (satoru)
+// device; the i2c adapter is in hidsim.c and the drivers are upstream.
 
 #ifndef KLD_ELAN06FA_MODEL_H
 #define KLD_ELAN06FA_MODEL_H
@@ -42,4 +42,4 @@ void elan06fa_queue_input(struct elan06fa_model *m, const u8 *report,
 void elan06fa_queue_reset(struct elan06fa_model *m);
 
 #endif
-// end (satoru)
+// end of file.

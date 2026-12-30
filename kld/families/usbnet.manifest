@@ -1,0 +1,10 @@
+# usbnet family properties, read by kld/tools/gen_match_table.sh and baked
+# into the generated match table the kernel embeds.
+name usbnet
+# the family owns QEMU's xhci controller (its usb-net device hangs off it), so
+# the MSI-X table/PBA in BAR0 needs the same dangerous-page exception usbxhci
+# and usb_storage declare.
+needs_msix_table_page 1
+# xhci asks pci_alloc_irq_vectors() for MSI/MSI-X and falls back to INTx.
+line_irq pci
+# end

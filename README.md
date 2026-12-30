@@ -1,173 +1,286 @@
 # Kurono
 
-Kurono is an x86_64 operating system I'm building from scratch in freestanding C++17 and assembly. It has its own kernel, drivers, filesystem, TCP/IP stack, desktop and scripting language. It also speaks the Linux syscall ABI well enough to run real Linux programs without changes. There's no Linux kernel underneath it.
+<p align="center"><img src="docs/media/boot.webp" width="100%" alt="Recording of Kurono starting: the emblem is traced, drops, breaks, joins again and opens onto the desktop"></p>
 
-The goal is an OS that's light on RAM and fast on older hardware, and still runs the programs people actually use. The three I test it with are Firefox 140, the Claude Code CLI and OpenCode. All three are the stock Linux binaries, and all three run on Kurono, in QEMU and on my laptop (a Legion Pro 7 with a Core Ultra 7 255HX).
+Kurono is an operating system for x86-64 PCs. It starts from UEFI, takes over the machine and runs directly on the hardware, with no other system underneath. The kernel, the compositor, the desktop and the applications are its own.
 
-This is part 3 of the big update, the infrastructure work that comes before Kurono Kintsugi. It isn't the final version. Some parts are held back because they still have bugs, and it's only been tested on one real machine. Read [the write guard](#the-write-guard) before you boot it on a computer you care about.
+Programs built for Linux run on it as ordinary processes, Firefox and Claude Code among them. Linux hardware drivers run on it too, each one in a process of its own, outside the kernel. This is version 0.7.9. The first release, Kintsugi, will be 1.0.
 
-## Why so much lands at once
+[On real hardware](#on-real-hardware) · [The desktop](#the-desktop) · [How it fits together](#how-it-fits-together) · [How it works](#how-it-works) · [Six bugs](#six-bugs) · [Run it](#run-it) · [What is missing](#what-is-missing) · [Where next](#where-next)
 
-Kurono is a solo project and I've been at it for a long time. Most of it was built up locally first, in a `feats/` tree on my dev machine. A lot of the feature set already exists there but isn't debugged or wired together yet. What you see in this repo is me finishing those pieces and pushing each one when it's solid, so features tend to arrive in bursts. Plenty of it works with rough edges, and it isn't a daily driver yet.
+## On real hardware
 
-## What works
+Kurono is developed on a laptop and for it: a Lenovo Legion Pro 7 with a 20-core Core Ultra 7 255HX and 32 GB of memory.
 
-| | In QEMU | On my laptop |
+| Part | Runs through |
+| --- | --- |
+| Processor | Kurono's scheduler, on all 20 cores |
+| Screen, 2560x1600 at 240 Hz | Kurono's display code, on Intel graphics |
+| NVMe drive, USB, keyboard | Kurono's own drivers |
+| Wi-Fi, Intel BE200 | Linux's `iwlwifi`, in its own process |
+| Touchpad | Linux's I2C HID driver, in its own process |
+| Webcam | Linux's `uvcvideo`, in its own process |
+
+At 240 Hz, a frame has to be finished in 4.17 ms. These are the 933,357 frames the laptop logged in three sessions on 26 and 27 December 2026, with Firefox, terminals and windows being dragged around:
+
+| Frame finished in | Frames | Share |
 | --- | --- | --- |
-| UEFI boot to the desktop | yes | yes |
-| SMP | tested up to 20 CPUs | all 20 cores by default |
-| USB keyboard and mouse | yes, also behind hubs | yes (hub support is new) |
-| NVMe | yes | yes |
-| Ethernet | e1000, 82576, I225/I226 | I226-V at 1 Gbps with DHCP |
-| Intel HD Audio | yes | ALC287 is detected, but the speakers need an amp driver I haven't written |
-| USB audio | UAC1 | AirPods Max over USB-C (UAC2) |
-| Files that survive a reboot | yes | yes |
-| Claude Code with its full interface | yes, a 3 hour session with no freeze | runs |
-| Firefox 140 | yes, also alongside Claude | opens and loads sites |
-| OpenCode | yes, TUI and tools | not tried yet |
-| Alpine and Debian guests | yes, Alpine on 4 vCPUs | Alpine yes, Debian not tried yet |
-| Multiple monitors | yes | internal panel plus a DP monitor on the Intel GPU |
-| Wi-Fi | no | BE200, through KLD |
-| GPU acceleration | behind a flag, off by default | behind a flag, off by default |
+| under 2 ms | 731,646 | 78.39% |
+| 2 to 4.17 ms | 164,667 | 17.64% |
+| longer, a missed refresh | 37,044 | 3.97% |
 
-## What's in part 3
+Across all three sessions, 96.03% of frames finished within 4.17 ms, and 3.97% missed the refresh. The average was 1.30 ms. The longest slow stretch, about 35 seconds in the third session, came from the app store measuring its text again for every frame, and that is fixed. While a window is dragged across the screen, Kurono draws 240 pictures a second: 790 in the 3.3 seconds of the longest drag. All of it is drawn by the processor, without the graphics chip's 3D engine.
 
-OpenCode runs. It's the stock `linux-x64-musl` build with its TUI and its file and shell tools; type `opencode`. It needs musl's C++ runtime, which Kurono loads from two files on the KURONO partition.
+### A second laptop
 
-Claude Code doesn't freeze anymore. Its garbage collector stops the other threads with a signal and waits for each one to answer. Kurono only woke a thread sleeping in a futex for a fatal signal, so the collector waited forever. After the fix, a 3 hour session full of tool calls ran clean.
+On 29 December, Kurono started on a machine it had never seen: an Asus laptop with a Core i5-1240P and 8 GB of memory, first from a USB stick, later from its own drive next to Windows. All 16 threads came up. So did Kurono's own hypervisor, which had only ever run inside virtual machines before that night.
 
-Firefox and Claude can run at the same time. vfork copied part of the parent's stack back from the wrong memory, and once Claude had fragmented RAM, Firefox's environment got garbled. That was 4 crashes in 12 boots before the fix and 0 in 13 after.
+It found three faults no test had shown.
 
-A lot of everyday Linux behaviour got fixed. `cat` printed nothing, `cp` made empty files, pipes lost everything past 64 KB, symlinks didn't resolve, every file was dated 1970, `ls -a` had no `.` or `..`, `cmd & wait` hung, a folder couldn't hold more than 512 files, and `kill` on a finished job could hit a different program.
+The Wi-Fi driver stopped at a function Kurono had left empty. With that filled in, the MediaTek card joined the network and stayed on it for the six hours the laptop was left running.
 
-VMs got a lot better. Alpine runs on up to 4 cores at once, guest RAM and disks grow as they're used, and Debian 13 boots. `vm kloop` builds a kernel inside the Alpine guest and boots it as a nested Kurono, with its log on the host. A PCI device can be passed through to that guest, and `kld reload` swaps a ring-3 driver without rebooting.
+The system lost the stick it was running from. The same failure came up in a VM with a stick that stops answering for some seconds, which cheap ones do while they write. Kurono gave up after less than one, then asked the USB controller for a reset it cannot accept in that state. It now waits up to 30 seconds and stops the transfer properly first.
 
-Big kernel allocations now come straight from page frames. A long session keeps about 170 MB more free, and Firefox gets back around 470 MB.
+The last one was a button in the setup. It gave all the free space to the system and left 64 MB for files, so Firefox did not fit. The same evening the laptop fetched its first update over the internet, with a page in Settings that moves the border between the two partitions. It copies the files, compares every byte and changes the partition table last, so a power cut leaves either the old state or the new one.
 
-Smaller things: `ken` is now called `amdo` (the old names still work), KSA has an off switch in Settings, the real Intel iGPU stopped drawing wrong pixels, window drags copy a quarter of the data they used to, and there's an automated test that compares partial redraws against full ones.
-
-## What was in Kintsugi part 2
-
-The built-in apps can run as their own ring-3 programs (`kurono.r3apps=...`), so a crashing app can't take the OS down. The in-kernel versions are still there as a fallback. The Text Editor was rewritten with tabs, syntax highlighting and regex find, and there's a new Control Center, a better Files app, window snapping and Alt+Tab.
-
-There's one clipboard for Kurono apps, Firefox and other Wayland apps, XWayland and the Alpine guest, with a Super+V history. `ken` (now `amdo`) is Kurono's sudo, and admin actions go through KSA, an approval prompt that runs in an isolated hypervisor context so other programs can't fake it or click it. `kurono.sched=2` runs the scheduler on every core. `/proc` is real for every task, so `ps`, `top` and Task Manager show real numbers. USB hubs work, and DHCP renew, DNS fallback and TCP retransmit got fixed.
+Its touchpad has no driver yet, and parts of its screen sometimes keep an old picture until the pointer passes over them.
 
 ## The desktop
 
-Kurono has its own compositor and window manager with animated windows, a dock, a menu bar and its own icon set. Firefox gets on screen through an in-kernel Wayland compositor.
+Besides its standard look, Kurono ships six themes, each in light and dark. They change the shape of the windows, the place of the dock and the way things move. This recording walks through all of them:
 
-The built-in apps are Terminal, Files, Text Editor, Calculator, Media Player, Task Manager and Settings. The terminal is a real vt100 emulator on a real pty, so full-screen programs work in it: colours, the alternate screen, scroll regions and resizing.
+<p align="center"><img src="docs/media/themes.webp" width="100%" alt="Recording: the Kurono desktop switches through its six themes, Ink and Mist, Press, Still, Signal, Sorbet and Observatory, in light and dark"></p>
 
-## Running Linux programs
+And here are Git, curl and Claude Code answering in Kurono's own terminal. `uname` reports a Linux version because programs ask for one. No Linux kernel is running.
 
-The kernel implements the Linux syscall ABI, and Kurono has its own ELF64 dynamic linker, `ld-kurono`. Threads and futexes, epoll, pidfd, inotify, ptys, Unix sockets with fd passing and close-on-exec all behave close enough to Linux for real software:
+<p align="center"><img src="docs/media/desktop.webp" width="100%" alt="Recording: uname, git, curl and claude print their versions in the Kurono terminal, then a clock window opens, Alt+Tab switches windows and the workspace overview appears"></p>
 
-- Firefox 140 ESR (musl and Wayland, with a 174 MB `libxul.so`), with its content processes, across several cores.
-- Claude Code, the stock `linux-x64-musl` build with no patches. It's a 300 MB fixed-address executable that loads right where the kernel used to sit, so the kernel now links itself above it.
-- Debian's stock `busybox-static` and other prebuilt glibc and musl binaries.
+## How it fits together
 
-Most of the work is finding all the places your kernel is subtly wrong. A few of my favourites are in [bugs worth reading about](#bugs-worth-reading-about).
+This is the laptop starting on 26 December, cut down to a few lines of its log. The number in front is milliseconds since the scheduler took over.
 
-## Everything else
-
-- Kernel: a hybrid design with a driver framework (KDF), an SMP scheduler with per-CPU timers, and KMemX, a memory compressor. KMemX is built and tested, but real boots don't compress anything yet.
-- Storage: KFS, my own on-disk filesystem, plus ext4 and FAT32, NVMe, AHCI and USB mass storage.
-- Networking: a TCP/IP stack with DHCP, window scaling and out-of-order reassembly.
-- Audio: a mixer and audio server, a PulseAudio-compatible server for Linux apps, HD Audio and USB audio.
-- Languages: KCL, Kurono's scripting language, plus small built-in Python and JavaScript interpreters.
-- Shell: 150+ commands, with Kurono, Linux and Windows-style environments.
-- Packages: `kpkg`, with an update flow at boot.
-- Hypervisor: a type 1 stack for VT-x and AMD-V. It boots Alpine and Debian 13, and their windows can show up on Kurono's desktop. Inside most VMs it needs nested virtualization.
-
-## Building it
-
-Everything builds on Linux. I use Debian 13, and WSL Debian on Windows works too. You need a C++ toolchain, NASM, `musl-gcc` (from `musl-tools`), `gnu-efi`, `grub-mkrescue` and `xorriso`.
-
-```bash
-cd src && make iso -j8 KURONO_KERNEL_BASE=0x14000000
+```
+[0] [GUIProcess] online
+[1] [NetworkProcess] online
+[1] [AudioProcess] online
+[1] [kui] ring-3 apps published under /system/apps
+[28] [LinuxSyscall] Created process: i2chid pid=101
+[2029] [LinuxSyscall] Created process: uvc pid=115
+[3524] [LinuxSyscall] Created process: iwlwifi pid=127
+[5716] [LinuxSyscall] Created process: terminal pid=147
 ```
 
-That builds `build/kurono.iso` and the UEFI loader, `build/isodir/boot/kurono_efi.efi`.
+The first lines are the kernel's own services: the compositor, the network stack and sound. Below them, the touchpad driver is process 101, the webcam driver is 115 and the Wi-Fi driver is 127. They sit in the same list as the terminal, because to the kernel they are programs like any other. Each has its own memory and can be stopped without a restart.
 
-`KURONO_KERNEL_BASE` links the kernel above Claude Code's fixed load address. Leave it off for the old low link, which still boots on 512 MB of RAM. Make doesn't notice when only this flag changes, so delete `build/kurono_base.elf` and `build/kurono.elf` when you switch.
+A web page shows how the parts work together. The Wi-Fi card writes the packet into memory that belongs to process 127, and the IOMMU makes sure it can write nowhere else. The driver hands the packet to the kernel's TCP/IP code, and Firefox reads it with the same system call it would use on Linux. Firefox then draws into a buffer and passes it to the Wayland server. The compositor copies the parts that changed to the screen.
 
-To run it in QEMU:
+Kernel code is linked at `0xffff800000000000`. All physical memory is mapped a second time at `0xffffa00000000000`, so the kernel reaches any page by adding one constant. Programs live below `0x800000000000`.
+
+## How it works
+
+### Linux programs
+
+A Linux program reaches its kernel through system calls: numbered requests to open a file, map memory or start a thread. Kurono answers those numbers itself. There is no emulator in between, and the machine code of the program runs directly on the processor.
+
+Getting the numbers right is the easy half. Real programs lean on behavior: which sleeping thread a futex wakes, what a child shares with its parent after `fork`, what `poll` returns when a socket closes underneath it. Claude Code is a 300 MB executable with its own garbage collector, and getting it to run exposed a string of kernel bugs. Graphical programs talk to a Wayland server inside the compositor, so a Firefox window moves, snaps and shares the clipboard like any other.
+
+### Drivers
+
+Most systems run hardware drivers with full kernel privilege. Drivers are also where the mistakes are: a [study of Linux and OpenBSD](https://www.read.seas.harvard.edu/~kohler/class/aosref/chou01empirical.pdf) found error rates up to three to seven times higher there than in the rest of the kernel.
+
+Kurono compiles Linux's own driver source and runs each driver as a separate ring 3 process, called a container. The kernel's broker grants it the registers and interrupts of one device. The IOMMU, the hardware that translates memory access by devices, confines that device to the memory its driver was given. If the machine has no working IOMMU, the drivers still run, as they would on any other system, and Kurono says once that nothing confines them. `kurono.kld.iommu=strict` keeps them off instead.
+
+The supervisor watches Wi-Fi and touchpad drivers by default. A container that crashes, or stays silent for 30 seconds, is torn down and started again after one second, then after four. If both restarts fail, the driver is left off and the system carries on without it.
+
+The current build packs 35 containers for Wi-Fi, Ethernet, graphics, audio, USB, Bluetooth and storage. Intel's `iwlwifi` drives a physical BE200 card this way.
+
+### Cores and locks
+
+Kurono began with one global lock around its system calls. That is the simplest correct design, and it makes a 20-core machine do kernel work one core at a time. It is being replaced by locks that each protect one structure. Memory, for example, is guarded by 64 locks, and a program's address space decides which one it uses.
+
+Moving the desktop's frame loop off the global lock cut its use over 300 seconds of Firefox from 305,000 acquisitions to 37,000, and the time it was held from 1,337 ms to 154 ms.
+
+More locks bring a new danger: two cores that each hold what the other needs will wait forever. Kernel locks are therefore ranked in [LOCK_ORDER.md](src/linux/LOCK_ORDER.md), and a core may only take locks further down the list than the ones it holds. Boot with `kurono.lockcheck=1` and the kernel checks that rule while it runs.
+
+### Frames
+
+The compositor records which rectangles changed, redraws those, and skips whatever is hidden behind an opaque window. Moving windows follow spring curves computed in advance. A spring advances once per frame, so the area it will touch is known before drawing begins. Large copies are split with an idle core.
+
+The numbers for the laptop are [at the top](#on-real-hardware).
+
+### Memory
+
+Seventeen system programs and libraries, 26 MB in all, stay on the drive until something opens them. At boot each gets a file entry with a name, a size and a disk location. That lowers memory use at the desktop from 146 MB to 120 MB in a test with 2 GB of memory. `kurono.kasset.lazy=0` loads them all at boot, if you want to measure the difference yourself.
+
+### Storage
+
+Your files live on ext4. Setup formats a partition for them in free space, and because it is ordinary ext4, any Linux can open it too. The driver and the formatter are part of the kernel. Home folders, applications and settings are all on that partition, and files are read from it as they are needed.
+
+Changes to the file system's structure go through a journal. They are collected into one transaction, which is written after a second at the latest. If the power fails, the next start replays the journal. The test tools check this by cutting the power in the middle of writing, of installing, and of moving files between disks.
+
+Below the file systems sits a second guard. By default, every write to a drive is compared with a table of partitions that belong to other systems, and refused if it touches one. A disk whose partition table cannot be read becomes read-only. This check does not trust Kurono's own code either.
+
+### Updates
+
+An update comes over the internet as one signed set, and its kernel starts in a trial slot. If it does not reach the desktop, the next boot returns to the old one. Packages come from a list signed with Ed25519 that carries a SHA-256 for every 4 MiB of every package, checked before a byte is unpacked. A list older than the last one accepted is refused, so nobody can push a machine back to a version with a known hole.
+
+### The guest
+
+For software that wants a complete Linux, Kurono has its own hypervisor. It runs Alpine 3.23 or Debian 13 in the background, and the guest's windows open on the Kurono desktop next to native ones.
+
+## Six bugs
+
+Six of the harder ones. Most of the fixes keep the old behavior behind a boot flag, so the bug can be brought back on purpose and the fix proven again.
+
+<details>
+<summary><b>Half an address</b> · it only happened on the laptop</summary>
+
+```cpp
+lock_space(task ? task->address_space : 0);
+```
+
+`address_space` had become a small wrapper type, and the `0` next to it is an `int`. The compiler settled on `int` for both sides and dropped the upper 32 bits. The crash record from the laptop has both values:
+
+```
+reason Page Fault (#PF) (stop 0xE, vector 14)
+cr3    0x15172E000        the address space in use
+rbp    0x5172E000         the one the lock was chosen for
+```
+
+That is lock 51 where lock 58 was needed.
+
+Below 4 GB the two values are equal, and a test machine with little memory never goes above it. The laptop has 32 GB. The mistake was in 35 places. It no longer compiles, and `kurono.pmmhigh=4` now makes any machine use high memory first. ([`scheduler.h`](src/proc/scheduler.h))
+</details>
+
+<details>
+<summary><b>Off the stack too early</b> · jumps to address 0x3</summary>
+
+A core that switches away from a thread keeps using that thread's kernel stack until its very last instruction. Kurono announced "this thread is free" a moment before that. Another core could pick the thread up and write to the stack while the first was still leaving on it. The first core then returned through a torn frame, to address `0x3`.
+
+The announcement now comes after the stack pointer has moved. A torture test crashed 4 times in 40 before, 0 in 40 after. Bring it back with `kurono.schedrel=0`.
+</details>
+
+<details>
+<summary><b>Nineteen cores out of twenty</b> · a child process wrote into its parent</summary>
+
+After `fork`, parent and child share memory until one of them writes. The processor enforces that for the kernel only when a bit called `CR0.WP` is set. Firmware had set it on the first core. The other nineteen started without it, so a system call on behalf of the child wrote straight into the parent's pages.
+
+In a test, 8 of 8 system calls leaked. Kurono now sets the bit on every core itself. Bring it back with `kurono.wp=0`.
+</details>
+
+<details>
+<summary><b>The next page over</b> · Firefox lost its environment</summary>
+
+Starting a program copies a piece of the parent's stack, one page at a time. The copy measured each piece from where it was writing and forgot that the source did not begin on a page boundary. Every piece ran past its page into whatever physical memory came next. That was harmless while memory was tidy, and garbage once Claude Code had fragmented it.
+
+A hardware watchpoint caught the write in the act. Firefox failed 4 of 12 starts before, 0 of 13 after. Bring it back with `kurono.vfcopyfix=0`.
+</details>
+
+<details>
+<summary><b>Two clocks in one machine</b> · a timeout that had already passed</summary>
+
+Each core has its own time counter, and Kurono read them as if they were one. On the laptop, firmware had left them 0.6 to 0.9 seconds apart. A screen update a few milliseconds old was reported as 250 ms late, because the start was read on one core and the end on another.
+
+It only ever showed on real hardware. Kurono now clears the offset on every core at boot. Bring it back with `kurono.tscadjust=0`.
+</details>
+
+<details>
+<summary><b>The log that locked itself</b> · silence at 20 cores</summary>
+
+The log held its lock while writing to the file system. The file system, holding its own lock, sometimes printed a line to the log. With 20 cores those two met head on, and the machine went quiet without a last message, because the log was what had stopped.
+
+The log's lock now covers only a small buffer, and nothing else is taken under it. Freezes went from 5 in 94 boots to 0 in 94. Bring it back with `kurono.rtlogleaf=0`.
+</details>
+
+## Run it
+
+### On a PC
+
+One stick holds the live system and the installer. Build it, write it to a USB stick of 4 GB or more, and start the PC from it in UEFI mode, with Secure Boot off:
+
+```bash
+cd src && KURONO_KERNEL_BASE=0x14000000 make -j$(nproc) usbimg USB_SETUP=1 USB_KFS_MB=1536
+sudo dd if=../build/kurono-usb.img of=/dev/sdX bs=4M status=progress conv=fsync
+```
+
+Check `/dev/sdX` with `lsblk` first, because everything on that drive is replaced.
+
+The first page asks whether to install Kurono or try it. **Try live mode** opens the desktop right there. Files are saved on the stick, and every write to a drive inside the PC is refused. **Install Kurono** restarts into the setup, which uses free space next to Windows or Linux and leaves their partitions alone. If there is no free space, it says so and changes nothing. Make a backup first anyway.
+
+Read [Boot on hardware](docs/beginners/boot-on-hardware.md) before you start.
+
+### In a window
+
+To look around first, QEMU will do. Drawing is slower there than on a real machine.
 
 ```bash
 qemu-system-x86_64 -enable-kvm -cpu host -smp 8 -m 8G -boot d \
-  -cdrom build/kurono.iso \
-  -netdev user,id=n0 -device e1000,netdev=n0 \
-  -device qemu-xhci -device usb-kbd -device usb-mouse
+  -cdrom build/kurono.iso -vga std -serial file:kurono.log \
+  -device e1000,netdev=n0 -netdev user,id=n0
 ```
 
-Keep `-boot d`. With a second disk attached, QEMU tries to boot the disk otherwise and you get a black screen. Kurono doesn't boot on `-M q35`.
+The system log goes to the serial port, here `kurono.log`. After a crash, `kos crash` prints the last panic with its stack. The record survives a reboot.
 
-### On real hardware
-
-There's no installer for this. It's how I run it, and it assumes you're comfortable with partitions and a boot manager.
-
-1. Make a FAT32 partition and name it `KURONO` in the GPT. Kurono looks for exactly one partition with that name.
-2. Copy `kurono_efi.efi` to `EFI\BOOT\BOOTX64.EFI` on it.
-3. Put these files in its root:
-
-| File | What it is | Size |
-| --- | --- | --- |
-| `KURONO.LOG` | zero-filled; the boot log streams into it | 16 MB |
-| `KURONO.KFS` | zero-filled; your persistent files. It must be contiguous | 3 GB is plenty |
-| `FIREFOX.TAR` | optional; the Firefox package, so it installs without a network | about 350 MB |
-| `CLAUDE` | optional; `package/claude` from `@anthropic-ai/claude-code-linux-x64-musl` | about 300 MB |
-| `CLAUDE.ENV` | optional; `CLAUDE_CODE_OAUTH_TOKEN=...` or `ANTHROPIC_API_KEY=...` | small |
-| `OPENCODE` | optional; the `opencode-linux-x64-musl` binary | about 210 MB |
-| `LIBSTDC.SO`, `LIBGCCS.SO` | needed by OpenCode: musl's `libstdc++.so.6` and `libgcc_s.so.1` (the Firefox package has both in `firefox/lib`) | 3 MB |
-| `OPENCODE.ENV` | optional; provider keys such as `ANTHROPIC_API_KEY=...` | small |
-| `ALPINE.IMG`, `DEBIAN.IMG` | optional; the Linux guests. Each must be one contiguous file | 3 to 4 GB |
-
-`CLAUDE.ENV` and `OPENCODE.ENV` are plain text, so anything that can read that partition can read your key. You can `export` the variable in Kurono's terminal instead.
-
-Boot it from your firmware's menu or a boot manager. If something breaks, the log is in `KURONO.LOG` and you can read it from any other OS.
-
-### The write guard
-
-On real hardware Kurono refuses every disk write outside the files on its own `KURONO` partition. That covers NVMe, SATA and USB storage. It turns on by itself for UEFI boots and for any disk that isn't QEMU's, and the only way to turn it off is `kurono.diskguard=0`. I added it because a test build could otherwise have formatted my real SSD.
-
-## Bugs worth reading about
-
-- The NVMe driver gave up too early. Reads timed out after a few tens of milliseconds, the late completion stayed in the queue, and the next read took it as its own and returned before its data arrived. The queue stayed off by one forever. It looked like a broken FAT chain on a healthy disk.
-- USB input only worked when nothing else was running. A background kernel task read the keyboard and mouse, and it starved as soon as a program took over the CPU. All my tests typed through PS/2, so it only showed up on the real laptop, as a frozen OS.
-- One sleep loop broke both sound and typing. A kernel task sleeping for 5 seconds held up every other task that came due, which overflowed the keyboard queue and ran audio at 7% speed.
-- Exiting a process corrupted memory. Teardown freed the shared vDSO time page, so everything after the first exit was running on borrowed time. That was Bun's random crashes.
-- `sysinfo` used the 32-bit layout on x64. Total RAM read as 0, so Bun's garbage collector never stopped running. Fixing it took Claude Code's startup from 3 minutes to 6 seconds.
-- A kernel pointer leaked in `%rdx`. The SysV ABI says that register holds the exit handler, so every glibc program called into kernel memory when it exited.
-- `socketpair()` gave both ends the same fd. That's why Firefox's content process kept dying after navigation.
-- A missing `volatile` meant no NVMe command ever completed. The compiler hoisted the completion check out of the polling loop.
-- One `uint32` broke SQLite. `fcntl` kept its argument in a 32-bit variable, so every file lock read its `struct flock` from a chopped-off address. OpenCode died with "locking protocol" until that became a `uint64`.
-- Blocking pipe writes didn't block. A write into a full pipe returned "try again" instead of waiting, so anything past 64 KB was lost. Long Claude Code runs on Kurono were the first thing to trip over it.
-- Every nested Kurono froze 10 seconds in. My virtual timer chip lost its mode whenever the guest latched the counter, which Kurono does on every poll, and the virtual interrupt controller cleared the wrong interrupt. Linux guests never hit either one.
-
-## What's next
-
-- GPU acceleration on Intel, on by default
-- Hardware video decode
-- Moving more of the system out of the kernel, audio and networking first
-- More of KLD, so more unmodified Linux drivers run in sandboxes
-- KMemX compressing memory on real boots, and much lower idle RAM
-- Faster Firefox startup. It takes about 30 s in a VM, and most of that is Firefox waiting on something
-
-## Where things live
-
-| Path | What |
+| Add to the boot line | What happens |
 | --- | --- |
-| `src/kernel/`, `src/proc/`, `src/hal/` | kernel core, scheduler, SMP, ACPI |
-| `src/linux/` | Linux syscall layer, `ld-kurono`, pty, sockets |
-| `src/drivers/` | NVMe, AHCI, xHCI, USB audio, HD Audio, I226, e1000 and more |
-| `src/net/` | TCP/IP, DHCP |
-| `src/fs/` | KFS, KVFS, persistence |
-| `src/ui/`, `src/apps/` | compositor, window manager, terminal, apps |
-| `src/boot/` | boot code and the UEFI loader |
-| `docs/` | developer docs |
+| `kurono.autologin=1` | skips the sign-in screen |
+| `kurono.gui.run="@firefox"` | opens Firefox once the desktop is up |
+| `kurono.themetour=all` | walks through the themes, as in the recording above |
+| `kurono.devtest=1` | tests the shell, the compiler, the Linux guest and screenshots |
+| `kurono.lockcheck=1` | checks the lock order while the system runs |
 
-Where things stand in more detail is in [STATUS.md](STATUS.md).
+### Build it
 
-## License
+On Debian 13:
 
-GPL v2, see [LICENSE](LICENSE). Third-party code, programs, fonts and data keep their own licenses. They're listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md), with the full texts in `licenses/`.
+```bash
+sudo apt install build-essential nasm musl-tools gnu-efi grub-efi-amd64-bin xorriso mtools dosfstools gdisk python3
+cd src && KURONO_NO_KLD=1 KURONO_KERNEL_BASE=0x14000000 make -j$(nproc) iso gpu-efi
+```
+
+`KURONO_NO_KLD=1` leaves the Linux drivers out. That is enough for QEMU. For Wi-Fi, a touchpad or a webcam on a real machine, build their containers first and leave the switch away. The first script fetches the Linux source they are made from:
+
+```bash
+cd kld && bash tools/fetch_linux.sh
+make driver=iwlwifi      # one for each driver, the names are in kld/families
+```
+
+You get `build/kurono.iso` for a USB stick or QEMU, and the UEFI loaders in `build/boot/`. Always set `KURONO_KERNEL_BASE`. Without it the kernel sits at a low address that Claude Code and the static tools need for themselves.
+
+### Test it
+
+```bash
+tools/ktest/ktest all -k "$PWD"
+```
+
+Each test starts from a frozen, already booted QEMU machine, so it does not pay for a boot. The recordings on this page were made with the same tool. The tests go from caps lock to Firefox playing a video. It needs a prepared disk image, described in [tools/ktest](tools/ktest/README.md).
+
+## What is missing
+
+- Two laptops are the only real machines so far, both with Intel processors. AMD hardware has not been tried.
+- Wi-Fi networks that offer only WPA3 cannot be joined yet. WPA2, and WPA2 and WPA3 mixed, are fine.
+- Firefox runs without its sandbox.
+- The laptop's battery level cannot be read yet.
+- The drivers for NVIDIA cards and for Intel's 3D engine have only met simulated cards.
+- Installs from before December 2026 still keep files in KFS, an older stopgap that holds them in memory and saves every 30 seconds. Settings > Storage moves them to ext4.
+
+[STATUS.md](STATUS.md) says what was tried where.
+
+## Where next
+
+| If you want to | Go to |
+| --- | --- |
+| know what works today | [What is Kurono](docs/beginners/what-is-kurono.md) |
+| put it on a real machine | [Boot on hardware](docs/beginners/boot-on-hardware.md) |
+| look around first | [Try it in a VM](docs/beginners/try-in-a-vm.md) |
+| read the kernel | [Architecture](docs/developers/architecture.md), then [`src/kernel`](src/kernel) and [`src/proc`](src/proc) |
+| see how Linux programs run | [`src/linux`](src/linux) and the [lock order](src/linux/LOCK_ORDER.md) |
+| add a hardware driver | [KLD](kld/README.md) and [`kld/`](kld) |
+| write an app | [The kui toolkit](docs/developers/kui.md) |
+| look up a boot flag | [Boot flags](docs/developers/boot-flags.md) |
+| rescue a broken disk | [Recovery toolbox](docs/recovery.md), 23 tools for Windows, Linux and FAT disks |
+| know what is coming | [Roadmap](docs/roadmap.md) |
+
+## Licenses
+
+Bundled software keeps its own license. ntfs-3g, e2fsprogs, dosfstools, TestDisk, chntpw and parts of lwext4 are GPL, FFmpeg is LGPL and BearSSL is MIT. The driver containers are built from Linux source, which is GPL-2.0.

@@ -132,7 +132,7 @@ private:
     int      xfer_pos;          // current position in transfer buffer
     int      xfer_len;          // total bytes to transfer
     int      xfer_sectors_left; // sectors remaining in multi-sector transfer
-    bool     xfer_write;        // true = host→disk, false = disk→host
+    bool     xfer_write;        // true for host to disk, false for disk to host
     uint32_t xfer_lba;          // current lba for multi-sector ops
 
     bool     irq_pending;

@@ -5,7 +5,7 @@
 namespace {
     // each console carries 72 kb of scrollback. allocated on first use (text
     // mode or a ctrl-alt-fN switch), so a gui boot pays for none of the six
-    // text consoles. (satoru)
+    // text consoles.
     VConsole::Console* g_consoles[VConsole::VC_COUNT];
     int g_active = VConsole::VC_GUI;        // boot into GUI
 
@@ -45,7 +45,7 @@ static const char* vc_greet(int idx) {
     return greet[idx];
 }
 
-// create (and wipe) one console on demand. (satoru)
+// create (and wipe) one console on demand.
 static Console* ensure_console(int idx) {
     if (idx < 0 || idx >= VC_COUNT) return nullptr;
     if (g_consoles[idx]) return g_consoles[idx];
@@ -63,7 +63,7 @@ static Console* ensure_console(int idx) {
 void Init(int initial_active) {
     if (initial_active < 0 || initial_active >= VC_COUNT) initial_active = VC_GUI;
     g_active = initial_active;
-    // only the console that is actually showing gets memory at boot. (satoru)
+    // only the console that is actually showing gets memory at boot.
     if (ensure_console(g_active)) WriteStr(g_active, vc_greet(g_active));
     if (g_active == VC_GUI) {
         SerialLogger::Log("VConsole: 7 virtual consoles ready (active=tty7/GUI)\r\n");

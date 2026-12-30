@@ -1,20 +1,15 @@
 #pragma once
-//  wifi hardware device layer for kurono os (satoru)
-//  real pci enumeration + bar mapping + chip identification for wireless nics.
-//  this is the hardware foundation the 802.11 radio driver sits on: it finds the
-//  card on the pci bus, names the exact model, maps its mmio register window, and
-//  enables bus-mastering so a driver can talk to it. the 802.11 mac (scan/auth/
-//  assoc), per-chip firmware load, and wpa2 are the next phase and need real
-//  hardware to bring up (qemu emulates no wifi nic). (satoru)
+// wifi hardware layer: pci enumeration, bar mapping, chip identification and bus
+// mastering. the 802.11 mac and firmware load need real hardware.
 
 #include "../kernel/types.h"
 
 // pci class 0x02 subclass 0x80 = "other network controller" = where wireless
-// nics live (ethernet is subclass 0x00). (satoru)
+// nics live (ethernet is subclass 0x00).
 #define WIFI_PCI_CLASS      0x02
 #define WIFI_PCI_SUBCLASS   0x80
 
-// known wireless vendor ids. (satoru)
+// known wireless vendor ids.
 #define WIFI_VENDOR_INTEL     0x8086
 #define WIFI_VENDOR_ATHEROS   0x168c   // qualcomm atheros
 #define WIFI_VENDOR_QUALCOMM  0x17cb   // qualcomm (newer qca)
@@ -22,7 +17,7 @@
 #define WIFI_VENDOR_BROADCOM  0x14e4
 #define WIFI_VENDOR_RALINK    0x1814   // mediatek/ralink
 
-// chip families a per-chip 802.11 driver would dispatch on. (satoru)
+// chip families a per-chip 802.11 driver would dispatch on.
 enum WifiChipFamily {
     WIFI_FAM_UNKNOWN = 0,
     WIFI_FAM_INTEL_IWLWIFI,   // intel ax2xx / 9xxx / 8xxx / 7xxx (needs ucode)
@@ -34,7 +29,7 @@ enum WifiChipFamily {
 };
 
 // a probed wireless nic. populated by WifiDev::Probe() from the live pci bus.
-// (satoru)
+//
 struct WifiDevice {
     bool      present;
     uint8_t   bus, slot, func;
@@ -53,13 +48,19 @@ struct WifiDevice {
 class WifiDev {
 public:
     // walk the pci bus once, find the first wireless nic, capture + map it.
-    // idempotent (caches). returns true if a wireless nic was found. (satoru)
+    // idempotent (caches). returns true if a wireless nic was found.
     static bool Probe();
     static bool Present();
     static const WifiDevice* Info();
 
+    // test only (kurono.setup.nettest=1|2). qemu has no wi-fi nic, so the install-half
+    // network page could not be booted there. this makes Probe() report one synthetic
+    // iwlwifi card with its mmio left unmapped. the page renders and its scan request
+    // runs, and the scan fails. never on by default.
+    static void SetSynthetic(bool on);
+
     // a 32-bit mmio register read/write through the mapped bar (no-ops if the
-    // bar isn't mapped). the radio driver uses these. (satoru)
+    // bar isn't mapped). the radio driver uses these.
     static uint32_t RegRead(uint32_t off);
     static void     RegWrite(uint32_t off, uint32_t val);
 
@@ -72,4 +73,4 @@ private:
     static void     identify(WifiDevice* d);   // vendor:device -> family + model
     static bool     map_bar(WifiDevice* d);    // identity-map the mmio window
 };
-// end (satoru)
+// end of file.

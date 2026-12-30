@@ -1,11 +1,6 @@
-// smpscale: does cpu-bound work scale across cores? (kurono.smpscale=1, shell
-// `smpscale [threads]`). each thread runs the same fixed amount of pure ring-3
-// arithmetic (no syscalls inside the loop); for 1, 2, 4, ... threads the wall
-// time of the whole batch gives the throughput, and speedup = throughput / the
-// one-thread throughput. a thread also reads IA32_TSC_AUX with rdtscp now and
-// then: under kurono.sched=2 it holds cpu index + 1, so the program can count
-// the distinct cpus its threads really ran on. prints to stderr (com1 for the
-// boot runner). (satoru)
+// a benchmark for whether cpu-bound work scales across cores, started with
+// kurono.smpscale=1 or the shell command. threads run pure arithmetic, and a
+// timestamp register (cpu index + 1 under kurono.sched=2) tells how many cpus they used.
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -16,9 +11,9 @@
 
 #define MAXT 64
 
-static uint64_t g_work = 40000000ull;   // iterations per thread (satoru)
+static uint64_t g_work = 40000000ull;   // iterations per thread
 static volatile uint64_t g_sink[MAXT * 8];
-static volatile uint32_t g_cpu_seen[MAXT];   // bitmask of cpu index+1 seen (satoru)
+static volatile uint32_t g_cpu_seen[MAXT];   // bitmask of cpu index+1 seen
 static volatile uint64_t g_cpu_mask_all;
 
 static void logs(const char* s) { write(2, s, strlen(s)); }
@@ -44,7 +39,7 @@ static void* worker(void* a) {
     uint64_t acc = 0;
     uint64_t mask = 0;
     for (uint64_t i = 0; i < g_work; i++) {
-        x ^= x << 13; x ^= x >> 7; x ^= x << 17;   // xorshift64 (satoru)
+        x ^= x << 13; x ^= x >> 7; x ^= x << 17;   // xorshift64
         acc += x * 0x2545F4914F6CDD1Dull;
         if ((i & 0xFFFFFu) == 0) {
             uint32_t aux = tsc_aux();
@@ -89,12 +84,12 @@ int main(int argc, char** argv) {
         int t = counts[k];
         uint64_t us = 0;
         g_cpu_mask_all = 0;
-        for (int rep = 0; rep < 2; rep++) {   // best of two (satoru)
+        for (int rep = 0; rep < 2; rep++) {   // best of two
             uint64_t u = run_batch(t);
             if (!u) return 1;
             if (!us || u < us) us = u;
         }
-        double thr = (double)t * (double)g_work / (double)us;   // iterations per us (satoru)
+        double thr = (double)t * (double)g_work / (double)us;   // iterations per us
         if (t == 1) base = thr;
         double sp = base > 0 ? thr / base : 0;
         if (sp > best) best = sp;
@@ -108,4 +103,4 @@ int main(int argc, char** argv) {
     logs(b);
     return 0;
 }
-// end (satoru)
+// end of file.
