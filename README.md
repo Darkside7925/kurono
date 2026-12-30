@@ -281,15 +281,19 @@ Each test starts from a frozen, already booted QEMU machine, so it does not pay 
 | rescue a broken disk | [Recovery toolbox](docs/recovery.md), 23 tools for Windows, Linux and FAT disks |
 | know what is coming | [Roadmap](docs/roadmap.md) |
 
-## AI Usage Disclosure
-We fully disclose the usage of AI-assisted commits made to Kurono OS. Such as debugging, patching small code, and stress testing various components of the OS.
-We aim to only use AI where it's absolutely needed, and not to make work easier simply because we are too lazy to do something ourselves.
-Further AI-assisted commits will be done to specific components, such as drivers for a specific set of hardware, and not to replace human code or work.
-Transparency will be fully respected, and we will put disclaimers where LLM tools code something, so that the user can see the code directly and choose to use said software or not.
-Our goal is to make an OS that respects the users, but in these times LLM contributions are hard to avoid, especially in such big projects.
-It is true others succeed without the help of an LLM tool, but we plan to use it responsibly where it's truly needed, as a tool and not as a method to skip work. 
+## AI usage disclosure
 
-We apologize for any inconveniences caused to users by past negligence, and we wish for a peaceful relationship with the user base of this OS.
+From now on, we will disclose anything AI-related in Kurono OS. We use it for debugging, patching small code, and stress testing various components of the OS.
+
+Testing is the main reason. Kurono is a single-developer project, and we don't have the time to run as many tests as an AI can run in parallel. It helps us find bugs that only a few users would ever run into. We would rather use it and fix those than abandon the people who hit them and only care about the most common setups.
+
+We aim to only use AI where it's needed, and not because we are too lazy to do something ourselves. Later on we may also use it for specific components, such as drivers for a specific set of hardware, but not to replace human code or work.
+
+We will put disclaimers where LLM tools coded something, so you can see the code directly and choose whether to use it or not.
+
+It is true that others succeed without the help of an LLM, but in a project this big we plan to use it responsibly, as a tool and not as a way to skip work.
+
+We apologize for any inconvenience caused to users by past negligence.
 
 ## Licenses
 
